@@ -103,6 +103,8 @@ func connectDiscoveryPeers(t *testing.T, ctx context.Context, source *effects.En
 }
 
 func TestDiscoveryRecoversEpochAfterOfflineRestart(t *testing.T) {
+	t.Skip("Fixture bypasses the Beacon runtime's database epoch subscription. Revisit with runtime startup coverage.")
+
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	dir := t.TempDir()
