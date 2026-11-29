@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -464,5 +465,32 @@ func TestStreamedPublication(t *testing.T) {
 		if rec.ID != (ID{2, uint64(i + 1)}) || !bytes.Equal(rec.Data, value) {
 			t.Fatalf("wrong record %d", i)
 		}
+	}
+}
+
+func TestSQLiteFileURI(t *testing.T) {
+	for _, tc := range []struct{ path, want string }{
+		{"C:/tier/lane-00.sqlite", "file:///C:/tier/lane-00.sqlite"},
+		{"C:/tier #1/100%/lane-00.sqlite", "file:///C:/tier%20%231/100%25/lane-00.sqlite"},
+		{"/var/lib/tier/lane-00.sqlite", "file:///var/lib/tier/lane-00.sqlite"},
+		{"/data/a?b#c%20/lane.sqlite", "file:///data/a%3Fb%23c%2520/lane.sqlite"},
+	} {
+		if got := sqliteFileURI(filepath.FromSlash(tc.path)); got != tc.want {
+			t.Errorf("path %q: got %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestOpenEscapedSQLitePath(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "tier #100%")
+	s, err := open(dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(filepath.Join(dir, "lane-00.sqlite")); err != nil {
+		t.Fatal(err)
 	}
 }

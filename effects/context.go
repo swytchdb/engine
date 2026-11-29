@@ -721,6 +721,11 @@ func (c *Context) Emit(eff *pb.Effect, snapshotTips ...[]Tip) error {
 		return err
 	}
 
+	normalizeFlushEffect(eff)
+	if string(eff.GetIKey()) == epochAddress && c.inTx {
+		return errors.New("database epoch cannot be changed in a transaction")
+	}
+
 	c.engine.pinHistory(&c.history)
 
 	if c.readErr != nil {
@@ -1077,29 +1082,6 @@ func (c *Context) flushNonTx() error {
 	}
 
 	for key, ck := range c.keys {
-		// Handle flush-all: wipe index before broadcasting
-		if key == logicalAddress(FlushKey) {
-			slog.Info("Flush: flush-all effect, wiping index")
-
-			if err := c.engine.FlushIndex(); err != nil {
-				return err
-			}
-			// Broadcast to peers but skip index update (already wiped)
-			if c.engine.broadcaster != nil {
-				for _, n := range ck.notifies {
-					c.engine.broadcaster.BroadcastWithData(n, n.GetEffectData())
-				}
-			}
-			// Fire OnFlushAll callback
-			if c.engine.OnFlushAll != nil {
-				c.engine.OnFlushAll()
-			}
-
-			c.recordChange(key, ck, nil, Tip{})
-
-			continue
-		}
-
 		mode := c.engine.modeForKey(key)
 
 		if tracing.Enabled() {
@@ -1185,7 +1167,7 @@ func (c *Context) flushNonTx() error {
 			c.engine.OnKeyDeleted(wireKey(key))
 		}
 
-		if t := c.engine.tier; t != nil && t.policy.requires(key) {
+		if t := c.engine.tier; t != nil && key != epochAddress && t.policy.requires(key) {
 			protect = append(protect, key)
 		}
 

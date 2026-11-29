@@ -20,6 +20,7 @@ import (
 )
 
 type diskTier struct {
+	epochWake       chan struct{}
 	store           *graphstore.Store
 	builder         graphstore.Builder
 	mu              sync.Mutex
@@ -46,7 +47,7 @@ func (e *Engine) openGraphTier(ctx context.Context, dir string) error {
 		return err
 	}
 
-	t := &diskTier{lock: lock, builder: e.buildGraph, active: make(map[*leafState]*tierChange)}
+	t := &diskTier{epochWake: make(chan struct{}, 1), lock: lock, builder: e.buildGraph, active: make(map[*leafState]*tierChange)}
 	e.tier = t
 
 	path := filepath.Join(dir, "graphs")
@@ -63,7 +64,32 @@ func (e *Engine) openGraphTier(ctx context.Context, dir string) error {
 		return err
 	}
 
-	err = t.store.Inventory(ctx, func(key string, tips []Tip) error {
+	// Resolve only the system counter before importing any user frontiers.
+	tips, err := t.store.Frontier(epochAddress)
+	if err != nil {
+		return err
+	}
+	if len(tips) > 0 {
+		if e.index.ContainsInternal(epochAddress) == nil {
+			e.index.InsertInternal(epochAddress, nil, keytrie.NewTipSet(tips...))
+			e.ownFilterAdd(epochAddress)
+			ls, _ := e.index.LoadOrStoreDataInternal(epochAddress, &leafState{})
+			if err = e.readGraph(epochAddress, ls); err != nil {
+				return err
+			}
+		}
+		epoch, err := e.resolvedEpoch()
+		if err != nil {
+			return err
+		}
+		e.flushGeneration.Store(epoch)
+	}
+	err = t.store.Inventory(ctx, func(address string, tips []Tip) error {
+		key, epoch := unpackStorageAddress(address)
+		if epoch != e.storageEpoch(key) {
+			e.tier.wakeEpochCleanup()
+			return nil
+		}
 		frontier := e.index.ContainsInternal(key)
 
 		migrated := frontier != nil
@@ -122,6 +148,13 @@ func (e *Engine) migrateGraphs(ctx context.Context, dir, path string) (err error
 		return err
 	}
 
+	if e.index.ContainsInternal(epochAddress) != nil {
+		epoch, err := e.resolvedEpoch()
+		if err != nil {
+			return err
+		}
+		e.flushGeneration.Store(epoch)
+	}
 	stage := filepath.Join(dir, ".graphs-migrating")
 
 	err = os.RemoveAll(stage) // discard an interrupted migration under the directory lock
@@ -142,8 +175,9 @@ func (e *Engine) migrateGraphs(ctx context.Context, dir, path string) (err error
 
 		// Wait for this key's publication, including errors from its traversal.
 		var batch *graphstore.Completion
-		batch, err = s.UpdateKey(key, true, func(key string, base []Tip, full bool) (*graphstore.Update, error) {
-			return e.collectGraph(key, base, full, true)
+		batch, err = s.UpdateKey(e.storageAddress(key), true, func(address string, base []Tip, full bool) (*graphstore.Update, error) {
+			key, epoch := unpackStorageAddress(address)
+			return e.collectGraph(key, base, full, true, epoch)
 		})
 		if err == nil {
 			err = batch.Wait()
@@ -168,17 +202,29 @@ func (e *Engine) migrateGraphs(ctx context.Context, dir, path string) (err error
 func (e *Engine) scheduleGraph(key string, full bool) {
 	// TryUpdate accounts for every rejected admission. A protocol caller
 	// neither consumes its error nor synchronously writes a diagnostic.
-	_ = e.tier.store.TryUpdate(key, full, e.tier.builder)
+	_ = e.tier.store.TryUpdate(e.storageAddress(key), full, e.tier.builder)
 }
 
 // Inspect only the resident region newer than the physical frontier. A cut
 // selected by engine compaction starts a replacement generation. Missing
 // required input abandons this particular opportunity to store the graph.
-func (e *Engine) buildGraph(key string, base []Tip, full bool) (*graphstore.Update, error) {
-	return e.collectGraph(key, base, full, false)
+func (e *Engine) buildGraph(address string, base []Tip, full bool) (*graphstore.Update, error) {
+	key, epoch := unpackStorageAddress(address)
+	if e.storageEpoch(key) != epoch {
+		return &graphstore.Update{Tips: base}, nil
+	}
+	// Without the counter checkpoint, a crash could leave a future package
+	// which accidentally becomes visible after a later, unrelated flush.
+	// Physical publication can wait for that evidence; ingestion never waits.
+	if epoch != 0 && !e.epochCheckpointed() {
+		e.scheduleGraph(epochAddress, true)
+		e.tier.unavailable.Add(1)
+		return nil, graphstore.ErrIncomplete
+	}
+	return e.collectGraph(key, base, full, false, epoch)
 }
 
-func (e *Engine) collectGraph(key string, base []Tip, full, legacy bool) (*graphstore.Update, error) {
+func (e *Engine) collectGraph(key string, base []Tip, full, legacy bool, epoch uint64) (*graphstore.Update, error) {
 	frontier := e.index.ContainsInternal(key)
 	if frontier == nil {
 		return &graphstore.Update{Delete: true}, nil
@@ -201,7 +247,11 @@ func (e *Engine) collectGraph(key string, base []Tip, full, legacy bool) (*graph
 	}
 
 	update := &graphstore.Update{Tips: frontier.Tips(), Replace: full, Committed: func() {
-		if e.index.ContainsInternal(key) == frontier {
+		// A writer can recreate a leaf while the resident flush walks the trie.
+		// Its old-namespace completion cannot cover the newly visible generation.
+		e.epochMu.RLock()
+		defer e.epochMu.RUnlock()
+		if e.storageEpoch(key) == epoch && e.index.ContainsInternal(key) == frontier {
 			ls.covered.Store(frontier)
 
 			if e.memPressure.Load() != nil {
@@ -383,7 +433,7 @@ func (e *Engine) hydrate(key string, peers bool) error {
 }
 
 func (e *Engine) readGraph(key string, ls *leafState) error {
-	records, _, err := e.tier.store.Read(key)
+	records, _, err := e.tier.store.Read(e.storageAddress(key))
 	if err != nil {
 		return err
 	}
@@ -498,6 +548,10 @@ func (e *Engine) SyncStorage() error {
 		return err
 	}
 
+	if err := e.persistKey(context.Background(), epochAddress, true); err != nil {
+		return err
+	}
+
 	var result error
 
 	for _, key := range e.index.KeysInternal() {
@@ -551,6 +605,12 @@ func (e *Engine) EvictResidentBatch(limit int) int {
 	return e.index.EvictDataBatch(limit, e.evictGraph)
 }
 
+func (e *Engine) epochCheckpointed() bool {
+	frontier := e.index.ContainsInternal(epochAddress)
+	ls := e.index.LoadDataInternal(epochAddress)
+	return frontier != nil && ls != nil && ls.covered.Load() == frontier
+}
+
 // persistKey waits only for this key's physical batch. The caller holds no protocol locks.
 func (e *Engine) persistKey(ctx context.Context, key string, full bool) error {
 	if err := e.tier.store.Err(); err != nil {
@@ -564,7 +624,14 @@ func (e *Engine) persistKey(ctx context.Context, key string, full bool) error {
 		return nil
 	}
 
-	batch, err := e.tier.store.UpdateKey(key, full, e.tier.builder)
+	address := e.storageAddress(key)
+	_, epoch := unpackStorageAddress(address)
+	if epoch != 0 && !e.epochCheckpointed() {
+		if err := e.persistKey(ctx, epochAddress, true); err != nil {
+			return err
+		}
+	}
+	batch, err := e.tier.store.UpdateKey(address, full, e.tier.builder)
 	if err != nil {
 		return err
 	}

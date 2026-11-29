@@ -244,8 +244,8 @@ func TestGraphAddressMixedTransactionAndCompaction(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if e.index.SizeInternal() != 0 {
-		t.Fatal("FlushIndex left internal nodes")
+	if e.index.SizeInternal() != 1 || e.index.Contains(DatabaseEpochKey) == nil {
+		t.Fatal("expected only the database epoch after flushing internal nodes")
 	}
 }
 

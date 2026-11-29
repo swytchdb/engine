@@ -513,19 +513,33 @@ func (c *Critbit[T]) DeleteInternal(key string, old *TipSet) bool {
 // DeleteAndSnapshotInternal removes a raw trie key only if its current tips match old
 // (CAS). Returns the previous tip set on success, nil on failure.
 func (c *Critbit[T]) DeleteAndSnapshotInternal(key string, old *TipSet) *TipSet {
+	tips, _ := c.deleteAndSnapshot(key, old, false)
+	return tips
+}
+
+// DeleteForFlushInternal keeps reference accounting but skips the per-key
+// storage observer. The database epoch invalidates the entire generation.
+func (c *Critbit[T]) DeleteForFlushInternal(key string) (*TipSet, *T) {
+	return c.deleteAndSnapshot(key, nil, true)
+}
+
+func (c *Critbit[T]) deleteAndSnapshot(key string, old *TipSet, flush bool) (*TipSet, *T) {
 	c.reapMu.Lock()
 
 	leaf := c.liveLeaf(key)
 	if leaf == nil {
 		c.reapMu.Unlock()
 
-		return nil
+		return nil, nil
 	}
 
+	if flush {
+		old = leaf.tips.Load()
+	}
 	if !leaf.tips.CompareAndSwap(old, nil) {
 		c.reapMu.Unlock()
 
-		return nil
+		return nil, nil
 	}
 
 	leaf.deleted.Store(true)
@@ -538,7 +552,7 @@ func (c *Critbit[T]) DeleteAndSnapshotInternal(key string, old *TipSet) *TipSet 
 
 	// Release the tips and the payload's references — DeleteAndSnapshot bypasses
 	// the eviction notify, so this is the only refcount signal for FlushIndex.
-	if c.onFrontier != nil {
+	if !flush && c.onFrontier != nil {
 		c.onFrontier(key, droppedData, true)
 	}
 
@@ -549,7 +563,7 @@ func (c *Critbit[T]) DeleteAndSnapshotInternal(key string, old *TipSet) *TipSet 
 		c.maybeReap()
 	}
 
-	return old
+	return old, droppedData
 }
 
 // SizeInternal returns the live key count across all namespaces.

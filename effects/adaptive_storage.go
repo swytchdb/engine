@@ -170,7 +170,7 @@ func (e *Engine) protectStoredGraphs(stop <-chan struct{}) {
 				if ls == nil || ls.covered.Load() == e.index.ContainsInternal(key) || !t.policy.requires(key) {
 					return true
 				}
-				batch, err := t.store.UpdateKeyIfIdle(key, e.buildProtectedGraph)
+				batch, err := t.store.UpdateKeyIfIdle(e.storageAddress(key), e.buildProtectedGraph)
 				if err != nil || batch == nil {
 					return true
 				}
@@ -188,12 +188,14 @@ func (e *Engine) protectStoredGraphs(stop <-chan struct{}) {
 // Recheck at execution: a subscriber can acquire the frontier while this
 // batch is waiting for a physical writer. An empty delta keeps the manifest.
 func (e *Engine) buildProtectedGraph(key string, base []Tip, full bool) (*graphstore.Update, error) {
+	address := key
+	key, _ = unpackStorageAddress(address)
 	p := &e.tier.policy
 	source := p.source.Load()
 	if !p.requires(key) || source == nil || !e.needsLocalProtection(key, e.PeerSubscribersInternal(key), (*source).StoragePeerProgress(), true) {
 		return &graphstore.Update{Tips: base}, nil
 	}
-	return e.tier.builder(key, base, full)
+	return e.tier.builder(address, base, full)
 }
 
 func (e *Engine) needsLocalProtection(key string, subscribers []pb.NodeID, peers []StoragePeerProgress, protected bool) bool {

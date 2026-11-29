@@ -149,6 +149,16 @@ func (s *Store) lane(key string) *lane { return &s.lanes[laneIndex(key)] }
 
 type storeError struct{ err error }
 
+// sqliteFileURI takes an absolute native path. A Windows drive belongs in
+// the URI path (/C:/...), leaving the authority empty as it is on Unix.
+func sqliteFileURI(path string) string {
+	path = filepath.ToSlash(path)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return (&url.URL{Scheme: "file", Path: path}).String()
+}
+
 func Open(dir string) (*Store, error) { return open(dir, Shards) }
 func open(dir string, containers int) (*Store, error) {
 	abs, err := filepath.Abs(dir)
@@ -177,7 +187,7 @@ func open(dir string, containers int) (*Store, error) {
 		sh := &s.shards[i]
 		path := filepath.Join(dir, fmt.Sprintf("lane-%02x.sqlite", i))
 
-		dsn := (&url.URL{Scheme: "file", Path: path}).String() + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=cache_size(-128)&_pragma=mmap_size(0)&_pragma=journal_size_limit(1048576)"
+		dsn := sqliteFileURI(path) + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=cache_size(-128)&_pragma=mmap_size(0)&_pragma=journal_size_limit(1048576)"
 		sh.db, err = sql.Open("sqlite", dsn+"&_pragma=synchronous(FULL)&_pragma=wal_autocheckpoint(256)")
 		if err == nil {
 			sh.db.SetMaxOpenConns(2)
@@ -461,41 +471,61 @@ func (s *Store) Sync() error {
 	return s.Err()
 }
 
-func (s *Store) Reset() error {
-	s.gate.Lock()
-	defer s.gate.Unlock()
-
-	if s.closed {
-		return ErrClosed
+// Frontier reads just the published manifest during startup.
+func (s *Store) Frontier(key string) ([]ID, error) {
+	m, err := s.shard(key).manifest(key)
+	if err != nil {
+		return nil, err
 	}
-
-	s.pending.Wait()
-
-	if err := s.Err(); err != nil {
-		return err
-	}
-
-	var keys []string
-
-	if err := s.Keys(context.Background(), func(key string) error {
-		keys = append(keys, key)
-
-		return nil
-	}); err != nil {
-		return err
-	}
-
-	for _, key := range keys {
-		if err := s.shard(key).mutate(key, []request{{kind: 'd'}}); err != nil {
-			s.failure.CompareAndSwap(nil, &storeError{err})
-
-			return err
-		}
-	}
-
-	return nil
+	return decodeTips(m.frontier)
 }
 
+// ReclaimKeys walks bounded manifest pages on an explicit database flush.
+// Release the reader before issuing deletes through the ordinary per-key lane.
+func (s *Store) ReclaimKeys(retired func(string) bool, stop <-chan struct{}) error {
+	for i := range s.shards {
+		sh := &s.shards[i]
+		cursor := []byte{}
+		for {
+			rows, err := sh.db.Query("SELECT key FROM graphs WHERE key>? ORDER BY key LIMIT 128", cursor)
+			if err != nil {
+				return err
+			}
+			var keys []string
+			for rows.Next() {
+				var key string
+				if err = rows.Scan(&key); err != nil {
+					break
+				}
+				keys = append(keys, key)
+			}
+			if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
+				return err
+			}
+			for _, key := range keys {
+				select {
+				case <-stop:
+					return nil
+				default:
+				}
+				if retired(key) {
+					batch, err := s.Delete(key)
+					if err != nil {
+						return err
+					}
+					if err = batch.Wait(); err != nil {
+						return err
+					}
+				}
+			}
+			if len(keys) < 128 {
+				break
+			}
+			cursor = []byte(keys[len(keys)-1])
+		}
+	}
+	return nil
+}
 func (s *Store) Keys(ctx context.Context, visit func(string) error) error {
 	return s.Inventory(ctx, func(key string, _ []ID) error { return visit(key) })
 }

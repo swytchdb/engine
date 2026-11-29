@@ -222,6 +222,14 @@ func (e *Engine) closeIngestedFrontier(key string, supplied []Tip, attempted map
 // other shard. Each key keeps its own cuts and consumption relationships.
 func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError bool) ([]Tip, bool, error) {
 	e := op.engine
+	epochChanged := false
+	if key == epochAddress {
+		defer func() {
+			if epochChanged {
+				e.notifyKeyChanged(key)
+			}
+		}()
+	}
 
 	pending := make(map[string][]Tip)
 
@@ -403,7 +411,11 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 
 			continue
 		} else {
-			e.notifyKeyChanged(key)
+			if key == epochAddress {
+				epochChanged = true
+			} else {
+				e.notifyKeyChanged(key)
+			}
 		}
 		// Notification ingestion records processing only after publication,
 		// under the same shard as before. Cloud retains its existing policy.

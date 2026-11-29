@@ -48,11 +48,10 @@ import (
 )
 
 // systemKeyPrefix is the reserved namespace for cluster-operational
-// keys (membership, pubsub routing, etc.). The ONLY thing this prefix
-// governs is cache pinning (see vertexpool.go): system-key vertices are
+// keys (membership, pubsub routing, etc.). System-key vertices are
 // never reclaim or eviction victims, because losing the membership chain
 // under memory pressure would sever the node from the cluster. Everywhere
-// else — filters, authority gates, bootstrap, flush — system keys are
+// else, except database flush invalidation, system keys are
 // ordinary keys; per-key prefix scans on hot paths are how isSystemKey
 // once ate half a CPU.
 var systemKeyPrefix = []byte("__swytch:")
@@ -70,6 +69,9 @@ func isSystemKey(key []byte) bool {
 // keeps the invariant "an owned, creation-ref'd vertex is reachable from a tip we
 // serve", so reclaim never strands an un-served fetch as a permanent leak.
 func (e *Engine) isServed(key []byte) bool {
+	if string(key) == epochAddress {
+		return true
+	}
 	_, sub := e.subscriptions.Load(string(key))
 
 	return sub
@@ -222,9 +224,10 @@ type Engine struct {
 	closureLocks    [64]sync.Mutex
 	closedFrontiers *clox.CloxCache[uint64, closedFrontier]
 
-	// FlushGeneration is incremented on each FlushIndex call.
+	// Cached resolved value of the replicated database epoch.
 	// Used by WATCH to detect FLUSHALL/FLUSHDB between WATCH and EXEC.
 	flushGeneration atomic.Uint64
+	epochMu         sync.RWMutex // serializes epoch projection and resident invalidation
 
 	// Notification callbacks — fired after effects are durable
 	OnKeyDataAdded func(key string) // wake oldest waiter (data inserted)
@@ -356,45 +359,14 @@ func (e *Engine) nextOffset() Tip {
 // collide with a user-chosen key.
 const FlushKey = "__swytch:flush"
 
-// FlushIndex deletes all keys from the index and evicts all cache entries.
+// FlushIndex advances the replicated epoch and clears application keys.
 func (e *Engine) FlushIndex() error {
-	if err := e.flushResidentIndex(); err != nil {
+	c := e.NewContext()
+	if err := c.Emit(epochIncrement()); err != nil {
+		c.Abort()
 		return err
 	}
-
-	if e.tier != nil {
-		return e.tier.store.Reset()
-	}
-
-	return nil
-}
-
-func (e *Engine) flushResidentIndex() error {
-	if e.effectCache != nil && e.effectCache.mirror != nil {
-		if err := e.effectCache.mirror.Reset(); err != nil {
-			return err
-		}
-	}
-
-	e.flushGeneration.Add(1)
-	slog.Info("FlushIndex: wiping all keys from index")
-
-	keys := e.index.KeysInternal()
-	for _, key := range keys {
-		tips := e.index.ContainsInternal(key)
-		if tips != nil {
-			// DeleteAndSnapshot bypasses the eviction notify, so this is the only
-			// refcount-release signal for flush (see releaseChainRefs).
-			ls, _ := e.index.LoadOrStoreDataInternal(key, &leafState{})
-			e.releaseChainRefs(key, tips.Tips(), ls)
-		}
-
-		e.index.DeleteInternal(key, tips)
-	}
-
-	e.notifyKeyChanged(FlushKey)
-
-	return nil
+	return c.Flush()
 }
 
 // GetLock returns a striped lock for the given key using FNV-1a hashing.
@@ -1056,7 +1028,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 			initialTips := e.index.ContainsInternal(key)
 
 			var tipOffsets []keytrie.EffectRef
-			if initialTips != nil {
+			if initialTips != nil && (preservedByFlush(key) || sub.GetDatabaseEpoch() == e.flushGeneration.Load()) {
 				tipOffsets = initialTips.Tips()
 			}
 
@@ -1131,7 +1103,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	{
 		key := string(eff.GetIKey())
 		_, subscribed := e.subscription(key)
-		authoritative := subscribed || e.index.ContainsInternal(key) != nil
+		authoritative := subscribed || key == epochAddress || e.index.ContainsInternal(key) != nil
 
 		if !authoritative {
 			if bind := eff.GetTxnBind(); bind != nil {
@@ -1144,10 +1116,6 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 					}
 				}
 			}
-		}
-
-		if !authoritative && key == logicalAddress(FlushKey) {
-			authoritative = true
 		}
 
 		if !authoritative {
@@ -1225,23 +1193,6 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	// Verdict-snapshot arrival ends horizon wait for every txn it adjudicates.
 	e.applySnapshotVerdicts(eff)
 
-	// Handle flush-all: wipe the entire index
-	if string(eff.GetIKey()) == logicalAddress(FlushKey) {
-		if data := eff.GetData(); data != nil && data.GetOp() == pb.EffectOp_REMOVE_OP {
-			slog.Info("HandleRemote: received flush-all from peer", "node", notify.GetOrigin().GetNodeId())
-
-			if err := e.flushResidentIndex(); err != nil {
-				return nil, err
-			}
-
-			if e.OnFlushAll != nil {
-				e.OnFlushAll()
-			}
-
-			return nil, nil
-		}
-	}
-
 	// Track tentative transaction effects. NOOPs carry observations, not
 	// tentative values, and remain consumable before their transaction binds.
 	if eff.GetTxnId() != "" && eff.GetTxnBind() == nil && eff.GetNoop() == nil {
@@ -1265,6 +1216,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 
 	_, canonicalIndexable := e.subscription(key)
 
+	canonicalIndexable = canonicalIndexable || key == epochAddress
 	indexed := canonicalIndexable
 	if bind := eff.GetTxnBind(); bind != nil {
 		// Publish all projections with one discovery lifetime, just as NACK
@@ -1525,7 +1477,7 @@ func (e *Engine) ingestBackfill(notify *pb.OffsetNotify, historyKey *string, fro
 		key := string(eff.GetIKey())
 		_, subscribed := e.subscription(key)
 
-		authoritative := subscribed || e.index.ContainsInternal(key) != nil
+		authoritative := subscribed || key == epochAddress || e.index.ContainsInternal(key) != nil
 		if !authoritative {
 			if bind := eff.GetTxnBind(); bind != nil {
 				for _, kb := range bind.GetKeys() {
@@ -1578,7 +1530,7 @@ func (e *Engine) ingestBackfill(notify *pb.OffsetNotify, historyKey *string, fro
 	key := string(eff.GetIKey())
 	_, canonicalIndexable := e.subscription(key)
 
-	if canonicalIndexable && (historyKey == nil || key != *historyKey) {
+	if (canonicalIndexable || key == epochAddress) && (historyKey == nil || key != *historyKey) {
 		frontiers.add(key, r(notify.GetOrigin()))
 	}
 
@@ -2386,22 +2338,22 @@ func (e *Engine) runAntiEntropy() {
 		return
 	}
 
+	// Learn a missed flush before requesting any user histories, including
+	// when this node has never observed an epoch effect.
+	e.probeAndFetchKey(epochAddress)
+	// Include subscriptions whose previous frontier was invalidated by the
+	// epoch. The peer may already hold a replacement under the same key.
 	keys := e.index.KeysInternal()
-	if len(keys) == 0 {
-		return
-	}
-
-	for _, key := range keys {
-		localTips := e.index.ContainsInternal(key)
-		if localTips == nil {
-			continue
+	e.subscriptions.Range(func(key string, _ *subscriptionState) bool {
+		if e.index.ContainsInternal(key) == nil {
+			keys = append(keys, key)
 		}
-
-		// Send a subscription effect to trigger NACKs with remote tips.
-		// Use the existing ensureSubscribed mechanism but only if not
-		// already subscribed — this avoids log pollution.
-		// Instead, directly send a lightweight probe and collect tips.
-		e.probeAndFetchKey(key)
+		return true
+	})
+	for _, key := range keys {
+		if key != epochAddress {
+			e.probeAndFetchKey(key)
+		}
 	}
 }
 
@@ -2409,6 +2361,7 @@ func (e *Engine) runAntiEntropy() {
 // collects their tips via NACKs, and fetches any missing effect chains.
 // The probe is NOT persisted to the log — it's a lightweight wire-only message.
 func (e *Engine) probeAndFetchKey(key string) {
+	epoch := e.storageEpoch(key)
 	hlc := timestamppb.Now()
 	eff := &pb.Effect{
 		Key: []byte(wireKey(key)), IKey: []byte(key),
@@ -2418,6 +2371,7 @@ func (e *Engine) probeAndFetchKey(key string) {
 		Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{
 			SubscriberNodeId: uint64(e.nodeID),
 			Discovery:        true,
+			DatabaseEpoch:    epoch,
 		}},
 	}
 
@@ -2494,7 +2448,7 @@ func (e *Engine) probeAndFetchKey(key string) {
 		}
 	}
 
-	if len(allTipOffsets) == 0 {
+	if len(allTipOffsets) == 0 || e.storageEpoch(key) != epoch {
 		return
 	}
 
