@@ -1,0 +1,94 @@
+package graphstore
+
+import (
+	"sync"
+	"time"
+)
+
+// BoundedBatchingEnabled lets overlapping writes gather for up to 2 ms before
+// dispatch. Both settings coalesce queued updates and group physical commits.
+const BoundedBatchingEnabled = false
+
+// Each physical container shares one gathering window among overlapping key
+// batches. The first batch on an idle container has no one to gather with.
+type batchDispatch struct {
+	mu          sync.Mutex
+	outstanding int
+	gathering   *dispatchWindow
+}
+type dispatchWindow struct {
+	ready  chan struct{}
+	timer  *time.Timer
+	offers int
+	bytes  int64
+}
+
+const (
+	maxBatchWait      = 2 * time.Millisecond
+	batchChargeTarget = 64 << 10
+	batchOfferTarget  = 32
+)
+
+// begin registers one batch; finish releases it after its physical operation.
+func (d *batchDispatch) begin(charge int64) *dispatchWindow {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.outstanding++
+	if d.outstanding == 1 {
+		return nil
+	}
+
+	w := d.gathering
+	if w == nil {
+		if charge >= batchChargeTarget {
+			return nil
+		}
+
+		w = &dispatchWindow{ready: make(chan struct{})}
+		d.gathering = w
+		w.timer = time.AfterFunc(maxBatchWait, func() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+
+			if d.gathering == w {
+				d.release(w)
+			}
+		})
+	}
+
+	d.count(w, charge)
+
+	return w
+}
+
+func (d *batchDispatch) add(w *dispatchWindow, charge int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.gathering == w {
+		d.count(w, charge)
+	}
+}
+
+func (d *batchDispatch) count(w *dispatchWindow, charge int64) {
+	w.offers++
+
+	w.bytes += charge
+	if w.offers >= batchOfferTarget || w.bytes >= batchChargeTarget {
+		w.timer.Stop()
+		d.release(w)
+	}
+}
+
+func (d *batchDispatch) release(w *dispatchWindow) {
+	d.gathering = nil
+
+	close(w.ready)
+}
+
+func (d *batchDispatch) finish() {
+	d.mu.Lock()
+	d.outstanding--
+	d.mu.Unlock()
+}

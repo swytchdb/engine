@@ -138,6 +138,7 @@ type Critbit[T any] struct {
 	// counted only while this is true, so adaptive-k measures the current
 	// eviction episode instead of accumulating graduations across idle pauses.
 	underPressure func() bool
+	onFrontier    func(string, *T, bool)
 	evictActive   atomic.Bool // true once eviction hooks are installed
 
 	// refDelta, if set, is called on every leaf tip-set transition so the
@@ -335,6 +336,11 @@ func (c *Critbit[T]) InsertInternal(key string, old *TipSet, newTips *TipSet) (*
 				}
 
 				c.reapMu.RUnlock()
+
+				if c.onFrontier != nil {
+					c.onFrontier(key, bestLeaf.data.Load(), false)
+				}
+
 				c.fireTipDelta(old, newTips, nil)
 
 				return nil, true
@@ -395,6 +401,11 @@ func (c *Critbit[T]) InsertInternal(key string, old *TipSet, newTips *TipSet) (*
 			newLeaf.deleted.Store(false)
 			c.addSize(key, 1)
 			c.reapMu.RUnlock()
+
+			if c.onFrontier != nil {
+				c.onFrontier(key, newLeaf.data.Load(), false)
+			}
+
 			c.fireTipDelta(old, newTips, nil)
 
 			return nil, true
@@ -481,6 +492,11 @@ func (c *Critbit[T]) RemoveTipsInternal(key string, refs []EffectRef) {
 		if leaf.tips.CompareAndSwap(current, newTips) {
 			c.leafArena.addExtra(leaf.chunkIdx, tipSetBytes(newTips)-tipSetBytes(current))
 			c.reapMu.RUnlock()
+
+			if c.onFrontier != nil {
+				c.onFrontier(key, leaf.data.Load(), false)
+			}
+
 			c.fireTipDelta(current, newTips, nil)
 
 			return
@@ -522,6 +538,10 @@ func (c *Critbit[T]) DeleteAndSnapshotInternal(key string, old *TipSet) *TipSet 
 
 	// Release the tips and the payload's references — DeleteAndSnapshot bypasses
 	// the eviction notify, so this is the only refcount signal for FlushIndex.
+	if c.onFrontier != nil {
+		c.onFrontier(key, droppedData, true)
+	}
+
 	c.fireTipDelta(old, nil, droppedData)
 
 	live := c.size.Load()
@@ -711,3 +731,7 @@ func (c *Critbit[T]) Close() error {
 
 	return nil
 }
+
+// SetFrontierObserver installs a startup-only observer of successful frontier
+// transitions. The observer runs outside trie locks and may see a newer frontier.
+func (c *Critbit[T]) SetFrontierObserver(fn func(string, *T, bool)) { c.onFrontier = fn }

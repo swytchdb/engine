@@ -1,9 +1,8 @@
-# Local effect mirror
+# Released local effect format
 
-This package mirrors immutable resident effects for restart recovery. It does not
-serve cache misses from disk. The effects engine uses it through
-`effects.OpenEngine(ctx, effects.EngineConfig{DataDir: path})`; Swytch exposes
-`--data-dir`. An empty directory setting preserves memory-only operation.
+This package reads the released resident-effect mirror during one-time migration. Current engines configured with `EngineConfig.DataDir` store retained per-key history in the disk tier. An empty setting selects memory-only operation. [Disk tier and recovery](../docs/tiered-storage/implementation.md)
+
+## Released representation
 
 Files are `<data-dir>/<originating-node-id>/<offset % 64>.swytch`. Each has a
 versioned header, linked TOC pages, and append-only protobuf data. All payload
@@ -36,12 +35,4 @@ including transaction-bound keys, independent of record arrival order. It does
 not replay commands or decide transaction outcomes. New engine incarnations use
 fresh node IDs; recovered effects retain their original IDs.
 
-If recovery exceeds the memory budget, the engine cancels and drains workers,
-clears partial RAM state, and logs:
-
-> not enough free memory to recover state, please restart with more memory. Deleting storage and continuing in 30s
-
-Cancellation during that interval preserves storage. Otherwise the engine deletes
-its mirror files and starts empty. This can discard data unavailable on peers.
-Unrelated files in the configured directory are not removed. Corrupt published
-records and unsupported formats fail startup; they do not trigger deletion.
+During migration, insufficient memory, a corrupt published record, cancellation or an unsupported format returns a startup error. The original files are preserved. After the migration completes, ordinary startup reads the new key and frontier inventory.

@@ -352,7 +352,8 @@ func TestSnapshotEvidenceDurabilityKeepsProofOutOfFrontiers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e := durableTestEngine(t, dir)
+	// Seed the released format directly through its vertex writer.
+	e := legacyTestEngine(t, dir)
 	if err := e.effectCache.Put(owner, wire); err != nil {
 		t.Fatal(err)
 	}

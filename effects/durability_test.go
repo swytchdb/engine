@@ -27,11 +27,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"testing"
 	"time"
+
+	"github.com/swytchdb/engine/keytrie"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/durability"
@@ -207,6 +211,25 @@ func TestDurabilityEvictionRemovesDiskRecord(t *testing.T) {
 	}
 }
 
+// legacyTestEngine opens the released physical format for its recovery and
+// synchronous mirror failure tests.
+func legacyTestEngine(t testing.TB, dir string) *Engine {
+	t.Helper()
+
+	e := newEngine(EngineConfig{})
+	if err := e.openDurability(context.Background(), dir, time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := e.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	return e
+}
+
 func TestDurabilityLowMemoryFallback(t *testing.T) {
 	previous := debug.SetMemoryLimit(1 << 30)
 	defer debug.SetMemoryLimit(previous)
@@ -214,7 +237,7 @@ func TestDurabilityLowMemoryFallback(t *testing.T) {
 	for _, cancelled := range []bool{true, false} {
 		t.Run(fmt.Sprint(cancelled), func(t *testing.T) {
 			dir := t.TempDir()
-			e := durableTestEngine(t, dir)
+			e := legacyTestEngine(t, dir)
 			durableSet(t, e, "saved", "value")
 
 			if err := e.Close(); err != nil {
@@ -250,7 +273,7 @@ func TestDurabilityLowMemoryFallback(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			e = durableTestEngine(t, dir)
+			e = legacyTestEngine(t, dir)
 			if cancelled {
 				if got := durableValue(t, e, "saved"); got != "value" {
 					t.Fatal(got)
@@ -274,7 +297,7 @@ func TestDurabilityOpenFailureAndWriteFailure(t *testing.T) {
 		t.Fatal("bad path accepted")
 	}
 
-	e := durableTestEngine(t, t.TempDir())
+	e := legacyTestEngine(t, t.TempDir())
 	if err := e.effectCache.mirror.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -423,4 +446,132 @@ func TestDurabilityReingestionWinsConcurrentReclaim(t *testing.T) {
 			t.Fatalf("successful re-ingestion lost to reclaim: %v", tip)
 		}
 	}
+}
+
+func (e *Engine) openDurability(ctx context.Context, dir string, grace time.Duration) error {
+	recoverCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	r := &recoveryRun{cancel: cancel}
+	e.recovery.Store(r)
+	e.startMemoryGovernor(e.memTarget)
+	// Opening TOCs allocates too. Watch this phase as well as protobuf decoding,
+	// without waiting for the normal one-second governor tick.
+	watchCtx, stopWatch := context.WithCancel(recoverCtx)
+
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				r.checkMemory(e.memTarget)
+			}
+		}
+	}()
+
+	defer func() { stopWatch(); <-watchDone }()
+
+	s, err := durability.OpenContext(recoverCtx, dir)
+
+	owned := false
+	defer func() {
+		if !owned && s != nil {
+			if err := s.Close(); err != nil {
+				slog.Error("close durability after recovery failure", "error", err)
+			}
+		}
+	}()
+
+	start := time.Now()
+
+	if err == nil {
+		err = e.restoreEffects(recoverCtx, s, r)
+	}
+
+	stopWatch()
+	<-watchDone
+	// End the recovery/governor handshake before swapping any in-memory state.
+	if e.memGovStop != nil {
+		close(e.memGovStop)
+		e.memGovWg.Wait()
+		e.memGovStop = nil
+	}
+
+	if err == nil {
+		err = context.Cause(recoverCtx)
+	}
+
+	if errors.Is(err, errRecoveryMemory) {
+		// Do not use FlushIndex: this discards partial RAM only, preserving the
+		// mirror until the grace period expires without cancellation.
+		if closeErr := e.index.Close(); closeErr != nil {
+			return closeErr
+		}
+
+		e.index = keytrie.NewCritbit[leafState]()
+		e.effectCache = newVertexPool()
+		e.configureIndexKeyOwnership()
+		e.evictBudget.Store(0)
+		e.ownKeyFilter = CuckooChain{}
+		e.ownFilterVer = 0
+		e.ownFilterBytes = nil
+		e.ownFilterBytesVer = 0
+
+		runtime.GC()
+		slog.Error(recoveryMemoryWarning, "data_dir", dir, "memory_limit", e.memTarget)
+
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		if s != nil {
+			if err := s.Reset(); err != nil {
+				return fmt.Errorf("delete mirror after recovery memory pressure: %w", err)
+			}
+		} else {
+			if err := durability.Discard(dir); err != nil {
+				return err
+			}
+
+			s, err = durability.Open(dir)
+			if err != nil {
+				return err
+			}
+		}
+
+		err = nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("recover durability: %w", err)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	e.effectCache.mirror = s
+	owned = true
+
+	e.recovery.Store(nil)
+	e.startMemoryGovernor(e.memTarget)
+	slog.Info("durability recovery complete", "effects", e.VertexCount(), "keys", e.KeyCount(), "elapsed", time.Since(start))
+
+	return nil
 }

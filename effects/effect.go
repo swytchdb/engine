@@ -104,6 +104,7 @@ type bootstrapCollector struct {
 // The index and vertex pool synchronize their own state. Engine locks protect
 // lifecycle transitions and shared bookkeeping; Context owns command-local state.
 type Engine struct {
+	tier     *diskTier
 	recovery atomic.Pointer[recoveryRun]
 	// index is the per-key tip frontier. Its leaf payload is *leafState,
 	// which carries the cached subdag (and, later, eviction metadata) for
@@ -357,6 +358,18 @@ const FlushKey = "__swytch:flush"
 
 // FlushIndex deletes all keys from the index and evicts all cache entries.
 func (e *Engine) FlushIndex() error {
+	if err := e.flushResidentIndex(); err != nil {
+		return err
+	}
+
+	if e.tier != nil {
+		return e.tier.store.Reset()
+	}
+
+	return nil
+}
+
+func (e *Engine) flushResidentIndex() error {
 	if e.effectCache != nil && e.effectCache.mirror != nil {
 		if err := e.effectCache.mirror.Reset(); err != nil {
 			return err
@@ -567,6 +580,8 @@ func (e *Engine) DropPeer(peer pb.NodeID) {
 // surfaces as Elle :incompatible-order on cross-node reads.
 func (e *Engine) SetBroadcaster(b Broadcaster) {
 	e.broadcaster = b
+	e.setStoragePeerSource(b)
+
 	if e.horizon == nil && b != nil {
 		e.horizon = newHorizonSet(e)
 	}
@@ -1159,6 +1174,40 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 		return nil, fmt.Errorf("fork_choice_hash missing or mismatch for offset %v", notify.GetOrigin())
 	}
 
+	if e.tier != nil {
+		// Eviction may have released ownership while a context or the deferred
+		// reclaim queue still supplies these vertices. In that case the receiver
+		// already has its inputs and need not wait for a disk read.
+		for _, k := range missingCreationKeys(eff, nil, nil) {
+			ls := e.index.LoadDataInternal(k)
+			if ls == nil || !ls.cold.Load() {
+				continue
+			}
+
+			missing := false
+
+			for _, id := range e.index.ContainsInternal(k).Tips() {
+				if e.effectCache.getVertex(id) == nil {
+					missing = true
+
+					break
+				}
+			}
+
+			for ref := range keyDeps(k, eff) {
+				if e.effectCache.getVertex(r(ref)) == nil {
+					missing = true
+
+					break
+				}
+			}
+
+			if missing {
+				e.tryHydrate(k)
+			}
+		}
+	}
+
 	// Bind ingestion and its response must observe one side of the local
 	// check-and-publication boundary. Fetching/decoding above needs no lock.
 	var nodeLock *nodeLockGuard
@@ -1181,7 +1230,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 		if data := eff.GetData(); data != nil && data.GetOp() == pb.EffectOp_REMOVE_OP {
 			slog.Info("HandleRemote: received flush-all from peer", "node", notify.GetOrigin().GetNodeId())
 
-			if err := e.FlushIndex(); err != nil {
+			if err := e.flushResidentIndex(); err != nil {
 				return nil, err
 			}
 
@@ -1598,6 +1647,15 @@ func (e *Engine) handleRemoteBind(bind *pb.TransactionalBindEffect, bindOffset T
 
 // HandleNack processes a NACK from a remote peer.
 func (e *Engine) HandleNack(nack *pb.NackNotify) error {
+	return e.handleNack(nack, nil)
+}
+
+// HandlePeerNack retains the transport sender for solicited discovery evidence.
+func (e *Engine) HandlePeerNack(peer pb.NodeID, nack *pb.NackNotify) error {
+	return e.handleNack(nack, &peer)
+}
+
+func (e *Engine) handleNack(nack *pb.NackNotify, peer *pb.NodeID) error {
 	if nack == nil {
 		return nil
 	}
@@ -1608,6 +1666,10 @@ func (e *Engine) HandleNack(nack *pb.NackNotify) error {
 
 	// Forward to bootstrap collector if subscription bootstrapping is in progress
 	if bc, ok := e.pendingBootstraps.Load(r(nack.GetConflicting())); ok {
+		if peer != nil && string(nack.GetKey()) == wireKey(bc.key) {
+			e.storagePeerFrontier(bc.key, *peer, nack)
+		}
+
 		select {
 		case bc.nacks <- nack:
 		default: // channel full, drop
@@ -1643,8 +1705,17 @@ func (e *Engine) buildSubscriptionNack(key string, conflicting *pb.EffectRef, ti
 		return nack
 	}
 
+	var available *keytrie.TipSet
+
+	// A writer error leaves previously published packages readable.
+	if e.tier != nil {
+		if ls := e.index.LoadDataInternal(key); ls != nil {
+			available = ls.covered.Load()
+		}
+	}
+
 	for _, tip := range tips {
-		if _, ok := e.effectCache.Get(tip); !ok {
+		if _, ok := e.effectCache.Get(tip); !ok && !available.Contains(tip) {
 			continue
 		}
 
@@ -2096,9 +2167,7 @@ func (e *Engine) releaseChainRefs(key string, tips []Tip, ls *leafState) {
 		}
 
 		ls.subMu.Lock()
-		e.subscriberBytes.Add(-ls.subscriberBytes)
-		ls.subscriberBytes = 0
-		ls.subscribers = nil
+		e.setSubscribers(ls, nil)
 		ls.subMu.Unlock()
 	}
 
@@ -2179,6 +2248,10 @@ func (e *Engine) broadcastUnsubscribe(key string, tips []Tip) {
 		}
 	}
 
+	if e.tier != nil {
+		e.scheduleGraph(key, false)
+	}
+
 	e.dropSubscription(key)
 	slog.Debug("onLeafEvicted: evicted cold key", "key", key)
 }
@@ -2211,6 +2284,14 @@ func (e *Engine) Close() error {
 		e.reclaimUnreferenced()
 
 		return e.effectCache.mirror.Close()
+	}
+
+	if e.tier != nil {
+		if e.tier.store == nil {
+			return e.tier.close()
+		}
+
+		return errors.Join(e.SyncStorage(), e.tier.close())
 	}
 
 	return nil
@@ -2377,7 +2458,11 @@ func (e *Engine) probeAndFetchKey(key string) {
 		go func(pid pb.NodeID) {
 			defer wg.Done()
 
-			if _, err := e.broadcaster.ReplicateTo(notify, notify.GetEffectData(), pid); err == nil {
+			if replies, err := e.broadcaster.ReplicateTo(notify, notify.GetEffectData(), pid); err == nil {
+				for _, reply := range replies {
+					e.storagePeerFrontier(key, pid, reply)
+				}
+
 				ackCount.Add(1)
 			}
 		}(pid)

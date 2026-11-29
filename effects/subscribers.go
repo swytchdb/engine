@@ -33,6 +33,16 @@ import (
 
 func subscriberSliceBytes(ids []pb.NodeID) int64 { return memsize.Alloc(int64(cap(ids)) * 8) }
 
+// setSubscribers updates the engine charge from the owned backing arrays.
+// The caller holds ls.subMu.
+func (e *Engine) setSubscribers(ls *leafState, ids []pb.NodeID) {
+	if cap(ids) != cap(ls.subscribers) {
+		e.subscriberBytes.Add(subscriberSliceBytes(ids) - subscriberSliceBytes(ls.subscribers))
+	}
+
+	ls.subscribers = ids
+}
+
 // collectPeerTips announces a subscription concurrently, then folds the replies
 // on the caller. Each worker owns one slot; Wait publishes those slots without
 // a result mutex or atomic counter. Both bootstrap rounds use this same path.
@@ -65,6 +75,8 @@ func (e *Engine) collectPeerTips(key string, notify *pb.OffsetNotify, peers []pb
 		}
 
 		for _, nack := range reply.nacks {
+			e.storagePeerFrontier(key, peers[i], nack)
+
 			for _, ref := range nack.GetTips() {
 				tips = append(tips, r(ref))
 			}
@@ -100,13 +112,17 @@ func (e *Engine) addPeerSubscriber(key string, peer pb.NodeID) {
 		return
 	}
 
-	if !slices.Contains(ls.subscribers, peer) {
-		ls.subscribers = append(ls.subscribers, peer)
-		cost := subscriberSliceBytes(ls.subscribers)
-		e.subscriberBytes.Add(cost - ls.subscriberBytes)
-		ls.subscriberBytes = cost
+	added := !slices.Contains(ls.subscribers, peer)
+	if added {
+		e.setSubscribers(ls, append(ls.subscribers, peer))
 	}
 	ls.subMu.Unlock()
+
+	if added && e.tier != nil {
+		if down := e.tier.policy.down.Load(); down != nil && slices.Contains(*down, peer) {
+			e.protectGraph(key)
+		}
+	}
 }
 
 // removePeerSubscriber removes peer from the subscriber set for key.
@@ -119,10 +135,7 @@ func (e *Engine) removePeerSubscriber(key string, peer pb.NodeID) {
 
 	ls.subMu.Lock()
 	if i := slices.Index(ls.subscribers, peer); i >= 0 {
-		ls.subscribers = shrinkSlice(slices.Delete(ls.subscribers, i, i+1))
-		cost := subscriberSliceBytes(ls.subscribers)
-		e.subscriberBytes.Add(cost - ls.subscriberBytes)
-		ls.subscriberBytes = cost
+		e.setSubscribers(ls, shrinkSlice(slices.Delete(ls.subscribers, i, i+1)))
 	}
 	ls.subMu.Unlock()
 }
@@ -145,12 +158,9 @@ func (e *Engine) snapshotSubscribers(key string) map[uint64]bool {
 
 	if e.broadcaster != nil {
 		members := e.broadcaster.PeerIDs()
-		ls.subscribers = shrinkSlice(slices.DeleteFunc(ls.subscribers, func(peer pb.NodeID) bool {
+		e.setSubscribers(ls, shrinkSlice(slices.DeleteFunc(ls.subscribers, func(peer pb.NodeID) bool {
 			return !slices.Contains(members, peer)
-		}))
-		cost := subscriberSliceBytes(ls.subscribers)
-		e.subscriberBytes.Add(cost - ls.subscriberBytes)
-		ls.subscriberBytes = cost
+		})))
 	}
 
 	if len(ls.subscribers) == 0 {

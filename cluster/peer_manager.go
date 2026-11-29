@@ -539,6 +539,26 @@ func (pm *PeerManager) PeerIDs() []NodeId {
 	return ids
 }
 
+func (pm *PeerManager) StoragePeerProgress() []effects.StoragePeerProgress {
+	peers := pm.PeerIDs()
+
+	result := make([]effects.StoragePeerProgress, 0, len(peers))
+	for _, id := range peers {
+		p := effects.StoragePeerProgress{HistoryProgress: effects.HistoryProgress{Node: uint64(id)}}
+		if pm.healthTable != nil {
+			if ph := pm.healthTable.Get(id); ph != nil {
+				p.Reachable = ph.IsReplicationTarget()
+				p.Processed = ph.peerProcessed.Load()
+				p.Minted = ph.peerSent.Load()
+			}
+		}
+
+		result = append(result, p)
+	}
+
+	return result
+}
+
 func (pm *PeerManager) HistoryProgress() []effects.HistoryProgress {
 	peers := pm.PeerIDs()
 
@@ -969,7 +989,16 @@ func (pm *PeerManager) HandleNotifyACKWithData(peerID NodeId, requestID uint64, 
 // HandleNackNotify routes inbound NACKs to the effect handler.
 func (pm *PeerManager) HandleNackNotify(peerID NodeId, nack *pb.NackNotify) {
 	if pm.handler != nil {
-		if err := pm.handler.HandleNack(nack); err != nil {
+		var err error
+		if handler, ok := pm.handler.(interface {
+			HandlePeerNack(NodeId, *pb.NackNotify) error
+		}); ok {
+			err = handler.HandlePeerNack(peerID, nack)
+		} else {
+			err = pm.handler.HandleNack(nack)
+		}
+
+		if err != nil {
 			slog.Debug("failed to handle NACK", "peer", peerID, "error", err)
 		}
 	}

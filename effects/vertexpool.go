@@ -88,6 +88,7 @@ type VertexPool struct {
 	owned       protoMemory
 	vertexBytes atomic.Int64
 	// Set before serving; nil during recovery so restored records are not rewritten.
+	loadGraph   func(string) error
 	mirror      *durability.Store
 	mirrorLocks [256]sync.Mutex
 	m           *xsync.Map[Tip, *vertex]
@@ -166,11 +167,14 @@ func (v *vertex) root() bool {
 	return v.isRoot
 }
 
-func (v *vertex) markRoot() {
+func (v *vertex) markRoot() bool {
 	v.creationMu.Lock()
 	defer v.creationMu.Unlock()
 
+	first := !v.isRoot
 	v.isRoot = true
+
+	return first
 }
 
 func (p *VertexPool) addParent(v *vertex, parent Tip, key string) {
@@ -322,7 +326,9 @@ func (p *VertexPool) putWithPin(tip Tip, eff *pb.Effect, takeOwnership bool, own
 		}
 	}
 
+retry:
 	v, loaded := p.m.Load(tip)
+
 	if !loaded {
 		evidence, err := p.pinEvidence(tip, eff)
 		if err != nil {
@@ -356,6 +362,13 @@ func (p *VertexPool) putWithPin(tip Tip, eff *pb.Effect, takeOwnership bool, own
 
 	if loaded && (takeOwnership || pin) {
 		v.creationMu.Lock()
+		// Reclaim removes a claimed vertex while holding creationMu. A
+		// successful re-ingestion must install into the current pool entry.
+		if v.refs.Load() < 0 {
+			v.creationMu.Unlock()
+
+			goto retry
+		}
 		defer v.creationMu.Unlock()
 
 		var keys []string
@@ -374,14 +387,6 @@ func (p *VertexPool) putWithPin(tip Tip, eff *pb.Effect, takeOwnership bool, own
 
 		for {
 			n := v.refs.Load()
-			if n < 0 {
-				if pin {
-					return fmt.Errorf("pin effect %v: reclamation already claimed it", tip)
-				}
-
-				return nil // reclaim already claimed this vertex; do not resurrect it
-			}
-
 			if v.refs.CompareAndSwap(n, n+int32(added)) {
 				break
 			}

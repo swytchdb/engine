@@ -1,0 +1,231 @@
+package graphstore
+
+import (
+	"database/sql"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+)
+
+// Verify the actual database transaction is shared across two waiting keys.
+func TestSharedWALCommit(t *testing.T) {
+	s := openTest(t, t.TempDir())
+	sh := s.shard("a")
+	started, release := make(chan struct{}), make(chan struct{})
+
+	done := make(chan error, 3)
+
+	go func() {
+		done <- sh.transaction(func(*sql.Tx) error {
+			close(started)
+			<-release
+
+			return nil
+		})
+	}()
+
+	<-started
+
+	results := make(chan *sql.Tx, 2)
+
+	for _, key := range []string{"one", "two"} {
+		go func() {
+			done <- sh.transaction(func(tx *sql.Tx) error {
+				results <- tx
+
+				_, err := tx.Exec("INSERT INTO graphs VALUES(?,1,0,X'')", []byte(key))
+
+				return err
+			})
+		}()
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+
+	for {
+		sh.group.Lock()
+		n := len(sh.group.queue)
+		sh.group.Unlock()
+
+		if n == 2 {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatal("writers did not queue")
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	close(release)
+
+	for range 3 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	first, second := <-results, <-results
+
+	if first != second {
+		t.Fatal("keys used separate SQLite transactions")
+	}
+}
+
+// A dirty lane must still charge an oversized write after its worker dequeues it.
+func TestOutstandingIncludesInflight(t *testing.T) {
+	s := openTest(t, t.TempDir())
+	key := "inflight"
+	entered, release := make(chan struct{}), make(chan struct{})
+
+	resumed := false
+	defer func() {
+		if !resumed {
+			close(release)
+		}
+	}()
+
+	s.shard(key).stage = func(k, phase string) {
+		if k == key && phase == "reserved" {
+			close(entered)
+			<-release
+		}
+	}
+
+	first, err := s.Append(key, []Record{{ID{1, 1}, make([]byte, maxLaneBytes+1)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("write did not reach the arena")
+	}
+
+	if pending := s.PendingWrite(key); pending != first || pending.Ready() {
+		t.Fatal("in-flight batch missing from key work")
+	}
+
+	n, charged := s.Outstanding()
+	if n != 1 || charged <= maxLaneBytes {
+		t.Fatal(n, charged)
+	}
+
+	done := make(chan error, 1)
+
+	started := make(chan struct{})
+	go func() { close(started); _, err := s.Publish(key, []ID{{1, 1}}); done <- err }()
+
+	<-started
+
+	select {
+	case err := <-done:
+		t.Fatalf("second admission returned before oversized write completed: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(release)
+
+	resumed = true
+
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	if s.PendingWrite(key) != nil {
+		t.Fatal("idle key retained a completed batch")
+	}
+
+	if n, charged := s.Outstanding(); n != 0 || charged != 0 {
+		t.Fatal(n, charged)
+	}
+}
+
+func TestPendingWriteFollowsQueuedBatch(t *testing.T) {
+	s := openTest(t, t.TempDir())
+	key := "queued"
+	entered, release := make(chan struct{}), make(chan struct{})
+
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+
+	pause := sync.OnceFunc(func() { close(entered); <-release })
+	s.shard(key).stage = func(k, phase string) {
+		if k == key && phase == "encoded" {
+			pause()
+		}
+	}
+
+	first, err := s.Append(key, []Record{{ID{1, 1}, []byte("value")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("append did not start")
+	}
+
+	second, err := s.Publish(key, []ID{{1, 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if second == first || s.PendingWrite(key) != second || second.Ready() {
+		t.Fatal("pending write did not advance to the queued batch")
+	}
+
+	unblock()
+
+	if err := second.Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	if !first.Ready() || s.PendingWrite(key) != nil {
+		t.Fatal("queued batch did not drain in admission order")
+	}
+}
+
+func TestReservationCommitMode(t *testing.T) {
+	sh := openTest(t, t.TempDir()).shard("key")
+	for _, test := range []struct {
+		name                     string
+		reservations             []bool
+		wantMode, wantCheckpoint int
+	}{
+		{"allocation", []bool{true, true}, 1, 0},
+		{"publication", []bool{false}, 2, 256},
+		{"grouped publication", []bool{true, false}, 2, 256},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var batch []*commitRequest
+			for _, reservation := range test.reservations {
+				batch = append(batch, &commitRequest{reservation: reservation, apply: func(tx *sql.Tx) error {
+					var mode, checkpoint int
+					if err := tx.QueryRow("PRAGMA synchronous").Scan(&mode); err != nil {
+						return err
+					}
+					if err := tx.QueryRow("PRAGMA wal_autocheckpoint").Scan(&checkpoint); err != nil {
+						return err
+					}
+					if mode != test.wantMode || checkpoint != test.wantCheckpoint {
+						return fmt.Errorf("synchronous=%d, wal_autocheckpoint=%d", mode, checkpoint)
+					}
+					return nil
+				}})
+			}
+			if err := sh.commitMetadata(batch); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

@@ -66,6 +66,7 @@ type leafState struct {
 	// the local view current, so one consult per residency is enough. Eviction
 	// reclaims the leaf and the marker with it, re-arming the rehydrate.
 	cloudConsulted atomic.Bool
+	cold           atomic.Bool
 
 	// cloudMu single-flights the Cloud consult for this leaf: concurrent
 	// missers of the same key queue here instead of each paying the WAN
@@ -82,9 +83,9 @@ type leafState struct {
 	// is evicted. Permanent peer departure removes its entries; snapshot
 	// production also prunes stale bootstrap/notification state against current
 	// membership. Guarded by subMu; lazily allocated.
-	subMu           sync.Mutex
-	subscribers     []pb.NodeID
-	subscriberBytes int64
+	subMu       sync.Mutex
+	subscribers []pb.NodeID
+	covered     atomic.Pointer[keytrie.TipSet]
 }
 
 // cachedDag is the reusable output of dag.prepare for a specific tip set: the
@@ -600,6 +601,17 @@ func (e *Engine) GetSnapshotInternal(key string) (*pb.ReducedEffect, []Tip, int,
 	}
 
 	result, tips, chainLen, err := e.reconstructLocal(key)
+	// A capacity eviction can finish after subscription preparation and before
+	// reconstruction obtains a missing vertex. Retry from the cold package after
+	// reconstruction has released its locks.
+	if err != nil && e.tier != nil {
+		if ls := e.index.LoadDataInternal(key); ls != nil && ls.cold.Load() {
+			if loadErr := e.hydrate(key, e.broadcaster != nil); loadErr == nil {
+				result, tips, chainLen, err = e.reconstructLocal(key)
+			}
+		}
+	}
+
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -871,6 +883,7 @@ const (
 )
 
 func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
+	e.tryHydrate(key)
 	isUnsafe := e.modeForKey(key) == UnsafeMode
 	// Allocation-free fast path: Emit calls this on every effect, so the
 	// already-subscribed case must not pay the state+channel allocation the

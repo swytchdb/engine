@@ -94,6 +94,9 @@ func (e *Engine) memoryGovernorLoop() {
 		case <-wake:
 			wake = nil
 		case <-ticker.C:
+			if e.tier != nil {
+				e.refreshStorageRedundancy()
+			}
 		}
 
 		if r := e.recovery.Load(); r != nil {
@@ -125,6 +128,10 @@ func (e *Engine) evictToTarget(target int64) MemoryStats {
 	defer e.evictBudget.Store(0)
 
 	if s.ResidentBytes <= target {
+		if e.tier != nil {
+			e.tier.noEvictionSince = time.Time{}
+		}
+
 		return s
 	}
 
@@ -235,7 +242,25 @@ func (e *Engine) drainEvictBudget(maxKeys int) {
 
 		want := int(min(b, int64(maxKeys), evictBatchSize))
 
-		n := e.index.EvictBatch(want)
+		var n int
+		if e.tier != nil {
+			n = e.index.EvictDataBatch(want, e.evictGraph)
+		}
+		// Give a healthy writer time to make a sampled key evictable.
+		// Under sustained pressure a stalled or absent tier must give way to
+		// ordinary whole-key eviction, including when inventory alone is too large.
+		if e.tier != nil {
+			if n > 0 {
+				e.tier.noEvictionSince = time.Time{}
+			} else if e.tier.noEvictionSince.IsZero() {
+				e.tier.noEvictionSince = time.Now()
+			}
+		}
+
+		if n == 0 && (e.tier == nil || e.tier.store.Err() != nil || time.Since(e.tier.noEvictionSince) > time.Second) {
+			n = e.index.EvictBatch(want)
+		}
+
 		if n == 0 {
 			return // nothing evictable right now; leave the budget for next time
 		}

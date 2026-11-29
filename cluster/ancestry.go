@@ -30,7 +30,7 @@ func (r *EngineLogReader) ReadAncestry(key string, root effects.Tip, send func(*
 
 	count, bytes := 0, 0
 
-	r.effectCache.VisitAncestryInternal(key, root, func(tip effects.Tip, eff *pb.Effect, isRoot bool) bool {
+	loadErr := r.effectCache.VisitStoredAncestryInternal(key, root, func(tip effects.Tip, eff *pb.Effect, isRoot bool) bool {
 		resp := &pb.AncestryResponse{Ref: &pb.EffectRef{NodeId: tip[0], Offset: tip[1]}, IsRoot: isRoot}
 		if eff != nil {
 			resp.EffectData, sendErr = MarshalEffectWire(eff, r.effectCache)
@@ -57,7 +57,7 @@ func (r *EngineLogReader) ReadAncestry(key string, root effects.Tip, send func(*
 	})
 	slog.Debug("ancestry: served stream", "key", key, "root", root, "records", count, "bytes", bytes, "error", sendErr)
 
-	return sendErr
+	return errors.Join(sendErr, loadErr)
 }
 
 func handleAncestryStream(stream *quic.Stream, reader LogReader) {
