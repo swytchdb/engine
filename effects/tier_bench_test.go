@@ -422,7 +422,7 @@ func BenchmarkAdaptive(b *testing.B) {
 			}
 			defer func() { _ = e.Close() }()
 
-			stopMemoryGovernorForTest(e)
+			manualStorageSamples(b, e)
 
 			key := logicalAddress("shared")
 

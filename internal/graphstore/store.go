@@ -45,6 +45,8 @@ func (c *Completion) WaitContext(ctx context.Context) error {
 	}
 }
 
+func (c *Completion) Done() <-chan struct{} { return c.done }
+
 func (c *Completion) Ready() bool {
 	if c == nil {
 		return true
@@ -77,6 +79,7 @@ type request struct {
 	full      bool
 	kind      byte
 	published bool
+	idleOnly  bool
 	bytes     int64
 }
 type shard struct {
@@ -319,10 +322,21 @@ func (s *Store) submit(r request) (*Completion, error) {
 	defer l.Unlock()
 
 	if r.build != nil {
-		if w := l.work[r.key]; w != nil && len(w.queue) > 0 {
+		w := l.work[r.key]
+		if r.idleOnly && w != nil && w.running {
+			return nil, nil
+		}
+		if w != nil && len(w.queue) > 0 {
 			prev := &w.queue[len(w.queue)-1]
 			if prev.build != nil {
-				prev.full = prev.full || r.full
+				if prev.idleOnly {
+					// The new caller requires publication even if protection ends.
+					prev.build = r.build
+					prev.idleOnly = false
+					prev.full = r.full
+				} else {
+					prev.full = prev.full || r.full
+				}
 				if BoundedBatchingEnabled && w.window != nil {
 					s.shard(r.key).dispatch.add(w.window, r.bytes)
 				}
@@ -700,8 +714,17 @@ var ErrIncomplete = errors.New("retained history unavailable for publication")
 
 var ErrBusy = errors.New("graph store admission unavailable")
 
+// UpdateKeyIfIdle offers a proactive checkpoint. An active key returns nil
+// without consuming admission capacity or joining the existing batch.
+func (s *Store) UpdateKeyIfIdle(key string, build Builder) (*Completion, error) {
+	return s.updateKey(key, true, true, build)
+}
+
 func (s *Store) UpdateKey(key string, full bool, build Builder) (*Completion, error) {
-	c, err := s.submit(request{key: key, kind: 'u', build: build, full: full, bytes: int64(len(key) + 96)})
+	return s.updateKey(key, full, false, build)
+}
+func (s *Store) updateKey(key string, full, idleOnly bool, build Builder) (*Completion, error) {
+	c, err := s.submit(request{key: key, idleOnly: idleOnly, kind: 'u', build: build, full: full, bytes: int64(len(key) + 96)})
 	if err != nil {
 		s.skipped.Add(1)
 	}

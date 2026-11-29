@@ -35,12 +35,16 @@ func subscriberSliceBytes(ids []pb.NodeID) int64 { return memsize.Alloc(int64(ca
 
 // setSubscribers updates the engine charge from the owned backing arrays.
 // The caller holds ls.subMu.
-func (e *Engine) setSubscribers(ls *leafState, ids []pb.NodeID) {
+func (e *Engine) setSubscribers(key string, ls *leafState, ids []pb.NodeID) {
 	if cap(ids) != cap(ls.subscribers) {
 		e.subscriberBytes.Add(subscriberSliceBytes(ids) - subscriberSliceBytes(ls.subscribers))
 	}
 
+	changed := len(ids) != len(ls.subscribers)
 	ls.subscribers = ids
+	if changed {
+		e.evaluateStoragePolicy(key, ls)
+	}
 }
 
 // collectPeerTips announces a subscription concurrently, then folds the replies
@@ -114,15 +118,9 @@ func (e *Engine) addPeerSubscriber(key string, peer pb.NodeID) {
 
 	added := !slices.Contains(ls.subscribers, peer)
 	if added {
-		e.setSubscribers(ls, append(ls.subscribers, peer))
+		e.setSubscribers(key, ls, append(ls.subscribers, peer))
 	}
 	ls.subMu.Unlock()
-
-	if added && e.tier != nil {
-		if down := e.tier.policy.down.Load(); down != nil && slices.Contains(*down, peer) {
-			e.protectGraph(key)
-		}
-	}
 }
 
 // removePeerSubscriber removes peer from the subscriber set for key.
@@ -135,7 +133,7 @@ func (e *Engine) removePeerSubscriber(key string, peer pb.NodeID) {
 
 	ls.subMu.Lock()
 	if i := slices.Index(ls.subscribers, peer); i >= 0 {
-		e.setSubscribers(ls, shrinkSlice(slices.Delete(ls.subscribers, i, i+1)))
+		e.setSubscribers(key, ls, shrinkSlice(slices.Delete(ls.subscribers, i, i+1)))
 	}
 	ls.subMu.Unlock()
 }
@@ -158,7 +156,7 @@ func (e *Engine) snapshotSubscribers(key string) map[uint64]bool {
 
 	if e.broadcaster != nil {
 		members := e.broadcaster.PeerIDs()
-		e.setSubscribers(ls, shrinkSlice(slices.DeleteFunc(ls.subscribers, func(peer pb.NodeID) bool {
+		e.setSubscribers(key, ls, shrinkSlice(slices.DeleteFunc(ls.subscribers, func(peer pb.NodeID) bool {
 			return !slices.Contains(members, peer)
 		})))
 	}

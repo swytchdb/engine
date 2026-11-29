@@ -10,6 +10,7 @@ import (
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/internal/graphstore"
 )
 
 // StoragePeerProgress combines a membership-scoped heartbeat witness and
@@ -21,11 +22,16 @@ type StoragePeerProgress struct {
 }
 type (
 	storagePeerSource interface{ StoragePeerProgress() []StoragePeerProgress }
-	redundancyPolicy  struct {
+	storagePeerSample struct {
+		peers []StoragePeerProgress
+		down  []pb.NodeID
+	}
+	redundancyPolicy struct {
 		source    atomic.Pointer[storagePeerSource]
-		down      atomic.Pointer[[]pb.NodeID]
+		sample    atomic.Pointer[storagePeerSample]
 		protected sync.Map // only keys whose subscriber redundancy deteriorated
 		count     atomic.Int64
+		wake      chan struct{}
 	}
 )
 
@@ -49,15 +55,10 @@ func (e *Engine) setStoragePeerSource(b Broadcaster) {
 	}
 }
 
-func (e *Engine) protectGraph(key string) {
-	p := &e.tier.policy
-	if _, loaded := p.protected.LoadOrStore(key, struct{}{}); !loaded {
-		p.count.Add(1)
-
-		ls := e.index.LoadDataInternal(key)
-		if ls == nil || ls.covered.Load() != e.index.ContainsInternal(key) {
-			e.scheduleGraph(key, true)
-		}
+func (p *redundancyPolicy) wakeWorker() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -67,7 +68,20 @@ func (p *redundancyPolicy) forget(key string) {
 	}
 }
 
-// The governor samples membership once per second. Only a change in the
+func (e *Engine) monitorStorageRedundancy(stop <-chan struct{}) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			e.refreshStorageRedundancy()
+		}
+	}
+}
+
+// Sample membership independently of eviction and physical writes. Only a change in the
 // unreachable membership set requires examining the local subscription inventory.
 func (e *Engine) refreshStorageRedundancy() {
 	p := &e.tier.policy
@@ -77,60 +91,128 @@ func (e *Engine) refreshStorageRedundancy() {
 		return
 	}
 
-	peers := (*src).StoragePeerProgress()
-
-	var down []pb.NodeID
-
-	for _, peer := range peers {
+	sample := &storagePeerSample{peers: (*src).StoragePeerProgress()}
+	for _, peer := range sample.peers {
 		if !peer.Reachable {
-			down = append(down, pb.NodeID(peer.Node))
+			sample.down = append(sample.down, pb.NodeID(peer.Node))
 		}
 	}
-
-	slices.Sort(down)
-
-	old := p.down.Load()
-	if (old == nil && len(down) > 0) || (old != nil && !slices.Equal(*old, down)) {
-		p.down.Store(&down)
-
-		if len(down) > 0 {
-			for _, key := range e.index.KeysInternal() {
-				subscribers := e.PeerSubscribersInternal(key)
-				for _, peer := range down {
-					if slices.Contains(subscribers, peer) {
-						if !e.replicatedFrontier(key, subscribers, peers) {
-							e.protectGraph(key)
-						}
-
-						break
-					}
-				}
-			}
-		}
-	}
-
-	p.protected.Range(func(k, _ any) bool {
-		key := k.(string)
-		if e.index.ContainsInternal(key) == nil || e.replicatedFrontier(key, e.PeerSubscribersInternal(key), peers) {
+	slices.Sort(sample.down)
+	old := p.sample.Swap(sample)
+	review := func(key string) bool {
+		ls := e.index.LoadDataInternal(key)
+		if ls == nil {
 			p.forget(key)
+		} else {
+			ls.subMu.Lock()
+			e.evaluateStoragePolicy(key, ls)
+			ls.subMu.Unlock()
 		}
-
 		return true
-	})
+	}
+	if len(sample.down) != 0 && (old == nil || !slices.Equal(old.down, sample.down)) {
+		e.index.RangeInternal(review)
+	} else {
+		p.protected.Range(func(k, _ any) bool { return review(k.(string)) })
+	}
+	if p.count.Load() != 0 {
+		p.wakeWorker()
+	}
 }
 
-func (e *Engine) replicatedFrontier(key string, subscribers []pb.NodeID, peers []StoragePeerProgress) bool {
+// Called with ls.subMu held by both subscription changes and heartbeat scans.
+// A returning subscriber must demonstrate frontier coverage to lift protection.
+func (e *Engine) evaluateStoragePolicy(key string, ls *leafState) {
+	if e.tier == nil || ls.subdag.Load() == evictedSubdag {
+		return
+	}
+	p := &e.tier.policy
+	sample := p.sample.Load()
+	if sample == nil {
+		return
+	}
+	protected := p.requires(key)
+	if !protected && len(sample.down) == 0 {
+		return
+	}
+	if !e.needsLocalProtection(key, ls.subscribers, sample.peers, protected) {
+		if protected {
+			p.forget(key)
+		}
+		return
+	}
+	if _, loaded := p.protected.LoadOrStore(key, struct{}{}); !loaded {
+		p.count.Add(1)
+		p.wakeWorker()
+	}
+}
+
+// One proactive batch at a time. A rejected offer stays eligible on the next
+// policy sample. The set contains keys only for the duration of protection.
+func (e *Engine) protectStoredGraphs(stop <-chan struct{}) {
+	for {
+		select {
+		case <-stop:
+			return
+		case <-e.tier.policy.wake:
+			e.tier.policy.protected.Range(func(k, _ any) bool {
+				select {
+				case <-stop:
+					return false
+				default:
+				}
+				key := k.(string)
+				t := e.tier
+				if t.store.Err() != nil {
+					return false
+				}
+				ls := e.index.LoadDataInternal(key)
+				if ls == nil || ls.covered.Load() == e.index.ContainsInternal(key) || !t.policy.requires(key) {
+					return true
+				}
+				batch, err := t.store.UpdateKeyIfIdle(key, e.buildProtectedGraph)
+				if err != nil || batch == nil {
+					return true
+				}
+				select {
+				case <-batch.Done():
+					return true
+				case <-stop:
+					return false
+				}
+			})
+		}
+	}
+}
+
+// Recheck at execution: a subscriber can acquire the frontier while this
+// batch is waiting for a physical writer. An empty delta keeps the manifest.
+func (e *Engine) buildProtectedGraph(key string, base []Tip, full bool) (*graphstore.Update, error) {
+	p := &e.tier.policy
+	source := p.source.Load()
+	if !p.requires(key) || source == nil || !e.needsLocalProtection(key, e.PeerSubscribersInternal(key), (*source).StoragePeerProgress(), true) {
+		return &graphstore.Update{Tips: base}, nil
+	}
+	return e.tier.builder(key, base, full)
+}
+
+func (e *Engine) needsLocalProtection(key string, subscribers []pb.NodeID, peers []StoragePeerProgress, protected bool) bool {
 	f := e.index.ContainsInternal(key)
-	if f == nil || len(f.Tips()) == 0 {
+	if f == nil {
 		return false
 	}
 
 	for _, p := range peers {
-		if !p.Reachable || !slices.Contains(subscribers, pb.NodeID(p.Node)) {
+		if !slices.Contains(subscribers, pb.NodeID(p.Node)) {
 			continue
 		}
 
-		covered := true
+		if !p.Reachable {
+			protected = true
+			continue
+		}
+
+		covered := len(f.Tips()) > 0
 
 		for _, tip := range f.Tips() {
 			authored := tip[0] == p.Node && tip[1] <= p.Minted
@@ -144,11 +226,11 @@ func (e *Engine) replicatedFrontier(key string, subscribers []pb.NodeID, peers [
 		}
 
 		if covered {
-			return true
+			return false
 		}
 	}
 
-	return false
+	return protected
 }
 
 // ErrLocalDurability follows successful engine publication. A retry can
@@ -186,12 +268,21 @@ func (c *Context) protectedWriteKeys() []string {
 // A discovery response explicitly names the responder's frontier for this key.
 // It can attest to a key after the heartbeat has moved on to a different key.
 func (e *Engine) storagePeerFrontier(key string, peer pb.NodeID, n *pb.NackNotify) {
-	if e.tier == nil || !e.tier.policy.requires(key) || n.GetNotSubscribed() || !slices.Contains(e.PeerSubscribersInternal(key), peer) {
+	if e.tier == nil || !e.tier.policy.requires(key) || n.GetNotSubscribed() {
 		return
 	}
 
 	p := &e.tier.policy
-	if down := p.down.Load(); down != nil && slices.Contains(*down, peer) {
+	ls := e.index.LoadDataInternal(key)
+	if ls == nil {
+		return
+	}
+	ls.subMu.Lock()
+	defer ls.subMu.Unlock()
+	if !slices.Contains(ls.subscribers, peer) {
+		return
+	}
+	if sample := p.sample.Load(); sample != nil && slices.Contains(sample.down, peer) {
 		return
 	}
 

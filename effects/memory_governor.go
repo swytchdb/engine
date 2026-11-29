@@ -61,6 +61,12 @@ func (e *Engine) startMemoryGovernor(targetBytes int64) {
 
 	e.memGovWg.Add(1)
 	go e.memoryGovernorLoop()
+	if e.tier != nil {
+		e.tier.policy.wake = make(chan struct{}, 1)
+		stop := e.memGovStop
+		e.memGovWg.Go(func() { e.monitorStorageRedundancy(stop) })
+		e.memGovWg.Go(func() { e.protectStoredGraphs(stop) })
+	}
 }
 
 func (e *Engine) memoryGovernorLoop() {
@@ -94,9 +100,6 @@ func (e *Engine) memoryGovernorLoop() {
 		case <-wake:
 			wake = nil
 		case <-ticker.C:
-			if e.tier != nil {
-				e.refreshStorageRedundancy()
-			}
 		}
 
 		if r := e.recovery.Load(); r != nil {

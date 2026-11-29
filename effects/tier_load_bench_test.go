@@ -17,7 +17,7 @@ func BenchmarkProtectedLoad(b *testing.B) {
 		for _, rate := range []int{10000, 50000, 100000} {
 			b.Run(fmt.Sprintf("keys=%d/rate=%d", keys, rate), func(b *testing.B) {
 				e := durableTestEngine(b, b.TempDir())
-				stopMemoryGovernorForTest(e)
+				manualStorageSamples(b, e)
 
 				names := make([]string, keys)
 				for i := range names {

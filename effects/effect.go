@@ -2167,7 +2167,7 @@ func (e *Engine) releaseChainRefs(key string, tips []Tip, ls *leafState) {
 		}
 
 		ls.subMu.Lock()
-		e.setSubscribers(ls, nil)
+		e.setSubscribers(key, ls, nil)
 		ls.subMu.Unlock()
 	}
 
