@@ -227,7 +227,6 @@ type Engine struct {
 	// Cached resolved value of the replicated database epoch.
 	// Used by WATCH to detect FLUSHALL/FLUSHDB between WATCH and EXEC.
 	flushGeneration atomic.Uint64
-	epochMu         sync.RWMutex // serializes epoch projection and resident invalidation
 
 	// Notification callbacks — fired after effects are durable
 	OnKeyDataAdded func(key string) // wake oldest waiter (data inserted)

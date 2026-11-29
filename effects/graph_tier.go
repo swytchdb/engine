@@ -249,8 +249,6 @@ func (e *Engine) collectGraph(key string, base []Tip, full, legacy bool, epoch u
 	update := &graphstore.Update{Tips: frontier.Tips(), Replace: full, Committed: func() {
 		// A writer can recreate a leaf while the resident flush walks the trie.
 		// Its old-namespace completion cannot cover the newly visible generation.
-		e.epochMu.RLock()
-		defer e.epochMu.RUnlock()
 		if e.storageEpoch(key) == epoch && e.index.ContainsInternal(key) == frontier {
 			ls.covered.Store(frontier)
 

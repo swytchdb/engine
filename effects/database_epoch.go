@@ -57,15 +57,12 @@ func (e *Engine) resolvedEpoch() (uint64, error) {
 }
 
 func (e *Engine) refreshDatabaseEpoch() {
-	e.epochMu.Lock()
 	epoch, err := e.resolvedEpoch()
 	if err != nil {
-		e.epochMu.Unlock()
 		slog.Warn("database epoch reconstruction failed", "error", err)
 		return
 	}
 	if epoch == e.flushGeneration.Load() {
-		e.epochMu.Unlock()
 		return
 	}
 	for _, key := range e.index.KeysInternal() {
@@ -81,7 +78,6 @@ func (e *Engine) refreshDatabaseEpoch() {
 		}
 	}
 	e.flushGeneration.Store(epoch)
-	e.epochMu.Unlock()
 	if e.tier != nil {
 		e.tier.wakeEpochCleanup()
 	}
