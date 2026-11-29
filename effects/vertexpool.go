@@ -512,13 +512,13 @@ func (p *VertexPool) enqueueReclaim(tip Tip) {
 }
 
 // claimAndDelete frees the vertex at tip iff it is still a reclaimable refs==0
-// non-system vertex, returning the bytes freed (0 if it survived). The
+// vertex, returning the bytes freed (0 if it survived). The
 // CAS(0→vertexTombstone) is the membership oracle: it fails if a concurrent
 // incref or owned re-Put bumped refs above 0 since the candidate was enqueued —
 // in which case the vertex is referenced again and must survive. incref treats a
 // successful claim as "absent" and refuses to resurrect it, so delete after the
 // claim is safe. Without the CAS this check-then-delete races incref and frees a
-// referenced vertex. System keys are pinned defensively.
+// referenced vertex.
 func (p *VertexPool) claimAndDelete(tip Tip, v *vertex) int64 {
 	if p.mirror != nil {
 		// Claim and removal are one operation relative to re-ingestion. Taking
@@ -527,10 +527,6 @@ func (p *VertexPool) claimAndDelete(tip Tip, v *vertex) int64 {
 		lock := &p.mirrorLocks[(tip[0]^tip[1])%256]
 		lock.Lock()
 		defer lock.Unlock()
-	}
-
-	if v.eff != nil && isSystemKey(v.eff.GetKey()) {
-		return 0
 	}
 
 	// Finish navigation/accounting updates before retiring their storage.

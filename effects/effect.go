@@ -47,21 +47,8 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// systemKeyPrefix is the reserved namespace for cluster-operational
-// keys (membership, pubsub routing, etc.). System-key vertices are
-// never reclaim or eviction victims, because losing the membership chain
-// under memory pressure would sever the node from the cluster. Everywhere
-// else, except database flush invalidation, system keys are
-// ordinary keys; per-key prefix scans on hot paths are how isSystemKey
-// once ate half a CPU.
-var systemKeyPrefix = []byte("__swytch:")
-
-func isSystemKey(key []byte) bool {
-	return bytes.HasPrefix(key, systemKeyPrefix)
-}
-
 // isServed reports whether this node is authoritative for key — subscribed to it
-// or a system key. Effects on served keys are pooled "owned" (PutSized seeds a
+// or the database epoch. Effects on served keys are pooled "owned" (PutSized seeds a
 // creation ref so a never-read key's chain survives reclaim until eviction);
 // effects on un-served keys are pooled as reclaimable cache (PutSizedCache, no
 // creation ref) because we fetch them only to read through (cross-key bind
@@ -431,6 +418,7 @@ func newEngine(cfg EngineConfig) *Engine {
 	}
 
 	e.memTarget = memTarget
+	e.configureIndexEviction(memTarget)
 	e.buildVersion = cfg.BuildVersion
 
 	// System keys ("__swytch:*": membership, flush, ...) are commutative

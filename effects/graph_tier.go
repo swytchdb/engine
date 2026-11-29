@@ -485,13 +485,17 @@ func (e *Engine) evictGraph(key string, ls *leafState) bool {
 		ls, _ = e.index.LoadOrStoreDataInternal(key, &leafState{})
 	}
 
-	if ls == nil || ls.cold.Load() || t.store.Err() != nil || isSystemKey([]byte(wireKey(key))) {
+	if ls == nil || t.store.Err() != nil {
 		return false
 	}
 
 	current := ls.covered.Load()
 	if !e.index.UnpinnedInternal(key, ls) {
 		return false
+	}
+
+	if ls.cold.Load() {
+		return e.releaseResidentSubdag(ls, ls.subdag.Load())
 	}
 
 	if current == nil || current != e.index.ContainsInternal(key) {
@@ -512,17 +516,24 @@ func (e *Engine) evictGraph(key string, ls *leafState) bool {
 	ls.cold.Store(true)
 	t.mu.Unlock()
 
-	if cs := ls.subdag.Swap(nil); cs != nil && cs != evictedSubdag {
-		e.cachedDagBytes.Add(-cs.bytes)
-
-		for _, id := range cs.topoOrder {
-			e.effectCache.decref(id)
-		}
-	}
-
+	e.releaseResidentSubdag(ls, ls.subdag.Load())
 	e.releaseChainRefs(key, current.Tips(), nil)
 	e.effectCache.recordColdEviction()
 	t.finish(ls, change, nil)
+
+	return true
+}
+
+// A reader may publish a cache after the leaf gives up creation ownership.
+func (e *Engine) releaseResidentSubdag(ls *leafState, cs *cachedDag) bool {
+	if cs == nil || cs == evictedSubdag || !ls.subdag.CompareAndSwap(cs, nil) {
+		return false
+	}
+
+	e.cachedDagBytes.Add(-cs.bytes)
+	for _, id := range cs.topoOrder {
+		e.effectCache.decref(id)
+	}
 
 	return true
 }

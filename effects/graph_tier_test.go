@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/durability"
 	"github.com/swytchdb/engine/internal/graphstore"
 )
@@ -773,5 +774,58 @@ func TestTierMigratesReleasedCompactedSnapshots(t *testing.T) {
 	current := durableTestEngine(t, dir)
 	if got := durableValue(t, current, "legacy"); got != "5" {
 		t.Fatal("migration", got)
+	}
+}
+
+func TestColdCacheReaderWinsRefCounts(t *testing.T) {
+	p := newVertexPool()
+	e := &Engine{effectCache: p}
+	ls := new(leafState)
+	ls.cold.Store(true)
+	a, b, c := Tip{1, 1}, Tip{1, 2}, Tip{1, 3}
+	for _, id := range []Tip{a, b, c} {
+		eff := &pb.Effect{Key: []byte("k")}
+		if id == b {
+			if err := p.Put(id, eff); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := p.PutSizedCache(id, eff, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(ar, br, cr int32) {
+		t.Helper()
+		for id, want := range map[Tip]int32{a: ar, b: br, c: cr} {
+			v := p.getVertex(id)
+			if v == nil || v.refs.Load() != want {
+				t.Fatalf("tip %v expected %d refs, got %+v", id, want, v)
+			}
+		}
+	}
+	publish := func(ids ...Tip) { e.publishSubdag(ls, &dag{topoOrder: ids}, ids) }
+	publish(a, b)
+	check(1, 2, 0)
+	// The governor sampled the old cache before the reader replaced it.
+	sampled := ls.subdag.Load()
+	publish(b, c)
+	if e.releaseResidentSubdag(ls, sampled) {
+		t.Fatal("stale eviction succeeded")
+	}
+	check(0, 2, 1)
+	if cs := ls.subdag.Load(); cs == nil || e.cachedDagBytes.Load() != cs.bytes {
+		t.Fatal("replacement cache charge")
+	}
+	if !e.releaseResidentSubdag(ls, ls.subdag.Load()) || e.cachedDagBytes.Load() != 0 {
+		t.Fatal("replacement not released cleanly")
+	}
+	check(0, 1, 0)
+	p.drainReclaim()
+	if p.EntryCount() != 1 || p.getVertex(b) == nil {
+		t.Fatal("incorrect survivors")
+	}
+	p.decrefChainNode(string(p.getVertex(b).eff.GetIKey()), b)
+	p.drainReclaim()
+	if p.EntryCount() != 0 {
+		t.Fatal("vertex leak")
 	}
 }

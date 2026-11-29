@@ -458,7 +458,7 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 
 	var boundary *historyBoundary
 
-	if d.compact && !isSystemKey([]byte(d.key)) {
+	if d.compact {
 		d.engine.historyMu.Lock()
 		defer d.engine.historyMu.Unlock()
 
