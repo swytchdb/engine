@@ -266,6 +266,63 @@ func TestGraphDurabilityEvictionDuringPendingWrite(t *testing.T) {
 	}
 }
 
+func TestQueuedCheckpointAfterCoveredEviction(t *testing.T) {
+	e := durableTestEngine(t, t.TempDir())
+	stopMemoryGovernorForTest(e)
+	durableSet(t, e, "key", "covered")
+	if err := e.SyncStorage(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold an admitted full build until the governor has released resident history.
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	batch, err := e.tier.store.UpdateKey(logicalAddress("key"), true, func(key string, base []Tip, full bool) (*graphstore.Update, error) {
+		<-resume
+		return e.buildGraph(key, base, full)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !e.EvictResident("key") {
+		t.Fatal("covered key was not evicted")
+	}
+	e.reclaimUnreferenced()
+	release()
+	if err := batch.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if got := durableValue(t, e, "key"); got != "covered" {
+		t.Fatal(got)
+	}
+}
+
+func TestCheckpointAfterEvictionDuringFirstWrite(t *testing.T) {
+	dir := t.TempDir()
+	e := durableTestEngine(t, dir)
+	stopMemoryGovernorForTest(e)
+	c := e.NewContext()
+	if err := c.Emit(scalarSet("key", "new")); err != nil {
+		t.Fatal(err)
+	}
+	// Emit has published the subscription, but Flush has not published the value.
+	coldTestKey(t, e, "key")
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.SyncStorage(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := durableTestEngine(t, dir)
+	if got := durableValue(t, reopened, "key"); got != "new" {
+		t.Fatal(got)
+	}
+}
+
 func TestGraphDurabilityTransactions(t *testing.T) {
 	e := durableTestEngine(t, t.TempDir())
 	stopMemoryGovernorForTest(e)

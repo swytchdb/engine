@@ -296,7 +296,7 @@ func (sh *shard) buildUpdate(key string, r request) error {
 			return ErrIncomplete
 		}
 		err = sh.writeUpdate(key, m, u, encodeTips(u.Tips))
-		if errors.Is(err, ErrBaseChanged) && !r.full {
+		if errors.Is(err, ErrBaseChanged) && !u.Replace && len(base) != 0 {
 			r.full = true
 			base = nil
 			continue

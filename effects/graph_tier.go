@@ -189,6 +189,17 @@ func (e *Engine) collectGraph(key string, base []Tip, full, legacy bool) (*graph
 		return nil, nil
 	}
 
+	// Another batch can cover this frontier between admission and execution.
+	if ls.covered.Load() == frontier && slices.Equal(base, frontier.Tips()) {
+		return &graphstore.Update{Tips: base}, nil
+	}
+
+	// A pending write may publish after its predecessors have been evicted.
+	// Append from the manifest frontier; the walk checks it reached every base tip.
+	if ls.cold.Load() && len(base) != 0 {
+		full = false
+	}
+
 	update := &graphstore.Update{Tips: frontier.Tips(), Replace: full, Committed: func() {
 		if e.index.ContainsInternal(key) == frontier {
 			ls.covered.Store(frontier)
