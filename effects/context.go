@@ -36,6 +36,7 @@ import (
 	"sync"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/durability"
 	"github.com/swytchdb/engine/keytrie"
 	"github.com/swytchdb/engine/tracing"
 	"go.opentelemetry.io/otel/attribute"
@@ -420,6 +421,8 @@ func (c *Context) emitStateSnapshot(key string, result *pb.ReducedEffect, tips [
 func (c *Context) getSnapshotFromTx(key string) (*pb.ReducedEffect, []Tip, error) {
 	slog.Debug("getSnapshotFromTx: entry", "key", key, "txn_id", c.txnID)
 
+	c.engine.tryHydrate(key)
+
 	tips, err := c.txSnapshot.tips(c.TraceCtx(), key)
 	if err != nil {
 		return nil, nil, err
@@ -710,8 +713,17 @@ func (c *Context) Abort() {
 // tips the handler actually read, not whatever the index contains now.
 // Pure writes (SET, LPUSH) omit snapshotTips and Emit reads the index.
 func (c *Context) Emit(eff *pb.Effect, snapshotTips ...[]Tip) error {
+	if c.engine.closed.Load() {
+		return durability.ErrClosed
+	}
+
 	if err := prepareEffectAddress(eff); err != nil {
 		return err
+	}
+
+	normalizeFlushEffect(eff)
+	if string(eff.GetIKey()) == epochAddress && c.inTx {
+		return errors.New("database epoch cannot be changed in a transaction")
 	}
 
 	c.engine.pinHistory(&c.history)
@@ -1063,34 +1075,13 @@ func (c *Context) Flush() error {
 
 // flushNonTx is the original Flush body for non-transactional writes.
 func (c *Context) flushNonTx() error {
+	var protect []string
+
 	if slog.Default().Enabled(c.TraceCtx(), slog.LevelDebug) {
 		slog.Debug("Flush: non-tx", "keys", len(c.keys))
 	}
 
 	for key, ck := range c.keys {
-		// Handle flush-all: wipe index before broadcasting
-		if key == logicalAddress(FlushKey) {
-			slog.Info("Flush: flush-all effect, wiping index")
-
-			if err := c.engine.FlushIndex(); err != nil {
-				return err
-			}
-			// Broadcast to peers but skip index update (already wiped)
-			if c.engine.broadcaster != nil {
-				for _, n := range ck.notifies {
-					c.engine.broadcaster.BroadcastWithData(n, n.GetEffectData())
-				}
-			}
-			// Fire OnFlushAll callback
-			if c.engine.OnFlushAll != nil {
-				c.engine.OnFlushAll()
-			}
-
-			c.recordChange(key, ck, nil, Tip{})
-
-			continue
-		}
-
 		mode := c.engine.modeForKey(key)
 
 		if tracing.Enabled() {
@@ -1176,16 +1167,35 @@ func (c *Context) flushNonTx() error {
 			c.engine.OnKeyDeleted(wireKey(key))
 		}
 
+		if t := c.engine.tier; t != nil && key != epochAddress && t.policy.requires(key) {
+			protect = append(protect, key)
+		}
+
 		c.recordChange(key, ck, nil, Tip{})
 	}
 
 	c.releasePending()
+
+	if len(protect) > 0 {
+		return c.engine.finishProtectedWrites(c.TraceCtx(), protect)
+	}
 
 	return nil
 }
 
 // flushTx implements the transactional commit protocol.
 func (c *Context) flushTx() error {
+	var keys []string
+
+	err := c.flushTxWithProtection(&keys)
+	if err == nil && len(keys) > 0 {
+		return c.engine.finishProtectedWrites(c.TraceCtx(), keys)
+	}
+
+	return err
+}
+
+func (c *Context) flushTxWithProtection(protect *[]string) error {
 	slog.Debug("Flush: transactional commit", "keys", len(c.keys))
 	c.inTx = false
 
@@ -1728,6 +1738,7 @@ func (c *Context) flushTx() error {
 		}
 	}
 
+	*protect = c.protectedWriteKeys()
 	c.reset()
 
 	return nil

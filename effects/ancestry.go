@@ -28,6 +28,17 @@ func (p *VertexPool) VisitAncestry(key string, root Tip, visit func(Tip, *pb.Eff
 
 // VisitAncestryInternal visits resident dependencies for a complete trie address.
 func (p *VertexPool) VisitAncestryInternal(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool) {
+	_ = p.visitAncestry(key, root, visit, nil) // resident-only traversal has no fallible load
+}
+
+// VisitStoredAncestryInternal resolves the first missing boundary locally.
+func (p *VertexPool) VisitStoredAncestryInternal(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool) error {
+	return p.visitAncestry(key, root, visit, p.loadGraph)
+}
+
+func (p *VertexPool) visitAncestry(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool, load func(string) error) error {
+	var err error
+
 	seen := make(map[Tip]struct{})
 
 	stack := []Tip{root}
@@ -40,7 +51,17 @@ func (p *VertexPool) VisitAncestryInternal(key string, root Tip, visit func(Tip,
 		}
 
 		seen[tip] = struct{}{}
+
 		v := p.getVertex(tip)
+		if v == nil && load != nil {
+			err = load(key)
+			load = nil
+			v = p.getVertex(tip)
+		}
+
+		if v == nil && err != nil {
+			return err
+		}
 
 		var eff *pb.Effect
 
@@ -52,7 +73,7 @@ func (p *VertexPool) VisitAncestryInternal(key string, root Tip, visit func(Tip,
 		}
 
 		if !visit(tip, eff, isRoot) {
-			return
+			return err
 		}
 
 		if eff != nil {
@@ -63,6 +84,8 @@ func (p *VertexPool) VisitAncestryInternal(key string, root Tip, visit func(Tip,
 			}
 		}
 	}
+
+	return err
 }
 
 // ancestryPeers uses existing subscription/filter evidence. Unknown filters

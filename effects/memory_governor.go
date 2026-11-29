@@ -34,19 +34,23 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 )
 
+// Decide the permanent leaf pin once, when the trie allocates the leaf.
+func evictableLeaf(key string) bool {
+	return !strings.HasPrefix(key, keytrie.LogicalKeyPrefix+"__swytch:")
+}
+
+func (e *Engine) configureIndexEviction(targetBytes int64) {
+	if targetBytes > 0 {
+		e.index.SetEvictHooksInternal(evictableLeaf, e.onLeafEvicted, func() bool { return e.evictBudget.Load() > 0 })
+	} else {
+		e.index.SetEvictDeciderInternal(evictableLeaf)
+	}
+}
+
 // startMemoryGovernor reclaims released vertices for every engine and evicts
 // owned capacity only when a memory budget is configured.
 // Go handles collection/scavenging independently of cache policy.
 func (e *Engine) startMemoryGovernor(targetBytes int64) {
-	// Only bounded engines need eviction hooks and per-read eviction tracking.
-	if targetBytes > 0 {
-		e.index.SetEvictHooksInternal(
-			func(key string) bool { return !strings.HasPrefix(key, keytrie.LogicalKeyPrefix+"__swytch:") },
-			e.onLeafEvicted,
-			func() bool { return e.evictBudget.Load() > 0 },
-		)
-	}
-
 	// The Go limit belongs to the operator and covers more than owned cache
 	// memory. A negative argument only reads it; never tune it for the caller.
 	e.goMemoryLimit = debug.SetMemoryLimit(-1)
@@ -61,6 +65,13 @@ func (e *Engine) startMemoryGovernor(targetBytes int64) {
 
 	e.memGovWg.Add(1)
 	go e.memoryGovernorLoop()
+	if e.tier != nil {
+		e.tier.policy.wake = make(chan struct{}, 1)
+		stop := e.memGovStop
+		e.memGovWg.Go(func() { e.reclaimFlushedGraphs(stop) })
+		e.memGovWg.Go(func() { e.monitorStorageRedundancy(stop) })
+		e.memGovWg.Go(func() { e.protectStoredGraphs(stop) })
+	}
 }
 
 func (e *Engine) memoryGovernorLoop() {
@@ -125,6 +136,10 @@ func (e *Engine) evictToTarget(target int64) MemoryStats {
 	defer e.evictBudget.Store(0)
 
 	if s.ResidentBytes <= target {
+		if e.tier != nil {
+			e.tier.noEvictionSince = time.Time{}
+		}
+
 		return s
 	}
 
@@ -235,7 +250,25 @@ func (e *Engine) drainEvictBudget(maxKeys int) {
 
 		want := int(min(b, int64(maxKeys), evictBatchSize))
 
-		n := e.index.EvictBatch(want)
+		var n int
+		if e.tier != nil {
+			n = e.index.EvictDataBatch(want, e.evictGraph)
+		}
+		// Give a healthy writer time to make a sampled key evictable.
+		// Under sustained pressure a stalled or absent tier must give way to
+		// ordinary whole-key eviction, including when inventory alone is too large.
+		if e.tier != nil {
+			if n > 0 {
+				e.tier.noEvictionSince = time.Time{}
+			} else if e.tier.noEvictionSince.IsZero() {
+				e.tier.noEvictionSince = time.Now()
+			}
+		}
+
+		if n == 0 && (e.tier == nil || e.tier.store.Err() != nil || time.Since(e.tier.noEvictionSince) > time.Second) {
+			n = e.index.EvictBatch(want)
+		}
+
 		if n == 0 {
 			return // nothing evictable right now; leave the budget for next time
 		}

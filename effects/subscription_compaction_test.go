@@ -76,6 +76,9 @@ func TestCompactionReclaimsCoveredSubscriptions(t *testing.T) {
 						}
 					}
 
+					// The fixture installed local identities 1..5 directly. A flush now
+					// mints a real effect, as a production writer would.
+					e.nextOff.Store(latest[1])
 					if err := e.FlushIndex(); err != nil {
 						t.Fatal(err)
 					}

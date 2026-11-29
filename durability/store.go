@@ -88,6 +88,16 @@ func OpenContext(ctx context.Context, dir string) (*Store, error) {
 		return nil, err
 	}
 
+	return openLocked(ctx, dir, lock)
+}
+
+// OpenMigrationReader opens a released inventory under the caller's exclusive
+// directory lock. Close releases file mappings and leaves the caller's lock held.
+func OpenMigrationReader(ctx context.Context, dir string) (*Store, error) {
+	return openLocked(ctx, dir, nil)
+}
+
+func openLocked(ctx context.Context, dir string, lock *os.File) (*Store, error) {
 	s := &Store{dir: dir, lock: lock, files: make(map[bucketID]*bucket), wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
 
 	if err := s.openFiles(ctx); err != nil {
@@ -95,7 +105,9 @@ func OpenContext(ctx context.Context, dir string) (*Store, error) {
 			_ = b.close()
 		}
 
-		_ = lock.Close()
+		if lock != nil {
+			_ = lock.Close()
+		}
 
 		return nil, err
 	}
@@ -915,7 +927,9 @@ func (s *Store) Close() error {
 		b.life.Unlock()
 	}
 
-	errs = append(errs, s.lock.Close())
+	if s.lock != nil {
+		errs = append(errs, s.lock.Close())
+	}
 
 	return errors.Join(errs...)
 }

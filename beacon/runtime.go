@@ -43,7 +43,7 @@ import (
 // callbacks in redis, ORM dialect hooks in sql) stays in the
 // transport package.
 type RuntimeConfig struct {
-	// DataDir enables the engine's local resident-effect mirror.
+	// DataDir enables the engine's disk tier for retained causal history.
 	DataDir string
 	// MemoryLimit caps effects-engine memory at a fixed byte count.
 	// Mutually exclusive with MemoryLimitPercent — set one or the

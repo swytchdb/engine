@@ -458,7 +458,7 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 
 	var boundary *historyBoundary
 
-	if d.compact && !isSystemKey([]byte(d.key)) {
+	if d.compact {
 		d.engine.historyMu.Lock()
 		defer d.engine.historyMu.Unlock()
 
@@ -509,8 +509,19 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 
 	if cut != (Tip{}) {
 		if v := d.engine.effectCache.getVertex(cut); v != nil {
-			v.markRoot()
+			first := v.markRoot()
+
 			d.releaseAncestors(cut)
+
+			if first && d.engine.tier != nil {
+				if ls := d.engine.index.LoadDataInternal(d.key); ls != nil {
+					ls.covered.Store(nil)
+				}
+
+				if d.engine.tier.policy.requires(d.key) {
+					d.engine.scheduleGraph(d.key, true)
+				}
+			}
 		}
 	}
 

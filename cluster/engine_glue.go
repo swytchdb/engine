@@ -77,6 +77,14 @@ func (h *EngineEffectHandler) HandleOffsetNotify(notify *pb.OffsetNotify) ([]*pb
 	return nacks, nil
 }
 
+func (h *EngineEffectHandler) HandlePeerNack(peer NodeId, nack *pb.NackNotify) error {
+	if h.engine != nil {
+		return h.engine.HandlePeerNack(peer, nack)
+	}
+
+	return nil
+}
+
 // HandleNack forwards NACKs to the engine.
 func (h *EngineEffectHandler) HandleNack(nack *pb.NackNotify) error {
 	if h.engine != nil {

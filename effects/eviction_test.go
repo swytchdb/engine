@@ -24,6 +24,7 @@
 package effects
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -77,7 +78,7 @@ func TestRefcount_ConcurrentReadsVsReclaim(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	e.index.SetEvictHooksInternal(
-		func(key string) bool { return !isSystemKey([]byte(wireKey(key))) },
+		evictableLeaf,
 		e.onLeafEvicted,
 		func() bool { return true },
 	)
@@ -162,7 +163,7 @@ func TestRefcount_SubscriptionLifecycleEvictAll(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	e.index.SetEvictHooksInternal(
-		func(key string) bool { return !isSystemKey([]byte(wireKey(key))) },
+		evictableLeaf,
 		e.onLeafEvicted,
 		func() bool { return true },
 	)
@@ -225,7 +226,7 @@ func TestRefcount_ChurnEvictAllReclaimsPool(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	e.index.SetEvictHooksInternal(
-		func(key string) bool { return !isSystemKey([]byte(wireKey(key))) },
+		evictableLeaf,
 		e.onLeafEvicted,
 		func() bool { return true },
 	)
@@ -297,7 +298,7 @@ func TestReleaseQueue_ZeroesDrainedEntries(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	e.index.SetEvictHooksInternal(
-		func(key string) bool { return !isSystemKey([]byte(wireKey(key))) },
+		evictableLeaf,
 		e.onLeafEvicted,
 		func() bool { return true },
 	)
@@ -360,7 +361,7 @@ func TestRefcount_EvictAllReclaimsPool(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	e.index.SetEvictHooksInternal(
-		func(key string) bool { return !isSystemKey([]byte(wireKey(key))) },
+		evictableLeaf,
 		e.onLeafEvicted,
 		func() bool { return true },
 	)
@@ -406,8 +407,7 @@ func TestRefcount_EvictAllReclaimsPool(t *testing.T) {
 // TestDrainReclaim_QueueDrivenReclaim covers the governor's per-tick reclaim: a
 // vertex that reaches refs==0 (a dropped adoption, a born-at-zero cache fetch)
 // is freed by drainReclaim alone — the queue is the whole mechanism, there is no
-// full-map scan behind it — while a still-referenced vertex and a pinned system
-// key survive.
+// full-map scan behind it — while a still-referenced vertex survives.
 func TestDrainReclaim_QueueDrivenReclaim(t *testing.T) {
 	e := newTestEngine(&mockBroadcaster{})
 	p := e.effectCache
@@ -418,7 +418,7 @@ func TestDrainReclaim_QueueDrivenReclaim(t *testing.T) {
 		t.Fatalf("PutSizedCache: %v", err)
 	}
 
-	// System-key cache entry: also enqueued, but pinned — drainReclaim must skip it.
+	// An unowned membership effect is reclaimable just like any other effect.
 	sysTip := Tip{1, 2}
 	if err := p.PutSizedCache(sysTip, &pb.Effect{Key: []byte("__swytch:members")}, 10); err != nil {
 		t.Fatalf("PutSizedCache: %v", err)
@@ -454,8 +454,8 @@ func TestDrainReclaim_QueueDrivenReclaim(t *testing.T) {
 		t.Fatal("dropped (refs→0) vertex survived drainReclaim")
 	}
 
-	if _, ok := p.Get(sysTip); !ok {
-		t.Fatal("pinned system-key entry was freed by drainReclaim")
+	if _, ok := p.Get(sysTip); ok {
+		t.Fatal("unowned membership effect survived drainReclaim")
 	}
 
 	if _, ok := p.Get(ownedTip); !ok {
@@ -543,7 +543,7 @@ func TestEvictBounded_PinsSystemKey(t *testing.T) {
 	bc := &mockBroadcaster{}
 	e := newTestEngine(bc)
 	e.index.SetEvictHooksInternal(
-		func(key string) bool { return !isSystemKey([]byte(wireKey(key))) },
+		evictableLeaf,
 		e.onLeafEvicted,
 		func() bool { return true },
 	)
@@ -816,83 +816,46 @@ func TestBroadcastUnsubscribe_ShutdownShortCircuit(t *testing.T) {
 	}
 }
 
-// TestNewEngine_PinsSystemKeysInCache verifies that the memory-pressure
-// sweep pins "__swytch:" effects while evicting user-key effects that are
-// not in any active path. This is the regression test for the original
-// bootstrap-incomplete bug (a membership effect must never be swept).
-func TestNewEngine_PinsSystemKeysInCache(t *testing.T) {
-	bc := &mockBroadcaster{}
-
-	e := NewEngine(EngineConfig{
-		NodeID:      1,
-		Broadcaster: bc,
-		DefaultMode: UnsafeMode,
-	})
-	defer func() { _ = e.Close() }()
-
-	stopMemoryGovernorForTest(e)
-
-	// Seed a membership-style effect. It has no index entry, so it is not
-	// in any active path — only the system-key pin should keep it.
-	systemKey := "__swytch:members"
-	systemEff := &pb.Effect{
-		Key:            []byte(systemKey),
-		Hlc:            sTs(1),
-		NodeId:         1,
-		ForkChoiceHash: ComputeForkChoiceHash(1, sTs(1)),
-		Kind: &pb.Effect_Data{Data: &pb.DataEffect{
-			Op:         pb.EffectOp_INSERT_OP,
-			Merge:      pb.MergeRule_LAST_WRITE_WINS,
-			Collection: pb.CollectionKind_KEYED,
-			Id:         []byte("node-1"),
-			Value:      &pb.DataEffect_Raw{Raw: []byte("10.0.0.1:7379")},
-		}},
-	}
-	systemTip := Tip{1, 1}
-	// Cache residency (no creation ref): these are unindexed, never reached from a
-	// served tip — exactly how a cross-key fetch or an un-served orphan is pooled.
-	// The system key must survive on the isSystemKey pin alone, not a refcount.
-	if err := e.effectCache.PutSizedCache(systemTip, systemEff, 64); err != nil {
-		t.Fatalf("PutSizedCache: %v", err)
-	}
-
-	// User-key effects with no index entry — below-LCA / orphan from the
-	// sweep's perspective, so all should be evicted.
-	for i := range uint64(50) {
-		userEff := &pb.Effect{
-			Key:            []byte("user:k"),
-			Hlc:            sTs(int64(i + 2)),
-			NodeId:         1,
-			ForkChoiceHash: ComputeForkChoiceHash(1, sTs(int64(i+2))),
-			Kind: &pb.Effect_Data{Data: &pb.DataEffect{
-				Op:         pb.EffectOp_INSERT_OP,
-				Merge:      pb.MergeRule_LAST_WRITE_WINS,
-				Collection: pb.CollectionKind_SCALAR,
-				Value:      &pb.DataEffect_Raw{Raw: make([]byte, 256)},
-			}},
-		}
-		if err := e.effectCache.PutSizedCache(Tip{1, 1000 + i}, userEff, 256); err != nil {
-			t.Fatalf("PutSizedCache: %v", err)
-		}
-	}
-
-	// Run reclamation directly (the governor fires it on its tick under
-	// memory pressure; here we drive it deterministically). These cache effects
-	// have no index tip and no subdag, so their refcount is zero.
-	e.reclaimUnreferenced()
-
-	// The system key's effect must survive the sweep.
-	if _, ok := e.effectCache.Get(systemTip); !ok {
-		t.Fatal("system __swytch:members effect was evicted; pin failed")
-	}
-	// User effects must have been evicted.
-	_, _, evictions := e.effectCache.Stats()
-	if evictions == 0 {
-		t.Fatal("no evictions occurred; sweep did not exercise victim selection")
-	}
-
-	if _, ok := e.effectCache.Get(Tip{1, 1000}); ok {
-		t.Fatal("user-key effect survived the sweep; victim selection failed")
+// Exercise both the persisted leaf inventory and the governor's CLOCK sweep.
+func TestMembershipLeafPinSurvivesRestart(t *testing.T) {
+	for _, budget := range []int64{0, 64 << 20} {
+		t.Run(fmt.Sprint(budget), func(t *testing.T) {
+			cfg := EngineConfig{DataDir: t.TempDir(), MemoryLimit: budget}
+			e, err := OpenEngine(context.Background(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const membership = "__swytch:members"
+			durableSet(t, e, membership, "roster")
+			durableSet(t, e, "ordinary", "value")
+			if e.EvictResident(membership) {
+				t.Error("evicted resident membership")
+			}
+			if err := e.Close(); err != nil {
+				t.Fatal(err)
+			}
+			e, err = OpenEngine(context.Background(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := e.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if got := durableValue(t, e, membership); got != "roster" {
+				t.Fatalf("membership = %q", got)
+			}
+			if e.EvictResident(membership) {
+				t.Fatal("evicted restored membership")
+			}
+			for i := 0; i < 32 && e.index.Contains("ordinary") != nil; i++ {
+				e.index.EvictBatch(2)
+			}
+			if e.index.Contains("ordinary") != nil || e.index.Contains(membership) == nil {
+				t.Fatal("whole-key eviction should remove only the ordinary key")
+			}
+		})
 	}
 }
 

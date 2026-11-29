@@ -113,6 +113,12 @@ const (
 	defaultDecayInterval = 8
 )
 
+// SetEvictDeciderInternal configures permanent leaf pins before the first
+// insert, without enabling per-access eviction statistics.
+func (c *Critbit[T]) SetEvictDeciderInternal(decider func(string) bool) {
+	c.evictDecider = decider
+}
+
 // SetEvictHooksInternal installs eviction callbacks receiving raw trie keys.
 // decider vetoes a key as an eviction victim (return false to pin it, e.g.
 // system keys). notify fires after a victim leaf is soft-deleted, handing the

@@ -48,7 +48,7 @@ type EngineConfig struct {
 	// unknown and retains compatibility evidence. Clustered engines use their
 	// broadcaster's MinimumVersion, including its local node.
 	BuildVersion string
-	// DataDir enables a local mirror of resident effects. Empty keeps memory-only behavior.
+	// DataDir enables a disk tier for retained per-key history. Empty keeps memory-only behavior.
 	DataDir       string
 	NodeID        pb.NodeID
 	Broadcaster   Broadcaster     // nil for standalone
