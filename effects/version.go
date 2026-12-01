@@ -16,12 +16,17 @@ func (e *Engine) MinimumVersion() string {
 	return ""
 }
 
-func (e *Engine) needsVerdictEvidence() bool {
-	return !compatversion.AtLeast(e.MinimumVersion(), "1.8.0")
+// EffectMode returns the effect protocol version supported by all known members.
+func (e *Engine) EffectMode() int {
+	if compatversion.AtLeast(e.MinimumVersion(), "1.8.0") {
+		return 2
+	}
+
+	return 1
 }
 
 func (e *Engine) transactionBroadcaster() TransactionBroadcaster {
-	if !compatversion.AtLeast(e.MinimumVersion(), "1.8.0") {
+	if e.EffectMode() == 1 {
 		return nil
 	}
 

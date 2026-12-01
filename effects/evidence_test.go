@@ -131,7 +131,7 @@ func TestSnapshotEvidenceOwnership(t *testing.T) {
 	p.Decref(first)
 	drainEvidence(p)
 
-	if p.EntryCount() != 0 || p.vertexBytes.Load() != 0 || p.owned.residentBytes() != 0 {
+	if p.EntryCount() != 0 || p.vertexBytes.Load() != 0 {
 		t.Fatal("snapshot reclamation leaked its proof or accounting")
 	}
 }
@@ -328,7 +328,7 @@ func TestSnapshotEvidenceMalformedPackageRollsBack(t *testing.T) {
 
 	drainEvidence(p)
 
-	if p.EntryCount() != 0 || p.owned.residentBytes() != 0 {
+	if p.EntryCount() != 0 || p.vertexBytes.Load() != 0 {
 		t.Fatal("failed package retained partial ownership")
 	}
 }

@@ -821,37 +821,47 @@ func TestMembershipLeafPinSurvivesRestart(t *testing.T) {
 	for _, budget := range []int64{0, 64 << 20} {
 		t.Run(fmt.Sprint(budget), func(t *testing.T) {
 			cfg := EngineConfig{DataDir: t.TempDir(), MemoryLimit: budget}
+
 			e, err := OpenEngine(context.Background(), cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
+
 			const membership = "__swytch:members"
 			durableSet(t, e, membership, "roster")
 			durableSet(t, e, "ordinary", "value")
+
 			if e.EvictResident(membership) {
 				t.Error("evicted resident membership")
 			}
+
 			if err := e.Close(); err != nil {
 				t.Fatal(err)
 			}
+
 			e, err = OpenEngine(context.Background(), cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
+
 			t.Cleanup(func() {
 				if err := e.Close(); err != nil {
 					t.Error(err)
 				}
 			})
+
 			if got := durableValue(t, e, membership); got != "roster" {
 				t.Fatalf("membership = %q", got)
 			}
+
 			if e.EvictResident(membership) {
 				t.Fatal("evicted restored membership")
 			}
+
 			for i := 0; i < 32 && e.index.Contains("ordinary") != nil; i++ {
 				e.index.EvictBatch(2)
 			}
+
 			if e.index.Contains("ordinary") != nil || e.index.Contains(membership) == nil {
 				t.Fatal("whole-key eviction should remove only the ordinary key")
 			}

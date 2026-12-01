@@ -64,10 +64,7 @@ func BenchmarkSQLiteCommit(b *testing.B) {
 
 				var wg sync.WaitGroup
 				for sh, items := range groups {
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-
+					wg.Go(func() {
 						tx, err := sh.db.Begin()
 						if err != nil {
 							b.Error(err)
@@ -93,7 +90,7 @@ func BenchmarkSQLiteCommit(b *testing.B) {
 						if err = tx.Commit(); err != nil {
 							b.Error(err)
 						}
-					}()
+					})
 				}
 
 				wg.Wait()

@@ -262,19 +262,24 @@ func (sh *shard) mutate(key string, batch []request) error {
 		for i < len(batch) && batch[i].build == nil {
 			i++
 		}
+
 		if i > 0 {
 			if err := sh.mutateRecords(key, batch[:i]); err != nil {
 				return err
 			}
 		}
+
 		if i == len(batch) {
 			break
 		}
+
 		if err := sh.buildUpdate(key, batch[i]); err != nil {
 			return err
 		}
+
 		batch = batch[i+1:]
 	}
+
 	return nil
 }
 
@@ -283,27 +288,34 @@ func (sh *shard) buildUpdate(key string, r request) error {
 	if err != nil {
 		return err
 	}
+
 	base, err := decodeTips(m.frontier)
 	if err != nil {
 		return err
 	}
+
 	for {
 		u, err := r.build(key, base, r.full)
 		if err != nil {
 			return err
 		}
+
 		if u == nil {
 			return ErrIncomplete
 		}
+
 		err = sh.writeUpdate(key, m, u, encodeTips(u.Tips))
 		if errors.Is(err, ErrBaseChanged) && !u.Replace && len(base) != 0 {
 			r.full = true
 			base = nil
+
 			continue
 		}
+
 		if err == nil && u.Committed != nil {
 			u.Committed()
 		}
+
 		return err
 	}
 }
@@ -383,8 +395,10 @@ func (sh *shard) mutateRecords(key string, batch []request) error {
 				return err
 			}
 		}
+
 		return nil
 	}}
+
 	return sh.writeUpdate(key, m, &u, frontier)
 }
 
@@ -406,11 +420,14 @@ func (w *graphWriter) emit(rec Record) error {
 			return err
 		}
 	}
+
 	w.records = append(w.records, rec)
+
 	w.recordBytes += size
 	if w.recordBytes >= 64<<10 {
 		return w.encodeBlock()
 	}
+
 	return nil
 }
 
@@ -418,19 +435,23 @@ func (w *graphWriter) encodeBlock() error {
 	if len(w.records) == 0 {
 		return nil
 	}
+
 	block, err := encode(w.records)
 	if err != nil {
 		return err
 	}
+
 	w.largeBlock = w.largeBlock || w.recordBytes > 64<<10
 	clear(w.records)
 	w.records = w.records[:0]
 	w.recordBytes = 0
 	w.blocks = append(w.blocks, block)
+
 	w.blockBytes += len(block)
 	if len(w.blocks) >= metadataBatch || w.blockBytes >= 4<<20 {
 		return w.writeBlocks()
 	}
+
 	return nil
 }
 
@@ -438,14 +459,17 @@ func (w *graphWriter) begin() error {
 	if w.staged {
 		return nil
 	}
+
 	err := w.sh.transaction(func(tx *sql.Tx) error {
 		_, err := tx.Exec("INSERT INTO pending VALUES(?,?,?)", []byte(w.key), w.epoch, w.start)
+
 		return err
 	})
 	if err == nil {
 		w.staged = true
 		w.sh.checkpoint(w.key, "intent")
 	}
+
 	return err
 }
 
@@ -453,38 +477,47 @@ func (w *graphWriter) writeBlocks() error {
 	if err := w.begin(); err != nil {
 		return err
 	}
+
 	if len(w.blocks) == 0 {
 		return nil
 	}
 
 	offsets := make([]int64, len(w.blocks))
+
 	err := w.sh.group.submit(true, func(tx *sql.Tx) error {
 		for i, block := range w.blocks {
 			x, err := allocate(tx, int64(len(block)))
 			if err != nil {
 				return err
 			}
+
 			if _, err = tx.Exec("INSERT INTO blocks VALUES(?,?,?,?,?,?)", []byte(w.key), w.epoch, w.next+int64(i), x.offset, x.size, x.capacity); err != nil {
 				return err
 			}
+
 			offsets[i] = x.offset
 		}
+
 		return nil
 	}, w.sh.commitMetadata)
 	if err != nil {
 		return err
 	}
+
 	w.sh.checkpoint(w.key, "reserved")
+
 	for i, block := range w.blocks {
 		if _, err := w.sh.data.WriteAt(block, offsets[i]); err != nil {
 			return err
 		}
 	}
+
 	w.next += int64(len(w.blocks))
 	clear(w.blocks)
 	w.blocks = w.blocks[:0]
 	w.blockBytes = 0
 	w.sh.checkpoint(w.key, "written")
+
 	return nil
 }
 
@@ -503,30 +536,39 @@ func (sh *shard) writeUpdate(key string, m manifest, u *Update, frontier []byte)
 					return cleanupErr
 				}
 			}
+
 			return err
 		}
 	}
+
 	if err := w.encodeBlock(); err != nil {
 		return err
 	}
+
 	if !w.replace && !w.staged && !w.largeBlock && len(w.blocks) <= 8 {
 		if len(w.blocks) == 0 && (m.epoch == 0 || bytes.Equal(m.frontier, frontier)) {
 			return nil
 		}
+
 		return sh.publishDeltas(key, m, w.blocks, frontier)
 	}
+
 	if err := w.writeBlocks(); err != nil {
 		return err
 	}
+
 	if w.next != w.start {
 		if err := sh.syncPayload(); err != nil {
 			return err
 		}
 	}
+
 	sh.checkpoint(key, "synced")
+
 	if frontier == nil {
 		frontier = []byte{}
 	}
+
 	if err := sh.transaction(func(tx *sql.Tx) error {
 		if u.Delete {
 			if _, e := tx.Exec("DELETE FROM graphs WHERE key=?", []byte(key)); e != nil {

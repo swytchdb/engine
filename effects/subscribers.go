@@ -41,6 +41,7 @@ func (e *Engine) setSubscribers(key string, ls *leafState, ids []pb.NodeID) {
 	}
 
 	changed := len(ids) != len(ls.subscribers)
+
 	ls.subscribers = ids
 	if changed {
 		e.evaluateStoragePolicy(key, ls)

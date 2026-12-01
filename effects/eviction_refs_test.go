@@ -73,7 +73,7 @@ func TestCreationRefs_ConcurrentReleaseAndReclaim(t *testing.T) {
 	<-stopped
 	p.drainReclaim()
 
-	if p.EntryCount() != 0 || p.vertexBytes.Load() != 0 || p.owned.residentBytes() != 0 {
+	if p.EntryCount() != 0 || p.vertexBytes.Load() != 0 {
 		t.Fatal("concurrent release and reclamation retained vertices or accounting")
 	}
 }

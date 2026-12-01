@@ -42,6 +42,10 @@ import (
 // in UnmarshalEffect. The original *pb.Effect is not mutated; if any
 // sanitization is required the snapshot state is cloned first.
 func MarshalEffect(eff *pb.Effect) ([]byte, error) {
+	return proto.Marshal(effectForWire(eff))
+}
+
+func effectForWire(eff *pb.Effect) *pb.Effect {
 	if len(eff.GetIKey()) != 0 && len(eff.GetTxnBind().GetKeys()) != 0 {
 		if logicalOnlyBind(eff) {
 			eff = proto.Clone(eff).(*pb.Effect)
@@ -69,10 +73,10 @@ func MarshalEffect(eff *pb.Effect) ([]byte, error) {
 		clone := proto.Clone(eff).(*pb.Effect)
 		sanitizeReducedKeys(clone.GetSnapshot().GetState())
 
-		return proto.Marshal(clone)
+		return clone
 	}
 
-	return proto.Marshal(eff)
+	return eff
 }
 
 // UnmarshalEffect parses wire bytes into eff and reverses the hex encoding
@@ -89,7 +93,9 @@ func UnmarshalEffect(data []byte, eff *pb.Effect) error {
 	if err := prepareEffectAddress(eff); err != nil {
 		return err
 	}
+
 	normalizeFlushEffect(eff)
+
 	return nil
 }
 

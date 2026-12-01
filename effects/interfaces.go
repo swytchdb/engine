@@ -65,6 +65,12 @@ type Broadcaster interface {
 	ForwardTransaction(ctx context.Context, targetNodeID pb.NodeID, tx *pb.ForwardedTransaction) (*pb.ForwardedResponse, error)
 }
 
+// VerdictBroadcaster schedules delivery of an already-published verdict
+// without waiting for the peer sends.
+type VerdictBroadcaster interface {
+	BroadcastVerdict(notify *pb.OffsetNotify, effectData []byte)
+}
+
 // TransactionBroadcaster delivers a bind and its tentative effects as one
 // ingestion operation. A successful response requires complete delivery.
 // Version negotiation must enable this optional path before individual effect

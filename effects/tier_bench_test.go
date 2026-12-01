@@ -429,7 +429,7 @@ func BenchmarkAdaptive(b *testing.B) {
 			durableSet(b, e, "shared", "seed")
 			e.addPeerSubscriber(key, 7)
 
-			peers := policySample{{HistoryProgress: HistoryProgress{Node: 7}, Reachable: false}}
+			peers := policySample{{Node: 7, Reachable: false}}
 			if phase == "degraded" || phase == "restored" || phase == "failed-degraded" {
 				samplePolicy(e, &peers)
 
@@ -666,8 +666,10 @@ func BenchmarkEvictionLiveHeap(b *testing.B) {
 			for range b.N {
 				e := durableTestEngine(b, b.TempDir())
 				stopMemoryGovernorForTest(e)
+
 				data := make([]byte, 400<<10)
 				_, _ = rand.New(rand.NewSource(1)).Read(data)
+
 				value := string(data)
 				for range count {
 					durableSet(b, e, "large", value)
@@ -675,47 +677,59 @@ func BenchmarkEvictionLiveHeap(b *testing.B) {
 
 				live := func() int64 {
 					runtime.GC()
+
 					var mem runtime.MemStats
 					runtime.ReadMemStats(&mem)
+
 					return int64(mem.HeapAlloc)
 				}
 				baseline := live()
 				peak := baseline
 				records := 0
+
 				e.tier.builder = func(key string, base []Tip, full bool) (*graphstore.Update, error) {
 					u, err := e.buildGraph(key, base, full)
 					if err != nil || u == nil {
 						return u, err
 					}
+
 					write := u.WriteRecords
 					u.WriteRecords = func(emit func(graphstore.Record) error) error {
 						return write(func(r graphstore.Record) error {
 							if len(r.Data) >= len(data) {
 								records++
 							}
+
 							if records%10 == 0 {
 								peak = max(peak, live())
 							}
+
 							return emit(r)
 						})
 					}
+
 					return u, nil
 				}
 				if e.EvictResident("large") {
 					b.Fatal("unexpected coverage before eviction")
 				}
+
 				if err := e.tier.store.Sync(); err != nil {
 					b.Fatal(err)
 				}
+
 				if records != count || !e.EvictResident("large") {
 					b.Fatalf("eviction, processed %d of %d", records, count)
 				}
+
 				b.ReportMetric(float64(peak-baseline)/(1<<20), "sampled-live-MiB")
 				b.ReportMetric(float64(count*len(data))/(1<<20), "history-MiB")
 				e.reclaimUnreferenced()
+
 				if got := durableValue(b, e, "large"); got != value {
 					b.Fatal("hydration returned wrong value")
 				}
+
 				if err := e.Close(); err != nil {
 					b.Fatal(err)
 				}

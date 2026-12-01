@@ -68,9 +68,11 @@ func TestBindEvidence_CompetitorBelowSnapshot(t *testing.T) {
 				slices.Reverse(keys)
 			}
 
+			walks := make(map[string]*bindWalk)
+
 			anchors, verdicts, err := e.bindKeyClosureFrom(keys, func(key string) ([]Tip, error) {
 				return frontiers[wireKey(key)], nil
-			}, true)
+			}, true, walks)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -85,7 +87,7 @@ func TestBindEvidence_CompetitorBelowSnapshot(t *testing.T) {
 
 			lost, _ := e.losersOnKeysAt(anchors, func(key string) []Tip {
 				return frontiers[wireKey(key)]
-			}, verdicts, nil, false)
+			}, verdicts, nil, false, walks, nil)
 			if _, ok := lost["bob"]; !ok || len(lost) != 1 {
 				t.Errorf("fork choice = %v, want only Bob to lose", lost)
 			}
@@ -140,12 +142,12 @@ func TestBindEvidence_ConcurrentSnapshots(t *testing.T) {
 
 			anchors, verdicts, err := e.bindKeyClosureFrom([]string{logicalAddress("winner")}, func(string) ([]Tip, error) {
 				return tips, nil
-			}, true)
+			}, true, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			lost, _ := e.losersOnKeysAt(anchors, func(string) []Tip { return tips }, verdicts, nil, false)
+			lost, _ := e.losersOnKeysAt(anchors, func(string) []Tip { return tips }, verdicts, nil, false, nil, nil)
 			if _, ok := lost["bob"]; !ok || len(lost) != 1 {
 				t.Fatalf("losers=%v, want only Bob", lost)
 			}
@@ -193,7 +195,7 @@ func TestBindEvidence_VerdictShortcutDoesNotExpandFoldedData(t *testing.T) {
 
 			_, verdicts, err := e.bindKeyClosureFrom([]string{logicalAddress("k")}, func(string) ([]Tip, error) {
 				return []Tip{snapshot}, nil
-			}, true)
+			}, true, nil)
 			if err != nil || verdicts["lost"].verdict != pb.Verdict_LOST {
 				t.Fatalf("verdicts=%v, error=%v; want cached loss without folded data", verdicts, err)
 			}
@@ -271,7 +273,7 @@ func TestBindEvidence_ReclaimedPredecessorDoesNotBreakBatch(t *testing.T) {
 
 	_, verdicts, err := e.bindKeyClosureFrom([]string{logicalAddress("k")}, func(string) ([]Tip, error) {
 		return []Tip{previous}, nil
-	}, true)
+	}, true, nil)
 	if err != nil || !verdicts["winner"].proven || !verdicts["loser"].proven ||
 		verdicts["winner"].verdict != pb.Verdict_WON || verdicts["loser"].verdict != pb.Verdict_LOST {
 		t.Fatalf("compaction lost retained bind proof: verdicts=%v err=%v", verdicts, err)
@@ -318,7 +320,7 @@ func TestBindEvidence_PredecessorFetchFailure(t *testing.T) {
 
 				_, verdicts, err := e.bindKeyClosureFrom([]string{logicalAddress("k")}, func(string) ([]Tip, error) {
 					return []Tip{current}, nil
-				}, true)
+				}, true, nil)
 				if required && failure != nil {
 					if !errors.Is(err, failure) {
 						t.Fatalf("required dependency failure lost: got %v, want %v", err, failure)

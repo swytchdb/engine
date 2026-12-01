@@ -227,6 +227,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		}
 
 		log.Debug("no cluster passphrase, running single-node")
+		log.Info(fmt.Sprintf("operating in effect mode v%d", engine.EffectMode()))
 
 		return rt, nil
 	}
@@ -355,6 +356,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		"advertise", advertise,
 		"join", cfg.JoinAddr,
 	)
+	log.Info(fmt.Sprintf("operating in effect mode v%d", engine.EffectMode()))
 
 	return rt, nil
 }

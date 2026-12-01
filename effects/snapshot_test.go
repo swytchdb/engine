@@ -3330,7 +3330,7 @@ func TestBindKeyClosure_ExpandsViaBindKeysField(t *testing.T) {
 	})
 	e.index.Insert("el-3", nil, keytrie.NewTipSet(bind))
 
-	closure, _, err := e.bindKeyClosure(logicalAddress("el-3"))
+	closure, _, err := e.bindKeyClosure(logicalAddress("el-3"), nil)
 	if err != nil {
 		t.Fatalf("bindKeyClosure: %v", err)
 	}

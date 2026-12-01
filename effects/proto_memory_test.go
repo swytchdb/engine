@@ -26,61 +26,43 @@ package effects
 import (
 	"bytes"
 	"fmt"
-	"reflect"
 	"runtime"
 	"sync"
 	"testing"
-	"unsafe"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"google.golang.org/protobuf/proto"
 )
 
-func TestCollectAllocationsConservativeHeaders(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		value any
-	}{
-		{"pointers", make([]*pb.Effect, 0, 1024/int(unsafe.Sizeof((*pb.Effect)(nil))))},
-		{"bytes", make([]byte, 0, 1024)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			v := reflect.ValueOf(tc.value)
-			allocations := make(map[uintptr]int64)
-			collectAllocations(v, allocations)
-
-			if got := allocations[v.Pointer()]; got != 1152 {
-				t.Fatalf("allocation charge = %d, want 1152", got)
-			}
-		})
-	}
-}
-
 func BenchmarkProtoMemoryChurn(b *testing.B) {
 	for _, resident := range []int{1024, 65536, 262144} {
 		b.Run(fmt.Sprint(resident), func(b *testing.B) {
-			var memory protoMemory
+			p := newVertexPool()
 
-			effects := make([]*pb.Effect, resident)
-			for i := range effects {
-				effects[i] = scalarSet(fmt.Sprint(i), "value")
-				memory.change(effects[i], 1)
+			for i := range resident {
+				tip := Tip{1, uint64(i + 1)}
+				if err := p.PutSizedCache(tip, scalarSet("k", "value"), 0); err != nil {
+					b.Fatal(err)
+				}
+
+				p.Incref(tip)
 			}
 
-			i := 0
-
+			p.drainReclaim()
 			b.ReportAllocs()
-			b.ResetTimer()
 
+			next := uint64(resident) + 1
 			for b.Loop() {
-				next := scalarSet("replacement", "value")
-				memory.change(next, 1)
-				memory.change(effects[i], -1)
-				effects[i] = next
-				i = (i + 1) % len(effects)
-			}
+				if err := p.PutSizedCache(Tip{1, next}, scalarSet("k", "replacement"), 0); err != nil {
+					b.Fatal(err)
+				}
 
-			runtime.KeepAlive(effects)
+				p.Incref(Tip{1, next})
+				p.Decref(Tip{1, next - uint64(resident)})
+				p.drainReclaim()
+
+				next++
+			}
 		})
 	}
 }
@@ -109,8 +91,8 @@ func TestMemoryProtobufSharedSnapshotBuffer(t *testing.T) {
 	}
 
 	shared := p.Bytes()
-	if shared-first >= int64(cap(value)) {
-		t.Fatal("snapshot charged the shared value twice")
+	if shared-first < int64(cap(value)) {
+		t.Fatal("snapshot did not charge the shared value independently")
 	}
 
 	if !p.Incref(Tip{1, 2}) {
@@ -119,8 +101,8 @@ func TestMemoryProtobufSharedSnapshotBuffer(t *testing.T) {
 
 	p.drainReclaim()
 
-	if p.Bytes()-baseline < int64(cap(value)) {
-		t.Fatal("first release credited a still-owned buffer")
+	if p.Bytes()-baseline != shared-first {
+		t.Fatal("first release changed the snapshot's charge")
 	}
 
 	// Equal content with independent allocations must still be charged twice.
@@ -167,7 +149,7 @@ func TestMemoryProtobufCapacityAndUnknownFields(t *testing.T) {
 	p.drainReclaim()
 
 	if p.Bytes() != baseline {
-		t.Fatal("protobuf allocation ledger did not empty")
+		t.Fatal("vertex charge remained after reclamation")
 	}
 }
 

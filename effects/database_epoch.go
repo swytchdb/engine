@@ -15,8 +15,10 @@ import (
 )
 
 // DatabaseEpochKey is the replicated additive counter advanced by FLUSHALL.
-const DatabaseEpochKey = "__swytch:epoch"
-const epochAddress = keytrie.LogicalKeyPrefix + DatabaseEpochKey
+const (
+	DatabaseEpochKey = "__swytch:epoch"
+	epochAddress     = keytrie.LogicalKeyPrefix + DatabaseEpochKey
+)
 
 func epochIncrement() *pb.Effect {
 	return &pb.Effect{
@@ -37,9 +39,10 @@ func normalizeFlushEffect(eff *pb.Effect) {
 	if string(eff.GetIKey()) != logicalAddress(FlushKey) {
 		return
 	}
+
 	if eff.GetData().GetOp() == pb.EffectOp_REMOVE_OP {
 		increment := epochIncrement()
-		eff.Key, eff.IKey, eff.Kind = increment.Key, increment.IKey, increment.Kind
+		eff.Key, eff.IKey, eff.Kind = increment.GetKey(), increment.GetIKey(), increment.GetKind()
 	} else if eff.GetSubscription() != nil {
 		eff.Key, eff.IKey = []byte(DatabaseEpochKey), []byte(epochAddress)
 	}
@@ -53,6 +56,7 @@ func (e *Engine) resolvedEpoch() (uint64, error) {
 	// The system counter is nontransactional. Reduce its ordinary effects and
 	// snapshots without subscription discovery, compaction, or bind arbitration.
 	state, _, err := e.reconstructWithView(epochAddress, e.index.ContainsInternal(epochAddress).Tips(), "", false, &snapshotReadView{historical: true})
+
 	return uint64(state.GetScalar().GetIntVal()), err
 }
 
@@ -60,28 +64,37 @@ func (e *Engine) refreshDatabaseEpoch() {
 	epoch, err := e.resolvedEpoch()
 	if err != nil {
 		slog.Warn("database epoch reconstruction failed", "error", err)
+
 		return
 	}
+
 	if epoch == e.flushGeneration.Load() {
 		return
 	}
+
 	for _, key := range e.index.KeysInternal() {
 		if preservedByFlush(key) {
 			continue
 		}
+
 		tips, ls := e.index.DeleteForFlushInternal(key)
 		if tips != nil {
 			e.releaseChainRefs(key, tips.Tips(), ls)
+
 			if e.tier != nil {
 				e.tier.policy.forget(key)
 			}
 		}
 	}
+
 	e.flushGeneration.Store(epoch)
+
 	if e.tier != nil {
 		e.tier.wakeEpochCleanup()
 	}
+
 	e.notifyKeyChanged(FlushKey)
+
 	if e.OnFlushAll != nil {
 		e.OnFlushAll()
 	}
@@ -94,6 +107,7 @@ func (e *Engine) storageEpoch(key string) uint64 {
 	if epoch != 0 && preservedByFlush(key) {
 		return 0
 	}
+
 	return epoch
 }
 
@@ -102,9 +116,12 @@ func (e *Engine) storageAddress(key string) string {
 	if epoch == 0 {
 		return key
 	}
+
 	var prefix [9]byte
+
 	prefix[0] = 2
 	binary.BigEndian.PutUint64(prefix[1:], epoch)
+
 	return string(prefix[:]) + key
 }
 
@@ -112,6 +129,7 @@ func unpackStorageAddress(address string) (string, uint64) {
 	if len(address) >= 9 && address[0] == 2 {
 		return address[9:], binary.BigEndian.Uint64([]byte(address[1:9]))
 	}
+
 	return address, 0
 }
 
@@ -131,6 +149,7 @@ func (e *Engine) reclaimFlushedGraphs(stop <-chan struct{}) {
 			return
 		case <-e.tier.epochWake:
 		}
+
 		epoch := e.flushGeneration.Load()
 		if err := e.persistKey(context.Background(), epochAddress, true); err != nil {
 			if errors.Is(err, graphstore.ErrBusy) {
@@ -144,16 +163,20 @@ func (e *Engine) reclaimFlushedGraphs(stop <-chan struct{}) {
 			} else {
 				slog.Warn("could not checkpoint database epoch", "error", err)
 			}
+
 			continue
 		}
 		// Finish earlier builders before inventory so a late old publication
 		// cannot escape this reclamation pass. Admission stays open.
 		if err := e.tier.store.Sync(); err != nil {
 			slog.Warn("could not drain before epoch reclamation", "error", err)
+
 			continue
 		}
+
 		err := e.tier.store.ReclaimKeys(func(address string) bool {
 			key, generation := unpackStorageAddress(address)
+
 			return generation < epoch && !preservedByFlush(key)
 		}, stop)
 		if err != nil {

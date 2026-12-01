@@ -84,7 +84,7 @@ func TestBindKeyClosure_CrossKeyCandidate(t *testing.T) {
 			e.updateIndex(logicalAddress("payout:alice"), nil, alice)
 			e.updateIndex(logicalAddress("payout:bob"), nil, bob)
 
-			anchors, verdicts, err := e.bindKeyClosure(logicalAddress("payout:bob"))
+			anchors, verdicts, err := e.bindKeyClosure(logicalAddress("payout:bob"), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -114,7 +114,7 @@ func TestBindKeyClosure_RevisitsKeyForNewAnchor(t *testing.T) {
 
 	// a is visited first, then b reveals another a branch carrying (a,c).
 	// That branch is absent from a's index and b's same-key ancestry.
-	anchors, _, err := e.bindKeyClosure(logicalAddress("a"))
+	anchors, _, err := e.bindKeyClosure(logicalAddress("a"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

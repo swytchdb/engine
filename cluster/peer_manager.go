@@ -491,6 +491,24 @@ func (pm *PeerManager) BroadcastWithData(notify *pb.OffsetNotify, effectData []b
 	slog.Warn("BroadcastWithData called without replicator — notifications not sent")
 }
 
+// BroadcastVerdict sends the verdict in the background after local publication.
+func (pm *PeerManager) BroadcastVerdict(notify *pb.OffsetNotify, effectData []byte) {
+	r := pm.replicator
+	if r == nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	select {
+	case <-r.stopCh:
+		return
+	default:
+		r.wg.Go(func() { r.Replicate(notify, effectData) })
+	}
+}
+
 // Replicate sends the notification using first-ACK semantics for same-region peers.
 // Blocks until at least one same-region peer ACKs or all tracked peers give up.
 // Requires a started replicator. Returns nil on success or a replication error.
@@ -544,7 +562,7 @@ func (pm *PeerManager) StoragePeerProgress() []effects.StoragePeerProgress {
 
 	result := make([]effects.StoragePeerProgress, 0, len(peers))
 	for _, id := range peers {
-		p := effects.StoragePeerProgress{HistoryProgress: effects.HistoryProgress{Node: uint64(id)}}
+		p := effects.StoragePeerProgress{Node: uint64(id)}
 		if pm.healthTable != nil {
 			if ph := pm.healthTable.Get(id); ph != nil {
 				p.Reachable = ph.IsReplicationTarget()

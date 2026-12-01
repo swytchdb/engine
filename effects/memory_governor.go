@@ -65,6 +65,7 @@ func (e *Engine) startMemoryGovernor(targetBytes int64) {
 
 	e.memGovWg.Add(1)
 	go e.memoryGovernorLoop()
+
 	if e.tier != nil {
 		e.tier.policy.wake = make(chan struct{}, 1)
 		stop := e.memGovStop

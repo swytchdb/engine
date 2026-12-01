@@ -38,8 +38,12 @@ func TestInsert(t *testing.T) {
 func TestBinaryKeysReplaceDelete(t *testing.T) {
 	keys := []string{"", "a", "a\x00", "a\x00\x00", "a\x00b", "ab", "abc", "b", "\x00", "\x00\x00", "\x80", "\xff", "\xff\x00"}
 
+	const randomKeys = 80
+
+	keys = slices.Grow(keys, randomKeys)
+
 	random := rand.New(rand.NewSource(42))
-	for range 80 {
+	for range randomKeys {
 		raw := make([]byte, 1+random.Intn(6))
 		random.Read(raw)
 		keys = append(keys, string(raw))

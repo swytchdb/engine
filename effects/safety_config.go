@@ -186,6 +186,7 @@ func (e *Engine) notifyKeyChanged(key string) {
 	if key == epochAddress {
 		e.refreshDatabaseEpoch()
 	}
+
 	if hook := e.keyChanged.Load(); hook != nil {
 		(*hook)(wireKey(key))
 	}

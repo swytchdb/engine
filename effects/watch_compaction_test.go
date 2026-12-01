@@ -6,71 +6,43 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
-func TestWatchCompactsObservationHistory(t *testing.T) {
-	for _, readOnly := range []bool{false, true} {
-		name := "normal-context"
-		if readOnly {
-			name = "read-only-context"
-		}
+func TestWatchEmitsObservationOnlyInTransaction(t *testing.T) {
+	e := newTestEngine(nil)
 
-		t.Run(name, func(t *testing.T) {
-			e := newTestEngine(nil)
+	t.Cleanup(func() { _ = e.Close() })
 
-			t.Cleanup(func() { _ = e.Close() })
-			preSubscribe(e, "key")
-			historicalTestWrite(t, e, map[string]string{"key": "value"}, false)
+	c := e.NewReadOnlyContext()
+	defer c.Abort()
 
-			c := e.NewContext()
-			if readOnly {
-				c = e.NewReadOnlyContext()
-			}
-			defer c.Abort()
+	historicalTestWrite(t, e, map[string]string{"k": "value"}, false)
 
-			var compacted bool
+	tip, ok := e.index.Contains("k").Single()
+	if !ok {
+		t.Fatal("expected one frontier tip before WATCH")
+	}
 
-			for range 12 {
-				if err := c.Watch("key"); err != nil {
-					t.Fatal(err)
-				}
+	if err := c.Watch("k"); err != nil {
+		t.Fatal(err)
+	}
 
-				tip := c.watchedKeys[logicalAddress("key")].noopOffset
+	if !tipsEqual(e.index.Contains("k").Tips(), []Tip{tip}) || c.txSnapshot != nil || c.txnID != "" || len(c.keys) != 0 {
+		t.Fatal("WATCH published an effect or started a transaction")
+	}
 
-				noop, ok := e.effectCache.Get(tip)
-				if !ok || noop.GetNoop() == nil {
-					t.Fatal("observation NOOP is missing")
-				}
+	c.BeginTx()
 
-				for _, dep := range noop.GetDeps() {
-					eff, ok := e.effectCache.Get(r(dep))
-					if ok && eff.GetSnapshot().GetState() != nil {
-						compacted = true
-					}
-				}
+	if !c.CheckWatches() {
+		t.Fatal("could not observe the key at EXEC")
+	}
 
-				got, _, _, err := e.GetSnapshot("key")
-				if err != nil || string(got.GetScalar().GetRaw()) != "value" {
-					t.Fatalf("read after observation: value=%v error=%v", got, err)
-				}
+	pending := c.keys[logicalAddress("k")]
+	if pending == nil {
+		t.Fatal("missing transactional observation")
+	}
 
-				if compacted {
-					c.BeginTx()
-
-					if !c.CheckWatches() {
-						t.Fatal("own compaction invalidated the observation")
-					}
-
-					if err := c.Flush(); err != nil {
-						t.Fatal(err)
-					}
-
-					return
-				}
-
-				c.ClearWatches()
-			}
-
-			t.Fatal("observation history grew without producing a state snapshot")
-		})
+	noop, ok := e.effectCache.Get(pending.lastOffset)
+	if !ok || noop.GetNoop() == nil || noop.GetTxnId() != c.txnID || !refsContain(noop.GetDeps(), tip) {
+		t.Fatalf("unexpected transactional observation: %v", noop)
 	}
 }
 

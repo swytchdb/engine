@@ -1316,7 +1316,9 @@ func (e *Engine) reconstructWithView(key string, tips []Tip, txID string, waitFo
 				}
 			}
 		} else {
-			bindsByKey, snapshotVerdicts, err = e.bindKeyClosure(key)
+			walks := make(map[string]*bindWalk)
+
+			bindsByKey, snapshotVerdicts, err = e.bindKeyClosure(key, walks)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -1330,7 +1332,7 @@ func (e *Engine) reconstructWithView(key string, tips []Tip, txID string, waitFo
 
 			atomicallyLost, walkedByKey = e.losersOnKeysAt(bindsByKey, func(k string) []Tip {
 				return e.index.ContainsInternal(k).Tips()
-			}, snapshotVerdicts, invisible, true)
+			}, snapshotVerdicts, invisible, true, walks, nil)
 			for k, walked := range walkedByKey {
 				if k != key {
 					crossKeyWalked += walked
@@ -1734,20 +1736,33 @@ func (e *Engine) walkBindEvidence(key string, tips []Tip, visit func(Tip, *pb.Ef
 // losersOnKey(K') so the per-key walk reaches those binds even when an
 // intervening snapshot on K' would otherwise truncate the walk before
 // them.
-func (e *Engine) bindKeyClosure(startKey string) (map[string][]Tip, verdictMap, error) {
+func (e *Engine) bindKeyClosure(startKey string, walks map[string]*bindWalk) (map[string][]Tip, verdictMap, error) {
 	return e.bindKeyClosureFrom([]string{startKey}, func(key string) ([]Tip, error) {
 		if err := e.ensureSubscribed(key); err != nil {
 			return nil, err
 		}
 
 		return e.index.ContainsInternal(key).Tips(), nil
-	}, false)
+	}, false, walks)
+}
+
+// bindWalk belongs to one discovery pass. Fork choice can reuse its bind
+// envelopes and the verdicts already harvested for these exact inputs.
+type bindWalk struct {
+	frontier, anchors []Tip
+	binds             []bindEnvelope
+	visited           int
+}
+
+type bindEnvelope struct {
+	tip    Tip
+	effect *pb.Effect
 }
 
 // bindKeyClosureFrom shares the same traversal between live single-key reads
 // and batch reads with a captured frontier. Batch reads require every branch
 // to be available before deciding which transactions survive.
-func (e *Engine) bindKeyClosureFrom(startKeys []string, tipsFor func(string) ([]Tip, error), strict bool) (map[string][]Tip, verdictMap, error) {
+func (e *Engine) bindKeyClosureFrom(startKeys []string, tipsFor func(string) ([]Tip, error), strict bool, walks map[string]*bindWalk) (map[string][]Tip, verdictMap, error) {
 	bindsByKey := make(map[string][]Tip)
 
 	var queue []string
@@ -1781,14 +1796,14 @@ func (e *Engine) bindKeyClosureFrom(startKeys []string, tipsFor func(string) ([]
 			return nil, nil, err
 		}
 
-		var (
-			discovered []Tip
-			proofErr   error
-		)
+		walk := bindWalk{frontier: frontier, anchors: bindsByKey[k]}
+
+		var proofErr error
 
 		err = e.walkBindEvidence(k, slices.Concat(frontier, bindsByKey[k]), func(t Tip, eff *pb.Effect) {
+			walk.visited++
 			if eff.GetTxnBind() != nil {
-				discovered = append(discovered, t)
+				walk.binds = append(walk.binds, bindEnvelope{t, eff})
 			}
 
 			if eff.GetSnapshot() != nil {
@@ -1800,8 +1815,16 @@ func (e *Engine) bindKeyClosureFrom(startKeys []string, tipsFor func(string) ([]
 			return nil, nil, proofErr
 		}
 
-		for _, t := range discovered {
-			eff, _ := e.effectCache.Get(t)
+		if walks != nil {
+			if err == nil {
+				walks[k] = &walk
+			} else {
+				delete(walks, k)
+			}
+		}
+
+		for _, envelope := range walk.binds {
+			t, eff := envelope.tip, envelope.effect
 			// An owned proof supplies the historical cross-key outcome without
 			// reopening another key's compacted value DAG. Bare cached labels
 			// retain the legacy discovery path.
@@ -1849,7 +1872,7 @@ func (e *Engine) losersOnKey(key string, extraTips []Tip, snapshotVerdicts verdi
 }
 
 func (e *Engine) losersOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdicts verdictMap, isInvisible func(string) bool, reportConflicts bool) (map[string]struct{}, int) {
-	losers, walked, _ := e.forkChoicesOnKeyAt(key, tips, extraTips, snapshotVerdicts, isInvisible, reportConflicts, nil)
+	losers, walked, _ := e.forkChoicesOnKeyAt(key, tips, extraTips, snapshotVerdicts, isInvisible, reportConflicts, nil, nil, nil)
 
 	return losers, walked
 }
@@ -1858,7 +1881,7 @@ func (e *Engine) losersOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdic
 // then resolves them in hash priority across the whole transaction closure.
 // A bind that loses on one key cannot eliminate another bind on a different
 // key. Cached verdicts skip work; they do not change this ordering.
-func (e *Engine) losersOnKeysAt(anchors map[string][]Tip, tipsFor func(string) []Tip, verdicts verdictMap, isInvisible func(string) bool, report bool, packaged ...map[Tip]*pb.Effect) (map[string]struct{}, map[string]int) {
+func (e *Engine) losersOnKeysAt(anchors map[string][]Tip, tipsFor func(string) []Tip, verdicts verdictMap, isInvisible func(string) bool, report bool, walks map[string]*bindWalk, packaged map[Tip]*pb.Effect) (map[string]struct{}, map[string]int) {
 	competitors := make(map[string][]string)
 	walked := make(map[string]int, len(anchors))
 	losses := make(map[string]bool)
@@ -1866,7 +1889,7 @@ func (e *Engine) losersOnKeysAt(anchors map[string][]Tip, tipsFor func(string) [
 	for key, extra := range anchors {
 		_, count, observed := e.forkChoicesOnKeyAt(key, tipsFor(key), extra, verdicts, isInvisible, report, func(winner, loser string) {
 			competitors[loser] = append(competitors[loser], winner)
-		}, packaged...)
+		}, walks[key], packaged)
 		walked[key] = count
 		// Indexes may advance after closure discovery. Preserve cached losses
 		// found by this walk, without retaining its provisional pairwise losers.
@@ -1921,7 +1944,7 @@ func (e *Engine) losersOnKeysAt(anchors map[string][]Tip, tipsFor func(string) [
 	return losers, walked
 }
 
-func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdicts verdictMap, isInvisible func(string) bool, reportConflicts bool, compete func(winner, loser string), packaged ...map[Tip]*pb.Effect) (map[string]struct{}, int, verdictMap) {
+func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdicts verdictMap, isInvisible func(string) bool, reportConflicts bool, compete func(winner, loser string), walk *bindWalk, packaged map[Tip]*pb.Effect) (map[string]struct{}, int, verdictMap) {
 	losers := make(map[string]struct{})
 
 	startTips := append([]Tip(nil), tips...)
@@ -1966,7 +1989,7 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 	visit := func(t Tip, eff *pb.Effect) {
 		walked++
 
-		if snap := eff.GetSnapshot(); snap != nil && len(packaged) == 0 {
+		if snap := eff.GetSnapshot(); snap != nil && packaged == nil {
 			_ = e.harvestProofVerdicts(t, eff, verdicts)
 		}
 
@@ -1987,18 +2010,24 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 	}
 
 	load := func(t Tip) (*pb.Effect, error) {
-		if len(packaged) != 0 {
-			return packaged[0][t], nil
+		if packaged != nil {
+			return packaged[t], nil
 		}
 
 		return e.getEffect(key, t)
 	}
-	if len(packaged) != 0 {
+	if packaged != nil {
 		// Explicit proof membership, not a value frontier. Never expand data
 		// ancestry or trust the cached labels when recomputing this proof.
 		for _, t := range startTips {
-			visit(t, packaged[0][t])
+			visit(t, packaged[t])
 		}
+	} else if walk != nil && slices.Equal(tips, walk.frontier) && slices.Equal(extraTips, walk.anchors) {
+		for _, envelope := range walk.binds {
+			visit(envelope.tip, envelope.effect)
+		}
+
+		walked = walk.visited
 	} else {
 		_ = e.walkBindEvidence(key, startTips, visit)
 	}
