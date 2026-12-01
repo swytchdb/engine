@@ -40,6 +40,7 @@ import (
 // inferred time inequality; later evidence cannot reverse that choice.
 // Nothing in this type decides whether a transaction is admissible to commit.
 type transactionSnapshot struct {
+	history   *historyOverlay
 	engine    *Engine
 	at        stn.Sample
 	expiryAt  time.Time // Redis TTLs are wall dates, separate from elapsed-clock coordinates
@@ -196,7 +197,10 @@ func (s *transactionSnapshot) prepare(ctx context.Context, requested []string) e
 		return err
 	}
 
-	for key := range view.anchors {
+	for key, anchors := range view.anchors {
+		selected := view.frontiers[key].resolved
+		s.engine.retainReadTips(s.history, key, selected, s.engine.resolveTipDeps(selected), anchors)
+
 		if s.views[key] == nil {
 			s.views[key] = view
 		}

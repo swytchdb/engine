@@ -148,7 +148,7 @@ func TestSavepointRollbackReclaimsOnlyDiscardedEffects(t *testing.T) {
 
 	for _, tip := range discarded {
 		v := e.effectCache.getVertex(tip)
-		if v == nil || v.refs.Load() != 0 || len(v.creationKeys) != 0 {
+		if v == nil || v.refs.Load() != 0 {
 			t.Fatalf("discarded effect still owned: %v, %v", tip, v)
 		}
 	}
@@ -261,7 +261,7 @@ func TestSavepointRetainsEffectsAcrossAbortAndRepublication(t *testing.T) {
 
 	for _, tip := range tips {
 		v := e.effectCache.getVertex(tip)
-		if v == nil || !slices.Contains(v.creationKeys, logicalAddress("key")) {
+		if v == nil || !e.effectCache.ownsCreation(logicalAddress("key"), tip) {
 			t.Fatalf("restoring published history did not reacquire key ownership: %v", tip)
 		}
 	}

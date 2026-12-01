@@ -59,18 +59,15 @@ type vertex struct {
 	isRoot bool
 	// Temporal completion belongs to this resident copy, so eviction also
 	// discards the bookkeeping. Bits are set only after evidence publication.
-	temporal atomic.Uint32
-	// Creation references belong to individual keys. A positive refs count
-	// alone cannot distinguish ownership from another subdag's adoption pin.
-	creationMu    sync.Mutex
-	creationKeys  []string // sorted, unique; usually just the effect's own key
-	creationBytes int64
+	temporal   atomic.Uint32
+	creationMu sync.Mutex
 	// One reverse link records prior dependency discovery, not ownership.
 	// Keep its key so a shared bind cannot lead another key's walk into unrelated history.
 	// Other keys use forward discovery from their supplied/current tips.
 	// creationMu protects the link and its memory accounting.
-	parent    Tip
-	parentKey string
+	parent      Tip
+	parentKey   string
+	parentEpoch uint64
 }
 
 // VertexPool is the engine's deserialized effect store: a map from Tip to
@@ -87,7 +84,11 @@ type vertex struct {
 // vertices no other key or read still needs; a vertex is referenced by every
 // tipset that reaches it and every cached subdag that adopted it.
 type VertexPool struct {
-	vertexBytes atomic.Int64
+	vertexBytes       atomic.Int64
+	admissionMu       sync.Mutex
+	admissionCapacity int
+	admissions        map[string]*keyAdmission
+	evictionEpoch     atomic.Uint64
 	// Set before serving; nil during recovery so restored records are not rewritten.
 	loadGraph   func(string) error
 	mirror      *durability.Store
@@ -179,28 +180,32 @@ func (v *vertex) markRoot() bool {
 }
 
 func (p *VertexPool) addParent(v *vertex, parent Tip, key string) {
+	p.addAdmissionParent(v, parent, key, p.admissionEpoch(key))
+}
+
+func (p *VertexPool) addAdmissionParent(v *vertex, parent Tip, key string, epoch uint64) {
 	v.creationMu.Lock()
 	defer v.creationMu.Unlock()
 
-	if v.refs.Load() < 0 || v.parent != (Tip{}) {
+	if v.refs.Load() < 0 || v.parent != (Tip{}) && (v.parentKey != key || v.parentEpoch == epoch) {
 		return
 	}
 
-	v.parent, v.parentKey = parent, key
+	oldCost := memsize.Alloc(int64(len(v.parentKey)))
+	v.parent, v.parentKey, v.parentEpoch = parent, key, epoch
 	// The inline link is included in vertexOverhead. Charge only its key,
 	// without rescanning creation ownership on a shared bind.
-	cost := memsize.Alloc(int64(len(key)))
-	v.creationBytes += cost
+	cost := memsize.Alloc(int64(len(key))) - oldCost
 	p.vertexBytes.Add(cost)
 }
 
 // firstParent follows the retained chain only on the key that established it.
 // A reclaimed parent's identity remains valid join evidence.
-func (v *vertex) firstParent(key string) (Tip, bool) {
+func (v *vertex) firstParent(key string, epoch uint64) (Tip, bool) {
 	v.creationMu.Lock()
 	defer v.creationMu.Unlock()
 
-	return v.parent, v.parent != (Tip{}) && v.parentKey == key
+	return v.parent, v.parent != (Tip{}) && v.parentKey == key && v.parentEpoch == epoch
 }
 
 // Put stores eff at tip and accounts for its resident protobuf allocations.
@@ -224,8 +229,7 @@ func (p *VertexPool) Put(tip Tip, eff *pb.Effect) error {
 // An ordinary effect is the tip of its single key, so it starts at 1; a bind
 // commits a whole keyset and is the tip of each key, so it starts at len(Keys).
 // This pins the vertex (interior chain nodes included, local or backfilled from a
-// peer) until each occupying key is evicted, where the eviction reachable-walk
-// decrefs it once per key (releaseChainRefs). The count is stored before the
+// peer) until each occupying admission releases its creation reference. The count is stored before the
 // vertex is published via LoadOrStore, so reclaimUnreferenced never observes a
 // fresh vertex at 0 (a birth-race free). Read adoption layers further refs on top
 // in publishSubdag.
@@ -244,7 +248,7 @@ func (p *VertexPool) putSized(tip Tip, eff *pb.Effect, _ int, owns func([]byte) 
 
 // missingCreationKeys returns only new owners. Ordinary effects own one key;
 // binds own their distinct keys. Re-delivery of an owned effect allocates nothing.
-func missingCreationKeys(eff *pb.Effect, existing []string, owns func([]byte) bool) []string {
+func missingCreationKeys(eff *pb.Effect, existing func(string) bool, owns func([]byte) bool) []string {
 	var keys []string
 
 	add := func(key []byte) {
@@ -252,7 +256,7 @@ func missingCreationKeys(eff *pb.Effect, existing []string, owns func([]byte) bo
 			return
 		}
 
-		if _, found := slices.BinarySearch(existing, string(key)); !found {
+		if existing == nil || !existing(string(key)) {
 			keys = append(keys, string(key))
 		}
 	}
@@ -312,7 +316,7 @@ func (p *VertexPool) putWithPin(tip Tip, eff *pb.Effect, takeOwnership bool, own
 	// Package members are durable inside their owning snapshot. Writing them
 	// as independent records would promote proof-only history into key
 	// frontiers during restart. An ordinary ingestion persists them normally.
-	if p.mirror != nil && !pin {
+	if p.mirror != nil && (!pin || takeOwnership) {
 		lock := &p.mirrorLocks[(tip[0]^tip[1])%256]
 		lock.Lock()
 		defer lock.Unlock()
@@ -337,11 +341,16 @@ retry:
 		}
 
 		nv := &vertex{eff: eff, size: vertexOverhead + eff.EstimatedResidentBytes()}
+
+		p.admissionMu.Lock()
+
+		var keys []string
 		if takeOwnership {
-			nv.creationKeys = missingCreationKeys(eff, nil, owns)
+			keys = missingCreationKeys(eff, nil, owns)
 		}
 
-		creationRefs := len(nv.creationKeys)
+		creationRefs := len(keys)
+
 		owners := creationRefs
 		if pin {
 			owners++
@@ -349,17 +358,24 @@ retry:
 
 		nv.refs.Store(int32(owners))
 		p.vertexBytes.Add(nv.size)
-		p.accountCreation(nv)
 
 		v, loaded = p.m.LoadOrStore(tip, nv)
+		if !loaded {
+			for _, key := range keys {
+				p.addOwnerLocked(key, tip)
+			}
+		}
+		p.admissionMu.Unlock()
+
 		if loaded {
 			p.releaseEvidence(evidence)
-			p.vertexBytes.Add(-nv.size - nv.creationBytes)
+			p.vertexBytes.Add(-nv.size)
 		} else {
 			if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 				slog.Debug("vertex pool: installed effect", "offset", tip, "key", string(eff.GetIKey()),
 					"creation_refs", creationRefs, "pinned", pin, "refs", owners)
 			}
+
 			if owners == 0 {
 				p.enqueueReclaim(tip)
 			}
@@ -378,8 +394,15 @@ retry:
 		defer v.creationMu.Unlock()
 
 		var keys []string
+
 		if takeOwnership {
-			keys = missingCreationKeys(eff, v.creationKeys, owns)
+			p.admissionMu.Lock()
+			defer p.admissionMu.Unlock()
+
+			keys = missingCreationKeys(eff, func(key string) bool { return p.admissions[key].owns(tip) }, owns)
+			for _, key := range keys {
+				p.addOwnerLocked(key, tip)
+			}
 		}
 
 		added := len(keys)
@@ -398,9 +421,6 @@ retry:
 			}
 		}
 
-		v.creationKeys = append(v.creationKeys, keys...)
-		slices.Sort(v.creationKeys)
-		p.accountCreation(v)
 		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 			slog.Debug("vertex pool: acquired references", "offset", tip, "creation_keys", keys, "pinned", pin)
 		}
@@ -453,6 +473,7 @@ func (p *VertexPool) delete(tip Tip) int64 {
 	}
 
 	p.reclaimed.Add(1)
+
 	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 		slog.Debug("vertex pool: deleted effect", "offset", tip, "key", string(prev.eff.GetIKey()),
 			"kind", fmt.Sprintf("%T", prev.eff.GetKind()))
@@ -461,7 +482,7 @@ func (p *VertexPool) delete(tip Tip) int64 {
 	// creation release updates accounting before dropping its reference, and
 	// new owners must acquire a reference before changing it. The successful
 	// CAS therefore publishes the final accounting and prevents further writes.
-	p.vertexBytes.Add(-prev.size - prev.creationBytes)
+	p.vertexBytes.Add(-prev.size - memsize.Alloc(int64(len(prev.parentKey))))
 	// Each snapshot vertex owns its proof once, independently of the number
 	// of keys, read DAGs, or outbox entries holding the snapshot itself.
 	p.releaseEvidence(uniqueEvidence(prev.eff))
@@ -481,15 +502,14 @@ func (p *VertexPool) decrefChainNode(key string, tip Tip) (*pb.Effect, bool) {
 	}
 
 	v.creationMu.Lock()
-	if i, owned := slices.BinarySearch(v.creationKeys, key); owned {
-		v.creationKeys = shrinkSlice(slices.Delete(v.creationKeys, i, i+1))
-		p.accountCreation(v)
-		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
-			slog.Debug("vertex pool: released creation reference", "offset", tip, "owner_key", key,
-				"remaining_creation_refs", len(v.creationKeys), "caller", vertexReleaseCaller())
-		}
+	p.admissionMu.Lock()
+
+	owner := p.admissions[key]
+	if owner.owns(tip) {
+		p.removeOwnerLocked(key, owner, tip)
 		p.decref(tip)
 	}
+	p.admissionMu.Unlock()
 	v.creationMu.Unlock()
 
 	return v.eff, true
@@ -506,13 +526,17 @@ func (p *VertexPool) acquireCreation(key string, tip Tip) {
 	v.creationMu.Lock()
 	defer v.creationMu.Unlock()
 
-	if i, owned := slices.BinarySearch(v.creationKeys, key); !owned {
+	p.admissionMu.Lock()
+	defer p.admissionMu.Unlock()
+
+	if !p.admissions[key].owns(tip) {
+		p.addOwnerLocked(key, tip)
+
 		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 			slog.Debug("vertex pool: restored creation reference", "offset", tip, "owner_key", key)
 		}
+
 		v.refs.Add(1) // the caller's pin prevents reclamation
-		v.creationKeys = slices.Insert(v.creationKeys, i, key)
-		p.accountCreation(v)
 	}
 }
 
@@ -643,6 +667,7 @@ func (p *VertexPool) decref(tip Tip) {
 				slog.Debug("vertex pool: released last reference", "offset", tip, "key", string(v.eff.GetIKey()),
 					"caller", vertexReleaseCaller())
 			}
+
 			p.enqueueReclaim(tip) // last ref released — reclaim candidate
 		}
 	}
@@ -652,7 +677,9 @@ func (p *VertexPool) decref(tip Tip) {
 // gave up ownership, including callers of the exported Decref method.
 func vertexReleaseCaller() string {
 	var pcs [8]uintptr
+
 	n := runtime.Callers(2, pcs[:])
+
 	frames := runtime.CallersFrames(pcs[:n])
 	for {
 		frame, more := frames.Next()
@@ -665,17 +692,6 @@ func vertexReleaseCaller() string {
 // Bytes includes each resident vertex's independent charge and pool bookkeeping.
 func (p *VertexPool) Bytes() int64 {
 	return p.vertexBytes.Load() + int64(unsafe.Sizeof(*p))
-}
-
-// Call with creationMu held, or before publishing a new vertex.
-func (p *VertexPool) accountCreation(v *vertex) {
-	cost := memsize.Alloc(int64(cap(v.creationKeys))*16) + memsize.Alloc(int64(len(v.parentKey)))
-	for _, key := range v.creationKeys {
-		cost += memsize.Alloc(int64(len(key)))
-	}
-
-	p.vertexBytes.Add(cost - v.creationBytes)
-	v.creationBytes = cost
 }
 
 // EntryCount returns the number of resident effects.

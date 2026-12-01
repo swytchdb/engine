@@ -92,7 +92,6 @@ func (e *Engine) residentMemory() MemoryStats {
 	// queued work contributes here; shared keys/DAGs/effects remain charged by
 	// their existing owners until drainPendingReleases relinquishes them.
 	for _, item := range e.releaseItems {
-		s.DeferredBytes += memsize.Alloc(int64(cap(item.tips)) * 16)
 		if item.ls != nil {
 			s.DeferredBytes += memsize.Alloc(int64(unsafe.Sizeof(leafState{})))
 		}

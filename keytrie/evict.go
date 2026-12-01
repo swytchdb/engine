@@ -145,6 +145,13 @@ func (c *Critbit[T]) SetEvictHooksInternal(decider func(key string) bool, notify
 	c.evictActive.Store(true)
 }
 
+// SetEvictDetachInternal installs an ownership handoff that runs before a
+// detached key can be readmitted. It can veto eviction while a publisher
+// holds the key. It runs under the trie lifetime lock and cannot re-enter it.
+func (c *Critbit[T]) SetEvictDetachInternal(fn func(string, *T) bool) {
+	c.evictDetach = fn
+}
+
 // SetRefDelta installs the per-tip refcount hook, fired on every leaf tip-set
 // transition (insert, remove, delete, eviction). See the refDelta field.
 // The added and removed slices are immutable and may share TipSet storage.
@@ -459,6 +466,12 @@ func (c *Critbit[T]) claimForEviction(leaf *critNode[T]) bool {
 	}
 
 	if leaf.pins.Load() != 0 {
+		leaf.deleted.Store(false)
+
+		return false
+	}
+
+	if c.evictDetach != nil && c.evictNotify != nil && !c.evictDetach(leaf.key, leaf.data.Load()) {
 		leaf.deleted.Store(false)
 
 		return false

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/swytchdb/engine/memsize"
 )
@@ -29,11 +30,11 @@ func TestReverseHintMemoryIsBoundedAndReclaimed(t *testing.T) {
 		t.Fatalf("reverse hints grew memory from %d to %d", charged, p.Bytes())
 	}
 
-	if got, ok := v.firstParent(key); !ok || got != parent {
+	if got, ok := v.firstParent(key, p.admissionEpoch(key)); !ok || got != parent {
 		t.Fatalf("established hint changed: %v, %t", got, ok)
 	}
 
-	if _, ok := v.firstParent(key + "/0"); ok {
+	if _, ok := v.firstParent(key+"/0", p.admissionEpoch(key+"/0")); ok {
 		t.Fatal("reverse navigation crossed keys")
 	}
 
@@ -41,8 +42,8 @@ func TestReverseHintMemoryIsBoundedAndReclaimed(t *testing.T) {
 	// remain charged until the vertex itself is reclaimed.
 	p.decrefChainNode(logicalAddress("k"), tip)
 
-	if want := memsize.Alloc(int64(len(key))); v.creationBytes != want {
-		t.Fatalf("reverse hint charge = %d, want %d", v.creationBytes, want)
+	if want := memsize.Alloc(int64(len(key))); p.Bytes()-int64(unsafe.Sizeof(*p))-v.size != want {
+		t.Fatalf("reverse hint charge = %d, want %d", p.Bytes()-int64(unsafe.Sizeof(*p))-v.size, want)
 	}
 
 	p.drainReclaim()

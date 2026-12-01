@@ -188,6 +188,10 @@ func releaseContextHistory(change *contextChange) {
 			}
 
 			change.pool.decref(change.tip)
+
+			if change.before == nil {
+				change.pool.finishPublication(change.key)
+			}
 		}
 
 		clearContextAppends(change.before, change.after)

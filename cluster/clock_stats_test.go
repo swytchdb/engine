@@ -81,7 +81,7 @@ func BenchmarkPeerClockReads(b *testing.B) {
 					now = now.Add(50*time.Millisecond + time.Duration(tick.Seq%17)*time.Millisecond)
 					tick.WallClock = now.UnixNano() - int64(2*time.Millisecond)
 					clock.observeTick(&tick, now)
-					clock.observeEcho(int64(8 * time.Millisecond))
+					clock.observeEcho(time.Time{}, int64(8*time.Millisecond))
 				}
 				for range 65 {
 					update()
@@ -172,13 +172,13 @@ func TestPeerHealthRTT(t *testing.T) {
 	check(0)
 	clock.observeTick(&ClockTick{WallClock: now.UnixNano() + int64(5*time.Millisecond)}, now)
 	check(0) // no outbound sample
-	clock.observeEcho(int64(3 * time.Millisecond))
+	clock.observeEcho(time.Time{}, int64(3*time.Millisecond))
 	check(0) // negative derived RTT is not primed
 	clock.observeTick(&ClockTick{WallClock: now.UnixNano(), JumpNs: 1}, now)
-	clock.observeEcho(0)
+	clock.observeEcho(time.Time{}, 0)
 	check(0) // zero derived RTT is not primed
 	clock.observeTick(&ClockTick{WallClock: now.UnixNano() - int64(2*time.Millisecond), JumpNs: 1}, now)
-	clock.observeEcho(int64(8 * time.Millisecond))
+	clock.observeEcho(time.Time{}, int64(8*time.Millisecond))
 	check(10 * time.Millisecond)
 	clock.observeTick(&ClockTick{WallClock: now.UnixNano(), JumpNs: 1}, now)
 	check(0) // clock jump clears outbound samples
@@ -213,7 +213,7 @@ func TestSkewAndRTTDerivation(t *testing.T) {
 		s.observeTick(&ClockTick{NodeID: 2, Seq: uint64(i + 1), WallClock: tickWall}, arrival)
 
 		// Outbound echo: raw_offset = d_out + S (+ jitter).
-		s.observeEcho(int64(dOut + skew + jitter))
+		s.observeEcho(time.Time{}, int64(dOut+skew+jitter))
 	}
 
 	st := s.snapshot()
@@ -298,7 +298,7 @@ func TestAdjustInterval(t *testing.T) {
 	ph := health.Get(2)
 	now := time.Now()
 	ph.clock.observeTick(&ClockTick{NodeID: 2, Seq: 1, WallClock: now.UnixNano() - int64(6*time.Millisecond)}, now)
-	ph.clock.observeEcho(int64(6 * time.Millisecond))
+	ph.clock.observeEcho(time.Time{}, int64(6*time.Millisecond))
 
 	// 1s → 500ms → ... → 12ms: geometric descent, one halving per window,
 	// landing on the RTT_min target, then stable.

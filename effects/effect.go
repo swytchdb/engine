@@ -180,13 +180,8 @@ type Engine struct {
 	// The governor drains references and remeasures ownership between batches.
 	evictBudget atomic.Int64
 
-	// releaseItems defers cold-evicted keys' creation-ref chain walk
-	// (releaseChainRefs) off the eviction hot path. EvictBatch drops the victim's
-	// tip synchronously (the act that bounds memory) and enqueues the key here;
-	// the expensive resident-chain walk that releases its refs is bookkeeping the
-	// governor drains at the top of each reclaimUnreferenced, then frees the
-	// now-refs-0 vertices in the same pass. The governor then remeasures owned
-	// bytes before choosing another batch. The walk stays off the command path.
+	// Each queued admission retains its exact creation references until the
+	// governor drains it. A readmission can acquire the same vertices meanwhile.
 	//
 	// This is deliberately a mutex+slice pair and NOT xsync's UMPSCQueue: that
 	// queue never zeroes a dequeued slot and pools consumed segments fully
@@ -405,7 +400,7 @@ func newEngine(cfg EngineConfig) *Engine {
 	e.configureIndexKeyOwnership()
 
 	// Creation refs are seeded at PutSized (one per tipset a vertex occupies) and
-	// released by the key-removal walk (releaseChainRefs) on eviction/flush; read
+	// released from the detached admission on cold eviction; read
 	// adoption refs are maintained in publishSubdag. No per-transition trie hook
 	// is needed — a superseded tip stays reachable and must keep its ref, so the
 	// only refcount signals are creation, adoption, and whole-key removal.
@@ -688,6 +683,9 @@ func (e *Engine) InstallCloudTipsInternal(key string, tips []Tip, sidecar []Clou
 
 // mintVerdict publishes the verdict locally before notifying peers.
 func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Effect) (Tip, error) {
+	e.effectCache.holdAdmission(key)
+	defer e.effectCache.finishPublication(key)
+
 	data, err := e.effectCache.MarshalEffect(eff)
 	if err != nil {
 		return Tip{}, err
@@ -1389,30 +1387,9 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	return nacks, nil
 }
 
-// handleBackfill ingests an effect we've learned about indirectly — via a
-// NACK's tip details, a recursive dep fetch, or anti-entropy. It does the
-// index work HandleRemote does (cache, pendingTxTips, canonical update,
-// cross-key bind indexing) but skips the horizon-wait entry: the bind has
-// already been adjudicated at its originator and is past its wait at the
-// peer that named it to us. Routing it through horizon would re-enter
-// HorizonSet.Add for an already-visible txn, which is non-idempotent and
-// makes the bind invisible again until the next timer fires.
-func (e *Engine) handleBackfill(notify *pb.OffsetNotify) error {
-	frontiers := make(ingestedFrontiers)
-	if err := e.ingestBackfill(notify, nil, frontiers, nil); err != nil {
-		return err
-	}
-
-	e.installIngestedFrontiers(frontiers, nil)
-
-	return nil
-}
-
-// historyKey defers this key's frontier publication to the caller, which is
-// collecting an entire recovery walk. Other keys touched by binds are queued
-// in the same batch, so replay never starts a closure walk for each ancestor.
-// A nil key queues every subscribed projection, including the canonical key.
-func (e *Engine) ingestBackfill(notify *pb.OffsetNotify, historyKey *string, frontiers ingestedFrontiers, verdicts verdictMap) error {
+// ingestBackfill installs historical evidence without re-entering the bind
+// horizon. The caller separately admits the tips advertised for its key.
+func (e *Engine) ingestBackfill(notify *pb.OffsetNotify) error {
 	if notify == nil || notify.GetOrigin() == nil {
 		return nil
 	}
@@ -1509,35 +1486,6 @@ func (e *Engine) ingestBackfill(notify *pb.OffsetNotify, historyKey *string, fro
 	if bind := eff.GetTxnBind(); bind != nil {
 		for _, kb := range bind.GetKeys() {
 			e.pendingTxTips.Delete(r(kb.GetNewTip()))
-		}
-	}
-
-	// Recovery already owns the requested key. An adjudicated historical bind
-	// supplies that key's value ancestry, not fresh arrivals for every other key.
-	adjudicatedHistory := historyKey != nil && eff.GetTxnBind() != nil && verdicts.adjudicated(eff.GetTxnId())
-	if adjudicatedHistory {
-		return nil
-	}
-
-	key := string(eff.GetIKey())
-	_, canonicalIndexable := e.subscription(key)
-
-	if (canonicalIndexable || key == epochAddress) && (historyKey == nil || key != *historyKey) {
-		frontiers.add(key, r(notify.GetOrigin()))
-	}
-
-	if bind := eff.GetTxnBind(); bind != nil {
-		for _, kb := range bind.GetKeys() {
-			kbKey := string(kb.GetKey())
-			if kbKey == key || (historyKey != nil && kbKey == *historyKey) {
-				continue
-			}
-
-			if _, ok := e.subscription(kbKey); !ok {
-				continue
-			}
-
-			frontiers.add(kbKey, r(notify.GetOrigin()))
 		}
 	}
 
@@ -1875,7 +1823,7 @@ func (e *Engine) ingestNackKey(group keyNacks, frontiers ingestedFrontiers, verd
 			Origin: toPbRef(off),
 			Key:    group.wireKey,
 		}
-		if err := e.ingestBackfill(notify, &key, frontiers, verdicts); err != nil {
+		if err := e.ingestBackfill(notify); err != nil {
 			slog.Debug("ingestNackTips: handleBackfill failed",
 				"ref", off, "error", err)
 
@@ -2050,27 +1998,34 @@ func (e *Engine) prefetchEffects(refs []Tip) {
 // evictedKey is a cold-evicted key queued for deferred creation-ref release; see
 // Engine.releaseItems.
 type evictedKey struct {
-	key      string
-	tips     []Tip
-	ls       *leafState
-	ownedKey bool
+	admission *keyAdmission
+	key       string
+	ls        *leafState
+	ownedKey  bool
 }
 
-func (e *Engine) onLeafEvicted(key string, tips []Tip, ls *leafState) {
+func (e *Engine) detachEvictedKey(key string, ls *leafState) bool {
+	if e.closed.Load() {
+		return false
+	}
+
+	admission, ok := e.detachAdmission(key)
+	if !ok {
+		return false
+	}
+
+	key = e.retainKey(key)
+	e.releaseMu.Lock()
+	e.releaseItems = append(e.releaseItems, evictedKey{key: key, ls: ls, ownedKey: true, admission: admission})
+	e.releaseMu.Unlock()
+
+	return true
+}
+
+func (e *Engine) onLeafEvicted(key string, tips []Tip, _ *leafState) {
 	if e.closed.Load() {
 		return
 	}
-
-	// Defer the creation-ref chain walk to the governor: EvictBatch already
-	// dropped the tip (the act that frees space), and the walk is bookkeeping that
-	// must not sit on the write/read latency path that triggered this eviction.
-	// The governor drains releaseItems at the top of reclaimUnreferenced, so the
-	// vertices still free on the same tick.
-	key = e.retainKey(key)
-	e.releaseMu.Lock()
-	e.releaseItems = append(e.releaseItems, evictedKey{key: key, tips: tips, ls: ls, ownedKey: true})
-	e.releaseMu.Unlock()
-
 	// Count the real cold-key eviction here (once per victim) — the bounded
 	// sweep chose this key under memory pressure. Distinct from the vertex
 	// reclaim churn delete() counts.
@@ -2082,7 +2037,7 @@ func (e *Engine) onLeafEvicted(key string, tips []Tip, ls *leafState) {
 }
 
 // releaseChainRefs releases every refcount a key held once its tips are removed
-// for good — cold eviction or flush. The cached subdag's nodes each hold one
+// for flush or graph-tier release. The cached subdag's nodes each hold one
 // read-adoption ref (publishSubdag), released first. Then the key's full
 // reachable resident chain is walked from tips, scoped to this key (at a bind
 // follow only the bind's NewTip for this key, else follow deps), decref'ing each
@@ -2097,23 +2052,8 @@ func (e *Engine) releaseChainRefs(key string, tips []Tip, ls *leafState) {
 	if e.effectCache == nil {
 		return
 	}
-	// Terminal swap: after this, publishSubdag refuses to install into this
-	// leafState, so no racing read can pin vertices on a leaf whose release
-	// walk has already run. The sentinel also makes a double release (evict +
-	// flush) a no-op.
-	if ls != nil {
-		if cs := ls.subdag.Swap(evictedSubdag); cs != nil && cs != evictedSubdag {
-			e.cachedDagBytes.Add(-cs.bytes)
 
-			for _, tip := range cs.topoOrder {
-				e.effectCache.decref(tip)
-			}
-		}
-
-		ls.subMu.Lock()
-		e.setSubscribers(key, ls, nil)
-		ls.subMu.Unlock()
-	}
+	e.releaseLeafState(key, ls)
 
 	visited := make(map[Tip]struct{}, len(tips)*8)
 
@@ -2139,10 +2079,30 @@ func (e *Engine) releaseChainRefs(key string, tips []Tip, ls *leafState) {
 	}
 }
 
+func (e *Engine) releaseLeafState(key string, ls *leafState) {
+	// Terminal swap: after this, publishSubdag refuses to install into this
+	// leafState, so no racing read can pin vertices on a leaf whose release
+	// walk has already run. The sentinel also makes a double release (evict +
+	// flush) a no-op.
+	if ls != nil {
+		if cs := ls.subdag.Swap(evictedSubdag); cs != nil && cs != evictedSubdag {
+			e.cachedDagBytes.Add(-cs.bytes)
+
+			for _, tip := range cs.topoOrder {
+				e.effectCache.decref(tip)
+			}
+		}
+
+		ls.subMu.Lock()
+		e.setSubscribers(key, ls, nil)
+		ls.subMu.Unlock()
+	}
+}
+
 // broadcastUnsubscribe announces that this node has given up authority on key
 // by emitting an unsubscribe SubscriptionEffect as a proper DAG element (Deps
 // consume the dropped tips so peers reduce us out of the subscribers map),
-// then drops the local subscription.
+// after the old local subscription was detached.
 func (e *Engine) broadcastUnsubscribe(key string, tips []Tip) {
 	if e.closed.Load() {
 		return
@@ -2172,7 +2132,7 @@ func (e *Engine) broadcastUnsubscribe(key string, tips []Tip) {
 			// unsubscribed — so it is dropped right after the hook: whoever
 			// increfed there (or nobody) owns the vertex from here.
 			if e.effectCache != nil {
-				if err := e.effectCache.PutSized(offset, unsub, len(data)); err != nil {
+				if err := e.effectCache.putWithPin(offset, unsub, true, nil, true); err != nil {
 					slog.Error("durability: failed to store unsubscribe", "error", err)
 
 					return
@@ -2183,6 +2143,7 @@ func (e *Engine) broadcastUnsubscribe(key string, tips []Tip) {
 
 			if e.effectCache != nil {
 				e.effectCache.decrefChainNode(key, offset)
+				e.effectCache.decref(offset)
 			}
 
 			notify := BuildOffsetNotify(e.nodeID, offset, unsub, data, nil)
@@ -2196,7 +2157,6 @@ func (e *Engine) broadcastUnsubscribe(key string, tips []Tip) {
 		e.scheduleGraph(key, false)
 	}
 
-	e.dropSubscription(key)
 	slog.Debug("onLeafEvicted: evicted cold key", "key", key)
 }
 
@@ -2465,61 +2425,19 @@ func (e *Engine) probeAndFetchKey(key string) {
 
 	slog.Debug("anti-entropy: found missing tips", "key", key, "missing", len(missing))
 
-	// Fetch full chain from missing tips and route each effect through
-	// handleBackfill so the cross-key bind indexing runs. HandleRemote
-	// would re-enter HorizonSet for already-visible binds, making them
-	// invisible again until the next 1×RTT timer fires; backfilled effects
-	// have already been adjudicated at their originator.
-	fetched := make(map[Tip]bool)
-	fetchStack := make([]Tip, len(missing))
-	copy(fetchStack, missing)
-
-	zero := Tip{0, 0}
-
-	for len(fetchStack) > 0 {
-		off := fetchStack[len(fetchStack)-1]
-		fetchStack = fetchStack[:len(fetchStack)-1]
-
-		if off == zero || fetched[off] {
-			continue
-		}
-
-		fetched[off] = true
-
-		if e.effectCache != nil {
-			if cached, ok := e.effectCache.Get(off); ok {
-				fetchStack = appendRefs(fetchStack, cached.GetDeps())
-
-				continue
-			}
-		}
-
-		fetchedData, fetchErr := e.broadcaster.FetchFromAny(toPbRef(off), e.fetchHint(key))
-		if fetchErr != nil {
-			continue
-		}
-
-		fetchedEff, parseErr := parseWireEffect(fetchedData)
-		if parseErr != nil {
-			continue
-		}
-
-		notify := &pb.OffsetNotify{
-			Origin:     toPbRef(off),
-			Key:        fetchedEff.GetKey(),
-			EffectData: fetchedData,
-		}
-		if herr := e.handleBackfill(notify); herr != nil {
-			slog.Debug("anti-entropy: handleBackfill failed",
-				"ref", off, "error", herr)
-
-			continue
-		}
-
-		fetchStack = appendRefs(fetchStack, fetchedEff.GetDeps())
+	group := keyNacks{key: key, wireKey: []byte(wireKey(key))}
+	for _, tip := range missing {
+		group.details = append(group.details, &pb.NackTipDetail{Ref: toPbRef(tip)})
 	}
 
-	slog.Debug("anti-entropy: synced", "key", key, "fetched", len(fetched), "new_tips", len(missing))
+	frontiers := make(ingestedFrontiers)
+
+	verdicts := make(verdictMap)
+	if err := e.ingestNackKey(group, frontiers, verdicts); err != nil {
+		slog.Debug("anti-entropy: tip recovery failed", "key", key, "error", err)
+	}
+
+	e.installIngestedFrontiers(frontiers, verdicts)
 }
 
 // storeWireData parses wire-format bytes and caches the deserialized effect.

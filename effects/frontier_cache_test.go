@@ -37,6 +37,71 @@ func publishCountedClosure(t *testing.T, e *Engine, tips ...Tip) (int, error) {
 	return n, err
 }
 
+func TestClosureCacheAdoptsResidentSuffix(t *testing.T) {
+	for _, accepted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("accepted=%t", accepted), func(t *testing.T) {
+			e := newSnapshotEngine(nil)
+
+			enableClosureCache(e)
+			defer func() { _ = e.Close() }()
+
+			preSubscribe(e, "k")
+
+			base, middle, tip := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}
+			putCutEffects(t, e, map[Tip]*pb.Effect{base: cutEffect(base)})
+
+			if _, err := publishCountedClosure(t, e, base); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, offset := range []Tip{middle, tip} {
+				if err := e.effectCache.PutSizedCache(offset, cutEffect(offset, Tip{7, offset[1] - 1}), 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			op := newClosureOperation(e, make(map[Tip]error))
+			rejected := errors.New("bootstrap rejected")
+			op.validateArrival = func() error {
+				e.reclaimUnreferenced()
+
+				if _, ok := e.effectCache.Get(middle); !ok {
+					t.Fatal("lost cache-only dependency before publication")
+				}
+
+				if !accepted {
+					return rejected
+				}
+
+				return nil
+			}
+			_, _, err := op.publish(logicalAddress("k"), []Tip{tip}, true)
+			op.release()
+
+			if !op.cacheUsed {
+				t.Fatal("expected the closed-frontier fast path")
+			}
+
+			if accepted && err != nil || !accepted && !errors.Is(err, rejected) {
+				t.Fatalf("unexpected publication result %v", err)
+			}
+
+			e.reclaimUnreferenced()
+
+			for _, offset := range []Tip{middle, tip} {
+				v := e.effectCache.getVertex(offset)
+				if (v != nil) != accepted {
+					t.Fatalf("tip %v resident=%t, accepted=%t", offset, v != nil, accepted)
+				}
+
+				if accepted && (v.refs.Load() != 1 || !e.effectCache.ownsCreation(logicalAddress("k"), offset)) {
+					t.Fatalf("tip %v refs=%d", offset, v.refs.Load())
+				}
+			}
+		})
+	}
+}
+
 func TestClosureCacheIncrementalHistory(t *testing.T) {
 	for _, n := range []int{64, 1024} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
@@ -258,11 +323,11 @@ func TestClosureCacheNewReverseLinkFallsBack(t *testing.T) {
 
 	e.effectCache.addParent(e.effectCache.getVertex(base), successor, logicalAddress("k"))
 
-	if walked, err := publishCountedClosure(t, e, incoming); err != nil || walked != 1 {
-		t.Fatalf("new reverse link should avoid reopening history: walked=%d err=%v", walked, err)
+	if walked, err := publishCountedClosure(t, e, incoming); err != nil || walked != 2 {
+		t.Fatalf("expected both admitted vertices to be examined: walked=%d err=%v", walked, err)
 	}
 
-	requireFrontier(t, e, successor, incoming)
+	requireFrontier(t, e, incoming)
 }
 
 func TestClosureCacheReclamationDuringPublicationRetry(t *testing.T) {
@@ -310,6 +375,77 @@ func TestClosureCacheReclamationDuringPublicationRetry(t *testing.T) {
 	requireFrontier(t, e, incoming)
 }
 
+func TestClosureCacheRetryPreservesRecoveryVerdict(t *testing.T) {
+	for _, outcome := range []pb.Verdict{pb.Verdict_WON, pb.Verdict_LOST} {
+		t.Run(outcome.String(), func(t *testing.T) {
+			e := newSnapshotEngine(nil)
+
+			enableClosureCache(e)
+			defer func() { _ = e.Close() }()
+
+			preSubscribe(e, "k", "other")
+
+			base, bind, missing := Tip{7, 1}, Tip{8, 1}, Tip{9, 1}
+			owner, disposable := Tip{10, 1}, Tip{11, 1}
+			proof := &pb.Effect{Key: []byte("evidence"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
+				TxnVerdicts: map[string]pb.Verdict{"txn": outcome}, OutstandingSubscribers: &pb.SubscriberSet{},
+			}}}
+			putCutEffects(t, e, map[Tip]*pb.Effect{
+				base: cutEffect(base), disposable: cutEffect(disposable), owner: proof,
+				bind: {Key: []byte("k"), TxnId: "txn", Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
+					Keys: []*pb.TransactionalBindEffect_KeyBind{
+						{Key: []byte("k"), NewTip: toPbRef(base)}, {Key: []byte("other"), NewTip: toPbRef(missing)},
+					},
+				}}},
+			})
+
+			if _, err := publishCountedClosure(t, e, base); err != nil {
+				t.Fatal(err)
+			}
+
+			verdicts := make(verdictMap)
+			if err := e.harvestResponseVerdicts(owner, proof, verdicts); err != nil || !verdicts.adjudicated("txn") {
+				t.Fatalf("recovery verdict: %v, %v", verdicts, err)
+			}
+
+			e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
+				t.Errorf("reopened adjudicated projection to fetch %v", tip)
+
+				return nil, errors.New("other key unavailable")
+			}}
+
+			op := newClosureOperation(e, make(map[Tip]error))
+			defer op.release()
+
+			attempts := 0
+			op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+				attempts++
+				if attempts == 1 {
+					if !op.cacheUsed {
+						t.Fatal("first publication did not use the closed-frontier cache")
+					}
+
+					e.effectCache.decref(disposable)
+					e.effectCache.drainReclaim()
+
+					return old, false
+				}
+
+				return e.index.InsertInternal(key, old, next)
+			}
+			frontiers := make(ingestedFrontiers)
+			frontiers.add(logicalAddress("k"), bind)
+			op.publishBatch(frontiers, verdicts)
+
+			if !op.cacheDisabled || attempts != 2 {
+				t.Fatalf("cache disabled=%t, publication attempts=%d", op.cacheDisabled, attempts)
+			}
+
+			requireFrontier(t, e, bind)
+		})
+	}
+}
+
 func TestClosureCacheSuffixPreservesReverseNavigation(t *testing.T) {
 	e := newSnapshotEngine(nil)
 
@@ -335,7 +471,7 @@ func TestClosureCacheSuffixPreservesReverseNavigation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	requireFrontier(t, e, successor, incoming)
+	requireFrontier(t, e, incoming)
 }
 
 func TestClosureCacheMatchesUncachedFrontiers(t *testing.T) {

@@ -288,6 +288,30 @@ func TestCritbitInsertCASFailure(t *testing.T) {
 	}
 }
 
+func TestCritbitConcurrentFirstFrontierPreservesCAS(t *testing.T) {
+	c := NewCritbit[struct{}]()
+	defer closeTestTrie(t, c)
+
+	// Pause the first writer after linking its leaf, before publishing it
+	// to readers. A second writer still sees an absent key.
+	first := NewTipSet(r(100))
+	leaf := c.allocLeafNode("key", first)
+	c.root.Store(leaf)
+
+	if seen := c.ContainsInternal("key"); seen != nil {
+		t.Fatal("expected the first frontier to be hidden until publication")
+	}
+
+	conflict, ok := c.InsertInternal("key", nil, NewTipSet(r(200)))
+
+	leaf.deleted.Store(false)
+	c.addSize("key", 1)
+
+	if ok || conflict != first || c.ContainsInternal("key") != first {
+		t.Fatal("a stale empty frontier overwrote the first writer")
+	}
+}
+
 func TestCritbitInsertNewKeySuccess(t *testing.T) {
 	c := NewCritbit[struct{}]()
 	defer closeTestTrie(t, c)

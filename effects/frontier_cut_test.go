@@ -188,7 +188,7 @@ func TestFrontierCutResidentPhasePrecedesRemoteLoads(t *testing.T) {
 	e.broadcaster = &cutBroadcaster{load: func(Tip) ([]byte, error) {
 		for dep, parent := range map[Tip]Tip{x: a, y: b} {
 			v := e.effectCache.getVertex(dep)
-			if got, ok := v.firstParent(logicalAddress("k")); !ok || got != parent {
+			if got, ok := v.firstParent(logicalAddress("k"), e.effectCache.admissionEpoch(logicalAddress("k"))); !ok || got != parent {
 				t.Fatalf("remote load began before resident edge %v -> %v was visited", parent, dep)
 			}
 		}
@@ -230,7 +230,7 @@ func TestFrontierCutDownwardEncounterDiscoversEstablishedCut(t *testing.T) {
 	// Reconcile the supplied unknown region. Reaching X downward discovers
 	// the previously established tip through its resident reverse chain.
 	got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{incoming, separate}, make(map[Tip]error))
-	requireCutTips(t, got, []Tip{incoming, established, separate})
+	requireCutTips(t, got, []Tip{incoming, separate})
 
 	if !complete || err != nil || loads != 1 {
 		t.Fatalf("joined history: complete=%t error=%v loads=%d", complete, err, loads)

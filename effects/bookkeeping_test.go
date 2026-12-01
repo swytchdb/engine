@@ -219,13 +219,13 @@ func TestCreationOwnershipReleasesCapacity(t *testing.T) {
 		p.decrefChainNode(logicalAddress(string(key.GetKey())), tip)
 	}
 
-	if len(v.creationKeys) != 1 || cap(v.creationKeys) > 8 {
-		t.Fatalf("one remaining owner retained capacity %d", cap(v.creationKeys))
+	if len(p.admissions) != 1 || p.admissionCapacity > 8 {
+		t.Fatalf("one remaining owner retained capacity %d", p.admissionCapacity)
 	}
 
 	p.decrefChainNode(logicalAddress(string(bind.GetKeys()[127].GetKey())), tip)
 
-	if v.creationKeys != nil || v.creationBytes != 0 || v.refs.Load() != 1 {
+	if p.admissions != nil || p.admissionCapacity != 0 || v.refs.Load() != 1 {
 		t.Fatal("released ownership retained storage or consumed the independent pin")
 	}
 

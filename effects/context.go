@@ -284,6 +284,7 @@ func (c *Context) getSnapshot(key string) (*pb.ReducedEffect, []Tip, error) {
 	if c.txSnapshot != nil {
 		view = c.txSnapshot.views[key]
 		reconTips = append(reconTips, view.anchors[key]...)
+		c.engine.retainReadTips(&c.history, key, reconTips)
 	}
 
 	result, _, err := c.engine.reconstructWithView(key, reconTips, c.txnID, true, view)
@@ -425,6 +426,7 @@ func (c *Context) getSnapshotFromTx(key string) (*pb.ReducedEffect, []Tip, error
 	tipOffsets := c.engine.resolveTipDeps(snapshotTips)
 
 	tipOffsets = slices.Concat(tipOffsets, c.txSnapshot.views[key].anchors[key])
+	c.engine.retainReadTips(&c.history, key, tipOffsets)
 
 	var result *pb.ReducedEffect
 
@@ -461,6 +463,7 @@ func (c *Context) getSnapshotFromTx(key string) (*pb.ReducedEffect, []Tip, error
 		}
 
 		snapshotTips = []Tip{snapshot}
+		c.engine.retainReadTips(&c.history, key, snapshotTips)
 		view := c.txSnapshot.views[key]
 
 		original := view.frontiers[key].compacted
@@ -563,6 +566,7 @@ func (c *Context) BeginTx() {
 	// Histories and bind closures are selected when a key is accessed.
 	if c.txSnapshot == nil {
 		c.txSnapshot = c.engine.newTransactionSnapshot()
+		c.txSnapshot.history = &c.history
 	}
 }
 
@@ -649,6 +653,19 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	}
 
 	key := string(eff.GetIKey())
+	before, exists := c.keys[key]
+	// The first pending change holds its selected ancestry through publication
+	// or rollback. A retained savepoint can replay that change after Flush.
+	retainAdmission := !exists
+	if retainAdmission {
+		c.engine.effectCache.holdAdmission(key)
+
+		defer func() {
+			if retainAdmission {
+				c.engine.effectCache.finishPublication(key)
+			}
+		}()
+	}
 
 	// The effect must dep-reference our own SubscriptionEffect, or the
 	// subscription's offset is orphaned in this node's DAG and the subscriber
@@ -685,8 +702,6 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	}
 
 	// Fill deps
-	before, exists := c.keys[key]
-
 	ck := &contextKey{}
 	if exists {
 		*ck = *before
@@ -838,6 +853,8 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	}
 
 	c.recordChange(key, before, ck, offset)
+
+	retainAdmission = false
 
 	return nil
 }
@@ -1786,6 +1803,11 @@ func (e *Engine) updateIndex(key string, initialTips *keytrie.TipSet, lastOffset
 			// increfs the added tips and decrefs the consumed ones — no manual
 			// refcount call here.
 			if current.Len() != newTips.Len() || !current.ContainsAll(newTips.Tips()) {
+				if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+					slog.Debug("frontier: local update published", "key", key, "consumed", initialTips.Tips(),
+						"arrival", lastOffset, "before", current.Tips(), "after", newTips.Tips())
+				}
+
 				e.notifyKeyChanged(key)
 			}
 

@@ -184,6 +184,7 @@ func newTestEngine(bc Broadcaster) *Engine {
 		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
 		effectCache:       newVertexPool(),
 	}
+	e.index.SetEvictDetachInternal(e.detachEvictedKey)
 	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
 
 	return e
@@ -818,6 +819,7 @@ func newTxnTestEngine(bc Broadcaster) *Engine {
 		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
 		effectCache:       newVertexPool(),
 	}
+	e.index.SetEvictDetachInternal(e.detachEvictedKey)
 	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
 
 	return e

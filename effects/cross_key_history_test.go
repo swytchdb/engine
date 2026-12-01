@@ -100,12 +100,8 @@ func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 		t.Fatal("el-4 compaction did not preserve el-0's reference to the shared bind")
 	}
 
-	shared.creationMu.Lock()
-	owners := slices.Clone(shared.creationKeys)
-	shared.creationMu.Unlock()
-
-	if !slices.Equal(owners, []string{logicalAddress("el-0")}) {
-		t.Fatalf("bind owners = %v, want only el-0", owners)
+	if !p.ownsCreation(logicalAddress("el-0"), f.shared) || p.ownsCreation(logicalAddress("el-4"), f.shared) {
+		t.Fatal("expected only el-0 to own the shared bind")
 	}
 
 	if _, ok := p.Get(f.data4); ok {
@@ -438,8 +434,10 @@ func TestBindIngestionClosesAllSubscribedKeys(t *testing.T) {
 					}
 
 					for i, key := range []string{"el-0", "el-4"} {
-						if !ancestor || i == 0 {
+						if (remote && !ancestor) || i == 0 {
 							requireCutTips(t, e.index.Contains(key).Tips(), []Tip{incomingTip})
+						} else if e.index.Contains(key).Len() != 0 {
+							t.Fatalf("discovery installed a frontier on %s", key)
 						}
 
 						data := r(bind.GetTxnBind().GetKeys()[i].GetNewTip())

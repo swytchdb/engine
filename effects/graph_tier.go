@@ -329,11 +329,7 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 					continue
 				}
 
-				next.creationMu.Lock()
-				_, owned := slices.BinarySearch(next.creationKeys, key)
-				next.creationMu.Unlock()
-
-				if !owned {
+				if !e.effectCache.ownsCreation(key, child) {
 					continue
 				}
 			}

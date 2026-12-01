@@ -340,9 +340,9 @@ func TestReleaseQueue_ZeroesDrainedEntries(t *testing.T) {
 		e.releaseSpare[:cap(e.releaseSpare)],
 	} {
 		for i, ek := range buf {
-			if ek.key != zero.key || ek.tips != nil || ek.ls != nil {
-				t.Fatalf("drained entry %d still populated (key=%q tips=%v ls=%p); "+
-					"the buffer must be cleared or it pins the evicted chain", i, ek.key, ek.tips, ek.ls)
+			if ek.key != zero.key || ek.admission != nil || ek.ls != nil {
+				t.Fatalf("drained entry %d still populated (key=%q admission=%p ls=%p); "+
+					"the buffer must be cleared or it pins the evicted chain", i, ek.key, ek.admission, ek.ls)
 			}
 		}
 	}
@@ -707,6 +707,7 @@ func TestBroadcastUnsubscribe_EmitsUnsub(t *testing.T) {
 
 	tip := Tip{1, 42}
 
+	e.detachEvictedKey(logicalAddress(key), nil)
 	e.broadcastUnsubscribe(logicalAddress(key), []Tip{tip})
 
 	if _, ok := e.subscriptions.Load(logicalAddress(key)); ok {

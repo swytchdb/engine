@@ -80,22 +80,28 @@ func (e *Engine) historicalFrontier(ctx context.Context, key string, tips []Tip,
 			continue
 		}
 
-		if bind := eff.GetTxnBind(); bind != nil {
-			for _, kb := range bind.GetKeys() {
-				if string(kb.GetKey()) == key {
-					stack = appendRefs(stack, kb.GetConsumedTips())
-
-					break
-				}
-			}
-		} else {
-			// Snapshot.Deps describe the state it compacted. PrevSnapshot
-			// alone can skip intervening writes, so it is not a substitute.
-			stack = appendRefs(stack, eff.GetDeps())
-		}
+		stack = appendHistoricalDeps(stack, key, eff)
 	}
 
 	return frontier, nil
+}
+
+func appendHistoricalDeps(stack []Tip, key string, eff *pb.Effect) []Tip {
+	if bind := eff.GetTxnBind(); bind != nil {
+		for _, kb := range bind.GetKeys() {
+			if string(kb.GetKey()) == key {
+				stack = appendRefs(stack, kb.GetConsumedTips())
+
+				break
+			}
+		}
+	} else {
+		// Snapshot.Deps describe the state it compacted. PrevSnapshot
+		// alone can skip intervening writes, so it is not a substitute.
+		stack = appendRefs(stack, eff.GetDeps())
+	}
+
+	return stack
 }
 
 // historicalReadView applies the existing bind closure and fork choice to

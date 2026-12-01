@@ -586,6 +586,9 @@ func (pm *PeerManager) HistoryProgress() []effects.HistoryProgress {
 		if ph := pm.healthTable.Get(peer); ph != nil {
 			p.Minted, p.Processed = ph.peerSent.Load(), ph.peerProcessed.Load()
 			p.Received = ph.processed.Load()
+			ph.clock.mu.Lock()
+			p.Heartbeat = ph.clock.lastEcho
+			ph.clock.mu.Unlock()
 		}
 
 		result = append(result, p)

@@ -76,6 +76,7 @@ func startDiscoveryPeer(t *testing.T, ctx context.Context, e *effects.Engine) (*
 	pm.SetKeyFilterProvider(e)
 
 	e.SetBroadcaster(pm)
+
 	if err := pm.Start(ctx); err != nil {
 		t.Fatal(err)
 	}

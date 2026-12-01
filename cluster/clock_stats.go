@@ -145,6 +145,7 @@ type peerClockStats struct {
 
 	// lastArrival carries a monotonic reading; zero until the first tick.
 	lastArrival time.Time
+	lastEcho    time.Time // local send time of the latest tick this peer acknowledged
 
 	// lastSeq is the highest tick sequence seen from this peer.
 	lastSeq uint64
@@ -188,9 +189,13 @@ func (s *peerClockStats) observeTick(tick *ClockTick, now time.Time) {
 
 // observeEcho ingests an outbound-direction offset sample: the peer's
 // observation timestamp of one of our ticks minus that tick's send time.
-func (s *peerClockStats) observeEcho(rawOffsetOut int64) {
+func (s *peerClockStats) observeEcho(sent time.Time, rawOffsetOut int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if sent.After(s.lastEcho) {
+		s.lastEcho = sent
+	}
 
 	s.offsetOut.push(rawOffsetOut)
 }

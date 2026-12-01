@@ -31,9 +31,8 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 )
 
-// A bind first discovered as an ancestor on winner must also become reachable
-// from payout. Reinstalling an ancestor must not replace a newer payout value.
-func TestReconstruct_InstallsAssociatedBindHistory(t *testing.T) {
+// Recovering bind history on winner preserves the independently admitted payout frontier.
+func TestIngestionPreservesAssociatedFrontier(t *testing.T) {
 	for _, state := range []string{"unseen", "already_tip", "descendant", "descendant_preinstalled", "missing_branch", "transaction_snapshot"} {
 		t.Run(state, func(t *testing.T) {
 			log := newSnapshotLog()
@@ -101,7 +100,7 @@ func TestReconstruct_InstallsAssociatedBindHistory(t *testing.T) {
 				Deps: []*pb.EffectRef{toPbRef(bind)},
 				Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("charlie"))},
 			})
-			e.updateIndex(logicalAddress("winner"), nil, middle)
+			e.installIngestedTips(logicalAddress("winner"), middle)
 
 			if state == "transaction_snapshot" {
 				before := e.index.Contains("payout").Tips()
@@ -118,7 +117,7 @@ func TestReconstruct_InstallsAssociatedBindHistory(t *testing.T) {
 				t.Fatalf("winner = %v, %v; want charlie", got, err)
 			}
 
-			if state == "descendant" && !tipsEqual(payoutTips, e.index.Contains("payout").Tips()) {
+			if !tipsEqual(payoutTips, e.index.Contains("payout").Tips()) {
 				t.Fatal("discovery reintroduced an already-reachable ancestor into the live frontier")
 			}
 
@@ -127,7 +126,7 @@ func TestReconstruct_InstallsAssociatedBindHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if state == "missing_branch" {
+			if state == "missing_branch" || state == "unseen" || state == "transaction_snapshot" {
 				if got != nil || slices.Contains(e.index.Contains("payout").Tips(), bind) {
 					t.Fatalf("unwalkable payout bind installed: %v", got)
 				}
@@ -137,10 +136,6 @@ func TestReconstruct_InstallsAssociatedBindHistory(t *testing.T) {
 
 			if got == nil || string(got.GetScalar().GetRaw()) != want {
 				t.Fatalf("payout = %v; want %s", got, want)
-			}
-
-			if (state == "descendant" || state == "descendant_preinstalled") && slices.Contains(e.index.Contains("payout").Tips(), bind) {
-				t.Fatal("ancestor bind was not pruned from payout tips")
 			}
 		})
 	}

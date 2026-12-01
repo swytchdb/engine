@@ -14,6 +14,7 @@ import (
 // CloxCache hashes key representations, so use a numeric content hash and check
 // the retained address on lookup; a hash collision must behave as a cache miss.
 type closedFrontier struct {
+	admission  uint64
 	key        string
 	tip        Tip
 	generation uint64
@@ -44,12 +45,12 @@ func (op *closureOperation) rememberClosedFrontier(key string, live []Tip) {
 		return
 	}
 
-	if _, hasParent := v.firstParent(key); hasParent {
+	if _, hasParent := v.firstParent(key, op.admissionEpoch); hasParent {
 		return
 	}
 
 	op.engine.closedFrontiers.Put(xxhash.Sum64String(key), closedFrontier{
-		key: strings.Clone(key),
+		key: strings.Clone(key), admission: op.admissionEpoch,
 		tip: live[0], generation: op.generation, reclaimed: op.reclaimed,
 	})
 }
@@ -75,7 +76,7 @@ func (op *closureOperation) extendClosedFrontier(key string, supplied []Tip, vis
 	}
 
 	proof, ok := e.closedFrontiers.Get(xxhash.Sum64String(key), 0)
-	if !ok || proof.key != key || proof.generation != op.generation || proof.reclaimed != op.reclaimed {
+	if !ok || proof.key != key || proof.admission != op.admissionEpoch || proof.generation != op.generation || proof.reclaimed != op.reclaimed {
 		return nil, false
 	}
 
@@ -86,7 +87,7 @@ func (op *closureOperation) extendClosedFrontier(key string, supplied []Tip, vis
 
 	// A new reverse link can expose a successor outside the supplied roots.
 	// Let ordinary navigation discover it before establishing another proof.
-	if _, hasParent := boundary.firstParent(key); hasParent {
+	if _, hasParent := boundary.firstParent(key, op.admissionEpoch); hasParent {
 		return nil, false
 	}
 
@@ -162,7 +163,7 @@ func (op *closureOperation) extendClosedFrontier(key string, supplied []Tip, vis
 			return nil, false
 		}
 
-		if parent, ok := v.firstParent(key); ok && states[parent] != 2 {
+		if parent, ok := v.firstParent(key, op.admissionEpoch); ok && states[parent] != 2 {
 			return nil, false
 		}
 	}
@@ -171,6 +172,25 @@ func (op *closureOperation) extendClosedFrontier(key string, supplied []Tip, vis
 		return nil, false
 	}
 
+	// A proof established before eviction cannot vouch for a newly served
+	// projection. Use full discovery if the boundary lost its key ownership.
+	if !op.readOnly && e.isServed([]byte(key)) {
+		if !e.effectCache.ownsCreation(key, proof.tip) {
+			return nil, false
+		}
+
+		for _, tip := range order {
+			v := e.effectCache.getVertex(tip)
+			if v == nil || !op.reserveForPublication(key, tip, v) {
+				return nil, false
+			}
+		}
+	}
+
+	var scope *batchEvidenceKey
+	if op.batchEvidence != nil {
+		scope = op.batchEvidence.keys[key]
+	}
 	// Only now publish discovery to the operation. A failed speculative walk
 	// must not hide work or alter the full walk's cross-key obligations.
 	for _, tip := range order {
@@ -186,12 +206,16 @@ func (op *closureOperation) extendClosedFrontier(key string, supplied []Tip, vis
 		}
 
 		for ref := range keyDeps(key, eff) {
+			if scope != nil {
+				scope.edges = append(scope.edges, [2]Tip{tip, r(ref)})
+			}
+
 			if op.observe != nil {
 				op.observe(tip, ref)
 			}
 
-			if v := e.effectCache.getVertex(r(ref)); v != nil && !op.subscriptionOnly {
-				e.effectCache.addParent(v, tip, key)
+			if v := e.effectCache.getVertex(r(ref)); v != nil && !op.readOnly && !op.subscriptionOnly {
+				e.effectCache.addAdmissionParent(v, tip, key, op.admissionEpoch)
 			}
 		}
 	}
