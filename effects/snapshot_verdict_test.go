@@ -137,7 +137,6 @@ func TestIngestionPreservesAssociatedFrontier(t *testing.T) {
 			if got == nil || string(got.GetScalar().GetRaw()) != want {
 				t.Fatalf("payout = %v; want %s", got, want)
 			}
-
 		})
 	}
 }

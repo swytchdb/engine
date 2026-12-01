@@ -40,6 +40,8 @@ func evictableLeaf(key string) bool {
 }
 
 func (e *Engine) configureIndexEviction(targetBytes int64) {
+	e.index.SetEvictDetachInternal(e.detachEvictedKey)
+
 	if targetBytes > 0 {
 		e.index.SetEvictHooksInternal(evictableLeaf, e.onLeafEvicted, func() bool { return e.evictBudget.Load() > 0 })
 	} else {
@@ -294,8 +296,7 @@ func (e *Engine) ReleaseQueueDepth() int {
 	return n
 }
 
-// drainPendingReleases runs the deferred creation-ref chain walks
-// (releaseChainRefs) for keys cold-evicted since the last call. Single-consumer:
+// drainPendingReleases drops the refs in each detached admission. Single-consumer:
 // only reclaimUnreferenced (on the governor goroutine) calls it. It swaps the
 // buffer out under the lock (entries enqueued during the walks land in the
 // spare and are drained next call), then zeroes every processed slot before
@@ -315,7 +316,8 @@ func (e *Engine) drainPendingReleases() {
 	}
 
 	for _, ek := range batch {
-		e.releaseChainRefs(ek.key, ek.tips, ek.ls)
+		e.releaseLeafState(ek.key, ek.ls)
+		e.effectCache.releaseAdmission(ek.key, ek.admission)
 
 		if ek.ownedKey {
 			e.releaseKey(ek.key)
@@ -326,7 +328,7 @@ func (e *Engine) drainPendingReleases() {
 	e.releaseSpare = batch[:0]
 }
 
-// reclaimUnreferenced runs the deferred creation-ref chain walks for keys
+// reclaimUnreferenced releases the detached admissions for keys
 // cold-evicted since the last call, then frees every pool vertex now at refcount
 // zero by draining the candidate queue — no full-map scan. A vertex held by no
 // tipset that reaches it and no cached subdag that adopted it is a released

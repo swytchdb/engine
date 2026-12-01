@@ -98,6 +98,7 @@ func TestAssociatedPublicationRetriesAgainstConcurrentDescendant(t *testing.T) {
 		Key: []byte("other"), NodeId: 1, Hlc: sTs(2),
 		Deps: toPbRefs([]Tip{bind}), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("new"))},
 	})
+
 	op := newClosureOperation(e, make(map[Tip]error))
 	defer op.release()
 
@@ -106,19 +107,24 @@ func TestAssociatedPublicationRetriesAgainstConcurrentDescendant(t *testing.T) {
 	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		if key == other && !advanced {
 			advanced = true
+
 			e.updateIndex(key, old, child)
 		}
+
 		return e.index.InsertInternal(key, old, next)
 	}
 	frontiers := make(ingestedFrontiers)
 	frontiers.add(logicalAddress("k"), bind)
 	frontiers.add(other, bind)
+
 	if err := op.publishBatchChecked(frontiers, true); err != nil {
 		t.Fatal(err)
 	}
+
 	if !advanced {
 		t.Fatal("associated projection never reached publication")
 	}
+
 	requireCutTips(t, e.index.Contains("other").Tips(), []Tip{child})
 }
 
@@ -137,10 +143,11 @@ func TestHistoricalBindAcrossCompactedGapStaysOffFrontier(t *testing.T) {
 			child := cutEffect(arrival, binds[0])
 			child.Key = []byte("b")
 			child.Hlc = sTs(42)
-			child.ForkChoiceHash = ComputeForkChoiceHash(pb.NodeID(child.NodeId), child.Hlc)
+			child.ForkChoiceHash = ComputeForkChoiceHash(pb.NodeID(child.GetNodeId()), child.GetHlc())
 			putCutEffects(t, e, map[Tip]*pb.Effect{cut: snapshot, arrival: child})
 			e.effectCache.getVertex(cut).markRoot()
 			e.index.Insert("a", nil, keytrie.NewTipSet(cut))
+
 			if path == "nack" {
 				if err := e.ingestNackTips(&pb.NackNotify{Key: []byte("b"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(arrival)}}}); err != nil {
 					t.Fatal(err)
@@ -148,6 +155,7 @@ func TestHistoricalBindAcrossCompactedGapStaysOffFrontier(t *testing.T) {
 			} else {
 				e.installIngestedTips(logicalAddress("b"), arrival)
 			}
+
 			requireCutTips(t, e.index.Contains("a").Tips(), []Tip{cut})
 			requireCutTips(t, e.index.Contains("b").Tips(), []Tip{arrival})
 		})
@@ -157,26 +165,34 @@ func TestHistoricalBindAcrossCompactedGapStaysOffFrontier(t *testing.T) {
 func TestFetchedHistoryCannotBecomeALiveSuccessor(t *testing.T) {
 	e := newSnapshotEngine(nil)
 	preSubscribe(e, "k")
+
 	base, historical := Tip{7, 1}, Tip{7, 2}
 	putCutEffects(t, e, map[Tip]*pb.Effect{base: cutEffect(base)})
+
 	fetches := 0
 	e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 		if tip != historical {
 			t.Fatalf("unexpected fetch %v", tip)
 		}
+
 		fetches++
+
 		return wireEffect(cutEffect(historical, base)), nil
 	}}
 
 	key := logicalAddress("k")
+
 	e.index.Insert("k", nil, keytrie.NewTipSet(base))
+
 	frontier := e.index.Contains("k")
 	if err := e.prepareDag(newDag(e, key, ""), key, []Tip{historical}); err != nil {
 		t.Fatal(err)
 	}
+
 	if fetches != 1 || e.index.Contains("k") != frontier {
 		t.Fatalf("historical read fetched %d effects, frontier %v", fetches, e.index.Contains("k").Tips())
 	}
+
 	e.installIngestedTips(key, base)
 	requireFrontier(t, e, base)
 }

@@ -67,10 +67,10 @@ func TestClosureEnumeratesSharedBindOnce(t *testing.T) {
 				frontiers.add(logicalAddress(key), bind)
 			}
 
-			op.publishBatch(frontiers)
+			op.publishBatch(frontiers, nil)
 			// Re-publication must reuse the same discovery, including bind-wide
 			// enumeration, while preserving every key's separate dependency.
-			op.publishBatch(frontiers)
+			op.publishBatch(frontiers, nil)
 
 			if scans != 1 || vertices[bind] != count || len(edges) != count {
 				t.Fatalf("scans=%d bind projections=%d edges=%d; want 1, %d, %d", scans, vertices[bind], len(edges), count, count)

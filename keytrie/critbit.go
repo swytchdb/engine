@@ -131,6 +131,7 @@ type Critbit[T any] struct {
 	lastKDir       atomic.Int32  // direction of the last k change (+1/-1/0)
 	lastAdaptCheck atomic.Uint64 // eviction count at the last adapt check
 	evictDecider   func(key string) bool
+	evictDetach    func(key string, data *T) bool
 	evictNotify    func(key string, tips []EffectRef, data *T)
 	// underPressure reports whether the consumer is currently over its eviction
 	// target — the keytrie analogue of CloxCache's instantaneous

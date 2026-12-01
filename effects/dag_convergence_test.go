@@ -75,7 +75,7 @@ func TestTopoCollectStopsAtConvergedSnapshot(t *testing.T) {
 					d := newDag(e, logicalAddress("key"), "")
 					d.nodes = make(map[Tip]*pb.Effect)
 					before, _, _ := e.effectCache.Stats()
-					paths, err := d.topoCollect(tc.tips, true)
+					paths, err := d.topoCollect(tc.tips)
 					after, _, _ := e.effectCache.Stats()
 
 					if err != nil {
@@ -109,7 +109,7 @@ func BenchmarkTopoCollectConvergedSnapshot(b *testing.B) {
 				d := newDag(e, logicalAddress("key"), "")
 
 				d.nodes = make(map[Tip]*pb.Effect)
-				if _, err := d.topoCollect([]Tip{left, right, left}, true); err != nil {
+				if _, err := d.topoCollect([]Tip{left, right, left}); err != nil {
 					b.Fatal(err)
 				}
 			}

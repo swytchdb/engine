@@ -162,7 +162,7 @@ func (d *dag) prepare(tips []Tip) error {
 	d.topoOrder = nil
 	d.nodes = make(map[Tip]*pb.Effect)
 
-	if _, err := d.topoCollect(tips, true); err != nil {
+	if _, err := d.topoCollect(tips); err != nil {
 		return err
 	}
 
@@ -185,6 +185,7 @@ func (d *dag) prepare(tips []Tip) error {
 
 		if eff == nil {
 			d.logMissingPaths(tips, tip)
+
 			return fmt.Errorf("reconstruct %q: effect %v: %w", d.key, tip, errEffectNotResident)
 		}
 
@@ -210,24 +211,29 @@ func (d *dag) logMissingPaths(tips []Tip, tip Tip) {
 	// Postorder lets us recover a failing path from each affected
 	// tip using only the vertices this read already selected.
 	next := map[Tip]Tip{tip: {}}
+
 	for _, child := range d.topoOrder {
 		for ref := range keyDeps(d.key, d.nodes[child]) {
 			dep := r(ref)
 			if _, reaches := next[dep]; reaches {
 				next[child] = dep
+
 				break
 			}
 		}
 	}
+
 	for _, root := range tips {
 		if _, reaches := next[root]; !reaches {
 			continue
 		}
+
 		path := []Tip{root}
 		for t := root; t != tip; {
 			t = next[t]
 			path = append(path, t)
 		}
+
 		slog.Debug("reconstruct: missing dependency path", "key", d.key, "txn", d.activeTxnID,
 			"tips", tips, "lca", d.lcaTip, "missing", tip, "path", path)
 	}
@@ -489,11 +495,14 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 	}
 
 	var coverage *compactionCoverage
+
 	history := &dag{key: d.key, nodes: d.nodes}
 	if d.compact {
 		proof := compactionPool.Get().(*compactionCoverage)
 		defer proof.recycle()
+
 		d.engine.historyBoundary(d.key, &proof.boundary, &proof.roots)
+
 		indexed := d.engine.index.ContainsInternal(d.key).Tips()
 		if !proof.boundary.missingHeartbeat && proof.matchesIndex(indexed, tips) &&
 			proof.project(d.engine, d.key, indexed, proof.boundary.oldest) && proof.project(d.engine, d.key, indexed, proof.boundary.heartbeat) {
@@ -502,18 +511,21 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 			coverage = proof
 		}
 	}
+
 	paths, err := history.collectPaths([]Tip{d.lcaTip}, false, coverage)
 	if err != nil {
 		return err
 	}
 
 	var cut Tip
+
 	if coverage != nil {
 		boundary := &coverage.boundary
 		cut = paths[history.lcaTip].parent
 
 		coverage.witnesses = append(coverage.witnesses[:0], make([]Tip, len(boundary.peers))...)
 		known := coverage.witnesses
+
 		for _, tip := range history.topoOrder {
 			for i, peer := range boundary.peers {
 				if (tip[0] == peer.Node && tip[1] <= peer.Minted) ||
@@ -548,6 +560,7 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 					"peers", coverage.boundary.peers, "witnesses", coverage.witnesses,
 					"read_lca", d.lcaTip, "common_lca", history.lcaTip, "cut", cut, "release", release)
 			}
+
 			for _, tip := range release {
 				d.engine.effectCache.decrefChainNode(d.key, tip)
 			}
@@ -568,6 +581,7 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 	if coverage != nil {
 		trimmed = trimmed[:coverage.trimEnd]
 	}
+
 	for _, tip := range trimmed {
 		if tip != d.lcaTip {
 			delete(d.nodes, tip)
@@ -605,17 +619,21 @@ func (c *compactionCoverage) matchesIndex(indexed, tips []Tip) bool {
 	if slices.Equal(indexed, tips) {
 		return true
 	}
+
 	if len(indexed) != len(tips) {
 		return false
 	}
+
 	for _, t := range tips {
 		c.seen[t] = struct{}{}
 	}
+
 	for _, t := range indexed {
 		if _, ok := c.seen[t]; !ok {
 			return false
 		}
 	}
+
 	return true
 }
 
@@ -638,6 +656,7 @@ type compactionEdge struct{ child, dependency int }
 func (c *compactionCoverage) ancestors(order []Tip, cut int) []Tip {
 	c.covered = append(c.covered[:0], make([]bool, cut+1)...)
 	covered := c.covered
+
 	covered[cut] = true
 	for _, edge := range slices.Backward(c.edges) {
 		if edge.child <= cut && covered[edge.child] {
@@ -646,12 +665,15 @@ func (c *compactionCoverage) ancestors(order []Tip, cut int) []Tip {
 	}
 
 	release := c.release[:0]
+
 	for i, eligible := range covered[:cut] {
 		if eligible {
 			release = append(release, order[i])
 		}
 	}
+
 	c.release = release
+
 	return release
 }
 
@@ -686,8 +708,8 @@ func (paths dagPaths) intersect(a, b Tip) Tip {
 // path from it. A snapshot's parent is the next such snapshot in its ancestry.
 // Intersecting those chains at forks establishes the LCA without depending on
 // discovery order. The order numbers are local DFS positions, not clocks.
-func (d *dag) topoCollect(tips []Tip, stopAtSnapshot bool) (dagPaths, error) {
-	return d.collectPaths(tips, stopAtSnapshot, nil)
+func (d *dag) topoCollect(tips []Tip) (dagPaths, error) {
+	return d.collectPaths(tips, true, nil)
 }
 
 func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compactionCoverage) (dagPaths, error) {
@@ -698,6 +720,7 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 	} else {
 		paths = make(dagPaths)
 	}
+
 	resident := func(tip Tip) *pb.Effect {
 		if eff, seen := d.nodes[tip]; seen {
 			return eff
@@ -708,6 +731,7 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 				return eff
 			}
 		}
+
 		var eff *pb.Effect
 		if d.engine != nil && d.engine.effectCache != nil {
 			eff, _ = d.engine.effectCache.Get(tip)
@@ -718,6 +742,7 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 		} else {
 			d.nodes[tip] = eff
 		}
+
 		return eff
 	}
 
@@ -806,6 +831,7 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 		}
 
 		p.order = len(d.topoOrder)
+
 		if coverage != nil {
 			for _, dep := range deps {
 				if dep.eff != nil {
@@ -827,23 +853,30 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 		if err != nil {
 			return nil, err
 		}
+
 		d.lcaTip = p.root
+
 		coverage.trimEnd = len(d.topoOrder)
 		for _, tip := range coverage.roots {
 			p, err := visit(tip)
 			if err != nil {
 				return nil, err
 			}
+
 			if p.data {
 				d.lcaTip = paths.intersect(d.lcaTip, p.root)
 			}
+
 			if d.lcaTip == (Tip{}) {
 				break
 			}
 		}
+
 		coverage.order = d.topoOrder
+
 		return paths, nil
 	}
+
 	sorted := make([]dagTip, 0, len(tips))
 
 	for _, tip := range tips {

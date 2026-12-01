@@ -275,6 +275,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 	pm.SetKeyFilterProvider(engine)
 
 	engine.SetBroadcaster(pm)
+
 	if err := pm.Start(ctx); err != nil {
 		return nil, fmt.Errorf("failed to start peer manager: %w", err)
 	}

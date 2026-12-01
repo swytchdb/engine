@@ -748,6 +748,9 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	// buffer. A new subscription outlives that command, so own the map/trie key
 	// before publishing any state. The already-subscribed path above remains
 	// allocation-free.
+	e.effectCache.holdAdmission(key)
+	defer e.effectCache.finishPublication(key)
+
 	ownedKey := e.retainKey(key)
 
 	state := &subscriptionState{ready: make(chan struct{}), ownedKey: true}
@@ -1043,9 +1046,12 @@ func (e *Engine) walkAndInstall(key string, tips []Tip) (installed, skipped int)
 		// op.validateArrival = func() error { return newDag(e, key, "").prepare([]Tip{tipOff}) }
 		_, _, err := op.publish(key, []Tip{tipOff}, true)
 		op.release()
+
 		if err != nil {
 			slog.Debug("walkAndInstall: skipping unreachable tip", "key", key, "tip", tipOff, "error", err)
+
 			skipped++
+
 			continue
 		}
 
@@ -1430,7 +1436,7 @@ func (e *Engine) walkBindEvidence(key string, tips []Tip, visit func(Tip, *pb.Ef
 		d.topoOrder = nil
 		d.lcaTip = Tip{}
 
-		paths, err := d.topoCollect(tips, true)
+		paths, err := d.topoCollect(tips)
 		if err != nil {
 			// Tolerant callers still inspect cyclic evidence. Use the collected
 			// key records without claiming a common snapshot or walking again.

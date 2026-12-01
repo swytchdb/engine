@@ -188,7 +188,7 @@ func TestFrontierCutResidentPhasePrecedesRemoteLoads(t *testing.T) {
 	e.broadcaster = &cutBroadcaster{load: func(Tip) ([]byte, error) {
 		for dep, parent := range map[Tip]Tip{x: a, y: b} {
 			v := e.effectCache.getVertex(dep)
-			if got, ok := v.firstParent(logicalAddress("k")); !ok || got != parent {
+			if got, ok := v.firstParent(logicalAddress("k"), e.effectCache.admissionEpoch(logicalAddress("k"))); !ok || got != parent {
 				t.Fatalf("remote load began before resident edge %v -> %v was visited", parent, dep)
 			}
 		}

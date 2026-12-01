@@ -100,6 +100,7 @@ func appendHistoricalDeps(stack []Tip, key string, eff *pb.Effect) []Tip {
 		// alone can skip intervening writes, so it is not a substitute.
 		stack = appendRefs(stack, eff.GetDeps())
 	}
+
 	return stack
 }
 

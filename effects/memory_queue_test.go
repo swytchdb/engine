@@ -99,11 +99,10 @@ func TestMemoryReleaseBufferCapacityExcludedButOwnedStateCharged(t *testing.T) {
 	}
 
 	key := e.retainKey("queued-primary")
-	tips := make([]Tip, 1, 32)
 	ls := &leafState{}
-	e.releaseItems = append(e.releaseItems, evictedKey{key: key, tips: tips, ls: ls, ownedKey: true})
+	e.releaseItems = append(e.releaseItems, evictedKey{key: key, ls: ls, ownedKey: true})
 
-	want := memsize.Alloc(int64(cap(tips))*int64(unsafe.Sizeof(Tip{}))) + memsize.Alloc(int64(unsafe.Sizeof(*ls)))
+	want := memsize.Alloc(int64(unsafe.Sizeof(*ls)))
 	if got := e.residentMemory().DeferredBytes; got != want {
 		t.Fatalf("deferred primary state charge=%d want=%d", got, want)
 	}

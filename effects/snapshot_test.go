@@ -110,6 +110,7 @@ func newSnapshotEngine(log *snapshotLog) *Engine {
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
 	}
+	e.index.SetEvictDetachInternal(e.detachEvictedKey)
 	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
 	// Seed the engine's offset counter far above snapshotLog's faked offset space
 	// (base 100, +100/effect). In production every effect — data, subscription,

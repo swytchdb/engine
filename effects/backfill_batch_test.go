@@ -1,7 +1,9 @@
 package effects
 
 import (
+	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -37,7 +39,7 @@ func TestBackfillBatchDefersAllKeysAndSharesClosure(t *testing.T) {
 
 		return e.index.InsertInternal(key, old, next)
 	}
-	op.publishBatch(frontiers)
+	op.publishBatch(frontiers, nil)
 
 	for _, key := range keys {
 		requireCutTips(t, e.index.Contains(key).Tips(), []Tip{latest})
@@ -100,6 +102,7 @@ func TestNackBatchPublishesOnlyAdvertisedKeysAfterAllGroups(t *testing.T) {
 	}
 
 	requireCutTips(t, e.index.Contains("a").Tips(), []Tip{latest})
+
 	if e.index.Contains("b").Len() != 0 {
 		t.Fatal("NACK history published an unadvertised sibling")
 	}
@@ -142,7 +145,7 @@ func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
 
 		return e.index.InsertInternal(key, old, next)
 	}
-	op.publishBatch(frontiers)
+	op.publishBatch(frontiers, nil)
 	requireCutTips(t, e.index.Contains("a").Tips(), []Tip{latest})
 	requireCutTips(t, e.index.Contains("b").Tips(), []Tip{latest, concurrent})
 
@@ -202,4 +205,112 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 
 	e.installIngestedFrontiers(frontiers, nil)
 	requireCutTips(t, e.index.Contains("b").Tips(), []Tip{bind})
+}
+
+type timeoutHistoryBroadcaster struct{ historyBroadcaster }
+
+func (*timeoutHistoryBroadcaster) FetchFromAny(*pb.EffectRef, FetchHint) ([]byte, error) {
+	return nil, context.DeadlineExceeded
+}
+
+func TestBatchHistoryProgressWithPartialClosure(t *testing.T) {
+	for _, tc := range []struct {
+		name                                          string
+		associated, advertised, strict                bool
+		healthyProjection, transitive, indexedFailure bool
+	}{
+		{name: "unrelated precheck", advertised: true},
+		{name: "strict rejects unrelated failure", advertised: true, strict: true},
+		{name: "required advertised projection", associated: true, advertised: true},
+		{name: "required evidence projection", associated: true},
+		{name: "healthy projection alongside unrelated advertisement", associated: true, advertised: true, healthyProjection: true},
+		{name: "required transitive evidence", associated: true, transitive: true},
+		{name: "required existing index on associated key", associated: true, healthyProjection: true, indexedFailure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newSnapshotEngine(nil)
+			defer func() { _ = e.Close() }()
+
+			preSubscribe(e, "a", "b", "c", "d")
+
+			bc := &timeoutHistoryBroadcaster{}
+			e.broadcaster = bc
+			a, b, c := Tip{1, 5}, Tip{2, 5}, Tip{3, 5}
+			base, shared, missing := Tip{1, 1}, Tip{1, 2}, Tip{2, 1}
+			first := cutEffect(a)
+			second := cutEffect(b, missing)
+			first.Key, second.Key = []byte("a"), []byte("b")
+
+			records := map[Tip]*pb.Effect{a: first, b: second, c: scalarSet("c", "ready")}
+			if tc.associated {
+				first.Deps = toPbRefs([]Tip{shared})
+
+				projection := missing
+				if tc.healthyProjection {
+					projection = Tip{2, 2}
+					records[projection] = scalarSet("b", "ready")
+					second.Deps = toPbRefs([]Tip{shared, missing})
+				} else {
+					second.Deps = toPbRefs([]Tip{shared})
+				}
+
+				if tc.transitive {
+					projection = Tip{2, 3}
+					local := Tip{2, 4}
+					records[local] = scalarSet("b", "base")
+					records[projection] = historyTestBind("nested", "b", local, "d", missing)
+				}
+
+				records[base] = scalarSet("a", "base")
+				records[shared] = historyTestBind("shared", "a", base, "b", projection)
+			}
+
+			putCutEffects(t, e, records)
+
+			if tc.indexedFailure {
+				e.index.Insert("b", nil, keytrie.NewTipSet(b))
+			}
+
+			f := make(ingestedFrontiers)
+			f.add(logicalAddress("a"), a)
+			f.add(logicalAddress("c"), c)
+
+			if tc.advertised {
+				f.add(logicalAddress("b"), b)
+			}
+
+			if tc.strict {
+				if err := e.installBindFrontiers(f); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("strict result: %v", err)
+				}
+
+				if e.index.Contains("a").Len() != 0 || len(bc.processed) != 0 {
+					t.Fatal("strict batch published or recorded progress")
+				}
+
+				return
+			}
+
+			e.installIngestedFrontiers(f, nil)
+			requireCutTips(t, e.index.Contains("a").Tips(), []Tip{a})
+
+			if tc.advertised {
+				requireCutTips(t, e.index.Contains("b").Tips(), []Tip{b})
+			}
+
+			wantA := !tc.associated || tc.healthyProjection && !tc.indexedFailure
+			if slices.Contains(bc.processed, a) != wantA || slices.Contains(bc.processed, b) || !slices.Contains(bc.processed, c) {
+				t.Fatalf("processed %v, want c and a only when independent", bc.processed)
+			}
+		})
+	}
+}
+
+func historyTestBind(txn, key string, local Tip, other string, projection Tip) *pb.Effect {
+	return &pb.Effect{Key: []byte(key), TxnId: txn, Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
+		Keys: []*pb.TransactionalBindEffect_KeyBind{
+			{Key: []byte(key), NewTip: toPbRef(local)},
+			{Key: []byte(other), NewTip: toPbRef(projection)},
+		},
+	}}}
 }

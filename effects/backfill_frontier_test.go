@@ -29,18 +29,23 @@ func (e *Engine) handleBackfill(notify *pb.OffsetNotify) error {
 	if err := e.ingestBackfill(notify); err != nil {
 		return err
 	}
+
 	eff, ok := e.effectCache.Get(r(notify.GetOrigin()))
 	if !ok {
 		return nil
 	}
+
 	key := string(eff.GetIKey())
 	group := keyNacks{key: key, wireKey: []byte(wireKey(key)), details: []*pb.NackTipDetail{{Ref: notify.GetOrigin()}}}
 	frontiers := make(ingestedFrontiers)
+
 	verdicts := make(verdictMap)
 	if err := e.ingestNackKey(group, frontiers, verdicts); err != nil {
 		return err
 	}
+
 	e.installIngestedFrontiers(frontiers, verdicts)
+
 	return nil
 }
 

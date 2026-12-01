@@ -89,11 +89,14 @@ func TestReadsPreserveAssociatedFrontiers(t *testing.T) {
 				if err := e.prepareDag(root, logicalAddress("winner"), []Tip{branch}); err != nil {
 					t.Fatal(err)
 				}
+
 				if e.index.Contains("other") != frontier {
 					t.Fatal("reading a bind published its associated branch")
 				}
 			}
+
 			e.installIngestedTips(logicalAddress("winner"), branch)
+
 			if e.index.Contains("other") != frontier {
 				t.Fatal("single-key ingestion published an associated branch")
 			}

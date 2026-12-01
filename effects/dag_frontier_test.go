@@ -162,6 +162,7 @@ func TestReconstructionPreservesIndexedFrontier(t *testing.T) {
 			log := newSnapshotLog()
 			e := newSnapshotEngine(log)
 			preSubscribe(e, "k")
+
 			root := log.putEffect(&pb.Effect{
 				Key: []byte("k"), Hlc: sTs(1), NodeId: 1,
 				Kind: &pb.Effect_Data{Data: scalarInsertInt(pb.MergeRule_ADDITIVE_INT, 1)},

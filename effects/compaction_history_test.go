@@ -131,6 +131,7 @@ func (b *historyBroadcaster) HistoryProgress() []HistoryProgress {
 			progress[i].Heartbeat = time.Now()
 		}
 	}
+
 	return progress
 }
 func (b *historyBroadcaster) RecordHistorySent(pb.NodeID, uint64) {}
@@ -172,6 +173,7 @@ func TestCompactionRequiresSubscriberEvidence(t *testing.T) {
 				latest:     {Key: []byte("k"), Deps: toPbRefs([]Tip{tc.witness}), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}},
 			} {
 				eff.NodeId = tip[0]
+
 				eff.Hlc = sTs(int64(tip[1]))
 				if err := e.effectCache.Put(tip, eff); err != nil {
 					t.Fatal(err)
@@ -214,35 +216,46 @@ func TestCompactionRequiresSubscriberEvidence(t *testing.T) {
 func TestCommitCoversReadRootsBeforeRetiringTransaction(t *testing.T) {
 	e := newTestEngine(nil)
 	defer func() { _ = e.Close() }()
+
 	preSubscribe(e, "a", "b")
 	historicalTestWrite(t, e, map[string]string{"a": "old", "b": "old"}, false)
 
 	tx := e.NewContext()
+
 	tx.BeginTx()
 	defer tx.Abort()
+
 	txnID := tx.txnID
+
 	before := map[string]Tip{}
 	for _, key := range []string{"a", "b"} {
 		before[key] = e.index.Contains(key).Tips()[0]
 		if _, _, err := tx.GetSnapshot(key); err != nil {
 			t.Fatal(err)
 		}
+
 		if err := tx.Emit(scalarSet(key, "new")); err != nil {
 			t.Fatal(err)
 		}
 	}
+
 	check := func(key string, tracked bool) {
 		t.Helper()
+
 		proof := compactionPool.Get().(*compactionCoverage)
 		defer proof.recycle()
+
 		e.historyBoundary(logicalAddress(key), &proof.boundary, &proof.roots)
+
 		if slices.Contains(proof.roots, before[key]) != tracked {
 			t.Fatalf("key %s roots %v, tracked=%t", key, proof.roots, tracked)
 		}
+
 		frontier := e.index.Contains(key).Tips()
 		if len(frontier) != 1 {
 			t.Fatalf("key %s frontier %v", key, frontier)
 		}
+
 		eff, _ := e.effectCache.Get(frontier[0])
 		if verdict, ok := eff.GetSnapshot().GetTxnVerdicts()[txnID]; !ok || verdict != pb.Verdict_WON {
 			t.Fatalf("key %s has no indexed commit verdict for %s", key, txnID)
@@ -251,16 +264,20 @@ func TestCommitCoversReadRootsBeforeRetiringTransaction(t *testing.T) {
 	calls := 0
 	e.OnKeyDataAdded = func(string) {
 		calls++
+
 		for key := range before {
 			check(key, true)
 		}
 	}
+
 	if err := tx.Flush(); err != nil {
 		t.Fatal(err)
 	}
+
 	if calls != 2 {
 		t.Fatalf("got %d commit notifications", calls)
 	}
+
 	for key := range before {
 		check(key, false)
 	}
@@ -273,58 +290,78 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 		t.Run(source, func(t *testing.T) {
 			now := time.Now()
 			b := &historyBroadcaster{}
+
 			e := newTestEngine(b)
 			defer func() { _ = e.Close() }()
+
 			preSubscribe(e, "k")
+
 			key := logicalAddress("k")
 			base, previous, latest := Tip{42, 1}, Tip{42, 2}, Tip{42, 3}
+
 			e.nextOff.Store(10)
+
 			data := cutEffect(base)
 			data.Hlc = sTs(now.Add(-3 * time.Minute).UnixNano())
 			putCutEffects(t, e, map[Tip]*pb.Effect{base: data})
 			e.index.Insert("k", nil, keytrie.NewTipSet(base))
+
 			tx := e.NewContext()
 			defer tx.Abort()
+
 			if source == "transaction" {
 				tx.BeginTx()
+
 				if _, _, err := tx.GetSnapshot("k"); err != nil {
 					t.Fatal(err)
 				}
 			} else {
 				b.peerIDs = []pb.NodeID{2, 3}
 				b.progress = []HistoryProgress{{Node: 2, Processed: latest[1], Heartbeat: now}, {Node: 3, Processed: latest[1], Heartbeat: now.Add(-2 * time.Minute)}}
+
 				e.addPeerSubscriber(key, 2)
 				e.addPeerSubscriber(key, 3)
 			}
+
 			for i, tip := range []Tip{previous, latest} {
 				snap := cutEffect(tip, Tip{42, tip[1] - 1})
 				snap.Hlc = sTs(now.Add(-time.Minute + time.Duration(i)*time.Second).UnixNano())
 				snap.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
 				putCutEffects(t, e, map[Tip]*pb.Effect{tip: snap})
 			}
+
 			e.installIngestedTips(key, latest)
+
 			compact := func() {
 				t.Helper()
+
 				d := newDag(e, key, "")
+
 				d.compact = true
 				if err := d.prepare(e.index.ContainsInternal(key).Tips()); err != nil {
 					t.Fatal(err)
 				}
+
 				if d.lcaTip != latest {
 					t.Fatalf("retention changed the read LCA to %v", d.lcaTip)
 				}
+
 				e.reclaimUnreferenced()
 			}
 			compact()
+
 			if e.effectCache.getVertex(previous).root() {
 				t.Fatal("released below an in-use frontier")
 			}
+
 			if source == "transaction" {
 				tx.Abort()
 			} else {
 				b.progress[1].Heartbeat = now
 			}
+
 			compact()
+
 			if !e.effectCache.getVertex(previous).root() {
 				t.Fatal("boundary failed to advance after retention ended")
 			}
@@ -386,18 +423,23 @@ func TestCompactionExcludesCrossKeyObservation(t *testing.T) {
 		folded: cutEffect(folded), previous: cutEffect(previous, foreign, folded),
 		latest: cutEffect(latest, previous),
 	}
+
 	nodes[foreign].Key = []byte("other")
 	for _, tip := range []Tip{previous, latest} {
 		nodes[tip].Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
 	}
+
 	putCutEffects(t, e, nodes)
 	e.index.Insert("k", nil, keytrie.NewTipSet(latest))
 	d := newDag(e, logicalAddress("k"), "")
+
 	d.compact = true
 	if err := d.prepare([]Tip{latest}); err != nil {
 		t.Fatal(err)
 	}
+
 	e.reclaimUnreferenced()
+
 	for tip := range nodes {
 		if _, present := e.effectCache.Get(tip); present != (tip != folded) {
 			t.Fatalf("tip %v resident=%t, only %v should be reclaimed", tip, present, folded)
@@ -703,24 +745,31 @@ func BenchmarkReclamationReadRoots(b *testing.B) {
 		b.Run(fmt.Sprint(width), func(b *testing.B) {
 			e := newTestEngine(nil)
 			defer func() { _ = e.Close() }()
+
 			key := logicalAddress("k")
+
 			previous, latest := Tip{42, 1}, Tip{42, 2}
 			for _, t := range []Tip{previous, latest} {
 				snap := cutEffect(t)
 				snap.Hlc = sTs(1)
+
 				snap.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
 				if t == latest {
 					snap.Deps = toPbRefs([]Tip{previous})
 				}
+
 				if err := e.effectCache.Put(t, snap); err != nil {
 					b.Fatal(err)
 				}
 			}
+
 			e.index.Insert("k", nil, keytrie.NewTipSet(latest))
 			e.nextOff.Store(uint64(width + 3))
 			tx := e.NewContext()
+
 			tx.BeginTx()
 			defer tx.Abort()
+
 			roots := make([]Tip, width)
 			for i := range roots {
 				roots[i] = Tip{42, uint64(3 + i)}
@@ -728,18 +777,22 @@ func BenchmarkReclamationReadRoots(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+
 			e.retainReadTips(&tx.history, key, roots)
 			d := newDag(e, key, "")
 			d.compact = true
 			d.lcaTip = latest
 			snap, _ := e.effectCache.Get(latest)
 			d.nodes = map[Tip]*pb.Effect{latest: snap}
+
 			tips := e.index.ContainsInternal(key).Tips()
 			if err := d.trimAncestorsOfLCA(tips); err != nil {
 				b.Fatal(err)
 			}
+
 			b.ReportAllocs()
 			b.ResetTimer()
+
 			for range b.N {
 				if err := d.trimAncestorsOfLCA(tips); err != nil {
 					b.Fatal(err)

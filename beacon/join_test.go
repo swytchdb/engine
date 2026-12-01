@@ -147,6 +147,7 @@ func TestJoinExchangesCachedMembershipAndAttemptsDiscoveredPeers(t *testing.T) {
 		t.Cleanup(pm.Stop)
 
 		e.SetBroadcaster(pm)
+
 		if err := pm.Start(ctx); err != nil {
 			t.Fatal(err)
 		}

@@ -200,6 +200,7 @@ func (s *transactionSnapshot) prepare(ctx context.Context, requested []string) e
 	for key, anchors := range view.anchors {
 		selected := view.frontiers[key].resolved
 		s.engine.retainReadTips(s.history, key, selected, s.engine.resolveTipDeps(selected), anchors)
+
 		if s.views[key] == nil {
 			s.views[key] = view
 		}

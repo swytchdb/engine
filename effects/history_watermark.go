@@ -88,18 +88,23 @@ func (e *Engine) retainReadTips(o *historyOverlay, key string, groups ...[]Tip) 
 	if o == nil {
 		return
 	}
+
 	e.historyMu.Lock()
 	defer e.historyMu.Unlock()
+
 	for _, tips := range groups {
 		if len(tips) == 0 {
 			continue
 		}
+
 		if o.reads == nil {
 			o.reads = make(map[string]map[Tip]struct{})
 		}
+
 		if o.reads[key] == nil {
 			o.reads[key] = make(map[Tip]struct{}, len(tips))
 		}
+
 		for _, tip := range tips {
 			o.reads[key][tip] = struct{}{}
 		}
@@ -185,14 +190,17 @@ type historyBoundary struct {
 
 func (e *Engine) historyBoundary(key string, h *historyBoundary, roots *[]Tip) {
 	e.historyMu.Lock()
+
 	h.overlays = e.historyOverlays != nil
 	for o := e.historyOverlays; o != nil; o = o.next {
 		if h.oldest.IsZero() || o.started.Before(h.oldest) {
 			h.oldest = o.started
 		}
+
 		for t := range o.reads[key] {
 			*roots = append(*roots, t)
 		}
+
 		if o == e.historyOverlays {
 			for _, p := range o.progress {
 				h.limits[p.Node] = p
@@ -200,12 +208,15 @@ func (e *Engine) historyBoundary(key string, h *historyBoundary, roots *[]Tip) {
 		} else {
 			for node, limit := range h.limits {
 				var pinned HistoryProgress
+
 				for _, p := range o.progress {
 					if p.Node == node {
 						pinned = p
+
 						break
 					}
 				}
+
 				limit.Minted = min(limit.Minted, pinned.Minted)
 				limit.Processed = min(limit.Processed, pinned.Processed)
 				h.limits[node] = limit
@@ -214,16 +225,19 @@ func (e *Engine) historyBoundary(key string, h *historyBoundary, roots *[]Tip) {
 	}
 
 	e.historyMu.Unlock()
+
 	subscribers := e.PeerSubscribersInternal(key)
 	if len(subscribers) == 0 {
 		return
 	}
+
 	var members []pb.NodeID
 	if e.broadcaster != nil {
 		members = e.broadcaster.PeerIDs()
 	}
 
 	progress := e.historyProgress()
+
 	for _, peer := range subscribers {
 		if !slices.Contains(members, peer) {
 			continue
@@ -240,6 +254,7 @@ func (e *Engine) historyBoundary(key string, h *historyBoundary, roots *[]Tip) {
 
 		if p.Heartbeat.IsZero() {
 			h.missingHeartbeat = true
+
 			return
 		}
 		// Translate monotonic elapsed time into the Engine clock domain.
@@ -265,39 +280,52 @@ func (c *compactionCoverage) project(e *Engine, key string, tips []Tip, when tim
 	if when.IsZero() {
 		return true
 	}
+
 	at := stn.Sample{Domain: uint64(e.nodeID), Tick: when.UnixNano()}
+
 	clear(c.seen)
+
 	clocks := e.clockEvidence()
+
 	c.stack = append(c.stack[:0], tips...)
 	for len(c.stack) > 0 {
 		last := len(c.stack) - 1
 		t := c.stack[last]
+
 		c.stack = c.stack[:last]
 		if _, ok := c.seen[t]; ok {
 			continue
 		}
+
 		c.seen[t] = struct{}{}
+
 		eff, ok := e.effectCache.Get(t)
 		if !ok {
 			return false
 		}
+
 		if !effectHasAddress(eff, key) {
 			continue
 		}
+
 		lower, upper, err := clocks.Difference(at, effectSample(eff))
 		if err != nil {
 			return false
 		}
+
 		if lower <= 0 {
 			c.roots = append(c.roots, t)
 			if _, pending := e.pendingTxTips.Load(t); pending {
 				c.roots = append(c.roots, e.resolveTipDeps([]Tip{t})...)
 			}
 		}
+
 		if upper <= 0 {
 			continue
 		}
+
 		before := len(c.stack)
+
 		c.stack = appendHistoricalDeps(c.stack, key, eff)
 		if len(c.stack) == before && eff.GetSubscription() == nil {
 			// An empty historical value can require walking all the way to
@@ -305,5 +333,6 @@ func (c *compactionCoverage) project(e *Engine, key string, tips []Tip, when tim
 			c.roots = append(c.roots, t)
 		}
 	}
+
 	return true
 }

@@ -196,6 +196,7 @@ func (s *peerClockStats) observeEcho(sent time.Time, rawOffsetOut int64) {
 	if sent.After(s.lastEcho) {
 		s.lastEcho = sent
 	}
+
 	s.offsetOut.push(rawOffsetOut)
 }
 
