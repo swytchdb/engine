@@ -160,7 +160,13 @@ func (m *mockLogReader) ReadEffect(_ *pb.EffectRef) ([]byte, error) {
 
 // startNNodeCluster starts N peer managers with OS-assigned ports and wires them together.
 // Blocks until all QUIC connections and heartbeat symmetry are established.
-func startNNodeCluster(t testing.TB, handlers []EffectHandler, logReaders []LogReader, identities ...NodeId) []*PeerManager {
+func startNNodeCluster(t testing.TB, handlers []EffectHandler, logReaders []LogReader) []*PeerManager {
+	t.Helper()
+
+	return startConfiguredNNodeCluster(t, handlers, logReaders, nil)
+}
+
+func startConfiguredNNodeCluster(t testing.TB, handlers []EffectHandler, logReaders []LogReader, beforeStart func(int, *PeerManager), identities ...NodeId) []*PeerManager {
 	t.Helper()
 
 	n := len(handlers)
@@ -206,6 +212,10 @@ func startNNodeCluster(t testing.TB, handlers []EffectHandler, logReaders []LogR
 		pms[i].serverTLS = tlsCfg
 
 		pms[i].clientTLS = tlsCfg
+		if beforeStart != nil {
+			beforeStart(i, pms[i])
+		}
+
 		if err := pms[i].Start(pmCtx); err != nil {
 			pmCancel()
 
