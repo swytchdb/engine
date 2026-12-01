@@ -114,20 +114,26 @@ func coldTestKey(t *testing.T, e *Engine, key string) {
 func TestGraphDurabilityLateFrontierNotification(t *testing.T) {
 	e := durableTestEngine(t, t.TempDir())
 	stopMemoryGovernorForTest(e)
+
 	const key = "key"
+
 	addr := logicalAddress(key)
 	durableSet(t, e, key, "seed")
+
 	if err := e.SyncStorage(); err != nil {
 		t.Fatal(err)
 	}
 
 	var paused atomic.Bool
+
 	published, resume := make(chan struct{}), make(chan struct{})
+
 	e.index.SetFrontierObserver(func(k string, ls *leafState, deleted bool) {
 		if k == addr && paused.CompareAndSwap(false, true) {
 			close(published)
 			<-resume
 		}
+
 		e.observeStorageFrontier(k, ls, deleted)
 	})
 
@@ -135,14 +141,20 @@ func TestGraphDurabilityLateFrontierNotification(t *testing.T) {
 	if err := c.Emit(scalarSet(key, "first")); err != nil {
 		t.Fatal(err)
 	}
+
 	done := make(chan struct{})
+
 	var flushErr error
+
 	go func() {
 		defer close(done)
+
 		flushErr = c.Flush()
 	}()
+
 	release := sync.OnceFunc(func() { close(resume) })
 	defer func() { release(); <-done }()
+
 	select {
 	case <-published:
 	case <-done:
@@ -151,13 +163,16 @@ func TestGraphDurabilityLateFrontierNotification(t *testing.T) {
 
 	first := e.index.ContainsInternal(addr)
 	durableSet(t, e, key, "second")
+
 	if err := e.SyncStorage(); err != nil {
 		t.Fatal(err)
 	}
+
 	current := e.index.ContainsInternal(addr)
 	if current == first || e.index.LoadDataInternal(addr).covered.Load() != current {
 		t.Fatal("second frontier was not published and covered")
 	}
+
 	_, tips, err := e.tier.store.Read(addr)
 	if err != nil || !slices.Equal(tips, current.Tips()) {
 		t.Fatalf("stored tips %v, want %v, read error %v", tips, current.Tips(), err)
@@ -165,13 +180,17 @@ func TestGraphDurabilityLateFrontierNotification(t *testing.T) {
 
 	release()
 	<-done
+
 	if flushErr != nil {
 		t.Fatal(flushErr)
 	}
+
 	if !e.EvictResident(key) {
 		t.Fatal("first eviction rejected the checkpoint after late frontier notification")
 	}
+
 	e.reclaimUnreferenced()
+
 	if got := durableValue(t, e, key); got != "second" {
 		t.Fatalf("hydrated %q, want second", got)
 	}
@@ -271,29 +290,37 @@ func TestQueuedCheckpointAfterCoveredEviction(t *testing.T) {
 	e := durableTestEngine(t, t.TempDir())
 	stopMemoryGovernorForTest(e)
 	durableSet(t, e, "key", "covered")
+
 	if err := e.SyncStorage(); err != nil {
 		t.Fatal(err)
 	}
 
 	// Hold an admitted full build until the governor has released resident history.
 	resume := make(chan struct{})
+
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
+
 	batch, err := e.tier.store.UpdateKey(logicalAddress("key"), true, func(key string, base []Tip, full bool) (*graphstore.Update, error) {
 		<-resume
+
 		return e.buildGraph(key, base, full)
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if !e.EvictResident("key") {
 		t.Fatal("covered key was not evicted")
 	}
+
 	e.reclaimUnreferenced()
 	release()
+
 	if err := batch.Wait(); err != nil {
 		t.Fatal(err)
 	}
+
 	if got := durableValue(t, e, "key"); got != "covered" {
 		t.Fatal(got)
 	}
@@ -303,21 +330,26 @@ func TestCheckpointAfterEvictionDuringFirstWrite(t *testing.T) {
 	dir := t.TempDir()
 	e := durableTestEngine(t, dir)
 	stopMemoryGovernorForTest(e)
+
 	c := e.NewContext()
 	if err := c.Emit(scalarSet("key", "new")); err != nil {
 		t.Fatal(err)
 	}
 	// Emit has published the subscription, but Flush has not published the value.
 	coldTestKey(t, e, "key")
+
 	if err := c.Flush(); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := e.SyncStorage(); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
+
 	reopened := durableTestEngine(t, dir)
 	if got := durableValue(t, reopened, "key"); got != "new" {
 		t.Fatal(got)
@@ -541,10 +573,7 @@ func TestGraphDurabilityConcurrentResidency(t *testing.T) {
 
 	// Match the governor's single-consumer reclaim discipline. Sampling alone
 	// releases ownership but leaves zero-reference vertices in the pool.
-	readers.Add(1)
-	go func() {
-		defer readers.Done()
-
+	readers.Go(func() {
 		for {
 			select {
 			case <-done:
@@ -555,13 +584,10 @@ func TestGraphDurabilityConcurrentResidency(t *testing.T) {
 				time.Sleep(time.Millisecond)
 			}
 		}
-	}()
+	})
 
 	for k := range 4 {
-		writers.Add(1)
-		go func() {
-			defer writers.Done()
-
+		writers.Go(func() {
 			key := fmt.Sprint("key", k)
 
 			for n := range 40 {
@@ -602,12 +628,9 @@ func TestGraphDurabilityConcurrentResidency(t *testing.T) {
 					c.Abort()
 				}
 			}
-		}()
+		})
 
-		readers.Add(1)
-		go func() {
-			defer readers.Done()
-
+		readers.Go(func() {
 			for {
 				select {
 				case <-done:
@@ -624,7 +647,7 @@ func TestGraphDurabilityConcurrentResidency(t *testing.T) {
 				e.index.EvictDataBatch(4, e.evictGraph)
 				time.Sleep(time.Millisecond)
 			}
-		}()
+		})
 	}
 
 	writers.Wait()
@@ -782,6 +805,7 @@ func TestColdCacheReaderWinsRefCounts(t *testing.T) {
 	e := &Engine{effectCache: p}
 	ls := new(leafState)
 	ls.cold.Store(true)
+
 	a, b, c := Tip{1, 1}, Tip{1, 2}, Tip{1, 3}
 	for _, id := range []Tip{a, b, c} {
 		eff := &pb.Effect{Key: []byte("k")}
@@ -793,8 +817,10 @@ func TestColdCacheReaderWinsRefCounts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+
 	check := func(ar, br, cr int32) {
 		t.Helper()
+
 		for id, want := range map[Tip]int32{a: ar, b: br, c: cr} {
 			v := p.getVertex(id)
 			if v == nil || v.refs.Load() != want {
@@ -807,24 +833,33 @@ func TestColdCacheReaderWinsRefCounts(t *testing.T) {
 	check(1, 2, 0)
 	// The governor sampled the old cache before the reader replaced it.
 	sampled := ls.subdag.Load()
+
 	publish(b, c)
+
 	if e.releaseResidentSubdag(ls, sampled) {
 		t.Fatal("stale eviction succeeded")
 	}
+
 	check(0, 2, 1)
+
 	if cs := ls.subdag.Load(); cs == nil || e.cachedDagBytes.Load() != cs.bytes {
 		t.Fatal("replacement cache charge")
 	}
+
 	if !e.releaseResidentSubdag(ls, ls.subdag.Load()) || e.cachedDagBytes.Load() != 0 {
 		t.Fatal("replacement not released cleanly")
 	}
+
 	check(0, 1, 0)
 	p.drainReclaim()
+
 	if p.EntryCount() != 1 || p.getVertex(b) == nil {
 		t.Fatal("incorrect survivors")
 	}
+
 	p.decrefChainNode(string(p.getVertex(b).eff.GetIKey()), b)
 	p.drainReclaim()
+
 	if p.EntryCount() != 0 {
 		t.Fatal("vertex leak")
 	}

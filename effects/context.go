@@ -33,6 +33,7 @@ import (
 	rand "math/rand/v2"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -45,15 +46,6 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// watchedKeyState records the state at WATCH time so that BeginTx and
-// flushTx can detect modifications via the causal structure.
-type watchedKeyState struct {
-	noopOffset Tip             // offset of the WATCH-time NOOP in the log
-	tips       *keytrie.TipSet // TipSet pointer AFTER the WATCH NOOP was flushed
-	hadData    bool            // key had actual data (non-nil filterSnapshot) at WATCH time
-	flushGen   uint64          // engine.flushGeneration at WATCH time
-}
-
 // Context tracks per-key state for dep chaining (Emit) and deferred
 // index update + broadcast (Flush). One Context per command invocation.
 // A context may be reused after Flush or Abort, but is not safe for concurrent use.
@@ -63,9 +55,9 @@ type Context struct {
 	inTx        bool
 	txnID       string
 	keys        map[string]*contextKey
-	pending     *contextChange              // linked pending states retained by this context and its savepoints
-	watchedKeys map[string]*watchedKeyState // keys registered via Watch with WATCH-time state
-	txSnapshot  *transactionSnapshot        // compact boundary and lazily captured causal history
+	pending     *contextChange       // linked pending states retained by this context and its savepoints
+	watchedKeys map[string][]Tip     // live frontier at the first WATCH of each key
+	txSnapshot  *transactionSnapshot // compact boundary and lazily captured causal history
 	history     historyOverlay
 	readErr     error // failed transactional reads must not flush queued writes
 
@@ -500,88 +492,50 @@ func (c *Context) getSnapshotFromTx(key string) (*pb.ReducedEffect, []Tip, error
 	return result, snapshotTips, nil
 }
 
-// Watch records a key for optimistic locking by emitting a NoopEffect
-// immediately and flushing it. This records the observation in the
-// causal log so all nodes can verify whether the key was modified
-// between WATCH and EXEC. The NOOP offset and post-flush TipSet pointer
-// are stored for comparison at BeginTx time.
-//
-// The NOOP carries the upcoming transaction's id so its observation can be
-// validated with that transaction. Other observations and snapshots may consume
-// it: only observing the bind establishes that the transaction has committed.
-//
-// Errors fail the WATCH: a read that can't be answered (e.g. the Cloud
-// consult failed for an evicted key) must not silently record hadData=false —
-// the EXEC verdict would then rest on a fabricated observation.
+// Observe returns the live subscribed frontier without reconstructing the value.
+func (c *Context) Observe(key string) ([]Tip, error) {
+	return c.ObserveInternal(logicalAddress(key))
+}
+
+// ObserveInternal uses a complete trie address. The caller owns the returned slice.
+func (c *Context) ObserveInternal(key string) ([]Tip, error) {
+	if c.engine.closed.Load() {
+		return nil, durability.ErrClosed
+	}
+
+	if err := c.engine.ensureSubscribedBlocking(key); err != nil {
+		return nil, err
+	}
+
+	return slices.Clone(c.engine.index.ContainsInternal(key).Tips()), nil
+}
+
+// Watch saves the current frontier for optimistic locking at EXEC.
 func (c *Context) Watch(key string) error {
 	return c.WatchInternal(logicalAddress(key))
 }
 
 // WatchInternal uses a complete trie address.
 func (c *Context) WatchInternal(key string) error {
-	// An observation writes a NOOP into causal history. Reuse the ordinary
-	// compaction path before recording it, including for read-only callers.
-	c.readOnly = false
-
-	if c.watchedKeys == nil {
-		c.watchedKeys = make(map[string]*watchedKeyState)
+	if _, watched := c.watchedKeys[key]; watched {
+		return nil
 	}
 
-	// Lazily materialize the txn id so the WATCH noop is tx-marked.
-	// The upcoming BeginTx (at MULTI/EXEC) inherits this id.
-	if c.txnID == "" {
-		c.txnID = c.engine.generateTxnID()
-	}
-
-	// Check if key has actual data BEFORE emitting the NOOP
-	snap, _, err := c.GetSnapshotInternal(key)
+	tips, err := c.ObserveInternal(key)
 	if err != nil {
 		return err
 	}
 
-	hadData := snap != nil
-
-	// Emit NOOP to record the observation in the causal log. We set
-	// TxnId explicitly because Emit only stamps it inside an active
-	// MULTI (c.inTx); WATCH is pre-MULTI but the noop still belongs
-	// to the upcoming tx.
-	if err := c.Emit(&pb.Effect{
-		Key: []byte(wireKey(key)), IKey: []byte(key),
-		TxnId: c.txnID,
-		Kind:  &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
-	}); err != nil {
-		slog.Error("Watch: NOOP emit failed", "key", key, "error", err)
-
-		return err
+	if c.watchedKeys == nil {
+		c.watchedKeys = make(map[string][]Tip)
 	}
 
-	// Capture the NOOP offset before Flush clears c.keys
-	noopOffset := c.keys[key].lastOffset
-
-	// Flush immediately so the NOOP is durable and in the index.
-	// ExecuteInto's post-handler Flush will be a no-op (c.keys empty).
-	if err := c.Flush(); err != nil {
-		return err
-	}
-
-	// Capture the post-flush TipSet pointer (immutable — pointer identity = equality)
-	tips := c.engine.index.ContainsInternal(key)
-	c.watchedKeys[key] = &watchedKeyState{
-		noopOffset: noopOffset,
-		tips:       tips,
-		hadData:    hadData,
-		flushGen:   c.engine.flushGeneration.Load(),
-	}
+	c.watchedKeys[strings.Clone(key)] = tips
 
 	return nil
 }
 
-// ClearWatches removes all watched keys. Called from UNWATCH, DISCARD,
-// and EXEC's pre-BeginTx abort paths — all cases where the upcoming
-// transaction is being discarded. Also drops the lazily-generated
-// txnID so the next WATCH/MULTI starts fresh; if we're already inside
-// MULTI/EXEC (c.inTx) the id is load-bearing for in-flight effects
-// and must be preserved.
+// ClearWatches removes the keys registered by WATCH.
 func (c *Context) ClearWatches() {
 	c.watchedKeys = nil
 
@@ -602,8 +556,6 @@ func (c *Context) BeginTx() {
 	c.engine.pinHistory(&c.history)
 
 	c.inTx = true
-	// A prior WATCH may have already materialized our txn id; reuse it
-	// so the WATCH noop and the MULTI/EXEC effects share one tx.
 	if c.txnID == "" {
 		c.txnID = c.engine.generateTxnID()
 	}
@@ -614,75 +566,34 @@ func (c *Context) BeginTx() {
 	}
 }
 
-// CheckWatches validates WATCH observations and emits transactional NOOPs
-// for the Bind's read set. Must be called AFTER BeginTx (so NOOPs get
-// IsTransactional=true). Only called from handleExec.
-//
-// Returns false if any watched key was modified — the caller should abort
-// the transaction and return a null array to the client.
+// CheckWatches validates every WATCH before emitting NOOPs on the saved tips.
 func (c *Context) CheckWatches() bool {
-	c.engine.pinHistory(&c.history)
-	// BeginTx already captured the SSI snapshot at txn start. Cover the
-	// case where CheckWatches is called without a prior BeginTx (no
-	// transactional emits before EXEC).
-	if c.txSnapshot == nil {
-		c.txSnapshot = c.engine.newTransactionSnapshot()
-	}
-
 	if len(c.watchedKeys) == 0 {
 		return true
 	}
 
-	// Validate watched keys — same check a subscriber would perform
-	currentFlushGen := c.engine.flushGeneration.Load()
-	for key, ws := range c.watchedKeys {
-		currentTips := c.engine.index.ContainsInternal(key)
-		if ws.tips == currentTips {
-			continue // TipSet pointer identical — no change
-		}
-		// Pointer changed. Handle FLUSHALL on non-existent key:
-		// Redis says FLUSHALL does NOT dirty watches on keys that didn't exist.
-		if ws.flushGen != currentFlushGen && !ws.hadData && currentTips == nil {
-			continue // key didn't exist at WATCH time, still doesn't after flush
-		}
-
-		if !c.engine.hasWritesSince(key, ws.tips.Tips(), c.txnID) {
-			continue // Only observations or compaction changed the frontier.
-		}
-
-		// Key was modified — abort
-		c.watchedKeys = nil
-		c.inTx = false
-		c.txnID = ""
-		c.txSnapshot = nil
-		c.engine.unpinHistory(&c.history)
-
+	if !c.inTx {
 		return false
 	}
 
-	// Emit transactional NOOPs using WATCH NOOP offsets as snapshotTips.
-	// This forces deps on the WATCH-time state, creating a fork if the
-	// key was modified (the fork is structurally detectable by any node).
-	for key, ws := range c.watchedKeys {
-		if err := c.Emit(&pb.Effect{
-			Key: []byte(wireKey(key)), IKey: []byte(key),
-			Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
-		}, []Tip{ws.noopOffset}); err != nil {
-			slog.Error("CheckWatches: transactional NOOP emit failed", "key", key, "error", err)
-
-			c.watchedKeys = nil
-			c.inTx = false
-			c.txnID = ""
-			c.txSnapshot = nil
-			c.engine.unpinHistory(&c.history)
+	for key, observed := range c.watchedKeys {
+		if !tipsEqual(observed, c.engine.index.ContainsInternal(key).Tips()) && c.engine.hasWritesSince(key, observed, c.txnID) {
+			c.Abort()
 
 			return false
 		}
-		// Mark as watched for SSI fork detection in flushTx
-		if ck, ok := c.keys[key]; ok {
-			state := *ck
-			state.watched = true
-			c.recordChange(key, ck, &state, Tip{})
+	}
+
+	for key, observed := range c.watchedKeys {
+		if err := c.emit(&pb.Effect{
+			Key: []byte(wireKey(key)), IKey: []byte(key),
+			Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
+		}, true, observed); err != nil {
+			slog.Error("CheckWatches: transactional NOOP emit failed", "key", key, "error", err)
+
+			c.Abort()
+
+			return false
 		}
 	}
 
@@ -713,6 +624,10 @@ func (c *Context) Abort() {
 // tips the handler actually read, not whatever the index contains now.
 // Pure writes (SET, LPUSH) omit snapshotTips and Emit reads the index.
 func (c *Context) Emit(eff *pb.Effect, snapshotTips ...[]Tip) error {
+	return c.emit(eff, false, snapshotTips...)
+}
+
+func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) error {
 	if c.engine.closed.Load() {
 		return durability.ErrClosed
 	}
@@ -722,6 +637,7 @@ func (c *Context) Emit(eff *pb.Effect, snapshotTips ...[]Tip) error {
 	}
 
 	normalizeFlushEffect(eff)
+
 	if string(eff.GetIKey()) == epochAddress && c.inTx {
 		return errors.New("database epoch cannot be changed in a transaction")
 	}
@@ -776,9 +692,13 @@ func (c *Context) Emit(eff *pb.Effect, snapshotTips ...[]Tip) error {
 		*ck = *before
 	}
 
+	if watched {
+		ck.watched = true
+	}
+
 	if !exists {
 		var tips *keytrie.TipSet
-		if len(snapshotTips) > 0 && snapshotTips[0] != nil {
+		if watched || len(snapshotTips) > 0 && snapshotTips[0] != nil {
 			tips = keytrie.NewTipSet(snapshotTips[0]...)
 		} else if c.txSnapshot != nil {
 			var err error
@@ -793,7 +713,7 @@ func (c *Context) Emit(eff *pb.Effect, snapshotTips ...[]Tip) error {
 			tips = c.engine.index.ContainsInternal(key)
 		}
 
-		if c.inTx || len(snapshotTips) > 0 && snapshotTips[0] != nil {
+		if !watched && (c.inTx || len(snapshotTips) > 0 && snapshotTips[0] != nil) {
 			// Subscribing after an observation creates metadata outside the observed
 			// data frontier. Consume those subscription tips as well: leaving
 			// them orphaned loses the shared causal base and can make future
@@ -814,13 +734,25 @@ func (c *Context) Emit(eff *pb.Effect, snapshotTips ...[]Tip) error {
 		ck.initialTips = tips
 		ck.readOnly = c.inTx
 
-		if tips != nil {
+		if watched {
+			eff.Deps = toPbRefs(tips.Tips())
+		} else if tips != nil {
 			tipOffsets := tips.Tips()
 			// Exclude tentative values, retaining observed NOOPs as dependencies.
 			eff.Deps = toPbRefs(c.engine.resolveTipDeps(tipOffsets))
 		}
 	} else {
 		eff.Deps = []*pb.EffectRef{toPbRef(ck.lastOffset)}
+
+		if watched {
+			// Inline SSI commands may already have emitted effects on this key.
+			// Preserve the pending chain as well as the WATCH dependencies.
+			for _, tip := range snapshotTips[0] {
+				if tip != ck.lastOffset {
+					eff.Deps = append(eff.Deps, toPbRef(tip))
+				}
+			}
+		}
 	}
 
 	// Track notification intent from DataEffect ops
@@ -883,7 +815,7 @@ func (c *Context) Emit(eff *pb.Effect, snapshotTips ...[]Tip) error {
 	// A just-compressed raw value is already owned (fresh codec output).
 	ownEffectBytes(eff)
 
-	offset, notify, err := c.rawEmit(eff, true)
+	offset, notify, err := c.rawEmit(eff, true, false)
 	if err != nil {
 		clearContextAppends(before, ck)
 
@@ -980,7 +912,7 @@ func (c *Context) applySubOps(key string, ck *contextKey) {
 // build notify. The caller is responsible for setting all fields on the
 // effect (Key, Hlc, NodeId, ForkChoiceHash, TxnId, Deps, Kind).
 // Returns the log offset and the constructed OffsetNotify.
-func (c *Context) rawEmit(eff *pb.Effect, retain bool) (Tip, *pb.OffsetNotify, error) {
+func (c *Context) rawEmit(eff *pb.Effect, retain, canonicalBind bool) (Tip, *pb.OffsetNotify, error) {
 	if err := prepareEffectAddress(eff); err != nil {
 		return Tip{}, nil, err
 	}
@@ -992,9 +924,7 @@ func (c *Context) rawEmit(eff *pb.Effect, retain bool) (Tip, *pb.OffsetNotify, e
 			"key", string(eff.GetIKey()), "offset", offset, "deps", eff.GetDeps(), "tx", eff.GetTxnId() != "")
 	}
 
-	// Marshal once and reuse the length for the pool's byte accounting (avoids
-	// a redundant proto.Size walk) and the bytes for the notify. The standalone
-	// (no-broadcaster) path has nothing to marshal, so it falls back to Put.
+	// Only replication needs a notification payload.
 	if c.engine.broadcaster == nil {
 		if c.engine.effectCache != nil {
 			if err := c.engine.effectCache.Put(offset, eff); err != nil {
@@ -1011,13 +941,26 @@ func (c *Context) rawEmit(eff *pb.Effect, retain bool) (Tip, *pb.OffsetNotify, e
 		return offset, nil, nil
 	}
 
-	data, err := c.engine.effectCache.MarshalEffect(eff)
+	key := eff.GetKey()
+
+	var (
+		frame []byte
+		err   error
+	)
+	if canonicalBind {
+		frame, err = marshalNotifyFrame(key, eff)
+	} else {
+		frame, err = c.engine.effectCache.marshalEffect(eff, func(wire *pb.Effect) ([]byte, error) {
+			return marshalNotifyFrame(key, effectForWire(wire))
+		})
+	}
+
 	if err != nil {
 		return Tip{}, nil, err
 	}
 
 	if c.engine.effectCache != nil {
-		if err := c.engine.effectCache.PutSized(offset, eff, len(data)); err != nil {
+		if err := c.engine.effectCache.PutSized(offset, eff, len(frame)-4-len(key)); err != nil {
 			return Tip{}, nil, err
 		}
 	}
@@ -1028,7 +971,7 @@ func (c *Context) rawEmit(eff *pb.Effect, retain bool) (Tip, *pb.OffsetNotify, e
 
 	c.engine.fireLocalEffect(offset, eff)
 
-	notify := BuildOffsetNotify(c.engine.nodeID, offset, eff, data, c.TraceCtx())
+	notify := notifyWithFrame(offset, eff, frame, c.TraceCtx())
 
 	return offset, notify, nil
 }
@@ -1132,11 +1075,10 @@ func (c *Context) flushNonTx() error {
 				// Pre-check already verified all peers are reachable.
 				// Index is updated, so the write is committed — replicate
 				// but don't fail the client if replication errors out.
-				// Intermediate effects are fire-and-forget; send them
-				// concurrently so they don't serialize QUIC stream opens
-				// before the blocking Replicate on the final effect.
+				// Submit intermediate effects in emission order. Only the
+				// final effect waits for a replication ACK.
 				for _, n := range ck.notifies[:len(ck.notifies)-1] {
-					go c.engine.broadcaster.BroadcastWithData(n, n.GetEffectData())
+					c.engine.broadcaster.BroadcastWithData(n, n.GetEffectData())
 				}
 
 				last := ck.notifies[len(ck.notifies)-1]
@@ -1413,7 +1355,8 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	// it must not update any contextKey's lastOffset (which would corrupt
 	// pending txn tracking). rawEmit handles log write, effect cache, and
 	// notify construction.
-	bindOffset, bindNotify, err := c.rawEmit(bindEff, false)
+	// V2 peers accept the canonical bind keys directly.
+	bindOffset, bindNotify, err := c.rawEmit(bindEff, false, batchBroadcaster != nil)
 	if err != nil {
 		return err
 	}
@@ -1598,7 +1541,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	// publish the verdict and competition metadata without building or owning
 	// an evidence graph, including standalone commits.
 	var proof *pb.BindEvidence
-	if decision == txnStateCommitted && c.engine.needsVerdictEvidence() {
+	if decision == txnStateCommitted && c.engine.EffectMode() == 1 {
 		proof, err = c.engine.bindProof(bindOffset, defeatedSet, ptxn.proofSources)
 		defer func() { c.engine.effectCache.releaseEvidence(evidenceTips(proof)) }()
 
@@ -1861,13 +1804,26 @@ func (e *Engine) updateIndex(key string, initialTips *keytrie.TipSet, lastOffset
 // EffectData is wire format: [4-byte LE keyLen][key][protoData].
 // traceCtx is optional; when non-nil, OTel trace context is injected into the notification.
 func BuildOffsetNotify(nodeID pb.NodeID, offset Tip, eff *pb.Effect, data []byte, traceCtx context.Context) *pb.OffsetNotify {
-	// Wire format: [4-byte LE keyLen][key][protoData]
-	keyBytes := eff.GetKey()
-	wireData := make([]byte, 4+len(keyBytes)+len(data))
-	binary.LittleEndian.PutUint32(wireData[:4], uint32(len(keyBytes)))
-	copy(wireData[4:4+len(keyBytes)], keyBytes)
-	copy(wireData[4+len(keyBytes):], data)
+	frame := append(notifyFramePrefix(eff.GetKey(), len(data)), data...)
 
+	return notifyWithFrame(offset, eff, frame, traceCtx)
+}
+
+func notifyFramePrefix(key []byte, payloadSize int) []byte {
+	frame := make([]byte, 4+len(key), 4+len(key)+payloadSize)
+	binary.LittleEndian.PutUint32(frame, uint32(len(key)))
+	copy(frame[4:], key)
+
+	return frame
+}
+
+func marshalNotifyFrame(key []byte, wire *pb.Effect) ([]byte, error) {
+	frame := notifyFramePrefix(key, proto.Size(wire))
+
+	return (proto.MarshalOptions{UseCachedSize: true}).MarshalAppend(frame, wire)
+}
+
+func notifyWithFrame(offset Tip, eff *pb.Effect, wireData []byte, traceCtx context.Context) *pb.OffsetNotify {
 	notify := &pb.OffsetNotify{
 		Origin:     toPbRef(offset),
 		Hlc:        eff.GetHlc(),

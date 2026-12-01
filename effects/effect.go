@@ -59,6 +59,7 @@ func (e *Engine) isServed(key []byte) bool {
 	if string(key) == epochAddress {
 		return true
 	}
+
 	_, sub := e.subscriptions.Load(string(key))
 
 	return sub
@@ -208,7 +209,6 @@ type Engine struct {
 
 	// Closure admission is separate from command locks, which callers may
 	// already hold. One active walk per shard bounds traversal allocations.
-	closureLocks    [64]sync.Mutex
 	closedFrontiers *clox.CloxCache[uint64, closedFrontier]
 
 	// Cached resolved value of the replicated database epoch.
@@ -350,8 +350,10 @@ func (e *Engine) FlushIndex() error {
 	c := e.NewContext()
 	if err := c.Emit(epochIncrement()); err != nil {
 		c.Abort()
+
 		return err
 	}
+
 	return c.Flush()
 }
 
@@ -683,11 +685,8 @@ func (e *Engine) InstallCloudTipsInternal(key string, tips []Tip, sidecar []Clou
 	return nil
 }
 
-// mintLocalEffect persists a fully-built effect as a local mint: marshal,
-// offset allocation, cache install (owned), index update consuming currentSet,
-// durability hook, broadcast. The effect must already carry its key, HLC,
-// fork-choice hash, and deps.
-func (e *Engine) mintLocalEffect(key string, currentSet *keytrie.TipSet, eff *pb.Effect) (Tip, error) {
+// mintVerdict publishes the verdict locally before notifying peers.
+func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Effect) (Tip, error) {
 	data, err := e.effectCache.MarshalEffect(eff)
 	if err != nil {
 		return Tip{}, err
@@ -705,7 +704,11 @@ func (e *Engine) mintLocalEffect(key string, currentSet *keytrie.TipSet, eff *pb
 
 	if e.broadcaster != nil {
 		notify := BuildOffsetNotify(e.nodeID, offset, eff, data, context.Background())
-		e.broadcaster.BroadcastWithData(notify, data)
+		if b, ok := e.broadcaster.(VerdictBroadcaster); ok {
+			b.BroadcastVerdict(notify, data)
+		} else {
+			e.broadcaster.BroadcastWithData(notify, data)
+		}
 	}
 
 	return offset, nil
@@ -904,7 +907,7 @@ func (e *Engine) emitSnapshot(key string, verdicts map[string]pb.Verdict, eviden
 		eff.Deps = toPbRefs(e.resolveTipDeps(tips))
 	}
 
-	offset, err := e.mintLocalEffect(key, currentSet, eff)
+	offset, err := e.mintVerdict(key, currentSet, eff)
 	if err != nil {
 		return err
 	}
@@ -1204,6 +1207,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	_, canonicalIndexable := e.subscription(key)
 
 	canonicalIndexable = canonicalIndexable || key == epochAddress
+
 	indexed := canonicalIndexable
 	if bind := eff.GetTxnBind(); bind != nil {
 		// Publish all projections with one discovery lifetime, just as NACK
@@ -2335,8 +2339,10 @@ func (e *Engine) runAntiEntropy() {
 		if e.index.ContainsInternal(key) == nil {
 			keys = append(keys, key)
 		}
+
 		return true
 	})
+
 	for _, key := range keys {
 		if key != epochAddress {
 			e.probeAndFetchKey(key)

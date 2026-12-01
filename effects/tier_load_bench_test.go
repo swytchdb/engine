@@ -26,7 +26,7 @@ func BenchmarkProtectedLoad(b *testing.B) {
 					e.addPeerSubscriber(logicalAddress(names[i]), 7)
 				}
 
-				peers := policySample{{HistoryProgress: HistoryProgress{Node: 7}}}
+				peers := policySample{{Node: 7}}
 				samplePolicy(e, &peers)
 
 				if err := e.SyncStorage(); err != nil {

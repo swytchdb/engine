@@ -49,7 +49,8 @@ func TestBootstrapCompletedBindDoesNotRecoverOtherKeys(t *testing.T) {
 				transport := errors.New("other key history unavailable")
 				bc := &cutBroadcaster{
 					peerIDs: []pb.NodeID{source.nodeID}, allRegionPeersReachable: true,
-					nackResponses: map[pb.NodeID]*pb.NackNotify{source.nodeID: {Key: []byte("wanted"), Tips: toPbRefs([]Tip{owner})}}}
+					nackResponses: map[pb.NodeID]*pb.NackNotify{source.nodeID: {Key: []byte("wanted"), Tips: toPbRefs([]Tip{owner})}},
+				}
 				bc.load = func(tip Tip) ([]byte, error) {
 					if tip == unavailable {
 						otherLoads++

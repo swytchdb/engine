@@ -156,6 +156,7 @@ func sqliteFileURI(path string) string {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
+
 	return (&url.URL{Scheme: "file", Path: path}).String()
 }
 
@@ -188,6 +189,7 @@ func open(dir string, containers int) (*Store, error) {
 		path := filepath.Join(dir, fmt.Sprintf("lane-%02x.sqlite", i))
 
 		dsn := sqliteFileURI(path) + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=cache_size(-128)&_pragma=mmap_size(0)&_pragma=journal_size_limit(1048576)"
+
 		sh.db, err = sql.Open("sqlite", dsn+"&_pragma=synchronous(FULL)&_pragma=wal_autocheckpoint(256)")
 		if err == nil {
 			sh.db.SetMaxOpenConns(2)
@@ -223,6 +225,7 @@ COMMIT;`)
 				sh.reservations.SetMaxOpenConns(1)
 			}
 		}
+
 		if err == nil {
 			sh.data, err = os.OpenFile(filepath.Join(dir, fmt.Sprintf("lane-%02x.data", i)), os.O_CREATE|os.O_RDWR, 0o600)
 		}
@@ -336,6 +339,7 @@ func (s *Store) submit(r request) (*Completion, error) {
 		if r.idleOnly && w != nil && w.running {
 			return nil, nil
 		}
+
 		if w != nil && len(w.queue) > 0 {
 			prev := &w.queue[len(w.queue)-1]
 			if prev.build != nil {
@@ -347,6 +351,7 @@ func (s *Store) submit(r request) (*Completion, error) {
 				} else {
 					prev.full = prev.full || r.full
 				}
+
 				if BoundedBatchingEnabled && w.window != nil {
 					s.shard(r.key).dispatch.add(w.window, r.bytes)
 				}
@@ -477,6 +482,7 @@ func (s *Store) Frontier(key string) ([]ID, error) {
 	if err != nil {
 		return nil, err
 	}
+
 	return decodeTips(m.frontier)
 }
 
@@ -485,47 +491,59 @@ func (s *Store) Frontier(key string) ([]ID, error) {
 func (s *Store) ReclaimKeys(retired func(string) bool, stop <-chan struct{}) error {
 	for i := range s.shards {
 		sh := &s.shards[i]
+
 		cursor := []byte{}
 		for {
 			rows, err := sh.db.Query("SELECT key FROM graphs WHERE key>? ORDER BY key LIMIT 128", cursor)
 			if err != nil {
 				return err
 			}
+
 			var keys []string
+
 			for rows.Next() {
 				var key string
 				if err = rows.Scan(&key); err != nil {
 					break
 				}
+
 				keys = append(keys, key)
 			}
+
 			if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
 				return err
 			}
+
 			for _, key := range keys {
 				select {
 				case <-stop:
 					return nil
 				default:
 				}
+
 				if retired(key) {
 					batch, err := s.Delete(key)
 					if err != nil {
 						return err
 					}
+
 					if err = batch.Wait(); err != nil {
 						return err
 					}
 				}
 			}
+
 			if len(keys) < 128 {
 				break
 			}
+
 			cursor = []byte(keys[len(keys)-1])
 		}
 	}
+
 	return nil
 }
+
 func (s *Store) Keys(ctx context.Context, visit func(string) error) error {
 	return s.Inventory(ctx, func(key string, _ []ID) error { return visit(key) })
 }
@@ -685,6 +703,7 @@ func (s *Store) Close() error {
 		if sh.reservations != nil {
 			err = errors.Join(err, sh.reservations.Close())
 		}
+
 		if sh.db != nil {
 			err = errors.Join(err, sh.db.Close())
 		}
@@ -753,6 +772,7 @@ func (s *Store) UpdateKeyIfIdle(key string, build Builder) (*Completion, error) 
 func (s *Store) UpdateKey(key string, full bool, build Builder) (*Completion, error) {
 	return s.updateKey(key, full, false, build)
 }
+
 func (s *Store) updateKey(key string, full, idleOnly bool, build Builder) (*Completion, error) {
 	c, err := s.submit(request{key: key, idleOnly: idleOnly, kind: 'u', build: build, full: full, bytes: int64(len(key) + 96)})
 	if err != nil {

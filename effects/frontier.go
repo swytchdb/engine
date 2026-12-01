@@ -11,17 +11,9 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/cespare/xxhash/v2"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/keytrie"
 )
-
-// closureLock must be acquired before allocating traversal state. Keep at
-// most one shard held, including for multi-key binds. When nodeMu is needed,
-// it is acquired first; closure must never acquire it or reenter ingestion.
-func (e *Engine) closureLock(key string) *sync.Mutex {
-	return &e.closureLocks[xxhash.Sum64String(key)%uint64(len(e.closureLocks))]
-}
 
 // installIngestedTips reconciles the incoming and existing causal regions.
 // Closure discovers graph relationships, not values: snapshots have the same
@@ -114,7 +106,7 @@ func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, fai
 		}
 
 		// Associated-key discovery from earlier publications remains in op.
-		// publish still reloads the current frontier and holds only one shard.
+		// publish still reloads the current frontier.
 		if _, _, err := op.publish(key, arrivals, failOnError); err != nil {
 			if failOnError {
 				return err
@@ -217,12 +209,11 @@ func (e *Engine) closeIngestedFrontier(key string, supplied []Tip, attempted map
 	return op.run(key, supplied, false, false)
 }
 
-// run keeps discovery alive through the CAS. Same-key work and publication use
-// one shard hold; only associated-key discovery releases it, before taking any
-// other shard. Each key keeps its own cuts and consumption relationships.
+// run keeps discovery alive through the CAS.
 func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError bool) ([]Tip, bool, error) {
 	e := op.engine
 	epochChanged := false
+
 	if key == epochAddress {
 		defer func() {
 			if epochChanged {
@@ -305,16 +296,6 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		return live
 	}
 
-	mu := e.closureLock(key)
-	mu.Lock()
-
-	locked := true
-	defer func() {
-		if locked {
-			mu.Unlock()
-		}
-	}()
-
 	retry := false
 
 	for {
@@ -343,35 +324,25 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		live := walk(key, tips)
 
 		if len(queue) != 0 {
-			locked = false
-			mu.Unlock()
-
 			for next := 0; next < len(queue); next++ {
 				other := queue[next]
 
-				func() {
-					otherMu := e.closureLock(other)
-					otherMu.Lock()
-					defer otherMu.Unlock()
-					// Associated branches supply closure, not an index update on
-					// another key. Ingestion still owns bind publication ordering.
-					tips := slices.Concat(e.index.ContainsInternal(other).Tips(), pending[other])
-					delete(pending, other)
-					walk(other, tips)
-				}()
+				// Associated branches supply closure, not an index update on
+				// another key. Ingestion still owns bind publication ordering.
+				tips := slices.Concat(e.index.ContainsInternal(other).Tips(), pending[other])
+				delete(pending, other)
+				walk(other, tips)
 			}
 
 			queue = queue[:0]
 
-			mu.Lock()
-			locked = true
 			// Incorporate local publications made while another key was
 			// being explored before trying to publish this key's frontier.
 			continue
 		}
 
 		// Reclamation can invalidate a proof while associated-key discovery
-		// releases our shard. Retry with ordinary discovery in that case.
+		// is in progress. Retry with ordinary discovery in that case.
 		if op.cacheUsed && !op.cacheCurrent() {
 			op.release()
 			op.cacheUsed = false
@@ -417,8 +388,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 				e.notifyKeyChanged(key)
 			}
 		}
-		// Notification ingestion records processing only after publication,
-		// under the same shard as before. Cloud retains its existing policy.
+		// Notification ingestion records processing only after publication. Cloud retains its existing policy.
 		if (!failOnError || op.recordProgress) && complete && len(live) == 1 && e.effectCache != nil {
 			tip := live[0]
 			eff, _ := e.effectCache.Get(tip)
@@ -535,7 +505,7 @@ func (w *closureWork) release() {
 	closureWorkPool.Put(w)
 }
 
-// walk extends this operation's per-key cuts under the key's closure shard.
+// walk extends this operation's per-key cuts.
 // New seeds add work; established consumption and expanded ancestry survive CAS
 // retries. Cross-key branches are queued rather than taking a second shard.
 func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip, *pb.Effect)) []Tip {

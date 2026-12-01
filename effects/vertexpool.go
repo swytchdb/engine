@@ -43,8 +43,7 @@ import (
 // vertexOverhead accounts for the wrapper and conservative concurrent-map slack.
 var vertexOverhead = memsize.Alloc(int64(unsafe.Sizeof(vertex{}))) + 96
 
-// vertex wraps an immutable protobuf effect. Shared message allocations are
-// tracked separately; size accounts for this wrapper and its map entry.
+// size charges the wrapper, map entry and decoded effect for this vertex.
 // refs counts creation ownership and cached read-DAG pins. Whole-key eviction
 // releases creation ownership; displacing a read DAG releases its pins.
 type vertex struct {
@@ -85,7 +84,6 @@ type vertex struct {
 // vertices no other key or read still needs; a vertex is referenced by every
 // tipset that reaches it and every cached subdag that adopted it.
 type VertexPool struct {
-	owned       protoMemory
 	vertexBytes atomic.Int64
 	// Set before serving; nil during recovery so restored records are not rewritten.
 	loadGraph   func(string) error
@@ -335,7 +333,7 @@ retry:
 			return err
 		}
 
-		nv := &vertex{eff: eff, size: vertexOverhead}
+		nv := &vertex{eff: eff, size: vertexOverhead + eff.EstimatedResidentBytes()}
 		if takeOwnership {
 			nv.creationKeys = missingCreationKeys(eff, nil, owns)
 		}
@@ -346,14 +344,12 @@ retry:
 		}
 
 		nv.refs.Store(int32(owners))
-		p.owned.change(eff, 1)
 		p.vertexBytes.Add(nv.size)
 		p.accountCreation(nv)
 
 		v, loaded = p.m.LoadOrStore(tip, nv)
 		if loaded {
 			p.releaseEvidence(evidence)
-			p.owned.change(eff, -1)
 			p.vertexBytes.Add(-nv.size - nv.creationBytes)
 		} else if owners == 0 {
 			p.enqueueReclaim(tip)
@@ -449,7 +445,6 @@ func (p *VertexPool) delete(tip Tip) int64 {
 	// new owners must acquire a reference before changing it. The successful
 	// CAS therefore publishes the final accounting and prevents further writes.
 	p.vertexBytes.Add(-prev.size - prev.creationBytes)
-	p.owned.change(prev.eff, -1)
 	// Each snapshot vertex owns its proof once, independently of the number
 	// of keys, read DAGs, or outbox entries holding the snapshot itself.
 	p.releaseEvidence(uniqueEvidence(prev.eff))
@@ -625,10 +620,9 @@ func (p *VertexPool) decref(tip Tip) {
 	}
 }
 
-// Bytes estimates the pool's owned capacity, including shared protobuf memory
-// charged once. It changes on ownership transitions without waiting for GC.
+// Bytes includes each resident vertex's independent charge and pool bookkeeping.
 func (p *VertexPool) Bytes() int64 {
-	return p.owned.residentBytes() + p.vertexBytes.Load() + int64(unsafe.Sizeof(*p))
+	return p.vertexBytes.Load() + int64(unsafe.Sizeof(*p))
 }
 
 // Call with creationMu held, or before publishing a new vertex.

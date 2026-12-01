@@ -514,6 +514,7 @@ func (c *Critbit[T]) DeleteInternal(key string, old *TipSet) bool {
 // (CAS). Returns the previous tip set on success, nil on failure.
 func (c *Critbit[T]) DeleteAndSnapshotInternal(key string, old *TipSet) *TipSet {
 	tips, _ := c.deleteAndSnapshot(key, old, false)
+
 	return tips
 }
 
@@ -536,6 +537,7 @@ func (c *Critbit[T]) deleteAndSnapshot(key string, old *TipSet, flush bool) (*Ti
 	if flush {
 		old = leaf.tips.Load()
 	}
+
 	if !leaf.tips.CompareAndSwap(old, nil) {
 		c.reapMu.Unlock()
 

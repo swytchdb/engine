@@ -190,6 +190,7 @@ func TestGraphStoreCrashHelper(t *testing.T) {
 		if at == "written" {
 			writes++
 		}
+
 		if key == "key" && (at == phase || phase == "second-write" && writes == 2) {
 			os.Exit(23)
 		}
@@ -214,6 +215,7 @@ func TestGraphStoreCrashHelper(t *testing.T) {
 						return err
 					}
 				}
+
 				return nil
 			}}, nil
 		}}}
@@ -232,6 +234,7 @@ func TestGraphStoreInterruptedUpdates(t *testing.T) {
 		if mode == "stream" {
 			phases = []string{"second-write"}
 		}
+
 		if mode == "inline" {
 			phases = []string{"encoded", "staged", "published"}
 		}
@@ -393,9 +396,12 @@ func TestGraphStoreLockAndCorruption(t *testing.T) {
 
 func TestStreamedPublication(t *testing.T) {
 	s := openTest(t, t.TempDir())
+
 	const key = "stream"
+
 	old := ID{1, 1}
 	putTest(t, s, key, old[1], []byte("original"))
+
 	if err := s.Sync(); err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +409,9 @@ func TestStreamedPublication(t *testing.T) {
 	sh := s.shard(key)
 	value := make([]byte, 400<<10)
 	_, _ = rand.New(rand.NewSource(42)).Read(value)
+
 	var written, synced int
+
 	sh.stage = func(_ string, phase string) {
 		switch phase {
 		case "written":
@@ -417,50 +425,63 @@ func TestStreamedPublication(t *testing.T) {
 		return func(_ string, _ []ID, full bool) (*Update, error) {
 			return &Update{Replace: full, Tips: []ID{next}, WriteRecords: func(emit func(Record) error) error {
 				before := written
+
 				for i := range 32 {
 					if err := emit(Record{ID{2, uint64(i + 1)}, value}); err != nil {
 						return err
 					}
 				}
+
 				if written-before < 2 || synced != 0 {
 					return fmt.Errorf("before end of traversal: wrote %d batches, synced %d", written-before, synced)
 				}
+
 				if !full {
 					return stop
 				}
+
 				return nil
 			}}, nil
 		}
 	}
+
 	run := func(stop error) error {
 		c, err := s.UpdateKey(key, false, attempt(stop))
 		if err != nil {
 			return err
 		}
+
 		return c.Wait()
 	}
 	if err := run(ErrIncomplete); err != ErrIncomplete {
 		t.Fatal(err)
 	}
+
 	records, tips, err := s.Read(key)
 	if err != nil || len(records) != 1 || !slices.Equal(tips, []ID{old}) {
 		t.Fatalf("abandoned tail visible: records=%d tips=%v err=%v", len(records), tips, err)
 	}
+
 	var pending int
 	if err := sh.db.QueryRow("SELECT count(*) FROM pending").Scan(&pending); err != nil || pending != 0 {
 		t.Fatal(pending, err)
 	}
+
 	before := written
+
 	if err := run(ErrBaseChanged); err != nil {
 		t.Fatal(err)
 	}
+
 	if written-before < 4 || synced != 1 {
 		t.Fatalf("retry: writes=%d syncs=%d", written-before, synced)
 	}
+
 	records, tips, err = s.Read(key)
 	if err != nil || len(records) != 32 || !slices.Equal(tips, []ID{next}) {
 		t.Fatalf("replacement: records=%d tips=%v err=%v", len(records), tips, err)
 	}
+
 	for i, rec := range records {
 		if rec.ID != (ID{2, uint64(i + 1)}) || !bytes.Equal(rec.Data, value) {
 			t.Fatalf("wrong record %d", i)
@@ -483,13 +504,16 @@ func TestSQLiteFileURI(t *testing.T) {
 
 func TestOpenEscapedSQLitePath(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "tier #100%")
+
 	s, err := open(dir, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
 	}
+
 	if _, err = os.Stat(filepath.Join(dir, "lane-00.sqlite")); err != nil {
 		t.Fatal(err)
 	}

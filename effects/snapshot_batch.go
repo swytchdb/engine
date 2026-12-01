@@ -136,7 +136,12 @@ func (v *snapshotReadView) discover(keys []string, frontier func(string) ([]Tip,
 func (v *snapshotReadView) discoverWithEvidence(keys []string, frontier func(string) ([]Tip, error), live *snapshotReadView) error {
 	var err error
 
-	v.anchors, v.verdicts, err = v.engine.bindKeyClosureFrom(keys, frontier, true)
+	var walks map[string]*bindWalk
+	if live == nil {
+		walks = make(map[string]*bindWalk)
+	}
+
+	v.anchors, v.verdicts, err = v.engine.bindKeyClosureFrom(keys, frontier, true, walks)
 	if err != nil {
 		return err
 	}
@@ -179,7 +184,7 @@ func (v *snapshotReadView) discoverWithEvidence(keys []string, frontier func(str
 		v.verdicts = verdicts
 	}
 
-	v.lost, v.walked = v.engine.losersOnKeysAt(anchors, tipsFor, verdicts, v.isInvisible, !v.historical)
+	v.lost, v.walked = v.engine.losersOnKeysAt(anchors, tipsFor, verdicts, v.isInvisible, !v.historical, walks, nil)
 
 	return nil
 }

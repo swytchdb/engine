@@ -71,6 +71,7 @@ func (p *redundancyPolicy) forget(key string) {
 func (e *Engine) monitorStorageRedundancy(stop <-chan struct{}) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+
 	for {
 		select {
 		case <-stop:
@@ -97,8 +98,10 @@ func (e *Engine) refreshStorageRedundancy() {
 			sample.down = append(sample.down, pb.NodeID(peer.Node))
 		}
 	}
+
 	slices.Sort(sample.down)
 	old := p.sample.Swap(sample)
+
 	review := func(key string) bool {
 		ls := e.index.LoadDataInternal(key)
 		if ls == nil {
@@ -108,6 +111,7 @@ func (e *Engine) refreshStorageRedundancy() {
 			e.evaluateStoragePolicy(key, ls)
 			ls.subMu.Unlock()
 		}
+
 		return true
 	}
 	if len(sample.down) != 0 && (old == nil || !slices.Equal(old.down, sample.down)) {
@@ -115,6 +119,7 @@ func (e *Engine) refreshStorageRedundancy() {
 	} else {
 		p.protected.Range(func(k, _ any) bool { return review(k.(string)) })
 	}
+
 	if p.count.Load() != 0 {
 		p.wakeWorker()
 	}
@@ -126,21 +131,27 @@ func (e *Engine) evaluateStoragePolicy(key string, ls *leafState) {
 	if e.tier == nil || ls.subdag.Load() == evictedSubdag {
 		return
 	}
+
 	p := &e.tier.policy
+
 	sample := p.sample.Load()
 	if sample == nil {
 		return
 	}
+
 	protected := p.requires(key)
 	if !protected && len(sample.down) == 0 {
 		return
 	}
+
 	if !e.needsLocalProtection(key, ls.subscribers, sample.peers, protected) {
 		if protected {
 			p.forget(key)
 		}
+
 		return
 	}
+
 	if _, loaded := p.protected.LoadOrStore(key, struct{}{}); !loaded {
 		p.count.Add(1)
 		p.wakeWorker()
@@ -161,19 +172,24 @@ func (e *Engine) protectStoredGraphs(stop <-chan struct{}) {
 					return false
 				default:
 				}
+
 				key := k.(string)
+
 				t := e.tier
 				if t.store.Err() != nil {
 					return false
 				}
+
 				ls := e.index.LoadDataInternal(key)
 				if ls == nil || ls.covered.Load() == e.index.ContainsInternal(key) || !t.policy.requires(key) {
 					return true
 				}
+
 				batch, err := t.store.UpdateKeyIfIdle(e.storageAddress(key), e.buildProtectedGraph)
 				if err != nil || batch == nil {
 					return true
 				}
+
 				select {
 				case <-batch.Done():
 					return true
@@ -191,10 +207,12 @@ func (e *Engine) buildProtectedGraph(key string, base []Tip, full bool) (*graphs
 	address := key
 	key, _ = unpackStorageAddress(address)
 	p := &e.tier.policy
+
 	source := p.source.Load()
 	if !p.requires(key) || source == nil || !e.needsLocalProtection(key, e.PeerSubscribersInternal(key), (*source).StoragePeerProgress(), true) {
 		return &graphstore.Update{Tips: base}, nil
 	}
+
 	return e.tier.builder(address, base, full)
 }
 
@@ -211,6 +229,7 @@ func (e *Engine) needsLocalProtection(key string, subscribers []pb.NodeID, peers
 
 		if !p.Reachable {
 			protected = true
+
 			continue
 		}
 
@@ -275,15 +294,19 @@ func (e *Engine) storagePeerFrontier(key string, peer pb.NodeID, n *pb.NackNotif
 	}
 
 	p := &e.tier.policy
+
 	ls := e.index.LoadDataInternal(key)
 	if ls == nil {
 		return
 	}
+
 	ls.subMu.Lock()
 	defer ls.subMu.Unlock()
+
 	if !slices.Contains(ls.subscribers, peer) {
 		return
 	}
+
 	if sample := p.sample.Load(); sample != nil && slices.Contains(sample.down, peer) {
 		return
 	}

@@ -207,22 +207,26 @@ func TestReservationCommitMode(t *testing.T) {
 		{"grouped publication", []bool{true, false}, 2, 256},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var batch []*commitRequest
+			batch := make([]*commitRequest, 0, len(test.reservations))
 			for _, reservation := range test.reservations {
 				batch = append(batch, &commitRequest{reservation: reservation, apply: func(tx *sql.Tx) error {
 					var mode, checkpoint int
 					if err := tx.QueryRow("PRAGMA synchronous").Scan(&mode); err != nil {
 						return err
 					}
+
 					if err := tx.QueryRow("PRAGMA wal_autocheckpoint").Scan(&checkpoint); err != nil {
 						return err
 					}
+
 					if mode != test.wantMode || checkpoint != test.wantCheckpoint {
 						return fmt.Errorf("synchronous=%d, wal_autocheckpoint=%d", mode, checkpoint)
 					}
+
 					return nil
 				}})
 			}
+
 			if err := sh.commitMetadata(batch); err != nil {
 				t.Fatal(err)
 			}

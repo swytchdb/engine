@@ -90,6 +90,7 @@ func startDiscoveryPeer(t *testing.T, ctx context.Context, e *effects.Engine) (*
 
 func connectDiscoveryPeers(t *testing.T, ctx context.Context, source *effects.Engine, sourcePeers *cluster.PeerManager, reader *effects.Engine, readerPeers *cluster.PeerManager) {
 	t.Helper()
+
 	nodes := []cluster.NodeConfig{
 		{ID: source.NodeID(), Address: sourcePeers.ListenAddr()},
 		{ID: reader.NodeID(), Address: readerPeers.ListenAddr()},
@@ -107,60 +108,83 @@ func TestDiscoveryRecoversEpochAfterOfflineRestart(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
+
 	dir := t.TempDir()
 	open := func() *effects.Engine {
 		e, err := effects.OpenEngine(ctx, effects.EngineConfig{DataDir: dir})
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		return e
 	}
 	offline := open()
 	emitSafetyTest(t, offline, "old", "", "stale", false)
 	emitSafetyTest(t, offline, "reused", "", "before", false)
+
 	if err := offline.Close(); err != nil {
 		t.Fatal(err)
 	}
+
 	source, sp := startDiscoveryPeer(t, ctx, effects.NewEngine(effects.EngineConfig{}))
 	if err := source.FlushIndex(); err != nil {
 		t.Fatal(err)
 	}
+
 	emitSafetyTest(t, source, "reused", "", "after", false)
+
 	reader, rp := startDiscoveryPeer(t, ctx, open())
 	if err := reader.Subscribe("reused"); err != nil {
 		t.Fatal(err)
 	}
+
 	if got, _, _, err := reader.GetSnapshot("old"); err != nil || got == nil {
 		t.Fatalf("missing offline checkpoint: %v %v", got, err)
 	}
+
 	connectDiscoveryPeers(t, ctx, source, sp, reader, rp)
 	reader.StartAntiEntropy(time.Second)
 	reader.ReconvergeAllKeys()
+
 	deadline := time.Now().Add(12 * time.Second)
+
 	for {
 		present := false
-		reader.ScanKeys("", "old", func(string) bool { present = true; return false })
+
+		reader.ScanKeys("", "old", func(string) bool {
+			present = true
+
+			return false
+		})
+
 		if !present {
 			break
 		}
+
 		if time.Now().After(deadline) {
 			t.Fatal("discovery did not invalidate offline state")
 		}
+
 		time.Sleep(10 * time.Millisecond)
 	}
+
 	state, _, _, err := reader.GetSnapshot(effects.DatabaseEpochKey)
 	if err != nil || state.GetScalar().GetIntVal() != 1 {
 		t.Fatalf("recovered epoch %v %v", state, err)
 	}
+
 	for time.Now().Before(deadline) {
 		state, _, _, err := reader.GetSnapshot("reused")
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		if string(state.GetScalar().GetRaw()) == "after" {
 			return
 		}
+
 		time.Sleep(20 * time.Millisecond)
 	}
+
 	t.Fatal("missed the replacement written while offline")
 }

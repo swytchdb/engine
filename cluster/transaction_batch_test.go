@@ -46,6 +46,46 @@ func TestMalformedNACKDoesNotResolve(t *testing.T) {
 	}
 }
 
+func TestVerdictBroadcastReturnsWhilePeerSendIsBlocked(t *testing.T) {
+	health := NewPeerHealthTable(ClockConfig{})
+	peer := health.GetOrCreate(2)
+	peer.alive.Store(true)
+	peer.symmetric.Store(true)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	r := NewReplicator(1, "local", health, notificationTransportFunc(func(NodeId, []byte) (int, error) {
+		close(started)
+		<-release
+
+		return 0, nil
+	}), nil, time.Second)
+
+	r.AddPeer(2, "local")
+	defer r.Stop()
+	defer close(release)
+
+	pm := &PeerManager{replicator: r}
+	returned := make(chan struct{})
+
+	go func() {
+		pm.BroadcastVerdict(&pb.OffsetNotify{}, []byte("verdict"))
+		close(returned)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("peer send did not start")
+	}
+
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("verdict publication waited for the peer send")
+	}
+}
+
 func TestTransactionBatchFivePeers(t *testing.T) {
 	t.Setenv("BPLUS_SCALE_VERSION", "dev")
 	bplusBenchFixture(t, 5, 128, "SingleTx", nil)

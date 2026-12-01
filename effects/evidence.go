@@ -168,7 +168,7 @@ func (e *Engine) proofVerdicts(owner Tip, eff *pb.Effect) (verdictMap, error) {
 		}
 	}
 
-	lost, _ := e.losersOnKeysAt(keys, func(string) []Tip { return nil }, nil, nil, false, records)
+	lost, _ := e.losersOnKeysAt(keys, func(string) []Tip { return nil }, nil, nil, false, nil, records)
 
 	for _, record := range binds {
 		verdict := pb.Verdict_WON
@@ -425,8 +425,12 @@ func (p *VertexPool) pinEvidence(owner Tip, eff *pb.Effect) ([]Tip, error) {
 // retain their existing wire semantics. Records precede their proof owners and
 // shared nested proofs appear once, avoiding repeated serialization of history.
 func (p *VertexPool) MarshalEffect(eff *pb.Effect) ([]byte, error) {
+	return p.marshalEffect(eff, MarshalEffect)
+}
+
+func (p *VertexPool) marshalEffect(eff *pb.Effect, encode func(*pb.Effect) ([]byte, error)) ([]byte, error) {
 	if eff.GetSnapshot().GetEvidence() == nil || len(eff.GetEvidencePackage()) != 0 {
-		return MarshalEffect(eff)
+		return encode(eff)
 	}
 
 	if p == nil {
@@ -485,7 +489,7 @@ func (p *VertexPool) MarshalEffect(eff *pb.Effect) ([]byte, error) {
 	wire := proto.Clone(eff).(*pb.Effect)
 	wire.EvidencePackage = records
 
-	return MarshalEffect(wire)
+	return encode(wire)
 }
 
 func (p *VertexPool) installEvidencePackage(owner Tip, eff *pb.Effect) (*pb.Effect, func(), error) {

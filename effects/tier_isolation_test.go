@@ -124,7 +124,7 @@ func TestTierProtocolIsolation(t *testing.T) {
 						targetLane = (targetLane ^ uint32(c)) * 16777619
 					}
 
-					for i := 0; i < 200000; i++ {
+					for i := range 200000 {
 						key := fmt.Sprint("load-", i)
 						// 256 lanes use the low bits of FNV-1a.
 						hash := uint32(2166136261)

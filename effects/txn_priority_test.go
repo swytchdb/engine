@@ -444,7 +444,16 @@ func TestPriorityReconstructionRetainsPerKeyVerdicts(t *testing.T) {
 		TxnVerdicts: map[string]pb.Verdict{"loser": pb.Verdict_LOST},
 	}}})
 
-	lost, _ := e.losersOnKeysAt(map[string][]Tip{"k": nil}, func(string) []Tip { return []Tip{snap} }, nil, nil, false)
+	walks := make(map[string]*bindWalk)
+
+	anchors, verdicts, err := e.bindKeyClosureFrom([]string{"k"}, func(string) ([]Tip, error) {
+		return []Tip{loser}, nil
+	}, true, walks)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lost, _ := e.losersOnKeysAt(anchors, func(string) []Tip { return []Tip{snap} }, verdicts, nil, false, walks, nil)
 	if _, ok := lost["loser"]; !ok {
 		t.Fatal("per-key cached loss disappeared from the combined result")
 	}

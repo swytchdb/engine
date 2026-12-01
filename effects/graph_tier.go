@@ -69,27 +69,34 @@ func (e *Engine) openGraphTier(ctx context.Context, dir string) error {
 	if err != nil {
 		return err
 	}
+
 	if len(tips) > 0 {
 		if e.index.ContainsInternal(epochAddress) == nil {
 			e.index.InsertInternal(epochAddress, nil, keytrie.NewTipSet(tips...))
 			e.ownFilterAdd(epochAddress)
+
 			ls, _ := e.index.LoadOrStoreDataInternal(epochAddress, &leafState{})
 			if err = e.readGraph(epochAddress, ls); err != nil {
 				return err
 			}
 		}
+
 		epoch, err := e.resolvedEpoch()
 		if err != nil {
 			return err
 		}
+
 		e.flushGeneration.Store(epoch)
 	}
+
 	err = t.store.Inventory(ctx, func(address string, tips []Tip) error {
 		key, epoch := unpackStorageAddress(address)
 		if epoch != e.storageEpoch(key) {
 			e.tier.wakeEpochCleanup()
+
 			return nil
 		}
+
 		frontier := e.index.ContainsInternal(key)
 
 		migrated := frontier != nil
@@ -153,8 +160,10 @@ func (e *Engine) migrateGraphs(ctx context.Context, dir, path string) (err error
 		if err != nil {
 			return err
 		}
+
 		e.flushGeneration.Store(epoch)
 	}
+
 	stage := filepath.Join(dir, ".graphs-migrating")
 
 	err = os.RemoveAll(stage) // discard an interrupted migration under the directory lock
@@ -175,8 +184,10 @@ func (e *Engine) migrateGraphs(ctx context.Context, dir, path string) (err error
 
 		// Wait for this key's publication, including errors from its traversal.
 		var batch *graphstore.Completion
+
 		batch, err = s.UpdateKey(e.storageAddress(key), true, func(address string, base []Tip, full bool) (*graphstore.Update, error) {
 			key, epoch := unpackStorageAddress(address)
+
 			return e.collectGraph(key, base, full, true, epoch)
 		})
 		if err == nil {
@@ -219,8 +230,10 @@ func (e *Engine) buildGraph(address string, base []Tip, full bool) (*graphstore.
 	if epoch != 0 && !e.epochCheckpointed() {
 		e.scheduleGraph(epochAddress, true)
 		e.tier.unavailable.Add(1)
+
 		return nil, graphstore.ErrIncomplete
 	}
+
 	return e.collectGraph(key, base, full, false, epoch)
 }
 
@@ -264,6 +277,7 @@ func (e *Engine) collectGraph(key string, base []Tip, full, legacy bool, epoch u
 	update.WriteRecords = func(emit func(graphstore.Record) error) error {
 		return e.writeGraphRecords(key, frontier.Tips(), base, full, legacy, emit)
 	}
+
 	return update, nil
 }
 
@@ -531,6 +545,7 @@ func (e *Engine) releaseResidentSubdag(ls *leafState, cs *cachedDag) bool {
 	}
 
 	e.cachedDagBytes.Add(-cs.bytes)
+
 	for _, id := range cs.topoOrder {
 		e.effectCache.decref(id)
 	}
@@ -617,6 +632,7 @@ func (e *Engine) EvictResidentBatch(limit int) int {
 func (e *Engine) epochCheckpointed() bool {
 	frontier := e.index.ContainsInternal(epochAddress)
 	ls := e.index.LoadDataInternal(epochAddress)
+
 	return frontier != nil && ls != nil && ls.covered.Load() == frontier
 }
 
@@ -634,12 +650,14 @@ func (e *Engine) persistKey(ctx context.Context, key string, full bool) error {
 	}
 
 	address := e.storageAddress(key)
+
 	_, epoch := unpackStorageAddress(address)
 	if epoch != 0 && !e.epochCheckpointed() {
 		if err := e.persistKey(ctx, epochAddress, true); err != nil {
 			return err
 		}
 	}
+
 	batch, err := e.tier.store.UpdateKey(address, full, e.tier.builder)
 	if err != nil {
 		return err

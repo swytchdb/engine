@@ -67,7 +67,7 @@ type Replicator struct {
 	transport   NotificationTransport
 	tracker     requestTracker
 
-	mu sync.Mutex // serializes membership writers only
+	mu sync.Mutex // serializes membership updates and verdict dispatch against shutdown
 	// Published maps are immutable. Membership changes replace the map so
 	// replication can keep a snapshot without copying it or holding a lock.
 	peerRegions atomic.Pointer[map[NodeId]string]
@@ -118,7 +118,9 @@ func (r *Replicator) Start() {
 
 // Stop shuts down the replicator.
 func (r *Replicator) Stop() {
+	r.mu.Lock()
 	close(r.stopCh)
+	r.mu.Unlock()
 	r.wg.Wait()
 }
 

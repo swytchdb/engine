@@ -97,12 +97,15 @@ func (sh *shard) publishDeltas(key string, m manifest, payloads [][]byte, fronti
 
 func (sh *shard) commitMetadata(batch []*commitRequest) error {
 	db := sh.reservations
+
 	for _, r := range batch {
 		if !r.reservation {
 			db = sh.db
+
 			break
 		}
 	}
+
 	tx, err := db.Begin()
 	if err != nil {
 		return err

@@ -73,7 +73,7 @@ func TestAsyncSubscriptionRequiresDiscoveryBeforeCommit(t *testing.T) {
 		e.safety.Store(&safetyMap{defaultMode: SafeMode})
 
 		c := e.NewContext()
-		if err := c.Watch("fresh"); err != nil {
+		if err := e.ensureSubscribed(logicalAddress("fresh")); err != nil {
 			t.Fatal(err)
 		}
 
