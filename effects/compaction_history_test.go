@@ -244,6 +244,37 @@ func TestCompactionRetainsTwoSnapshots(t *testing.T) {
 	}
 }
 
+func TestCompactionExcludesCrossKeyObservation(t *testing.T) {
+	e := newTestEngine(nil)
+	defer func() { _ = e.Close() }()
+
+	// The foreign observation leads back to k, but only folded is on k's
+	// proven ancestry below the preceding common snapshot.
+	observed, foreign, folded, previous, latest := Tip{42, 1}, Tip{42, 2}, Tip{42, 3}, Tip{42, 4}, Tip{42, 5}
+	nodes := map[Tip]*pb.Effect{
+		observed: cutEffect(observed), foreign: cutEffect(foreign, observed),
+		folded: cutEffect(folded), previous: cutEffect(previous, foreign, folded),
+		latest: cutEffect(latest, previous),
+	}
+	nodes[foreign].Key = []byte("other")
+	for _, tip := range []Tip{previous, latest} {
+		nodes[tip].Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
+	}
+	putCutEffects(t, e, nodes)
+	e.index.Insert("k", nil, keytrie.NewTipSet(latest))
+	d := newDag(e, logicalAddress("k"), "")
+	d.compact = true
+	if err := d.prepare([]Tip{latest}); err != nil {
+		t.Fatal(err)
+	}
+	e.reclaimUnreferenced()
+	for tip := range nodes {
+		if _, present := e.effectCache.Get(tip); present != (tip != folded) {
+			t.Fatalf("tip %v resident=%t, only %v should be reclaimed", tip, present, folded)
+		}
+	}
+}
+
 func TestHistoryOverlaysConstrainEvidenceUntilTransactionEnds(t *testing.T) {
 	b := &historyBroadcaster{progress: []HistoryProgress{{Node: 2, Minted: 22, Processed: 5, Received: 17}}}
 	b.peerIDs = []pb.NodeID{2}
