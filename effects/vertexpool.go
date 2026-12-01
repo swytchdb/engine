@@ -24,10 +24,13 @@
 package effects
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"math"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -338,7 +341,8 @@ retry:
 			nv.creationKeys = missingCreationKeys(eff, nil, owns)
 		}
 
-		owners := len(nv.creationKeys)
+		creationRefs := len(nv.creationKeys)
+		owners := creationRefs
 		if pin {
 			owners++
 		}
@@ -351,8 +355,14 @@ retry:
 		if loaded {
 			p.releaseEvidence(evidence)
 			p.vertexBytes.Add(-nv.size - nv.creationBytes)
-		} else if owners == 0 {
-			p.enqueueReclaim(tip)
+		} else {
+			if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+				slog.Debug("vertex pool: installed effect", "offset", tip, "key", string(eff.GetIKey()),
+					"creation_refs", creationRefs, "pinned", pin, "refs", owners)
+			}
+			if owners == 0 {
+				p.enqueueReclaim(tip)
+			}
 		}
 	}
 
@@ -391,6 +401,9 @@ retry:
 		v.creationKeys = append(v.creationKeys, keys...)
 		slices.Sort(v.creationKeys)
 		p.accountCreation(v)
+		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+			slog.Debug("vertex pool: acquired references", "offset", tip, "creation_keys", keys, "pinned", pin)
+		}
 	}
 
 	return nil
@@ -440,6 +453,10 @@ func (p *VertexPool) delete(tip Tip) int64 {
 	}
 
 	p.reclaimed.Add(1)
+	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+		slog.Debug("vertex pool: deleted effect", "offset", tip, "key", string(prev.eff.GetIKey()),
+			"kind", fmt.Sprintf("%T", prev.eff.GetKind()))
+	}
 	// claimAndDelete already changed refs from zero to the tombstone. Every
 	// creation release updates accounting before dropping its reference, and
 	// new owners must acquire a reference before changing it. The successful
@@ -467,6 +484,10 @@ func (p *VertexPool) decrefChainNode(key string, tip Tip) (*pb.Effect, bool) {
 	if i, owned := slices.BinarySearch(v.creationKeys, key); owned {
 		v.creationKeys = shrinkSlice(slices.Delete(v.creationKeys, i, i+1))
 		p.accountCreation(v)
+		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+			slog.Debug("vertex pool: released creation reference", "offset", tip, "owner_key", key,
+				"remaining_creation_refs", len(v.creationKeys), "caller", vertexReleaseCaller())
+		}
 		p.decref(tip)
 	}
 	v.creationMu.Unlock()
@@ -486,6 +507,9 @@ func (p *VertexPool) acquireCreation(key string, tip Tip) {
 	defer v.creationMu.Unlock()
 
 	if i, owned := slices.BinarySearch(v.creationKeys, key); !owned {
+		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+			slog.Debug("vertex pool: restored creation reference", "offset", tip, "owner_key", key)
+		}
 		v.refs.Add(1) // the caller's pin prevents reclamation
 		v.creationKeys = slices.Insert(v.creationKeys, i, key)
 		p.accountCreation(v)
@@ -615,7 +639,25 @@ func (p *VertexPool) decref(tip Tip) {
 		}
 
 		if n == 0 {
+			if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+				slog.Debug("vertex pool: released last reference", "offset", tip, "key", string(v.eff.GetIKey()),
+					"caller", vertexReleaseCaller())
+			}
 			p.enqueueReclaim(tip) // last ref released — reclaim candidate
+		}
+	}
+}
+
+// Skip the pool's release wrappers so diagnostics identify the operation that
+// gave up ownership, including callers of the exported Decref method.
+func vertexReleaseCaller() string {
+	var pcs [8]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		if !strings.HasSuffix(frame.File, "/vertexpool.go") || !more {
+			return fmt.Sprintf("%s:%d", frame.Function, frame.Line)
 		}
 	}
 }
