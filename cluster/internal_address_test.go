@@ -34,10 +34,14 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pms := startNNodeCluster(t,
+	pms := startConfiguredNNodeCluster(t,
 		[]EffectHandler{NewEngineEffectHandler(source), NewEngineEffectHandler(target)},
-		[]LogReader{NewEngineLogReader(source.EffectCache()), NewEngineLogReader(target.EffectCache())}, source.NodeID(), target.NodeID())
-	target.SetBroadcaster(pms[1])
+		[]LogReader{NewEngineLogReader(source.EffectCache()), NewEngineLogReader(target.EffectCache())},
+		func(i int, pm *PeerManager) {
+			if i == 1 {
+				target.SetBroadcaster(pm)
+			}
+		}, source.NodeID(), target.NodeID())
 
 	var last effects.Tip
 

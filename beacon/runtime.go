@@ -274,12 +274,10 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 	// until its filter arrives.
 	pm.SetKeyFilterProvider(engine)
 
+	engine.SetBroadcaster(pm)
 	if err := pm.Start(ctx); err != nil {
 		return nil, fmt.Errorf("failed to start peer manager: %w", err)
 	}
-
-	// Engine replicates outbound via the PeerManager.
-	engine.SetBroadcaster(pm)
 
 	if rt.CloudSync != nil {
 		if err := rt.CloudSync.Start(); err != nil {

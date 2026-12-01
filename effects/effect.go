@@ -528,7 +528,8 @@ func (e *Engine) DropPeer(peer pb.NodeID) {
 }
 
 // SetBroadcaster sets the broadcaster for replicating effects to peers.
-// Must be called before any Emit/Flush if cluster mode is desired.
+// During startup, call this before starting the peer manager or serving client
+// requests so incoming notifications see the initialized transaction horizon.
 //
 // Also lazy-inits the horizon set if not already present: NewEngine
 // gates horizon on cfg.Broadcaster != nil, but the bootstrap path in
