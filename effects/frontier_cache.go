@@ -171,6 +171,23 @@ func (op *closureOperation) extendClosedFrontier(key string, supplied []Tip, vis
 		return nil, false
 	}
 
+	// A proof established before eviction cannot vouch for a newly served
+	// projection. Use full discovery if the boundary lost its key ownership.
+	if !op.readOnly && e.isServed([]byte(key)) {
+		boundary.creationMu.Lock()
+		_, owned := slices.BinarySearch(boundary.creationKeys, key)
+		boundary.creationMu.Unlock()
+		if !owned {
+			return nil, false
+		}
+		for _, tip := range order {
+			v := e.effectCache.getVertex(tip)
+			if v == nil || !op.reserveForPublication(key, tip, v) {
+				return nil, false
+			}
+		}
+	}
+
 	// Only now publish discovery to the operation. A failed speculative walk
 	// must not hide work or alter the full walk's cross-key obligations.
 	for _, tip := range order {
@@ -190,7 +207,7 @@ func (op *closureOperation) extendClosedFrontier(key string, supplied []Tip, vis
 				op.observe(tip, ref)
 			}
 
-			if v := e.effectCache.getVertex(r(ref)); v != nil && !op.subscriptionOnly {
+			if v := e.effectCache.getVertex(r(ref)); v != nil && !op.readOnly && !op.subscriptionOnly {
 				e.effectCache.addParent(v, tip, key)
 			}
 		}

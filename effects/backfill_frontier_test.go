@@ -24,6 +24,26 @@ func frontierEffect(id uint64, deps ...uint64) *pb.Effect {
 	return eff
 }
 
+// Deliver the payload inline, then advertise its tip through NACK recovery.
+func (e *Engine) handleBackfill(notify *pb.OffsetNotify) error {
+	if err := e.ingestBackfill(notify); err != nil {
+		return err
+	}
+	eff, ok := e.effectCache.Get(r(notify.GetOrigin()))
+	if !ok {
+		return nil
+	}
+	key := string(eff.GetIKey())
+	group := keyNacks{key: key, wireKey: []byte(wireKey(key)), details: []*pb.NackTipDetail{{Ref: notify.GetOrigin()}}}
+	frontiers := make(ingestedFrontiers)
+	verdicts := make(verdictMap)
+	if err := e.ingestNackKey(group, frontiers, verdicts); err != nil {
+		return err
+	}
+	e.installIngestedFrontiers(frontiers, verdicts)
+	return nil
+}
+
 func TestBackfillFrontierMissingLink(t *testing.T) {
 	e := newSnapshotEngine(nil)
 	preSubscribe(e, "k")
@@ -137,7 +157,7 @@ func TestBackfillFrontierBindKeys(t *testing.T) {
 				requireFrontier(t, e, Tip{7, 3})
 
 				got := e.index.Contains("other")
-				if got.Len() != 1 || !got.Contains(otherWant) {
+				if !advanced && got.Len() != 0 || advanced && (got.Len() != 1 || !got.Contains(otherWant)) {
 					t.Fatalf("other-key frontier = %v, want %v", got.Tips(), otherWant)
 				}
 			})

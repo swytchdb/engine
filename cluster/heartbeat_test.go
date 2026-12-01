@@ -293,6 +293,11 @@ func TestTickExchangeMeasuresRTT(t *testing.T) {
 	hmA.sendTick() // B observes A's tick, queues the observation
 	hmB.sendTick() // B's tick carries the echo; A measures both directions
 
+	sent, ok := hmA.ownTicks.get(1)
+	if !ok || !healthA.Get(2).clock.lastEcho.Equal(sent) || !healthB.Get(1).clock.lastEcho.IsZero() {
+		t.Fatal("only the echoed tick should advance the retention timestamp to its local send time")
+	}
+
 	if rtt := healthA.GetRTT(2); rtt <= 0 {
 		t.Fatalf("A should have a positive RTT for B, got %v", rtt)
 	}
@@ -396,7 +401,7 @@ func TestJumpFlaggedTickResetsOffsets(t *testing.T) {
 	hm.ProcessInboundTick(2, &ClockTick{NodeID: 2, Seq: 1, WallClock: now.UnixNano()})
 
 	ph := health.Get(2)
-	ph.clock.observeEcho(int64(5 * time.Millisecond))
+	ph.clock.observeEcho(time.Time{}, int64(5*time.Millisecond))
 
 	if st := ph.clock.snapshot(); !st.Primed {
 		t.Fatalf("stats should be primed before the jump, got %+v", st)
@@ -445,7 +450,7 @@ func TestTickRing(t *testing.T) {
 	ring := newTickRing(4)
 
 	for seq := uint64(1); seq <= 6; seq++ {
-		ring.put(seq, int64(seq*100))
+		ring.put(seq, time.Unix(0, int64(seq*100)))
 	}
 
 	// Sequences 3..6 are live (window 4); 1 and 2 were overwritten.
@@ -459,8 +464,8 @@ func TestTickRing(t *testing.T) {
 
 	for seq := uint64(3); seq <= 6; seq++ {
 		wall, ok := ring.get(seq)
-		if !ok || wall != int64(seq*100) {
-			t.Fatalf("seq %d: got (%d, %v), expected (%d, true)", seq, wall, ok, seq*100)
+		if !ok || wall.UnixNano() != int64(seq*100) {
+			t.Fatalf("seq %d: got (%d, %v), expected (%d, true)", seq, wall.UnixNano(), ok, seq*100)
 		}
 	}
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/cespare/xxhash/v2"
@@ -35,6 +36,57 @@ func publishCountedClosure(t *testing.T, e *Engine, tips ...Tip) (int, error) {
 	_, _, err := op.publish(logicalAddress("k"), tips, true)
 
 	return n, err
+}
+
+func TestClosureCacheAdoptsResidentSuffix(t *testing.T) {
+	for _, accepted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("accepted=%t", accepted), func(t *testing.T) {
+			e := newSnapshotEngine(nil)
+			enableClosureCache(e)
+			defer func() { _ = e.Close() }()
+			preSubscribe(e, "k")
+			base, middle, tip := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}
+			putCutEffects(t, e, map[Tip]*pb.Effect{base: cutEffect(base)})
+			if _, err := publishCountedClosure(t, e, base); err != nil {
+				t.Fatal(err)
+			}
+			for _, offset := range []Tip{middle, tip} {
+				if err := e.effectCache.PutSizedCache(offset, cutEffect(offset, Tip{7, offset[1] - 1}), 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			op := newClosureOperation(e, make(map[Tip]error))
+			rejected := errors.New("bootstrap rejected")
+			op.validateArrival = func() error {
+				e.reclaimUnreferenced()
+				if _, ok := e.effectCache.Get(middle); !ok {
+					t.Fatal("lost cache-only dependency before publication")
+				}
+				if !accepted {
+					return rejected
+				}
+				return nil
+			}
+			_, _, err := op.publish(logicalAddress("k"), []Tip{tip}, true)
+			op.release()
+			if !op.cacheUsed {
+				t.Fatal("expected the closed-frontier fast path")
+			}
+			if accepted && err != nil || !accepted && !errors.Is(err, rejected) {
+				t.Fatalf("unexpected publication result %v", err)
+			}
+			e.reclaimUnreferenced()
+			for _, offset := range []Tip{middle, tip} {
+				v := e.effectCache.getVertex(offset)
+				if (v != nil) != accepted {
+					t.Fatalf("tip %v resident=%t, accepted=%t", offset, v != nil, accepted)
+				}
+				if accepted && (v.refs.Load() != 1 || !slices.Equal(v.creationKeys, []string{logicalAddress("k")})) {
+					t.Fatalf("tip %v refs=%d owners=%v", offset, v.refs.Load(), v.creationKeys)
+				}
+			}
+		})
+	}
 }
 
 func TestClosureCacheIncrementalHistory(t *testing.T) {
@@ -258,11 +310,11 @@ func TestClosureCacheNewReverseLinkFallsBack(t *testing.T) {
 
 	e.effectCache.addParent(e.effectCache.getVertex(base), successor, logicalAddress("k"))
 
-	if walked, err := publishCountedClosure(t, e, incoming); err != nil || walked != 1 {
-		t.Fatalf("new reverse link should avoid reopening history: walked=%d err=%v", walked, err)
+	if walked, err := publishCountedClosure(t, e, incoming); err != nil || walked != 2 {
+		t.Fatalf("expected both admitted vertices to be examined: walked=%d err=%v", walked, err)
 	}
 
-	requireFrontier(t, e, successor, incoming)
+	requireFrontier(t, e, incoming)
 }
 
 func TestClosureCacheReclamationDuringPublicationRetry(t *testing.T) {
@@ -335,7 +387,7 @@ func TestClosureCacheSuffixPreservesReverseNavigation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	requireFrontier(t, e, successor, incoming)
+	requireFrontier(t, e, incoming)
 }
 
 func TestClosureCacheMatchesUncachedFrontiers(t *testing.T) {

@@ -65,7 +65,7 @@ func TestBackfillBatchDefersAllKeysAndSharesClosure(t *testing.T) {
 	}
 }
 
-func TestNackBatchPublishesSiblingKeysAfterAllGroups(t *testing.T) {
+func TestNackBatchPublishesOnlyAdvertisedKeysAfterAllGroups(t *testing.T) {
 	e, binds, _ := backfillHistory(4, []string{"a", "b", "unserved"})
 	defer func() { _ = e.Close() }()
 
@@ -99,8 +99,9 @@ func TestNackBatchPublishesSiblingKeysAfterAllGroups(t *testing.T) {
 		t.Fatal("last group was not ingested")
 	}
 
-	for _, key := range []string{"a", "b"} {
-		requireCutTips(t, e.index.Contains(key).Tips(), []Tip{latest})
+	requireCutTips(t, e.index.Contains("a").Tips(), []Tip{latest})
+	if e.index.Contains("b").Len() != 0 {
+		t.Fatal("NACK history published an unadvertised sibling")
 	}
 
 	if e.index.Contains("unserved").Len() != 0 {
@@ -119,6 +120,8 @@ func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
 
 	frontiers := make(ingestedFrontiers)
 	_ = e.ingestNackKey(keyNacks{key: logicalAddress("a"), wireKey: []byte("a"), details: []*pb.NackTipDetail{{Ref: toPbRef(latest)}}}, frontiers, nil)
+
+	frontiers.add(logicalAddress("b"), latest) // also advertised on b
 
 	op := newClosureOperation(e, make(map[Tip]error))
 	defer op.release()

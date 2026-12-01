@@ -312,15 +312,9 @@ func (c *Critbit[T]) InsertInternal(key string, old *TipSet, newTips *TipSet) (*
 
 		bestLeaf := c.findBestMatch(rootNode, key)
 		if bestLeaf != nil && bestLeaf.key == key {
-			// Existing key — single CAS attempt.
-			// If the leaf is deleted, the caller may pass old=nil (from Contains
-			// returning nil). Accept that by swapping old to the actual current
-			// pointer so the CAS can succeed.
-			current := bestLeaf.tips.Load()
-			if old == nil && bestLeaf.isDeleted() {
-				old = current
-			}
-
+			// Deleted leaves have nil tips after deletion completes. A
+			// non-nil frontier on a hidden leaf belongs to a publisher
+			// between its successful CAS and making the leaf visible.
 			if bestLeaf.tips.CompareAndSwap(old, newTips) {
 				c.leafArena.addExtra(bestLeaf.chunkIdx, tipSetBytes(newTips)-tipSetBytes(old))
 

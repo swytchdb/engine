@@ -216,8 +216,9 @@ func (hm *HeartbeatManager) SendTickTo(peerID NodeId) {
 
 	hm.mu.Lock()
 	hm.seq++
-	tick := &ClockTick{NodeID: hm.nodeID, Seq: hm.seq, WallClock: time.Now().UnixNano()}
-	hm.ownTicks.put(tick.Seq, tick.WallClock)
+	sent := time.Now()
+	tick := &ClockTick{NodeID: hm.nodeID, Seq: hm.seq, WallClock: sent.UnixNano()}
+	hm.ownTicks.put(tick.Seq, sent)
 	hm.mu.Unlock()
 
 	if ph := hm.healthTable.Get(peerID); ph != nil {
@@ -298,11 +299,11 @@ func (hm *HeartbeatManager) ProcessInboundTick(peerID NodeId, tick *ClockTick) {
 		}
 
 		hm.mu.Lock()
-		wall, ok := hm.ownTicks.get(obs.Seq)
+		sent, ok := hm.ownTicks.get(obs.Seq)
 		hm.mu.Unlock()
 
 		if ok {
-			ph.clock.observeEcho(obs.ObservedAt - wall)
+			ph.clock.observeEcho(sent, obs.ObservedAt-sent.UnixNano())
 		}
 	}
 
@@ -440,7 +441,7 @@ func (hm *HeartbeatManager) sendTick() {
 	// observation buffer. Only the resulting packet escapes to the transport.
 	packet := MarshalClockTick(tick)
 	hm.pendingObs = shrink(hm.pendingObs)[:0]
-	hm.ownTicks.put(tick.Seq, wall)
+	hm.ownTicks.put(tick.Seq, now)
 	hm.mu.Unlock()
 
 	if jump != 0 {
@@ -543,30 +544,30 @@ type tickRing struct {
 
 type tickRecord struct {
 	seq  uint64
-	wall int64
+	sent time.Time
 }
 
 func newTickRing(size int) tickRing {
 	return tickRing{entries: make([]tickRecord, size)}
 }
 
-func (r *tickRing) put(seq uint64, wall int64) {
-	r.entries[seq%uint64(len(r.entries))] = tickRecord{seq: seq, wall: wall}
+func (r *tickRing) put(seq uint64, sent time.Time) {
+	r.entries[seq%uint64(len(r.entries))] = tickRecord{seq: seq, sent: sent}
 }
 
 // get returns the wall-clock send time for seq. Sequences start at 1, so
 // zero-valued slots never match.
-func (r *tickRing) get(seq uint64) (int64, bool) {
+func (r *tickRing) get(seq uint64) (time.Time, bool) {
 	if seq == 0 {
-		return 0, false
+		return time.Time{}, false
 	}
 
 	rec := r.entries[seq%uint64(len(r.entries))]
 	if rec.seq != seq {
-		return 0, false
+		return time.Time{}, false
 	}
 
-	return rec.wall, true
+	return rec.sent, true
 }
 
 // MarshalClockTick builds a clock tick plaintext body:

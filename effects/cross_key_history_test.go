@@ -438,8 +438,10 @@ func TestBindIngestionClosesAllSubscribedKeys(t *testing.T) {
 					}
 
 					for i, key := range []string{"el-0", "el-4"} {
-						if !ancestor || i == 0 {
+						if (remote && !ancestor) || i == 0 {
 							requireCutTips(t, e.index.Contains(key).Tips(), []Tip{incomingTip})
+						} else if e.index.Contains(key).Len() != 0 {
+							t.Fatalf("discovery installed a frontier on %s", key)
 						}
 
 						data := r(bind.GetTxnBind().GetKeys()[i].GetNewTip())

@@ -88,6 +88,99 @@ func TestClosurePublicationCrossKeyErrorSurvivesCASRetry(t *testing.T) {
 	}
 }
 
+func TestAssociatedPublicationRetriesAgainstConcurrentDescendant(t *testing.T) {
+	log := newSnapshotLog()
+	e := newSnapshotEngine(log)
+	preSubscribe(e, "k", "other")
+
+	bind := closureBind(log, "shared", 1, []string{"k", "other"}, nil)
+	child := log.putEffect(&pb.Effect{
+		Key: []byte("other"), NodeId: 1, Hlc: sTs(2),
+		Deps: toPbRefs([]Tip{bind}), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("new"))},
+	})
+	op := newClosureOperation(e, make(map[Tip]error))
+	defer op.release()
+
+	other := logicalAddress("other")
+	advanced := false
+	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+		if key == other && !advanced {
+			advanced = true
+			e.updateIndex(key, old, child)
+		}
+		return e.index.InsertInternal(key, old, next)
+	}
+	frontiers := make(ingestedFrontiers)
+	frontiers.add(logicalAddress("k"), bind)
+	frontiers.add(other, bind)
+	if err := op.publishBatchChecked(frontiers, true); err != nil {
+		t.Fatal(err)
+	}
+	if !advanced {
+		t.Fatal("associated projection never reached publication")
+	}
+	requireCutTips(t, e.index.Contains("other").Tips(), []Tip{child})
+}
+
+func TestHistoricalBindAcrossCompactedGapStaysOffFrontier(t *testing.T) {
+	for _, path := range []string{"notification", "nack"} {
+		t.Run(path, func(t *testing.T) {
+			e, binds, _ := backfillHistory(1, []string{"a", "b"})
+			defer func() { _ = e.Close() }()
+
+			// The snapshot folded the shared bind. Its immediately preceding
+			// effect is gone, so a walk cannot prove that supersession again.
+			gap, cut, arrival := Tip{9, 1}, Tip{9, 2}, Tip{8, 1}
+			snapshot := cutEffect(cut, gap)
+			snapshot.Key = []byte("a")
+			snapshot.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
+			child := cutEffect(arrival, binds[0])
+			child.Key = []byte("b")
+			child.Hlc = sTs(42)
+			child.ForkChoiceHash = ComputeForkChoiceHash(pb.NodeID(child.NodeId), child.Hlc)
+			putCutEffects(t, e, map[Tip]*pb.Effect{cut: snapshot, arrival: child})
+			e.effectCache.getVertex(cut).markRoot()
+			e.index.Insert("a", nil, keytrie.NewTipSet(cut))
+			if path == "nack" {
+				if err := e.ingestNackTips(&pb.NackNotify{Key: []byte("b"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(arrival)}}}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				e.installIngestedTips(logicalAddress("b"), arrival)
+			}
+			requireCutTips(t, e.index.Contains("a").Tips(), []Tip{cut})
+			requireCutTips(t, e.index.Contains("b").Tips(), []Tip{arrival})
+		})
+	}
+}
+
+func TestFetchedHistoryCannotBecomeALiveSuccessor(t *testing.T) {
+	e := newSnapshotEngine(nil)
+	preSubscribe(e, "k")
+	base, historical := Tip{7, 1}, Tip{7, 2}
+	putCutEffects(t, e, map[Tip]*pb.Effect{base: cutEffect(base)})
+	fetches := 0
+	e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
+		if tip != historical {
+			t.Fatalf("unexpected fetch %v", tip)
+		}
+		fetches++
+		return wireEffect(cutEffect(historical, base)), nil
+	}}
+
+	key := logicalAddress("k")
+	e.index.Insert("k", nil, keytrie.NewTipSet(base))
+	frontier := e.index.Contains("k")
+	if err := e.prepareDag(newDag(e, key, ""), key, []Tip{historical}); err != nil {
+		t.Fatal(err)
+	}
+	if fetches != 1 || e.index.Contains("k") != frontier {
+		t.Fatalf("historical read fetched %d effects, frontier %v", fetches, e.index.Contains("k").Tips())
+	}
+	e.installIngestedTips(key, base)
+	requireFrontier(t, e, base)
+}
+
 func TestClosurePublicationRetryResumesUnresolvedBoundary(t *testing.T) {
 	e := newSnapshotEngine(nil)
 	defer func() { _ = e.Close() }()

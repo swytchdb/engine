@@ -3,6 +3,7 @@ package effects
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -92,6 +93,11 @@ func (op *closureOperation) publishBatch(frontiers ingestedFrontiers) {
 }
 
 func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, failOnError bool) error {
+	op.admitted = frontiers
+	defer func() {
+		op.admitted = nil
+		op.deferEvidence = false
+	}()
 	keys := make([]string, 0, len(frontiers))
 	for key := range frontiers {
 		keys = append(keys, key)
@@ -99,12 +105,24 @@ func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, fai
 
 	slices.Sort(keys)
 
-	for _, key := range keys {
-		arrivals := make([]Tip, 0, len(frontiers[key]))
+	op.deferEvidence = len(keys) > 1
+	arrivalsByKey := make([][]Tip, len(keys))
+	for i, key := range keys {
 		for tip := range frontiers[key] {
-			arrivals = append(arrivals, tip)
+			arrivalsByKey[i] = append(arrivalsByKey[i], tip)
 		}
-
+		if len(keys) > 1 {
+			// Check every advertised projection before certifying any of them.
+			// Reuse the per-key work when reconciling against the current index.
+			tips := slices.Concat(op.engine.index.ContainsInternal(key).Tips(), arrivalsByKey[i])
+			if _, _, err := op.run(key, tips, false, true); failOnError && err != nil {
+				return err
+			}
+		}
+	}
+	op.deferEvidence = false
+	for i, key := range keys {
+		arrivals := arrivalsByKey[i]
 		// Associated-key discovery from earlier publications remains in op.
 		// publish still reloads the current frontier.
 		if _, _, err := op.publish(key, arrivals, failOnError); err != nil {
@@ -124,14 +142,21 @@ func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, fai
 // publishing. Optional observation and an explicit CAS let regressions count
 // actual graph work and force contention without timing-dependent goroutines.
 type closureOperation struct {
+	evidence         *closureOperation // read-only discovery shared across this batch
+	deferEvidence    bool              // finish advertised projections before resolving other evidence
+	pendingEvidence  map[string][]Tip
+	admitted         ingestedFrontiers // explicit candidates in this publication batch
 	generation       uint64
 	reclaimed        uint64
 	cacheUsed        bool
 	cacheDisabled    bool
 	engine           *Engine
-	recordProgress   bool // strict bind publication still records successful receipt; cloud does not
-	subscriptionOnly bool // membership publication does not adjudicate cross-key transactions
+	validateArrival  func() error // bootstrap requires a reconstructible arrival before publication
+	readOnly         bool         // evidence fetched by reconstruction cannot establish a live successor
+	recordProgress   bool         // strict bind publication still records successful receipt; cloud does not
+	subscriptionOnly bool         // membership publication does not adjudicate cross-key transactions
 	attempted        map[Tip]error
+	adoptions        map[string]map[Tip]struct{} // cache-only vertices pinned until their key is published
 	work             map[string]*closureWork
 	binds            map[Tip]map[string]*pb.EffectRef // immutable per-key projections, enumerated once per operation
 	verdicts         verdictMap                       // adjudicated competitions discovered on this operation's paths
@@ -188,14 +213,51 @@ func (op *closureOperation) harvestVerdicts(tip Tip, eff *pb.Effect) {
 	}
 }
 
+// A resident dependency may have arrived before we subscribed to its key.
+// Reserve it during discovery, including the interval before the frontier CAS.
+// The pool's claim-and-delete takes the same lock, so a reclaim winner is
+// reported as a miss and the ordinary ingestion fetch path can recover it.
+func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex) bool {
+	if _, held := op.adoptions[key][tip]; held {
+		return true
+	}
+	v.creationMu.Lock()
+	defer v.creationMu.Unlock()
+	if v.refs.Load() < 0 {
+		return false
+	}
+	if _, owned := slices.BinarySearch(v.creationKeys, key); owned || !effectHasAddress(v.eff, key) {
+		return true
+	}
+	if op.adoptions == nil {
+		op.adoptions = make(map[string]map[Tip]struct{})
+	}
+	if op.adoptions[key] == nil {
+		op.adoptions[key] = make(map[Tip]struct{})
+	}
+	op.adoptions[key][tip] = struct{}{}
+	v.refs.Add(1)
+	return true
+}
+
 func (op *closureOperation) release() {
+	if op.evidence != nil {
+		op.evidence.release()
+		op.evidence = nil
+	}
+	for _, tips := range op.adoptions {
+		for tip := range tips {
+			op.engine.effectCache.decref(tip)
+		}
+	}
+	clear(op.adoptions)
 	for _, w := range op.work {
 		w.release()
 	}
 
 	clear(op.work)
-	clear(op.binds)
-	clear(op.verdicts)
+	op.binds = nil
+	op.verdicts = nil
 }
 
 func (op *closureOperation) publish(key string, arrivals []Tip, failOnError bool) ([]Tip, bool, error) {
@@ -206,27 +268,17 @@ func (e *Engine) closeIngestedFrontier(key string, supplied []Tip, attempted map
 	op := newClosureOperation(e, attempted)
 	defer op.release()
 
+	op.readOnly = true
+
 	return op.run(key, supplied, false, false)
 }
 
 // run keeps discovery alive through the CAS.
 func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError bool) ([]Tip, bool, error) {
 	e := op.engine
-	epochChanged := false
-
-	if key == epochAddress {
-		defer func() {
-			if epochChanged {
-				e.notifyKeyChanged(key)
-			}
-		}()
-	}
-
-	pending := make(map[string][]Tip)
-
-	var queue []string
-
-	walk := func(key string, tips []Tip) []Tip {
+	// Associated projections supply evidence for bind adjudication. Keep their
+	// traversal state separate so it cannot consume or publish index tips.
+	walk := func(worker *closureOperation, key string, tips []Tip) []Tip {
 		type discoveredBind struct {
 			tip Tip
 			eff *pb.Effect
@@ -246,12 +298,13 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			discovered = append(discovered, discoveredBind{tip, eff})
 		}
 
-		live, cached := op.extendClosedFrontier(key, tips, visitBind)
+		live, cached := worker.extendClosedFrontier(key, tips, visitBind)
 		if !cached {
-			live = op.walk(key, tips, visitBind)
+			live = worker.walk(key, tips, visitBind)
 		}
 		// A verdict may be reached after its bind, through another supplied
 		// tip or fetched ancestry. Finish this key before opening other keys.
+		op.verdicts = worker.verdicts
 		for _, candidate := range discovered {
 			if op.verdicts.adjudicated(candidate.eff.GetTxnId()) {
 				continue
@@ -284,11 +337,12 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 				}
 
 				if other != key {
-					if _, queued := pending[other]; !queued {
-						queue = append(queue, other)
+					if _, admitted := op.admitted[other][tip]; !admitted {
+						if op.pendingEvidence == nil {
+							op.pendingEvidence = make(map[string][]Tip)
+						}
+						op.pendingEvidence[other] = append(op.pendingEvidence[other], tip)
 					}
-
-					pending[other] = append(pending[other], tip)
 				}
 			}
 		}
@@ -296,109 +350,98 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		return live
 	}
 
-	retry := false
-
 	for {
 		current := e.index.ContainsInternal(key)
-
 		tips := supplied
 		if publish {
 			tips = slices.Concat(current.Tips(), supplied)
 		}
-
-		if retry {
-			// Associated frontiers and unresolved boundaries may also have
-			// advanced. Extend their existing cuts without repeating history.
-			for other := range op.work {
-				if other != key {
-					pending[other] = nil
-					queue = append(queue, other)
+		live := walk(op, key, tips)
+		for !op.deferEvidence && len(op.pendingEvidence) > 0 {
+			for other, roots := range op.pendingEvidence {
+				delete(op.pendingEvidence, other)
+				if w := op.work[other]; w != nil && op.admitted[other] != nil {
+					// The admitted frontier already established these projections.
+					roots = slices.DeleteFunc(roots, func(tip Tip) bool {
+						i := w.intern(tip)
+						return w.visits[i].flags&(closureExpanded|closureEstablished) == closureExpanded
+					})
 				}
+				if len(roots) == 0 {
+					continue
+				}
+				if op.evidence == nil {
+					op.evidence = newClosureOperation(e, op.attempted)
+					op.evidence.readOnly = true
+					op.evidence.cacheDisabled = true
+					op.evidence.observe = op.observe
+				}
+				op.evidence.verdicts = op.verdicts
+				op.evidence.binds = op.binds
+				walk(op.evidence, other, slices.Concat(e.index.ContainsInternal(other).Tips(), roots))
 			}
-
-			slices.Sort(queue)
-
-			retry = false
 		}
-
-		live := walk(key, tips)
-
-		if len(queue) != 0 {
-			for next := 0; next < len(queue); next++ {
-				other := queue[next]
-
-				// Associated branches supply closure, not an index update on
-				// another key. Ingestion still owns bind publication ordering.
-				tips := slices.Concat(e.index.ContainsInternal(other).Tips(), pending[other])
-				delete(pending, other)
-				walk(other, tips)
-			}
-
-			queue = queue[:0]
-
-			// Incorporate local publications made while another key was
-			// being explored before trying to publish this key's frontier.
-			continue
-		}
-
-		// Reclamation can invalidate a proof while associated-key discovery
-		// is in progress. Retry with ordinary discovery in that case.
 		if op.cacheUsed && !op.cacheCurrent() {
 			op.release()
 			op.cacheUsed = false
 			op.cacheDisabled = true
-
 			continue
 		}
 
 		var err error
-
-		for _, w := range op.work {
-			for _, failure := range w.failures {
-				err = errors.Join(err, failure)
+		for _, worker := range []*closureOperation{op, op.evidence} {
+			if worker != nil {
+				for _, w := range worker.work {
+					for _, failure := range w.failures {
+						err = errors.Join(err, failure)
+					}
+				}
 			}
 		}
 
 		complete := err == nil
-		if !publish || failOnError && err != nil {
+		if !publish || failOnError && !complete {
 			return live, complete, err
 		}
-
-		next := keytrie.NewTipSet(live...)
+		if op.validateArrival != nil {
+			if validationErr := op.validateArrival(); validationErr != nil {
+				return live, false, validationErr
+			}
+		}
 
 		if e.index.ContainsInternal(key) != current {
-			retry = true
-
 			continue
 		}
-
-		if current.Len() == next.Len() && current.ContainsAll(live) {
-		} else if _, ok := op.cas(key, current, next); !ok {
-			if e.index.Closed() {
-				return nil, false, errors.Join(err, errors.New("engine closed"))
+		next := keytrie.NewTipSet(live...)
+		changed := current.Len() != next.Len() || !current.ContainsAll(live)
+		if changed {
+			if _, ok := op.cas(key, current, next); !ok {
+				if e.index.Closed() {
+					return nil, false, errors.Join(err, errors.New("engine closed"))
+				}
+				continue
 			}
-
-			retry = true
-
-			continue
-		} else {
-			if key == epochAddress {
-				epochChanged = true
-			} else {
-				e.notifyKeyChanged(key)
+			if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+				slog.Debug("frontier: ingestion published", "key", key, "supplied", supplied,
+					"before", current.Tips(), "after", next.Tips(), "complete", complete)
 			}
 		}
-		// Notification ingestion records processing only after publication. Cloud retains its existing policy.
+		for tip := range op.adoptions[key] {
+			e.effectCache.acquireCreation(key, tip)
+			e.effectCache.decref(tip)
+		}
+		delete(op.adoptions, key)
+		if changed {
+			e.notifyKeyChanged(key)
+		}
 		if (!failOnError || op.recordProgress) && complete && len(live) == 1 && e.effectCache != nil {
 			tip := live[0]
 			eff, _ := e.effectCache.Get(tip)
 			e.recordHistoryProcessed(tip, eff)
 		}
-
 		if complete {
 			op.rememberClosedFrontier(key, live)
 		}
-
 		return live, complete, err
 	}
 }
@@ -410,15 +453,19 @@ type closureVisit struct {
 	tip    Tip
 	vertex *vertex
 	owner  *closureCut
-	flags  uint8
+	flags  uint16
 }
 
 const (
-	closureScheduled uint8 = 1 << iota
+	closureScheduled uint16 = 1 << iota
 	closureExpanded
 	closureNoFetch
 	closureLive
 	closureEstablished
+	closureOwnershipChecked
+	closureConsumed
+	closureSeed
+	closureReversePath
 )
 
 // Cuts express connected membership, never dominance or downward expansion.
@@ -523,23 +570,34 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 
 	pending := w.pending
 	stop := func(i int) {
+		// Reverse links describe graph membership. A cache-only vertex still
+		// needs its own dependencies considered for this key's ownership.
+		if _, adopting := op.adoptions[key][w.visits[i].tip]; adopting {
+			return
+		}
 		if w.visits[i].flags&closureExpanded == 0 {
 			w.visits[i].flags |= closureExpanded | closureEstablished
 		}
 	}
+	owns := !op.readOnly && e.isServed([]byte(key))
 	resident := func(i int) *vertex {
-		v := w.visits[i].vertex
-		if v != nil && v.refs.Load() >= 0 {
-			return v
+		visit := &w.visits[i]
+		v := visit.vertex
+		if v == nil || v.refs.Load() < 0 {
+			if e.effectCache == nil {
+				return nil
+			}
+			visit.flags &^= closureOwnershipChecked
+			v = e.effectCache.getVertex(visit.tip)
+			visit.vertex = v
 		}
-
-		if e.effectCache == nil {
-			return nil
+		if owns && v != nil && visit.flags&(closureNoFetch|closureOwnershipChecked) == 0 {
+			if !op.reserveForPublication(key, visit.tip, v) {
+				visit.vertex = nil
+				return nil
+			}
+			visit.flags |= closureOwnershipChecked
 		}
-
-		v = e.effectCache.getVertex(w.visits[i].tip)
-		w.visits[i].vertex = v
-
 		return v
 	}
 	// Comparison is rare (seeds, cut joins, and fetch scheduling), and uses
@@ -571,12 +629,12 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 
 		return cmp.Compare(a[1], b[1])
 	}
-	result := func() []Tip {
+	result := func(seeds []Tip) []Tip {
 		var tips []Tip
 
-		for i := range w.visits {
-			if w.visits[i].flags&closureLive != 0 {
-				tips = append(tips, w.visits[i].tip)
+		for _, tip := range seeds {
+			if w.visits[w.intern(tip)].flags&closureLive != 0 {
+				tips = append(tips, tip)
 			}
 		}
 
@@ -647,7 +705,11 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 
 	for _, tip := range seeds {
 		i := w.intern(tip)
+		w.visits[i].flags |= closureSeed
 		if w.visits[i].owner != nil {
+			if w.visits[i].flags&closureConsumed == 0 {
+				w.visits[i].flags |= closureLive
+			}
 			// In particular, do not make a previously consumed seed live.
 			// An unresolved identity may have become resident in the meantime.
 			if w.visits[i].flags&closureExpanded == 0 {
@@ -698,7 +760,9 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 			stop(i)
 
 			if _, hasParent := v.firstParent(key); !hasParent {
-				w.visits[i].flags |= closureLive | closureExpanded
+				if w.visits[i].flags&closureExpanded == 0 {
+					enqueue(i)
+				}
 
 				c = root(c)
 				if compare(parent, c.first) < 0 {
@@ -710,17 +774,40 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 		}
 	}
 
-	// A delayed advertised ancestor is already consumed by its retained
-	// parent. Discover that successor without walking the ancestor again.
+	// Reverse links can prove that another admitted tip supersedes a seed.
+	// An unrelated or reclaimed successor cannot choose a replacement.
+	var reversePath []int
 	for _, tip := range seeds {
 		i := w.intern(tip)
-		if v := resident(i); v != nil {
-			if _, known := v.firstParent(key); known {
+		if len(seeds) == 1 || w.visits[i].flags&closureLive == 0 {
+			continue
+		}
+		for v := resident(i); v != nil; {
+			parent, ok := v.firstParent(key)
+			if !ok {
+				break
+			}
+			j := w.intern(parent)
+			if j == i || w.visits[j].flags&closureReversePath != 0 {
+				break
+			}
+			if w.visits[j].flags&closureSeed != 0 {
 				w.visits[i].flags &^= closureLive
 				stop(i)
-				ascend(v, w.visits[i].owner)
+				join(w.visits[i].owner, w.visits[j].owner)
+				break
 			}
+			w.visits[j].flags |= closureReversePath
+			reversePath = append(reversePath, j)
+			v = resident(j)
 		}
+		for _, j := range reversePath {
+			w.visits[j].flags &^= closureReversePath
+		}
+		reversePath = reversePath[:0]
+	}
+	for _, tip := range seeds {
+		w.visits[w.intern(tip)].flags &^= closureSeed
 	}
 
 	for {
@@ -755,17 +842,18 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 				established := ascend(v, w.visits[i].owner)
 
 				for _, parent := range parents {
-					if !op.subscriptionOnly {
+					if !op.readOnly && !op.subscriptionOnly {
 						e.effectCache.addParent(v, parent, key)
 					}
 				}
 
 				if established {
 					stop(i)
-					delete(pending, i)
-					delete(w.failures, i)
-
-					continue
+					if w.visits[i].flags&closureExpanded != 0 {
+						delete(pending, i)
+						delete(w.failures, i)
+						continue
+					}
 				}
 			}
 
@@ -816,6 +904,7 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 				j := w.intern(dep)
 				// Only this genuine downward edge establishes consumption.
 				w.visits[j].flags &^= closureLive
+				w.visits[j].flags |= closureConsumed
 
 				if w.visits[i].flags&closureNoFetch != 0 && w.visits[j].flags&closureNoFetch == 0 {
 					w.visits[j].flags |= closureNoFetch
@@ -841,7 +930,7 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 				if dv != nil {
 					// Membership-only discovery deliberately omits bind closure;
 					// it must not mark that omitted work as already processed.
-					if !op.subscriptionOnly {
+					if !op.readOnly && !op.subscriptionOnly {
 						e.effectCache.addParent(dv, tip, key)
 					}
 				} else if w.visits[j].flags&closureExpanded == 0 {
@@ -890,7 +979,7 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 		}
 
 		if len(pending) == 0 {
-			return result()
+			return result(seeds)
 		}
 
 		// 4. Resolve each boundary once. Exhaustion and failed availability
@@ -939,7 +1028,7 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 		}
 
 		if len(roots) == 0 {
-			return result()
+			return result(seeds)
 		}
 
 		// 5. Counter ranges prioritize cuts; they never establish dominance.

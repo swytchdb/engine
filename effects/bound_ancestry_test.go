@@ -28,7 +28,7 @@ import (
 	"testing"
 )
 
-func TestInstallBoundSubdags_ReusesLocalAncestry(t *testing.T) {
+func TestIngestionReusesAssociatedAncestry(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	parents := make(map[string]Tip)
@@ -52,7 +52,7 @@ func TestInstallBoundSubdags_ReusesLocalAncestry(t *testing.T) {
 	}
 
 	before := e.effectCache.hits.Load()
-	e.installBoundSubdags(root)
+	e.installIngestedTips(logicalAddress("winner"), parents["winner"])
 
 	if reads := e.effectCache.hits.Load() - before; reads > 10*binds {
 		t.Fatalf("repeated the same associated-key history: %d reads for %d binds", reads, binds)
@@ -63,7 +63,7 @@ func TestInstallBoundSubdags_ReusesLocalAncestry(t *testing.T) {
 	}
 }
 
-func TestInstallBoundSubdags_ValidatesNewBranches(t *testing.T) {
+func TestReadsPreserveAssociatedFrontiers(t *testing.T) {
 	for _, missing := range []bool{false, true} {
 		t.Run(fmt.Sprintf("missing=%v", missing), func(t *testing.T) {
 			log := newSnapshotLog()
@@ -85,18 +85,17 @@ func TestInstallBoundSubdags_ValidatesNewBranches(t *testing.T) {
 			frontier := e.index.Contains("other")
 
 			root := newDag(e, logicalAddress("winner"), "")
-			if err := root.prepare([]Tip{branch}); err != nil {
-				t.Fatal(err)
-			}
-
-			e.installBoundSubdags(root)
-
-			if missing {
-				if e.index.Contains("other") != frontier {
-					t.Fatal("incomplete branch changed the live frontier")
+			for range 2 {
+				if err := e.prepareDag(root, logicalAddress("winner"), []Tip{branch}); err != nil {
+					t.Fatal(err)
 				}
-			} else if !e.index.Contains("other").Contains(branch) {
-				t.Fatal("new reachable branch was not installed")
+				if e.index.Contains("other") != frontier {
+					t.Fatal("reading a bind published its associated branch")
+				}
+			}
+			e.installIngestedTips(logicalAddress("winner"), branch)
+			if e.index.Contains("other") != frontier {
+				t.Fatal("single-key ingestion published an associated branch")
 			}
 		})
 	}

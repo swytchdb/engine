@@ -304,6 +304,43 @@ func TestTransactionBatchRetainsReadObservations(t *testing.T) {
 	if receiver.index.Contains("observed") == nil {
 		t.Fatal("read-only bind projection was not installed")
 	}
+
+	// The batch can arrive for "written" just before this node starts
+	// serving "observed". Bootstrap must adopt the already-resident NOOP.
+	for _, timing := range []string{"before-pin-release", "after-pin-release"} {
+		t.Run(timing, func(t *testing.T) {
+			node := newTestEngine(nil)
+			t.Cleanup(func() { _ = node.Close() })
+			preSubscribe(node, "written")
+			bind := r(b.bind.GetOrigin())
+			key := logicalAddress("observed")
+			bootstrap := func() {
+				preSubscribe(node, "observed")
+				if installed, _ := node.walkAndInstall(key, []Tip{bind}); installed != 1 {
+					t.Fatal("bootstrap failed")
+				}
+			}
+			if timing == "before-pin-release" {
+				node.OnKeyDataAdded = func(k string) {
+					if k == "observed" {
+						bootstrap()
+					}
+				}
+			}
+			if _, err := node.HandleTransaction(b.bind, batchReceiver(b.records, nil)); err != nil {
+				t.Fatal(err)
+			}
+			if timing == "after-pin-release" {
+				bootstrap()
+			}
+			requireCutTips(t, node.index.Contains("observed").Tips(), []Tip{bind})
+			node.reclaimUnreferenced()
+			if err := newDag(node, key, "").prepare([]Tip{bind}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+
 }
 
 func TestTransactionBatchDoesNotOwnUnsubscribedKeys(t *testing.T) {

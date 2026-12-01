@@ -161,10 +161,6 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 			d.lcaTip = cs.lcaTip
 			d.recordHistoryProcessed()
 
-			if d.activeTxnID == "" {
-				e.installBoundSubdags(d)
-			}
-
 			return nil
 		}
 	}
@@ -182,152 +178,9 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 		}
 	}
 
-	// A transaction reads its captured frontier. Installing historical tips
-	// into other keys here would change the live frontier underneath its
-	// preflight checks, even when those tips are already ancestors.
-	if d.activeTxnID == "" {
-		e.installBoundSubdags(d)
-	}
-
 	e.publishSubdag(ls, d, tips)
 
 	return nil
-}
-
-// installBoundSubdags makes an ancestral bind discovered on one key reachable
-// from its other subscribed keys too. Fetching effects only fills the vertex
-// pool; it does not run HandleRemote's multi-key indexing. Validate each branch
-// before installing its bind as an additional tip. A subsequent read prunes the
-// tip if it is already an ancestor of a newer value.
-func (e *Engine) installBoundSubdags(root *dag) {
-	type branch struct {
-		key  string
-		bind Tip
-	}
-
-	seen := make(map[branch]bool)
-
-	// A hot key can expose hundreds of historical binds for the same
-	// associated frontier. Walk that frontier once, rather than normalizing
-	// every already-covered bind against the same history independently.
-	type frontierAncestry struct {
-		tips *keytrie.TipSet
-		seen map[Tip]bool
-	}
-
-	ancestry := make(map[string]frontierAncestry)
-	covered := func(key string, tips *keytrie.TipSet, bind Tip) bool {
-		if cached, ok := ancestry[key]; ok && cached.tips == tips {
-			return cached.seen[bind]
-		}
-
-		visited := make(map[Tip]bool)
-
-		stack := append([]Tip(nil), tips.Tips()...)
-		for len(stack) > 0 {
-			cur := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-
-			if visited[cur] {
-				continue
-			}
-
-			visited[cur] = true
-
-			eff, err := e.getEffect(key, cur)
-			if err != nil {
-				// Preserve normalization's error/retry behavior. An incomplete
-				// walk is never retained as proof for another candidate.
-				return false
-			}
-
-			for dep := range keyDeps(key, eff) {
-				stack = append(stack, r(dep))
-			}
-		}
-
-		ancestry[key] = frontierAncestry{tips: tips, seen: visited}
-
-		return visited[bind]
-	}
-
-	queue := []*dag{root}
-	verdicts := make(verdictMap)
-
-	for len(queue) > 0 {
-		d := queue[len(queue)-1]
-		queue = queue[:len(queue)-1]
-
-		// A completed competition already supplies the cross-key outcome.
-		// Collect its certificates before considering any bind in this DAG;
-		// nodes is a map, so iteration order must not decide whether we expand.
-		for tip, eff := range d.nodes {
-			if snap := eff.GetSnapshot(); snap != nil {
-				for txn, entry := range settledSnapshotVerdicts(tip, snap) {
-					verdicts.retain(txn, entry)
-				}
-			}
-		}
-
-		for offset, eff := range d.nodes {
-			bind := eff.GetTxnBind()
-			if bind == nil || verdicts[eff.GetTxnId()].settled {
-				continue
-			}
-
-			seen[branch{d.key, offset}] = true
-			for _, kb := range bind.GetKeys() {
-				key := string(kb.GetKey())
-
-				b := branch{key, offset}
-				if seen[b] {
-					continue
-				}
-
-				seen[b] = true
-
-				if _, subscribed := e.subscription(key); !subscribed {
-					continue
-				}
-
-				tips := e.index.ContainsInternal(key)
-				if tips != nil && tips.Contains(offset) {
-					continue
-				}
-
-				if ls := e.index.LoadDataInternal(key); ls != nil && tips != nil {
-					if cs := ls.subdag.Load(); cs != nil && cs != evictedSubdag &&
-						tipsEqual(cs.tips, tips.Tips()) && slices.Contains(cs.topoOrder, offset) {
-						continue
-					}
-				}
-
-				if covered(key, tips, offset) {
-					continue
-				}
-				// Do not add a redundant ancestor to a live frontier: a
-				// transaction can capture it before the next read prunes it,
-				// then mistake that pruning for a concurrent write at Flush.
-				candidates, _, err := normalizeCloudTipCandidates(key, []Tip{offset}, tips.Tips(), func(t Tip) (*pb.Effect, error) {
-					return e.getEffect(key, t)
-				})
-				if err != nil || len(candidates) == 0 {
-					continue
-				}
-
-				associated := newDag(e, key, "")
-				if err := associated.prepare([]Tip{offset}); err != nil {
-					slog.Debug("installBoundSubdags: skipping unreachable branch", "key", key, "bind", offset, "error", err)
-
-					continue
-				}
-
-				e.updateIndex(key, nil, offset)
-
-				queue = append(queue, associated)
-			}
-		}
-	}
 }
 
 // materializeSubdag rebuilds the node map for a cached subdag from the vertex
@@ -1182,25 +1035,19 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 	}
 }
 
-// walkAndInstall validates each tip with a single-tip walk; tips
-// whose causal chain resolves get installed in the index, others are
-// skipped. Returns counts of (installed, skipped) — the invariant
-// preserved is "a tip in the index implies the bytes are
-// reachable." Walks share work through effectCache, so common
-// ancestors are paid for once.
+// Bootstrap admits each reconstructible advertised tip independently. Ingestion
+// merges it and its associated bind projections with the current frontiers.
 func (e *Engine) walkAndInstall(key string, tips []Tip) (installed, skipped int) {
 	for _, tipOff := range tips {
-		rd := newDag(e, key, "")
-		if walkErr := rd.ingest([]Tip{tipOff}); walkErr != nil {
-			slog.Debug("walkAndInstall: skipping unreachable tip",
-				"key", key, "tip", tipOff, "error", walkErr)
-
+		op := newClosureOperation(e, make(map[Tip]error))
+		// op.validateArrival = func() error { return newDag(e, key, "").prepare([]Tip{tipOff}) }
+		_, _, err := op.publish(key, []Tip{tipOff}, true)
+		op.release()
+		if err != nil {
+			slog.Debug("walkAndInstall: skipping unreachable tip", "key", key, "tip", tipOff, "error", err)
 			skipped++
-
 			continue
 		}
-
-		e.updateIndex(key, nil, tipOff)
 
 		installed++
 	}
@@ -1533,50 +1380,6 @@ func (e *Engine) reconstructWithView(key string, tips []Tip, txID string, waitFo
 		ensureResultOwned()
 
 		result = reduceChainOwned(result, subRootEffects)
-	}
-
-	// Prune stale tips: any input tip that was collected but is an
-	// ancestor (referenced as a dep by another collected node) can be
-	// removed from the index. Unreadable tips are preserved — they may
-	// be temporarily unavailable. Only prune when at least one real
-	// DAG tip is committed (present in the current index) to avoid
-	// removing tips superseded only by an in-flight transaction.
-	if view == nil && len(tips) > 1 {
-		hasChild := make(map[Tip]bool, len(tips))
-		for _, t := range tips {
-			hasChild[t] = false
-		}
-
-		for _, eff := range d.nodes {
-			for _, dep := range eff.GetDeps() {
-				dt := r(dep)
-				if _, input := hasChild[dt]; input {
-					hasChild[dt] = true
-				}
-			}
-		}
-
-		currentIndex := e.index.ContainsInternal(key)
-		hasCommitted := false
-
-		var stale []Tip
-
-		for _, t := range tips {
-			if _, readable := d.nodes[t]; !readable {
-				continue
-			}
-
-			if hasChild[t] {
-				stale = append(stale, t)
-			} else if currentIndex != nil && currentIndex.Contains(t) {
-				hasCommitted = true
-			}
-		}
-
-		if hasCommitted && len(stale) > 0 {
-			slog.Debug("reconstruct: pruning stale tips", "key", key, "stale", stale)
-			e.index.RemoveTipsInternal(key, stale)
-		}
 	}
 
 	// A walk that adopted a snapshot with no reduction after it would return

@@ -156,11 +156,12 @@ func TestDAGSnapshotDependencyFrontier(t *testing.T) {
 	}
 }
 
-func TestReconstructionPrunesOnlyCommittedAncestors(t *testing.T) {
+func TestReconstructionPreservesIndexedFrontier(t *testing.T) {
 	for _, committed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("committed=%t", committed), func(t *testing.T) {
 			log := newSnapshotLog()
 			e := newSnapshotEngine(log)
+			preSubscribe(e, "k")
 			root := log.putEffect(&pb.Effect{
 				Key: []byte("k"), Hlc: sTs(1), NodeId: 1,
 				Kind: &pb.Effect_Data{Data: scalarInsertInt(pb.MergeRule_ADDITIVE_INT, 1)},
@@ -176,7 +177,8 @@ func TestReconstructionPrunesOnlyCommittedAncestors(t *testing.T) {
 				indexed = append(indexed, child)
 			}
 
-			e.index.Insert("k", nil, keytrie.NewTipSet(indexed...))
+			frontier := keytrie.NewTipSet(indexed...)
+			e.index.Insert("k", nil, frontier)
 
 			state, _, err := e.reconstruct(logicalAddress("k"), []Tip{root, child, root}, "pending", false)
 			if err != nil {
@@ -187,9 +189,8 @@ func TestReconstructionPrunesOnlyCommittedAncestors(t *testing.T) {
 				t.Fatal("duplicate frontier replayed an ancestor twice")
 			}
 
-			current := e.index.Contains("k")
-			if current.Contains(root) == committed || !current.Contains(unknown) || current.Contains(child) != committed {
-				t.Fatalf("pruning changed an uncommitted or unwalked frontier: %v", current.Tips())
+			if current := e.index.Contains("k"); current != frontier {
+				t.Fatalf("reconstruction changed the frontier from %v to %v", frontier.Tips(), current.Tips())
 			}
 		})
 	}

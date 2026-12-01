@@ -1389,30 +1389,9 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	return nacks, nil
 }
 
-// handleBackfill ingests an effect we've learned about indirectly — via a
-// NACK's tip details, a recursive dep fetch, or anti-entropy. It does the
-// index work HandleRemote does (cache, pendingTxTips, canonical update,
-// cross-key bind indexing) but skips the horizon-wait entry: the bind has
-// already been adjudicated at its originator and is past its wait at the
-// peer that named it to us. Routing it through horizon would re-enter
-// HorizonSet.Add for an already-visible txn, which is non-idempotent and
-// makes the bind invisible again until the next timer fires.
-func (e *Engine) handleBackfill(notify *pb.OffsetNotify) error {
-	frontiers := make(ingestedFrontiers)
-	if err := e.ingestBackfill(notify, nil, frontiers, nil); err != nil {
-		return err
-	}
-
-	e.installIngestedFrontiers(frontiers, nil)
-
-	return nil
-}
-
-// historyKey defers this key's frontier publication to the caller, which is
-// collecting an entire recovery walk. Other keys touched by binds are queued
-// in the same batch, so replay never starts a closure walk for each ancestor.
-// A nil key queues every subscribed projection, including the canonical key.
-func (e *Engine) ingestBackfill(notify *pb.OffsetNotify, historyKey *string, frontiers ingestedFrontiers, verdicts verdictMap) error {
+// ingestBackfill installs historical evidence without re-entering the bind
+// horizon. The caller separately admits the tips advertised for its key.
+func (e *Engine) ingestBackfill(notify *pb.OffsetNotify) error {
 	if notify == nil || notify.GetOrigin() == nil {
 		return nil
 	}
@@ -1509,35 +1488,6 @@ func (e *Engine) ingestBackfill(notify *pb.OffsetNotify, historyKey *string, fro
 	if bind := eff.GetTxnBind(); bind != nil {
 		for _, kb := range bind.GetKeys() {
 			e.pendingTxTips.Delete(r(kb.GetNewTip()))
-		}
-	}
-
-	// Recovery already owns the requested key. An adjudicated historical bind
-	// supplies that key's value ancestry, not fresh arrivals for every other key.
-	adjudicatedHistory := historyKey != nil && eff.GetTxnBind() != nil && verdicts.adjudicated(eff.GetTxnId())
-	if adjudicatedHistory {
-		return nil
-	}
-
-	key := string(eff.GetIKey())
-	_, canonicalIndexable := e.subscription(key)
-
-	if (canonicalIndexable || key == epochAddress) && (historyKey == nil || key != *historyKey) {
-		frontiers.add(key, r(notify.GetOrigin()))
-	}
-
-	if bind := eff.GetTxnBind(); bind != nil {
-		for _, kb := range bind.GetKeys() {
-			kbKey := string(kb.GetKey())
-			if kbKey == key || (historyKey != nil && kbKey == *historyKey) {
-				continue
-			}
-
-			if _, ok := e.subscription(kbKey); !ok {
-				continue
-			}
-
-			frontiers.add(kbKey, r(notify.GetOrigin()))
 		}
 	}
 
@@ -1875,7 +1825,7 @@ func (e *Engine) ingestNackKey(group keyNacks, frontiers ingestedFrontiers, verd
 			Origin: toPbRef(off),
 			Key:    group.wireKey,
 		}
-		if err := e.ingestBackfill(notify, &key, frontiers, verdicts); err != nil {
+		if err := e.ingestBackfill(notify); err != nil {
 			slog.Debug("ingestNackTips: handleBackfill failed",
 				"ref", off, "error", err)
 
@@ -2465,61 +2415,16 @@ func (e *Engine) probeAndFetchKey(key string) {
 
 	slog.Debug("anti-entropy: found missing tips", "key", key, "missing", len(missing))
 
-	// Fetch full chain from missing tips and route each effect through
-	// handleBackfill so the cross-key bind indexing runs. HandleRemote
-	// would re-enter HorizonSet for already-visible binds, making them
-	// invisible again until the next 1×RTT timer fires; backfilled effects
-	// have already been adjudicated at their originator.
-	fetched := make(map[Tip]bool)
-	fetchStack := make([]Tip, len(missing))
-	copy(fetchStack, missing)
-
-	zero := Tip{0, 0}
-
-	for len(fetchStack) > 0 {
-		off := fetchStack[len(fetchStack)-1]
-		fetchStack = fetchStack[:len(fetchStack)-1]
-
-		if off == zero || fetched[off] {
-			continue
-		}
-
-		fetched[off] = true
-
-		if e.effectCache != nil {
-			if cached, ok := e.effectCache.Get(off); ok {
-				fetchStack = appendRefs(fetchStack, cached.GetDeps())
-
-				continue
-			}
-		}
-
-		fetchedData, fetchErr := e.broadcaster.FetchFromAny(toPbRef(off), e.fetchHint(key))
-		if fetchErr != nil {
-			continue
-		}
-
-		fetchedEff, parseErr := parseWireEffect(fetchedData)
-		if parseErr != nil {
-			continue
-		}
-
-		notify := &pb.OffsetNotify{
-			Origin:     toPbRef(off),
-			Key:        fetchedEff.GetKey(),
-			EffectData: fetchedData,
-		}
-		if herr := e.handleBackfill(notify); herr != nil {
-			slog.Debug("anti-entropy: handleBackfill failed",
-				"ref", off, "error", herr)
-
-			continue
-		}
-
-		fetchStack = appendRefs(fetchStack, fetchedEff.GetDeps())
+	group := keyNacks{key: key, wireKey: []byte(wireKey(key))}
+	for _, tip := range missing {
+		group.details = append(group.details, &pb.NackTipDetail{Ref: toPbRef(tip)})
 	}
-
-	slog.Debug("anti-entropy: synced", "key", key, "fetched", len(fetched), "new_tips", len(missing))
+	frontiers := make(ingestedFrontiers)
+	verdicts := make(verdictMap)
+	if err := e.ingestNackKey(group, frontiers, verdicts); err != nil {
+		slog.Debug("anti-entropy: tip recovery failed", "key", key, "error", err)
+	}
+	e.installIngestedFrontiers(frontiers, verdicts)
 }
 
 // storeWireData parses wire-format bytes and caches the deserialized effect.

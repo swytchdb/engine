@@ -230,7 +230,7 @@ func TestFrontierCutDownwardEncounterDiscoversEstablishedCut(t *testing.T) {
 	// Reconcile the supplied unknown region. Reaching X downward discovers
 	// the previously established tip through its resident reverse chain.
 	got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{incoming, separate}, make(map[Tip]error))
-	requireCutTips(t, got, []Tip{incoming, established, separate})
+	requireCutTips(t, got, []Tip{incoming, separate})
 
 	if !complete || err != nil || loads != 1 {
 		t.Fatalf("joined history: complete=%t error=%v loads=%d", complete, err, loads)
