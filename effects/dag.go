@@ -474,7 +474,12 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 		history.engine = d.engine
 	}
 
-	paths, err := history.topoCollect([]Tip{d.lcaTip}, false)
+	var coverage *compactionCoverage
+	if boundary != nil {
+		coverage = &compactionCoverage{}
+	}
+
+	paths, err := history.collectPaths([]Tip{d.lcaTip}, false, coverage)
 	if err != nil {
 		return err
 	}
@@ -511,7 +516,9 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 		if v := d.engine.effectCache.getVertex(cut); v != nil {
 			first := v.markRoot()
 
-			d.releaseAncestors(cut)
+			for _, tip := range coverage.ancestors(history.topoOrder, paths[cut].order) {
+				d.engine.effectCache.decrefChainNode(d.key, tip)
+			}
 
 			if first && d.engine.tier != nil {
 				if ls := d.engine.index.LoadDataInternal(d.key); ls != nil {
@@ -534,30 +541,32 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 	return nil
 }
 
-// releaseAncestors drops creation ownership below the retained snapshot. Its
-// state includes subscriptions as well as data. Follow actual ancestry: a
-// concurrent metadata branch may precede cut in DFS order without being covered
-// by it. Release subscriptions before reclaiming intervening data can make them
-// unreachable to subsequent compaction and whole-key eviction walks.
-func (d *dag) releaseAncestors(cut Tip) {
-	seen := map[Tip]bool{cut: true}
+// compactionCoverage records the resident, key-scoped edges accepted by the
+// dominance calculation. Postorder puts every dependency before its child.
+type compactionCoverage struct {
+	edges []compactionEdge
+}
 
-	stack := []Tip{cut}
-	for len(stack) > 0 {
-		tip := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
+type compactionEdge struct{ child, dependency int }
 
-		for ref := range keyDeps(d.key, d.nodes[tip]) {
-			dep := r(ref)
-			if seen[dep] {
-				continue
-			}
-
-			seen[dep] = true
-			stack = append(stack, dep)
-			d.engine.effectCache.decrefChainNode(d.key, dep)
+// ancestors projects the chosen cut onto the recorded proof. A plain postorder
+// prefix would include unrelated branches visited before the cut.
+func (c *compactionCoverage) ancestors(order []Tip, cut int) []Tip {
+	covered := make([]bool, cut+1)
+	covered[cut] = true
+	for _, edge := range slices.Backward(c.edges) {
+		if edge.child <= cut && covered[edge.child] {
+			covered[edge.dependency] = true
 		}
 	}
+
+	var release []Tip
+	for i, eligible := range covered[:cut] {
+		if eligible {
+			release = append(release, order[i])
+		}
+	}
+	return release
 }
 
 // dagPaths is temporary traversal state shared by reconstruction and
@@ -592,6 +601,10 @@ func (paths dagPaths) intersect(a, b Tip) Tip {
 // Intersecting those chains at forks establishes the LCA without depending on
 // discovery order. The order numbers are local DFS positions, not clocks.
 func (d *dag) topoCollect(tips []Tip, stopAtSnapshot bool) (dagPaths, error) {
+	return d.collectPaths(tips, stopAtSnapshot, nil)
+}
+
+func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compactionCoverage) (dagPaths, error) {
 	paths := make(dagPaths)
 	resident := func(tip Tip) *pb.Effect {
 		if eff, seen := d.nodes[tip]; seen {
@@ -691,6 +704,14 @@ func (d *dag) topoCollect(tips []Tip, stopAtSnapshot bool) (dagPaths, error) {
 		}
 
 		p.order = len(d.topoOrder)
+		if coverage != nil {
+			for _, dep := range deps {
+				if dep.eff != nil {
+					coverage.edges = append(coverage.edges, compactionEdge{child: p.order, dependency: paths[dep.tip].order})
+				}
+			}
+		}
+
 		paths[tip] = p
 		d.topoOrder = append(d.topoOrder, tip)
 
