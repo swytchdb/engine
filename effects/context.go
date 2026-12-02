@@ -55,9 +55,10 @@ type Context struct {
 	inTx        bool
 	txnID       string
 	keys        map[string]*contextKey
-	pending     *contextChange       // linked pending states retained by this context and its savepoints
-	watchedKeys map[string][]Tip     // live frontier at the first WATCH of each key
-	txSnapshot  *transactionSnapshot // compact boundary and lazily captured causal history
+	pending     *contextChange            // linked pending states retained by this context and its savepoints
+	reads       map[string]*contextChange // transaction-owned first-read NOOPs
+	watchedKeys map[string][]Tip          // live frontier at the first WATCH of each key
+	txSnapshot  *transactionSnapshot      // compact boundary and lazily captured causal history
 	history     historyOverlay
 	readErr     error // failed transactional reads must not flush queued writes
 
@@ -491,6 +492,8 @@ func (c *Context) getSnapshotFromTx(key string) (*pb.ReducedEffect, []Tip, error
 
 		return nil, nil, err
 	}
+
+	c.pending.readTxn = c.txnID
 
 	return result, snapshotTips, nil
 }
@@ -1152,6 +1155,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	slog.Debug("Flush: transactional commit", "keys", len(c.keys))
 	c.inTx = false
 
+	c.releaseReadMarkers()
 	readSnapshot := c.txSnapshot
 
 	c.txSnapshot = nil
@@ -1752,6 +1756,7 @@ func (c *Context) emitSerializationEffect(key string) {
 
 // reset clears the context for reuse.
 func (c *Context) reset() {
+	c.releaseReadMarkers()
 	c.engine.unpinHistory(&c.history)
 	// Reuse small command maps, but let an unusually large transaction's map
 	// go: clear alone retains its buckets for the lifetime of the context.

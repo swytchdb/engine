@@ -16,6 +16,8 @@ type contextChange struct {
 	before, after *contextKey
 	tip           Tip // zero for metadata changes
 	pool          *VertexPool
+	readTxn       string         // transaction that observed this first-read NOOP
+	read          *contextChange // history entry sharing a transaction-owned NOOP
 	published     bool
 	refs          atomic.Int32 // context head, successor link, and saved positions
 }
@@ -47,7 +49,8 @@ func (c *Context) TakeSavepoint() *ContextSavepoint {
 }
 
 // RestoreSavepoint undoes/replays only the changes between the current and saved
-// positions. Discarded, unpublished effects become eligible for reclamation
+// positions, keeping transactional read NOOPs for commit validation.
+// Discarded, unpublished effects become eligible for reclamation
 // when neither the context nor a retained savepoint needs them.
 func (c *Context) RestoreSavepoint(sp *ContextSavepoint) {
 	if sp == nil {
@@ -73,8 +76,18 @@ func (c *Context) RestoreSavepoint(sp *ContextSavepoint) {
 
 	var replay []*contextChange
 
+	var removedReads []string
+
 	for current != saved {
 		if current != nil && (saved == nil || current.depth >= saved.depth) {
+			if c.inTx && current.readTxn == c.txnID && current.readTxn != "" {
+				c.retainReadMarker(current)
+			}
+
+			if current.before == nil && c.reads[current.key] != nil {
+				removedReads = append(removedReads, current.key)
+			}
+
 			c.restoreKey(current.key, current.before)
 			current = current.prev
 		} else {
@@ -89,6 +102,15 @@ func (c *Context) RestoreSavepoint(sp *ContextSavepoint) {
 
 	previous := c.pending
 	c.pending = target
+
+	// Restored writes already participate in admission for their key. If
+	// rollback removed the key entirely, keep its original observed frontier
+	// and notification in the bind, including observations of absent keys.
+	for _, key := range removedReads {
+		if c.keys[key] == nil {
+			c.appendReadMarker(c.reads[key])
+		}
+	}
 
 	releaseContextHistory(previous)
 }
@@ -114,16 +136,11 @@ func (c *Context) restoreKey(key string, state *contextKey) {
 
 func (c *Context) recordChange(key string, before, after *contextKey, tip Tip) {
 	change := &contextChange{
-		prev: c.pending, depth: 1, key: key, before: before, after: after,
+		key: key, before: before, after: after,
 		tip: tip, pool: c.engine.effectCache,
 	}
-	change.refs.Store(1)
+	c.pushChange(change)
 
-	if c.pending != nil {
-		change.depth += c.pending.depth
-	}
-	// The context's previous head reference transfers to the successor link.
-	c.pending = change
 	if after == nil {
 		delete(c.keys, key)
 	} else {
@@ -137,12 +154,67 @@ func (c *Context) recordChange(key string, before, after *contextKey, tip Tip) {
 	}
 }
 
+func (c *Context) pushChange(change *contextChange) {
+	change.refs.Store(1)
+	change.depth = 1
+	// Transfer the context's previous head reference to the successor link.
+	change.prev = c.pending
+	if c.pending != nil {
+		change.depth += c.pending.depth
+	}
+
+	c.pending = change
+}
+
+// Split ownership only when a rollback crosses a read. The transaction and
+// any saved positions then share the original NOOP without pinning unrelated
+// writes earlier in history or allocating another effect.
+func (c *Context) retainReadMarker(change *contextChange) {
+	if c.reads[change.key] != nil {
+		return
+	}
+
+	state := *change.after
+	read := &contextChange{
+		key: change.key, after: &state, tip: change.tip,
+		pool: change.pool, published: change.published,
+	}
+	state.change = read
+	read.refs.Store(2) // the original history entry and the transaction
+	change.read = read
+	change.tip = Tip{}
+
+	if c.reads == nil {
+		c.reads = make(map[string]*contextChange)
+	}
+
+	c.reads[change.key] = read
+}
+
+func (c *Context) appendReadMarker(read *contextChange) {
+	read.refs.Add(1)
+	c.pushChange(&contextChange{key: read.key, after: read.after, read: read})
+	c.restoreKey(read.key, read.after)
+}
+
+func (c *Context) releaseReadMarkers() {
+	for _, read := range c.reads {
+		releaseContextHistory(read)
+	}
+
+	c.reads = nil
+}
+
 // Publication transfers creation ownership to the indexed chain. Saved history
 // retains its separate pin until released. Re-publication can follow compaction
 // or eviction, so restore any creation ownership those operations released.
 func (c *Context) publishPending(state *contextKey) {
 	for state != nil && state.change != nil {
 		change := state.change
+		if change.read != nil {
+			change = change.read
+		}
+
 		if change.tip != (Tip{}) && change.pool != nil {
 			change.pool.acquireCreation(change.key, change.tip)
 			change.published = true
@@ -194,7 +266,13 @@ func releaseContextHistory(change *contextChange) {
 			}
 		}
 
-		clearContextAppends(change.before, change.after)
+		if change.read != nil {
+			releaseContextHistory(change.read)
+			change.read = nil
+		} else {
+			clearContextAppends(change.before, change.after)
+		}
+
 		previous := change.prev
 		change.prev, change.before, change.after, change.pool = nil, nil, nil, nil
 		change = previous
