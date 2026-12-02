@@ -640,12 +640,6 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 		return err
 	}
 
-	normalizeFlushEffect(eff)
-
-	if string(eff.GetIKey()) == epochAddress && c.inTx {
-		return errors.New("database epoch cannot be changed in a transaction")
-	}
-
 	c.engine.pinHistory(&c.history)
 
 	if c.readErr != nil {
@@ -1126,7 +1120,7 @@ func (c *Context) flushNonTx() error {
 			c.engine.OnKeyDeleted(wireKey(key))
 		}
 
-		if t := c.engine.tier; t != nil && key != epochAddress && t.policy.requires(key) {
+		if t := c.engine.tier; t != nil && t.policy.requires(key) {
 			protect = append(protect, key)
 		}
 

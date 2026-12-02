@@ -569,43 +569,6 @@ func TestEvictBounded_PinsSystemKey(t *testing.T) {
 	}
 }
 
-// TestFlushIndex_ReleasesTipRefs verifies FlushIndex releases creation refs:
-// Delete bypasses the eviction notify, so FlushIndex itself walks each key's
-// chain (releaseChainRefs) to decref the creation ref, after which
-// reclaimUnreferenced frees the vertex. Without that release the vertex would
-// leak permanently — Delete touches only the index, never the pool.
-func TestFlushIndex_ReleasesTipRefs(t *testing.T) {
-	e := newTestEngine(&mockBroadcaster{})
-
-	const key = "user:k"
-
-	tip := Tip{1, 5}
-	// Resident + indexed: PutSized seeds the creation ref (refs=1) for the one
-	// tipset this effect occupies; Insert only updates the index, not refs.
-	if err := e.effectCache.PutSized(tip, &pb.Effect{Key: []byte(key)}, 10); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
-	e.index.Insert(key, nil, keytrie.NewTipSet(tip))
-
-	// While it is a live, reachable tip, reclaim must not free it.
-	e.reclaimUnreferenced()
-
-	if _, ok := e.effectCache.Get(tip); !ok {
-		t.Fatal("referenced index tip was reclaimed")
-	}
-
-	if err := e.FlushIndex(); err != nil {
-		t.Fatalf("FlushIndex: %v", err)
-	}
-
-	e.reclaimUnreferenced()
-
-	if _, ok := e.effectCache.Get(tip); ok {
-		t.Fatal("FlushIndex did not release the creation refcount; vertex leaked")
-	}
-}
-
 // TestPutSized_PromotesCacheEntryToOwned covers the cache→owned upgrade: an effect
 // first pooled as a cross-key cache fetch (PutSizedCache, refs==0) and then
 // re-ingested as owned (PutSized, because we now serve its key) must gain the
@@ -646,8 +609,7 @@ func TestPutSized_PromotesCacheEntryToOwned(t *testing.T) {
 // stale-tip pruning. RemoveTips drops a redundant ancestor tip from the frontier
 // but does NOT release its creation ref: the ancestor is still reachable from the
 // kept descendant tip, and reconstruct still walks through it, so it must stay
-// resident. The ref is released only when the key is removed for good (here via
-// FlushIndex), whose chain walk frees the whole lineage.
+// resident.
 func TestRemoveTips_KeepsReachableAncestor(t *testing.T) {
 	e := newTestEngine(&mockBroadcaster{})
 
@@ -678,19 +640,14 @@ func TestRemoveTips_KeepsReachableAncestor(t *testing.T) {
 		t.Fatal("pruned ancestor was reclaimed while still reachable from the head tip")
 	}
 
-	// Removing the key for good releases the whole chain.
-	if err := e.FlushIndex(); err != nil {
-		t.Fatalf("FlushIndex: %v", err)
-	}
-
+	tips := e.index.DeleteAndSnapshot(key, e.index.Contains(key))
+	e.releaseChainRefs(logicalAddress(key), tips.Tips(), nil)
 	e.reclaimUnreferenced()
 
-	if _, ok := e.effectCache.Get(head); ok {
-		t.Fatal("FlushIndex did not release the head tip")
-	}
-
-	if _, ok := e.effectCache.Get(ancestor); ok {
-		t.Fatal("FlushIndex did not release the pruned ancestor; chain walk missed it")
+	for _, tip := range []Tip{head, ancestor} {
+		if _, ok := e.effectCache.Get(tip); ok {
+			t.Fatalf("removed chain retained %v", tip)
+		}
 	}
 }
 

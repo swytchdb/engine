@@ -90,13 +90,7 @@ func UnmarshalEffect(data []byte, eff *pb.Effect) error {
 		desanitizeReducedKeys(snap.GetState())
 	}
 
-	if err := prepareEffectAddress(eff); err != nil {
-		return err
-	}
-
-	normalizeFlushEffect(eff)
-
-	return nil
+	return prepareEffectAddress(eff)
 }
 
 // sanitizeReducedKeys hex-encodes the keys of NetAdds and NetRemoves in

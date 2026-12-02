@@ -95,7 +95,7 @@ func New(cfg Config, engine *effects.Engine, pm *cluster.PeerManager) *Beacon {
 	engine.SetOnKeyChanged(func(key string) {
 		b.safety.notify(key)
 
-		if key == MembershipKey || key == effects.FlushKey {
+		if key == MembershipKey {
 			b.NotifyMembershipChanged()
 		}
 	})

@@ -1,9 +1,10 @@
 package testmodel_test
 
 import (
-	"github.com/swytchdb/engine/keytrie"
 	"slices"
 	"testing"
+
+	"github.com/swytchdb/engine/keytrie"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"

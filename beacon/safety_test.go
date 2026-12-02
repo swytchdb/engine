@@ -175,12 +175,6 @@ func TestStandaloneRuntimeWatchesSafetyKeys(t *testing.T) {
 	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.SafeMode, "sessions::a": effects.SafeMode})
 	emitSafetyTest(t, rt.Engine, effects.KeySafetyKey, "sessions::*", "safe", false)
 	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.UnsafeMode, "sessions::a": effects.SafeMode})
-
-	if err := rt.Engine.FlushIndex(); err != nil {
-		t.Fatalf("FlushIndex: %v", err)
-	}
-
-	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.UnsafeMode, "sessions::a": effects.SafeMode})
 }
 
 func TestSafetyWatcherRefreshDoesNotEmitCompaction(t *testing.T) {

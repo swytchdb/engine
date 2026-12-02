@@ -159,7 +159,6 @@ type closureOperation struct {
 	admitted         ingestedFrontiers // explicit candidates in this publication batch
 	evictionEpoch    uint64
 	admissionEpoch   uint64
-	generation       uint64
 	reclaimed        uint64
 	cacheUsed        bool
 	cacheDisabled    bool
@@ -181,8 +180,7 @@ type closureOperation struct {
 
 func newClosureOperation(e *Engine, attempted map[Tip]error) *closureOperation {
 	op := &closureOperation{
-		generation: e.flushGeneration.Load(),
-		engine:     e, attempted: attempted, work: make(map[string]*closureWork),
+		engine: e, attempted: attempted, work: make(map[string]*closureWork),
 		cas: e.index.InsertInternal,
 	}
 	if e.effectCache != nil {

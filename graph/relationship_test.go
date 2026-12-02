@@ -2,9 +2,10 @@ package graph
 
 import (
 	"fmt"
-	"github.com/swytchdb/engine/keytrie"
 	"slices"
 	"testing"
+
+	"github.com/swytchdb/engine/keytrie"
 
 	"github.com/swytchdb/engine/effects"
 )

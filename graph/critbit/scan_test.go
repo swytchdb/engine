@@ -2,12 +2,13 @@ package critbit
 
 import (
 	"errors"
-	"github.com/swytchdb/engine/keytrie"
 	"math/rand"
 	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
+
+	"github.com/swytchdb/engine/keytrie"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"

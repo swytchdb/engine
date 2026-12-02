@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"github.com/swytchdb/engine/keytrie"
 	"os"
 	"testing"
+
+	"github.com/swytchdb/engine/keytrie"
 
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/internal/compatversion"

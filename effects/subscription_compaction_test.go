@@ -76,19 +76,14 @@ func TestCompactionReclaimsCoveredSubscriptions(t *testing.T) {
 						}
 					}
 
-					// The fixture installed local identities 1..5 directly. A flush now
-					// mints a real effect, as a production writer would.
-					e.nextOff.Store(latest[1])
-
-					if err := e.FlushIndex(); err != nil {
-						t.Fatal(err)
-					}
-
+					ls := e.index.LoadData("k")
+					tips := e.index.DeleteAndSnapshot("k", e.index.Contains("k"))
+					e.releaseChainRefs(logicalAddress("k"), tips.Tips(), ls)
 					e.reclaimUnreferenced()
 
 					for tip := range nodes {
 						if _, present := e.effectCache.Get(tip); present {
-							t.Fatalf("flush left orphaned effect %v", tip)
+							t.Fatalf("removing key left orphaned effect %v", tip)
 						}
 					}
 				})

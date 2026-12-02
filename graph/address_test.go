@@ -16,15 +16,20 @@ func TestGraphReferencesIndependentAddresses(t *testing.T) {
 	target := keytrie.InternalKey("elsewhere", "another-graph")
 	valueAddress := keytrie.LogicalAddress("shared-value")
 
-	var mu sync.Mutex
-	var binds [][]string
+	var (
+		mu    sync.Mutex
+		binds [][]string
+	)
+
 	e.SetOnLocalEffect(func(_ effects.Tip, effect *pb.Effect) {
 		if bind := effect.GetTxnBind(); bind != nil {
 			var addresses []string
 			for _, key := range bind.GetKeys() {
 				addresses = append(addresses, string(key.GetKey()))
 			}
+
 			mu.Lock()
+
 			binds = append(binds, addresses)
 			mu.Unlock()
 		}
@@ -33,21 +38,26 @@ func TestGraphReferencesIndependentAddresses(t *testing.T) {
 
 	c := e.NewContext()
 	defer c.Abort()
+
 	c.BeginTx()
+
 	g := CreateGraph(anchor, "catalog")
 	other := CreateGraph(target, "independent")
 	g.GetDescriptor().AddEntryPoint("graph", target)
 	g.GetDescriptor().AddEntryPoint("value", valueAddress)
 	other.GetDescriptor().AddEntryPoint("shared", valueAddress)
+
 	n := g.CreateNode(valueAddress, NewString("initial"))
 	if string(n.Address()) != valueAddress {
 		t.Fatal("CreateNode changed the supplied address")
 	}
+
 	for _, graph := range []*Graph{g, other} {
 		if err := graph.Flush(c); err != nil {
 			t.Fatal(err)
 		}
 	}
+
 	if err := c.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -57,45 +67,57 @@ func TestGraphReferencesIndependentAddresses(t *testing.T) {
 		return slices.Contains(addresses, anchor) && slices.Contains(addresses, target) && slices.Contains(addresses, valueAddress)
 	})
 	mu.Unlock()
+
 	if !boundTogether {
 		t.Fatal("creation did not bind the independently addressed objects")
 	}
 
 	c = e.NewContext()
 	defer c.Abort()
+
 	c.BeginTx()
+
 	snap, tips, err := c.GetSnapshotInternal(anchor)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	g, err = GraphFromSnapshot(anchor, snap, tips)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	reference := string(g.GetDescriptor().GetEntryPoint("graph"))
 	if reference != target {
 		t.Fatal("graph reference changed the target address")
 	}
+
 	snap, tips, err = c.GetSnapshotInternal(reference)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	other, err = GraphFromSnapshot(reference, snap, tips)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	shared := string(other.GetDescriptor().GetEntryPoint("shared"))
 	if shared != valueAddress || string(g.GetDescriptor().GetEntryPoint("value")) != shared {
 		t.Fatal("references to the same object acquired different addresses")
 	}
+
 	n, err = other.GetNode(shared, c, StringType)
 	if err != nil || n.Value().Value() != "initial" {
 		t.Fatalf("read independent object: %v %v", n, err)
 	}
+
 	n.Value().Append(" updated")
+
 	if err := other.Flush(c); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := c.Flush(); err != nil {
 		t.Fatal(err)
 	}

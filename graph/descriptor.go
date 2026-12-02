@@ -19,6 +19,7 @@ type descriptor struct {
 // and its aliases, even on error; abort or restore a savepoint to roll back.
 func (d *descriptor) Emit(forKey string, c *effects.Context, tips []effects.Tip) error {
 	address := []byte(forKey)
+
 	for _, batch := range [][]*pb.Effect{d.inner, d.fields.getEffects()} {
 		for _, e := range batch {
 			e.Key, e.IKey = keytrie.WireKeyBytes(address), address

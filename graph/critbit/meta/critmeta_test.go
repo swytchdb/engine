@@ -2,11 +2,12 @@ package meta
 
 import (
 	"fmt"
-	"github.com/swytchdb/engine/keytrie"
 	"math"
 	"slices"
 	"sync"
 	"testing"
+
+	"github.com/swytchdb/engine/keytrie"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"

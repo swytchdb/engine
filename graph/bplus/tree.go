@@ -577,6 +577,7 @@ func (o *operation) emit() error {
 		if tips == nil {
 			tips = []effects.Tip{}
 		}
+
 		if n.fresh && n.deleted {
 			continue
 		}

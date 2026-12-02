@@ -364,6 +364,7 @@ func TestGraphCompactionUsesExactNodeSubscribers(t *testing.T) {
 		}
 	})
 	seedGraph(t, e, "animals")
+
 	address := keytrie.InternalKey("animals", "n")
 
 	c := e.NewContext()

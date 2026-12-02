@@ -326,8 +326,8 @@ message SubscriptionEffect {
   // true = pub/sub ephemeral announce: receiver registers subscriber in
   // per-peer table, does not store, does not NACK, does not index.
   bool ephemeral = 4;
-  // For discovery of application keys, only advertise frontiers from this database epoch.
-  uint64 database_epoch = 5;
+  reserved 5;
+  reserved "database_epoch";
 }
 
 // PubSubMessage carries a fire-and-forget Redis PUBLISH payload to peers

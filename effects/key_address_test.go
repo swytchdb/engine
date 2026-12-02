@@ -239,14 +239,6 @@ func TestGraphAddressMixedTransactionAndCompaction(t *testing.T) {
 	if err != nil || string(state.GetScalar().GetRaw()) != "one" {
 		t.Fatalf("application read after mixed transaction: %v, %v", state, err)
 	}
-
-	if err := e.FlushIndex(); err != nil {
-		t.Fatal(err)
-	}
-
-	if e.index.SizeInternal() != 1 || e.index.Contains(DatabaseEpochKey) == nil {
-		t.Fatal("expected only the database epoch after flushing internal nodes")
-	}
 }
 
 func TestInternalAddressDurability(t *testing.T) {

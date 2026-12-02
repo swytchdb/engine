@@ -47,19 +47,14 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// isServed reports whether this node is authoritative for key — subscribed to it
-// or the database epoch. Effects on served keys are pooled "owned" (PutSized seeds a
-// creation ref so a never-read key's chain survives reclaim until eviction);
+// isServed reports whether this node subscribes to key. Effects on served keys are
+// pooled "owned" (PutSized seeds a creation ref so a never-read key's chain survives reclaim until eviction);
 // effects on un-served keys are pooled as reclaimable cache (PutSizedCache, no
 // creation ref) because we fetch them only to read through (cross-key bind
 // adjudication) and can refetch from a peer. Routing ingest/fetch through this
 // keeps the invariant "an owned, creation-ref'd vertex is reachable from a tip we
 // serve", so reclaim never strands an un-served fetch as a permanent leak.
 func (e *Engine) isServed(key []byte) bool {
-	if string(key) == epochAddress {
-		return true
-	}
-
 	_, sub := e.subscriptions.Load(string(key))
 
 	return sub
@@ -206,14 +201,9 @@ type Engine struct {
 	// already hold. One active walk per shard bounds traversal allocations.
 	closedFrontiers *clox.CloxCache[uint64, closedFrontier]
 
-	// Cached resolved value of the replicated database epoch.
-	// Used by WATCH to detect FLUSHALL/FLUSHDB between WATCH and EXEC.
-	flushGeneration atomic.Uint64
-
 	// Notification callbacks — fired after effects are durable
 	OnKeyDataAdded func(key string) // wake oldest waiter (data inserted)
 	OnKeyDeleted   func(key string) // wake all waiters (key removed)
-	OnFlushAll     func()           // wake all waiters across all keys
 	keyChanged     atomic.Pointer[func(string)]
 
 	// OnLocalEffect fires once for every effect this node mints and persists —
@@ -333,23 +323,6 @@ func (e *Engine) nextOffset() Tip {
 	seq := e.nextOff.Add(1)
 
 	return Tip{uint64(e.nodeID), seq}
-}
-
-// FlushKey is the special key used to signal a full index wipe (FLUSHDB/FLUSHALL).
-// Lives under the __swytch: namespace so it's pinned in the cache and can't
-// collide with a user-chosen key.
-const FlushKey = "__swytch:flush"
-
-// FlushIndex advances the replicated epoch and clears application keys.
-func (e *Engine) FlushIndex() error {
-	c := e.NewContext()
-	if err := c.Emit(epochIncrement()); err != nil {
-		c.Abort()
-
-		return err
-	}
-
-	return c.Flush()
 }
 
 // GetLock returns a striped lock for the given key using FNV-1a hashing.
@@ -1017,7 +990,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 			initialTips := e.index.ContainsInternal(key)
 
 			var tipOffsets []keytrie.EffectRef
-			if initialTips != nil && (preservedByFlush(key) || sub.GetDatabaseEpoch() == e.flushGeneration.Load()) {
+			if initialTips != nil {
 				tipOffsets = initialTips.Tips()
 			}
 
@@ -1081,9 +1054,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	//
 	// SubscriptionEffects are exempt and respond with an empty ACK so
 	// ensureSubscribed isn't deadlocked when nobody yet has authority
-	// for a brand-new key. Flush-all is likewise exempt: it's a cluster
-	// control message — nobody subscribes to FlushKey, and a flush must
-	// reach every node regardless (the handler below wipes the index).
+	// for a brand-new key.
 	//
 	// TxnBinds touch multiple keys; collectSubscribers replicates them
 	// to peers subscribed to any touched key, so the gate must accept
@@ -1092,7 +1063,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	{
 		key := string(eff.GetIKey())
 		_, subscribed := e.subscription(key)
-		authoritative := subscribed || key == epochAddress || e.index.ContainsInternal(key) != nil
+		authoritative := subscribed || e.index.ContainsInternal(key) != nil
 
 		if !authoritative {
 			if bind := eff.GetTxnBind(); bind != nil {
@@ -1204,8 +1175,6 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	initialTips := e.index.ContainsInternal(key)
 
 	_, canonicalIndexable := e.subscription(key)
-
-	canonicalIndexable = canonicalIndexable || key == epochAddress
 
 	indexed := canonicalIndexable
 	if bind := eff.GetTxnBind(); bind != nil {
@@ -1446,7 +1415,7 @@ func (e *Engine) ingestBackfill(notify *pb.OffsetNotify) error {
 		key := string(eff.GetIKey())
 		_, subscribed := e.subscription(key)
 
-		authoritative := subscribed || key == epochAddress || e.index.ContainsInternal(key) != nil
+		authoritative := subscribed || e.index.ContainsInternal(key) != nil
 		if !authoritative {
 			if bind := eff.GetTxnBind(); bind != nil {
 				for _, kb := range bind.GetKeys() {
@@ -2290,11 +2259,6 @@ func (e *Engine) runAntiEntropy() {
 		return
 	}
 
-	// Learn a missed flush before requesting any user histories, including
-	// when this node has never observed an epoch effect.
-	e.probeAndFetchKey(epochAddress)
-	// Include subscriptions whose previous frontier was invalidated by the
-	// epoch. The peer may already hold a replacement under the same key.
 	keys := e.index.KeysInternal()
 	e.subscriptions.Range(func(key string, _ *subscriptionState) bool {
 		if e.index.ContainsInternal(key) == nil {
@@ -2305,9 +2269,7 @@ func (e *Engine) runAntiEntropy() {
 	})
 
 	for _, key := range keys {
-		if key != epochAddress {
-			e.probeAndFetchKey(key)
-		}
+		e.probeAndFetchKey(key)
 	}
 }
 
@@ -2315,7 +2277,6 @@ func (e *Engine) runAntiEntropy() {
 // collects their tips via NACKs, and fetches any missing effect chains.
 // The probe is NOT persisted to the log — it's a lightweight wire-only message.
 func (e *Engine) probeAndFetchKey(key string) {
-	epoch := e.storageEpoch(key)
 	hlc := timestamppb.Now()
 	eff := &pb.Effect{
 		Key: []byte(wireKey(key)), IKey: []byte(key),
@@ -2325,7 +2286,6 @@ func (e *Engine) probeAndFetchKey(key string) {
 		Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{
 			SubscriberNodeId: uint64(e.nodeID),
 			Discovery:        true,
-			DatabaseEpoch:    epoch,
 		}},
 	}
 
@@ -2402,7 +2362,7 @@ func (e *Engine) probeAndFetchKey(key string) {
 		}
 	}
 
-	if len(allTipOffsets) == 0 || e.storageEpoch(key) != epoch {
+	if len(allTipOffsets) == 0 {
 		return
 	}
 
