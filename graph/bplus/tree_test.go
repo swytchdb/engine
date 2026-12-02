@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/swytchdb/engine/keytrie"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -39,7 +40,7 @@ func newTree(t testing.TB, e *effects.Engine, order int) *Tree {
 
 	c := e.NewContext()
 
-	tree, err := Create(c, "animals", Options{MaxKeys: order})
+	tree, err := Create(c, keytrie.LogicalAddress("animals"), Options{MaxKeys: order})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,15 +61,12 @@ func TestInitializationAndRollback(t *testing.T) {
 	e := testEngine(t)
 	c := e.NewContext()
 
-	tree, err := Create(c, "animals", Options{})
+	tree, err := Create(c, keytrie.LogicalAddress("animals"), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := tree.Initialize(c); err == nil {
-		t.Fatal("initialized against pending descriptor")
-	}
-	// A failed initialization restores the caller's pending descriptor writes.
+	// Descriptor creation can be published before root initialization.
 	flush(t, c)
 
 	c = e.NewContext()
@@ -114,7 +112,7 @@ func TestConcurrentInitialization(t *testing.T) {
 	e := testEngine(t)
 	c := e.NewContext()
 
-	tree, err := Create(c, "animals", Options{MaxKeys: 3})
+	tree, err := Create(c, keytrie.LogicalAddress("animals"), Options{MaxKeys: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +264,7 @@ func TestSplitMergeAndRegrow(t *testing.T) {
 			e := testEngine(t)
 			c := e.NewContext()
 
-			tree, err := Create(c, "animals", Options{MaxKeys: order})
+			tree, err := Create(c, keytrie.LogicalAddress("animals"), Options{MaxKeys: order})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -347,7 +345,7 @@ func TestBinaryKeysAndOuterTransaction(t *testing.T) {
 	c := e.NewContext()
 	c.BeginTx()
 
-	tree, err := Create(c, "binary\x00\xffindex", Options{MaxKeys: 3})
+	tree, err := Create(c, keytrie.LogicalAddress("binary\x00\xffindex"), Options{MaxKeys: 3})
 	if err != nil {
 		t.Fatal(err)
 	}

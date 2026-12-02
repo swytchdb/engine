@@ -1,6 +1,7 @@
 package testmodel_test
 
 import (
+	"github.com/swytchdb/engine/keytrie"
 	"slices"
 	"testing"
 
@@ -257,7 +258,7 @@ func TestStandaloneStringIntoNode(t *testing.T) {
 	c := e.NewContext()
 	defer c.Abort()
 
-	if err := graph.CreateGraph("tree", "test").Flush(c); err != nil {
+	if err := graph.CreateGraph(keytrie.LogicalAddress("tree"), "test").Flush(c); err != nil {
 		t.Fatal(err)
 	}
 
@@ -273,14 +274,14 @@ func TestStandaloneStringIntoNode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	g, err := graph.GraphFromSnapshot("tree", desc, tips)
+	g, err := graph.GraphFromSnapshot(keytrie.LogicalAddress("tree"), desc, tips)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	s := graph.NewString("Hello")
 	s.Append(" world")
-	node := g.CreateNode("greeting", s)
+	node := g.CreateNode(keytrie.InternalKey("tree", "greeting"), s)
 	node.Value().Append("!")
 
 	if node.Value() != s || s.Value() != "Hello world!" {
@@ -289,7 +290,7 @@ func TestStandaloneStringIntoNode(t *testing.T) {
 
 	p := personType.New()
 	p.Rename("Rob")
-	personNode := g.CreateNode("person", p)
+	personNode := g.CreateNode(keytrie.InternalKey("tree", "person"), p)
 	personNode.Value().Name().Append("!")
 
 	boxed := model.NewBox(personType)
@@ -300,7 +301,7 @@ func TestStandaloneStringIntoNode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	genericNode := g.CreateNode("generic", boxed)
+	genericNode := g.CreateNode(keytrie.InternalKey("tree", "generic"), boxed)
 	if err := g.Flush(write); err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +318,7 @@ func TestStandaloneStringIntoNode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	g, err = graph.GraphFromSnapshot("tree", desc, tips)
+	g, err = graph.GraphFromSnapshot(keytrie.LogicalAddress("tree"), desc, tips)
 	if err != nil {
 		t.Fatal(err)
 	}

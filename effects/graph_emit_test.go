@@ -30,18 +30,17 @@ func graphNode(key, address string, value int64) *pb.Effect {
 	return &pb.Effect{Key: []byte(keytrie.InternalKey(key, address)), IKey: []byte(keytrie.InternalKey(key, address)), Kind: &pb.Effect_Data{Data: &pb.DataEffect{Op: pb.EffectOp_INSERT_OP, Collection: pb.CollectionKind_SCALAR, Merge: pb.MergeRule_LAST_WRITE_WINS, Value: &pb.DataEffect_IntVal{IntVal: value}}}}
 }
 
-// The graph library constructs ordinary collection effects. EmitGraph does
-// not synthesize or replicate a second region-label representation.
-func emitGraphNode(c *Context, deps GraphTip, value *pb.Effect) error {
+// Graph values and regions are ordinary collection effects.
+func emitGraphNode(c *Context, value *pb.Effect) error {
 	region := &pb.Effect{Key: value.GetKey(), IKey: value.GetIKey(), Virtual: []byte(pb.GraphRegionsKey), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
 		Op: pb.EffectOp_INSERT_OP, Collection: pb.CollectionKind_KEYED, Merge: pb.MergeRule_LAST_WRITE_WINS,
 		Id: []byte("region"), Value: &pb.DataEffect_Raw{Raw: []byte("mammals")},
 	}}}
-	if err := c.EmitGraph(deps, region); err != nil {
+	if err := c.Emit(region, []Tip{}); err != nil {
 		return err
 	}
 
-	return c.EmitGraph(deps, value)
+	return c.Emit(value, []Tip{})
 }
 
 func TestGraphEmissionIndependentFrontiers(t *testing.T) {
@@ -58,7 +57,7 @@ func TestGraphEmissionIndependentFrontiers(t *testing.T) {
 
 		c := e.NewContext()
 		for i, address := range []string{"n", "m"} {
-			if err := emitGraphNode(c, GraphTip{Key: key, GraphTips: graphTips}, graphNode(key, address, int64(i+1))); err != nil {
+			if err := emitGraphNode(c, graphNode(key, address, int64(i+1))); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -172,13 +171,13 @@ func TestGraphRemoteAndBackfillUseInternalIdentity(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	graphTips := seedGraph(t, sender, "animals")
+	seedGraph(t, sender, "animals")
 	seedGraph(t, receiver, "animals")
 	receiverTips := slices.Clone(receiver.index.Contains("animals").Tips())
 	receiver.SetBroadcaster(&graphSource{source: sender})
 
 	c := sender.NewContext()
-	if err := emitGraphNode(c, GraphTip{Key: "animals", GraphTips: graphTips}, graphNode("animals", "n", 9)); err != nil {
+	if err := emitGraphNode(c, graphNode("animals", "n", 9)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -252,7 +251,7 @@ func TestGraphTransactionBindsDistinctInternalNodes(t *testing.T) {
 	c.BeginTx()
 
 	for i, address := range []string{"left", "right"} {
-		if err := emitGraphNode(c, GraphTip{Key: "animals", GraphTips: graphTips}, graphNode("animals", address, int64(i+1))); err != nil {
+		if err := emitGraphNode(c, graphNode("animals", address, int64(i+1))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -292,11 +291,11 @@ func TestGraphSharedDescriptorAndNodeBindRemainsANodeDependency(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	tips := seedGraph(t, e, "animals")
+	seedGraph(t, e, "animals")
 	c := e.NewContext()
 	c.BeginTx()
 
-	if err := emitGraphNode(c, GraphTip{Key: "animals", GraphTips: tips}, graphNode("animals", "n", 1)); err != nil {
+	if err := emitGraphNode(c, graphNode("animals", "n", 1)); err != nil {
 		t.Fatal(err)
 	}
 	// The same transaction also changes descriptor metadata.
@@ -338,7 +337,7 @@ func TestGraphSharedDescriptorAndNodeBindRemainsANodeDependency(t *testing.T) {
 	c = e.NewContext()
 	// A metadata-only update needs the earlier value through the shared bind.
 	meta := &pb.Effect{Key: []byte(keytrie.InternalKey("animals", "n")), IKey: []byte(keytrie.InternalKey("animals", "n")), Kind: &pb.Effect_Meta{Meta: &pb.MetaEffect{TypeTag: pb.ValueType_TYPE_STRING}}}
-	if err := c.EmitGraph(GraphTip{Key: "animals", GraphTips: shared, Tips: shared}, meta); err != nil {
+	if err := c.Emit(meta, shared); err != nil {
 		t.Fatal(err)
 	}
 
@@ -364,12 +363,12 @@ func TestGraphCompactionUsesExactNodeSubscribers(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	observed := seedGraph(t, e, "animals")
+	seedGraph(t, e, "animals")
 	address := keytrie.InternalKey("animals", "n")
 
 	c := e.NewContext()
 	for range 24 {
-		if err := emitGraphNode(c, GraphTip{Key: "animals", GraphTips: observed}, graphNode("animals", "n", 2)); err != nil {
+		if err := emitGraphNode(c, graphNode("animals", "n", 2)); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -18,7 +18,7 @@ func TestNodeFromSnap(t *testing.T) {
 	link.Virtual = []byte(downKey)
 	snap := effects.ReduceChain(nil, []*pb.Effect{value, region, link})
 	before := proto.Clone(snap)
-	tips := effects.GraphTip{Key: "graph", Tips: []effects.Tip{{1, 2}}, GraphTips: []effects.Tip{{1, 1}}}
+	tips := []effects.Tip{{1, 2}}
 
 	n, err := FromSnap(snap, tips, StringType)
 	if err != nil {
@@ -43,7 +43,7 @@ func TestNodeFromSnap(t *testing.T) {
 		t.Fatal("modified borrowed snapshot")
 	}
 
-	if !slices.Equal(n.tips.Tips, tips.Tips) || !slices.Equal(n.tips.GraphTips, tips.GraphTips) {
+	if !slices.Equal(n.tips, tips) {
 		t.Fatal("lost observations")
 	}
 
@@ -66,8 +66,8 @@ func TestNodeFromSnap(t *testing.T) {
 }
 
 func TestNodeRelationshipsAndDeleteEffects(t *testing.T) {
-	n := CreateGraph("test", "test").CreateNode("self", ScalarInt(10).AsEffect())
-	target := CreateGraph("test", "test").CreateNode("target", ScalarInt(20).AsEffect())
+	n := CreateGraph(keytrie.LogicalAddress("test"), "test").CreateNode(keytrie.InternalKey("test", "self"), ScalarInt(10).AsEffect())
+	target := CreateGraph(keytrie.LogicalAddress("test"), "test").CreateNode(keytrie.InternalKey("test", "target"), ScalarInt(20).AsEffect())
 	n.AttachUp(target.address).AttachDown(target.address).AttachLeft(n.address).AttachRight(target.address).AttachDown(target.address)
 
 	if len(n.fields.Down().Values()) != 2 || len(n.fields.Up().Values()) != 1 || len(n.fields.Left().Values()) != 1 || len(n.fields.Right().Values()) != 1 {
@@ -100,13 +100,13 @@ func TestNodeGeneratedBodyRegionAliases(t *testing.T) {
 	e := scalarTestEngine(t)
 	desc, tips := seedAPIGraph(t, e, "regions")
 
-	g, err := GraphFromSnapshot("regions", desc, tips)
+	g, err := GraphFromSnapshot(keytrie.LogicalAddress("regions"), desc, tips)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	value := NewString("hello")
-	n := g.CreateNode("node", value).SetRegion("zone", "west")
+	n := g.CreateNode(keytrie.InternalKey("regions", "node"), value).SetRegion("zone", "west")
 
 	regions := n.fields.Regions()
 	if regions != n.fields.Regions() || value != n.Value() {
@@ -132,7 +132,7 @@ func TestNodeGeneratedBodyRegionAliases(t *testing.T) {
 	n.AttachDown(Address("child"))
 
 	// Delete remains terminal even if more body mutations follow it.
-	deleted := g.CreateNode("deleted", NewString("old"))
+	deleted := g.CreateNode(keytrie.InternalKey("regions", "deleted"), NewString("old"))
 	deleted.Delete()
 	deleted.Value().Set("new")
 	deleted.AttachRight(Address("peer"))
@@ -156,7 +156,7 @@ func TestNodeGeneratedBodyRegionAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	loaded, err := FromSnap(snap, effects.GraphTip{}, StringType)
+	loaded, err := FromSnap(snap, nil, StringType)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,16 +206,11 @@ func TestNodeEmissionDeleteAndReuseAddress(t *testing.T) {
 			init := e.NewContext()
 			defer init.Abort()
 
-			if err := NewDescriptor("nodes", "test").Emit("nodes", init, nil); err != nil {
+			if err := NewDescriptor(keytrie.LogicalAddress("nodes"), "test").Emit(keytrie.LogicalAddress("nodes"), init, nil); err != nil {
 				t.Fatal(err)
 			}
 
 			if err := init.Flush(); err != nil {
-				t.Fatal(err)
-			}
-
-			_, graphTips, err := init.GetSnapshot("nodes")
-			if err != nil {
 				t.Fatal(err)
 			}
 
@@ -228,9 +223,8 @@ func TestNodeEmissionDeleteAndReuseAddress(t *testing.T) {
 				c.BeginTx()
 			}
 
-			deps := effects.GraphTip{Key: "nodes", GraphTips: graphTips}
-			first := CreateGraph("nodes", "test").CreateNode("reusable", ScalarString("old").AsEffect())
-			first.tips = deps
+			first := CreateGraph(keytrie.LogicalAddress("nodes"), "test").CreateNode(keytrie.InternalKey("nodes", "reusable"), ScalarString("old").AsEffect())
+
 			first.AttachDown(Address("old-child")).SetRegion("zone", "west")
 			addressNodeEffects(first)
 
@@ -238,8 +232,8 @@ func TestNodeEmissionDeleteAndReuseAddress(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			deletion := CreateGraph("nodes", "test").CreateNode("reusable", &StringEffect{})
-			deletion.tips = deps
+			deletion := CreateGraph(keytrie.LogicalAddress("nodes"), "test").CreateNode(keytrie.InternalKey("nodes", "reusable"), &StringEffect{})
+
 			deletion.Delete()
 			addressNodeEffects(deletion)
 
@@ -247,8 +241,8 @@ func TestNodeEmissionDeleteAndReuseAddress(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			recreated := CreateGraph("nodes", "test").CreateNode("reusable", ScalarString("new").AsEffect())
-			recreated.tips = deps
+			recreated := CreateGraph(keytrie.LogicalAddress("nodes"), "test").CreateNode(keytrie.InternalKey("nodes", "reusable"), ScalarString("new").AsEffect())
+
 			recreated.AttachRight(Address("new-peer")).SetRegion("zone", "east")
 			custom := recreated.fields.Child("custom")
 			custom.ApplyField("payload", &pb.DataEffect{Op: pb.EffectOp_INSERT_OP, Value: &pb.DataEffect_Raw{Raw: []byte("custom")}})

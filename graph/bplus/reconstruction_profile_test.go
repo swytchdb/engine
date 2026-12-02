@@ -188,7 +188,7 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 				c.BeginTx()
 
 				if kind == "Descriptor" {
-					got, _, err := c.GetSnapshot(tree.Key())
+					got, _, err := c.GetSnapshotInternal(tree.Key())
 					if err != nil || got.GetTypeTag() != pb.ValueType_TYPE_GRAPH {
 						c.Abort()
 						t.Fatalf("descriptor: %v", err)

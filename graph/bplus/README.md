@@ -7,32 +7,31 @@ only in the package's test helpers.
 
 ## Creation and context ownership
 
-Creation has two explicit stages. `Create` queues the descriptor and options.
-After that context flushes successfully, `Initialize` atomically creates the
-initial root page and attaches its entry-point reference. This respects the
-engine requirement that graph emissions observe an established descriptor.
+`Create` queues the descriptor and options at the supplied address. `Initialize`
+atomically creates the initial root page and its entry-point reference. Both can
+run in the same caller-owned transaction.
 
 ```go
-create := engine.NewContext()
-defer create.Abort()
-tree, err := bplus.Create(create, "animals", bplus.Options{MaxKeys: 32})
+ctx := engine.NewContext()
+defer ctx.Abort()
+address := keytrie.LogicalAddress("animals") // Convert an application name once.
+tree, err := bplus.Create(ctx, address, bplus.Options{MaxKeys: 32})
 if err != nil {
     return err
 }
-if err := create.Flush(); err != nil {
+if err := tree.Initialize(ctx); err != nil {
     return err
 }
-
-initialize := engine.NewContext()
-defer initialize.Abort()
-if err := tree.Initialize(initialize); err != nil {
+if err := tree.Put(ctx, []byte("cat"), []byte("row/42")); err != nil {
     return err
 }
-if err := tree.Put(initialize, []byte("cat"), []byte("row/42")); err != nil {
-    return err
-}
-return initialize.Flush()
+return ctx.Flush()
 ```
+
+`Create` and `Open` accept complete addresses, including existing internal
+addresses. Store a tree's descriptor address as a value in another index and pass
+that value directly to `Open`. References do not encode the path used to reach
+an object. `Key()` returns the supplied descriptor address.
 
 A published descriptor without an entry point returns `ErrUninitialized` on
 reads. Initialization can be retried after an abort; it rejects an already

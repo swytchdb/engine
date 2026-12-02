@@ -1,5 +1,5 @@
 // Package bplus implements a byte-ordered B+ tree over independently addressed
-// engine graph nodes. A Tree holds only its logical name, never cached pages.
+// engine graph nodes. A Tree holds only its descriptor address, never cached pages.
 // Operations use the supplied context's MVCC view and compose with an outer
 // transaction. The caller owns Flush/Abort and any retry of a failed transaction.
 package bplus
@@ -53,14 +53,18 @@ func (o Options) Normalized() (Options, error) {
 // SQL callers encode typed tuples (and row IDs for nonunique indexes) themselves.
 type Tree struct{ key string }
 
-// Open constructs a handle. Every operation checks the descriptor in its own view.
-func Open(key string) *Tree                  { return &Tree{key: key} }
+// Open constructs a handle at a complete descriptor address. Every operation
+// reads the descriptor in its own view. Convert application names with
+// keytrie.LogicalAddress before calling Open or Create.
+func Open(key string) *Tree { return &Tree{key: key} }
+
+// Key returns the complete descriptor address supplied to Open or Create.
 func (t *Tree) Key() string                  { return t.key }
 func (t *Tree) Address(region string) string { return keytrie.InternalKey(t.key, region) }
 func (t *Tree) RootAddress() string          { return t.Address(RootRegion) }
 
-// Create queues only the descriptor. The caller must Flush successfully before
-// calling Initialize in a subsequent transaction. Neither method flushes for it.
+// Create queues only the descriptor at a complete opaque address. Initialize
+// creates its initial root. Neither method flushes the caller's context.
 func Create(c *effects.Context, key string, opts Options) (tree *Tree, err error) {
 	opts, err = opts.Normalized()
 	if err != nil {
@@ -76,7 +80,7 @@ func Create(c *effects.Context, key string, opts Options) (tree *Tree, err error
 		}
 	}()
 
-	state, _, err := c.GetSnapshot(key)
+	state, _, err := c.GetSnapshotInternal(key)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +90,8 @@ func Create(c *effects.Context, key string, opts Options) (tree *Tree, err error
 	}
 
 	tree = Open(key)
-	for _, eff := range pb.NewGraphEffects([]byte(key), []byte(Algorithm)) {
+	for _, eff := range pb.NewGraphEffects([]byte(keytrie.WireKey(key)), []byte(Algorithm)) {
+		eff.IKey = []byte(key)
 		if err = c.Emit(eff); err != nil {
 			return nil, err
 		}
@@ -97,7 +102,7 @@ func Create(c *effects.Context, key string, opts Options) (tree *Tree, err error
 		return nil, err
 	}
 
-	if err = c.Emit(&pb.Effect{Key: []byte(key), Virtual: []byte(optionsPartition), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
+	if err = c.Emit(&pb.Effect{Key: []byte(keytrie.WireKey(key)), IKey: []byte(key), Virtual: []byte(optionsPartition), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
 		Op: pb.EffectOp_INSERT_OP, Collection: pb.CollectionKind_SCALAR, Value: &pb.DataEffect_Raw{Raw: raw},
 	}}}); err != nil {
 		return nil, err
@@ -107,8 +112,8 @@ func Create(c *effects.Context, key string, opts Options) (tree *Tree, err error
 }
 
 // Initialize queues the initial root and its entry-point reference atomically
-// against an established descriptor. It can compose with the caller's other
-// writes, but must run after descriptor creation has been flushed.
+// against the descriptor in the caller's transaction. It can compose with Create
+// and the caller's other writes.
 func (t *Tree) Initialize(c *effects.Context) (err error) {
 	c.BeginTx()
 	sp := c.TakeSavepoint()
@@ -134,7 +139,7 @@ func (t *Tree) Initialize(c *effects.Context) (err error) {
 		return err
 	}
 
-	return c.Emit(&pb.Effect{Key: []byte(t.key), Virtual: []byte(pb.GraphEntryPointKey), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
+	return c.Emit(&pb.Effect{Key: []byte(keytrie.WireKey(t.key)), IKey: []byte(t.key), Virtual: []byte(pb.GraphEntryPointKey), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
 		Op: pb.EffectOp_INSERT_OP, Collection: pb.CollectionKind_ORDERED, Placement: pb.Placement_PLACE_TAIL,
 		Id: []byte("root"), Value: &pb.DataEffect_Raw{Raw: []byte(t.RootAddress())},
 	}}})
@@ -164,11 +169,10 @@ type node struct {
 // operation owns only the pages read during this operation. It never survives
 // the call, and every page comes from the caller's one transaction view.
 type operation struct {
-	tree       *Tree
-	ctx        *effects.Context
-	opts       Options
-	descriptor []effects.Tip
-	nodes      map[string]*node
+	tree  *Tree
+	ctx   *effects.Context
+	opts  Options
+	nodes map[string]*node
 }
 
 func (t *Tree) operation(c *effects.Context) (*operation, error) {
@@ -192,7 +196,7 @@ func (t *Tree) operation(c *effects.Context) (*operation, error) {
 func (t *Tree) descriptor(c *effects.Context) (*operation, *pb.ReducedEffect, error) {
 	c.BeginTx() // idempotent: an outer transaction supplies the same causal cut
 
-	state, tips, err := c.GetSnapshot(t.key)
+	state, _, err := c.GetSnapshotInternal(t.key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -214,7 +218,7 @@ func (t *Tree) descriptor(c *effects.Context) (*operation, *pb.ReducedEffect, er
 		return nil, nil, fmt.Errorf("%w: page order", ErrCorrupt)
 	}
 
-	return &operation{tree: t, ctx: c, opts: opts, descriptor: tips, nodes: make(map[string]*node)}, state, nil
+	return &operation{tree: t, ctx: c, opts: opts, nodes: make(map[string]*node)}, state, nil
 }
 
 func (o *operation) load(address string) (*node, error) {
@@ -569,15 +573,18 @@ func (o *operation) emit() error {
 	for _, address := range addresses {
 		n := o.nodes[address]
 
-		deps := effects.GraphTip{Key: o.tree.key, Tips: n.tips, GraphTips: o.descriptor}
+		tips := n.tips
+		if tips == nil {
+			tips = []effects.Tip{}
+		}
 		if n.fresh && n.deleted {
 			continue
 		}
 
 		if n.fresh {
-			if err := o.ctx.EmitGraph(deps, &pb.Effect{Key: []byte(address), IKey: []byte(address), Virtual: []byte(pb.GraphRegionsKey), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
+			if err := o.ctx.Emit(&pb.Effect{Key: []byte(address), IKey: []byte(address), Virtual: []byte(pb.GraphRegionsKey), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
 				Op: pb.EffectOp_INSERT_OP, Collection: pb.CollectionKind_KEYED, Id: []byte(RegionLabel), Value: &pb.DataEffect_Raw{Raw: []byte(n.region)},
-			}}}); err != nil {
+			}}}, tips); err != nil {
 				return err
 			}
 		}
@@ -594,7 +601,7 @@ func (o *operation) emit() error {
 			data.Value = &pb.DataEffect_Raw{Raw: raw}
 		}
 
-		if err := o.ctx.EmitGraph(deps, &pb.Effect{Key: []byte(address), IKey: []byte(address), Kind: &pb.Effect_Data{Data: data}}); err != nil {
+		if err := o.ctx.Emit(&pb.Effect{Key: []byte(address), IKey: []byte(address), Kind: &pb.Effect_Data{Data: data}}, tips); err != nil {
 			return err
 		}
 	}

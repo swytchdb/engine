@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"github.com/swytchdb/engine/keytrie"
 	"os"
 	"testing"
 
@@ -22,7 +23,7 @@ func benchmarkKey(i int) []byte {
 func BenchmarkBPlusPageCodec(b *testing.B) {
 	for _, entries := range []int{8, 32, 128} {
 		b.Run(fmt.Sprintf("Entries%d", entries), func(b *testing.B) {
-			p := page{Leaf: true, Parent: Open("index").RootAddress()}
+			p := page{Leaf: true, Parent: Open(keytrie.LogicalAddress("index")).RootAddress()}
 			for i := range entries {
 				p.Keys = append(p.Keys, benchmarkKey(i))
 				p.Values = append(p.Values, bytes.Repeat([]byte{byte(i)}, 32))
@@ -127,7 +128,7 @@ func benchmarkReadFixture(t testing.TB, entries int, build string) (*effects.Eng
 
 	c := e.NewContext()
 
-	tree, err := Create(c, "animals", Options{MaxKeys: 8})
+	tree, err := Create(c, keytrie.LogicalAddress("animals"), Options{MaxKeys: 8})
 	if err != nil {
 		t.Fatal(err)
 	}
