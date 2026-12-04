@@ -83,7 +83,7 @@ func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 	// (1) Committed base effect on el-1: in index + cache. No TxnId — fully
 	// committed, the legitimate causal base.
 	baseEff := &pb.Effect{
-		Key:            []byte(key),
+		Key: []byte(key), IKey: []byte(logicalAddress(key)),
 		Hlc:            sTs(100),
 		NodeId:         base[0],
 		ForkChoiceHash: ComputeForkChoiceHash(pb.NodeID(base[0]), sTs(100)),

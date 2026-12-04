@@ -35,7 +35,7 @@ import (
 // Generate real effects with Context, including a cross-node witness, before
 // benchmarking the affected cached-history and interactive snapshot paths.
 func BenchmarkTemporalEngine(b *testing.B) {
-	for _, workload := range []string{"CachedLocal", "CachedRemote", "ContextSnapshot", "ContextWrite"} {
+	for _, workload := range []string{"CachedLocal", "CachedRemote", "ContextSnapshot", "ContextWrite", "ContextWriteBind"} {
 		b.Run(workload, func(b *testing.B) {
 			e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
 			source := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
@@ -71,8 +71,11 @@ func BenchmarkTemporalEngine(b *testing.B) {
 				}
 			})
 
-			write := func(engine *Engine, key string) (Tip, error) {
+			write := func(engine *Engine, key string, transactional bool) (Tip, error) {
 				c := engine.NewContext()
+				if transactional {
+					c.BeginTx()
+				}
 				if err := c.Emit(&pb.Effect{Key: []byte(key), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("value"))}}); err != nil {
 					return Tip{}, err
 				}
@@ -81,11 +84,11 @@ func BenchmarkTemporalEngine(b *testing.B) {
 
 				return tip, c.Flush()
 			}
-			if _, err := write(source, "witness"); err != nil {
+			if _, err := write(source, "witness", false); err != nil {
 				b.Fatal(err)
 			}
 
-			local, err := write(e, "witness")
+			local, err := write(e, "witness", false)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -126,8 +129,8 @@ func BenchmarkTemporalEngine(b *testing.B) {
 						}
 
 						c.Abort()
-					case "ContextWrite":
-						_, err = write(e, key)
+					case "ContextWrite", "ContextWriteBind":
+						_, err = write(e, key, workload == "ContextWriteBind")
 					}
 
 					if err != nil {

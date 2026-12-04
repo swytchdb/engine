@@ -197,7 +197,7 @@ func TestBindNACKDoesNotEchoIncomingBind(t *testing.T) {
 
 			tip := Tip{88, uint64(i + 1)}
 
-			eff := &pb.Effect{Key: []byte(key), NodeId: 88, Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 88}}}
+			eff := &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key), NodeId: 88, Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 88}}}
 			if err := e.effectCache.Put(tip, eff); err != nil {
 				t.Fatal(err)
 			}

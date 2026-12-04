@@ -33,7 +33,7 @@ import (
 
 func TestCreationRefs_ConcurrentReleaseAndReclaim(t *testing.T) {
 	p := newVertexPool()
-	eff := &pb.Effect{Key: []byte("key")}
+	eff := &pb.Effect{IKey: []byte(logicalAddress("key")), Key: []byte("key")}
 	done := make(chan struct{})
 	stopped := make(chan struct{})
 
@@ -89,8 +89,8 @@ func TestReleaseChainRefs_SharedBindPins(t *testing.T) {
 			e := newTestEngine(&mockBroadcaster{})
 			tip := Tip{1, 10}
 
-			eff := &pb.Effect{Key: []byte("a"), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
-				Keys: []*pb.TransactionalBindEffect_KeyBind{{Key: []byte("a")}, {Key: []byte("b")}},
+			eff := &pb.Effect{IKey: []byte(logicalAddress("a")), Key: []byte("a"), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
+				Keys: []*pb.TransactionalBindEffect_KeyBind{{Key: []byte(logicalAddress("a"))}, {Key: []byte(logicalAddress("b"))}},
 			}}}
 			if owned {
 				if err := e.effectCache.PutSized(tip, eff, 10); err != nil {
@@ -141,13 +141,13 @@ func TestPutIngested_BindOwnsOnlySubscribedKeys(t *testing.T) {
 		t.Run(key, func(t *testing.T) {
 			e := newTestEngine(&mockBroadcaster{})
 			tip := Tip{1, 10}
-			eff := &pb.Effect{Key: []byte("a"), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
-				Keys: []*pb.TransactionalBindEffect_KeyBind{{Key: []byte("a")}, {Key: []byte("b")}},
+			eff := &pb.Effect{Key: []byte("a"), IKey: []byte(logicalAddress("a")), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
+				Keys: []*pb.TransactionalBindEffect_KeyBind{{Key: []byte(logicalAddress("a"))}, {Key: []byte(logicalAddress("b"))}},
 			}}}
 
 			e.subscriptions.Store(logicalAddress(key), &subscriptionState{})
 
-			if err := e.putIngested(tip, eff, 10); err != nil {
+			if err := e.putIngested(tip, eff); err != nil {
 				t.Fatalf("putIngested: %v", err)
 			}
 
@@ -171,8 +171,8 @@ func TestCreationRefs_ConcurrentReacquireAndRelease(t *testing.T) {
 	e := newTestEngine(&mockBroadcaster{})
 	tip := Tip{1, 10}
 
-	eff := &pb.Effect{Key: []byte("a"), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
-		Keys: []*pb.TransactionalBindEffect_KeyBind{{Key: []byte("a")}, {Key: []byte("b")}},
+	eff := &pb.Effect{IKey: []byte(logicalAddress("a")), Key: []byte("a"), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
+		Keys: []*pb.TransactionalBindEffect_KeyBind{{Key: []byte(logicalAddress("a"))}, {Key: []byte(logicalAddress("b"))}},
 	}}}
 	if err := e.effectCache.PutSizedCache(tip, eff, 10); err != nil {
 		t.Fatalf("PutSizedCache: %v", err)
@@ -185,16 +185,16 @@ func TestCreationRefs_ConcurrentReacquireAndRelease(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, key := range []string{"a", "b"} {
 		wg.Go(func() {
-			owns := func(k []byte) bool { return string(k) == key }
+			owns := func(k []byte) bool { return string(k) == logicalAddress(key) }
 			for range 1000 {
-				if err := e.effectCache.putSized(tip, eff, 10, owns); err != nil {
-					t.Errorf("putSized: %v", err)
+				if err := e.effectCache.put(tip, eff, true, owns); err != nil {
+					t.Errorf("put: %v", err)
 
 					return
 				}
 
-				if err := e.effectCache.putSized(tip, eff, 10, owns); err != nil {
-					t.Errorf("putSized: %v", err)
+				if err := e.effectCache.put(tip, eff, true, owns); err != nil {
+					t.Errorf("put: %v", err)
 
 					return
 				}
@@ -224,7 +224,7 @@ func TestPutSized_PromotesPinnedCacheEntry(t *testing.T) {
 	e := newTestEngine(&mockBroadcaster{})
 	tip := Tip{1, 10}
 
-	eff := &pb.Effect{Key: []byte("a")}
+	eff := &pb.Effect{IKey: []byte(logicalAddress("a")), Key: []byte("a")}
 	if err := e.effectCache.PutSizedCache(tip, eff, 10); err != nil {
 		t.Fatalf("PutSizedCache: %v", err)
 	}

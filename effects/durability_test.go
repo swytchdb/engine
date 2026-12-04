@@ -396,7 +396,7 @@ func TestDurabilityReingestionWinsConcurrentReclaim(t *testing.T) {
 	for i := range 256 {
 		tip := Tip{71, uint64(i) * 64}
 
-		eff := scalarSet("race", "value")
+		eff := residentScalarSet("race", "value")
 		if err := p.PutSizedCache(tip, eff, 10); err != nil {
 			t.Fatal(err)
 		}

@@ -87,7 +87,7 @@ func TestSubscriptionObservationNormalization(t *testing.T) {
 					bc := &frontierBroadcaster{fetchable: make(map[Tip][]byte), fetched: make(map[Tip]bool)}
 					e.broadcaster = bc
 					u, s, c, d, pruned := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}, Tip{7, 4}, Tip{7, 99}
-					sub := frontierEffect(u[1])
+					sub := residentFrontierEffect(u[1])
 
 					sub.Kind = &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 7, Unsubscribe: unsubscribe}}
 					if unsubscribe {
@@ -96,12 +96,12 @@ func TestSubscriptionObservationNormalization(t *testing.T) {
 						sub.Deps = toPbRefs([]Tip{c})
 					}
 
-					snap := frontierEffect(s[1], pruned[1])
+					snap := residentFrontierEffect(s[1], pruned[1])
 					snap.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{
 						Scalar: scalarInsertInt(pb.MergeRule_ADDITIVE_INT, 10),
 					}}}
 
-					child := frontierEffect(d[1], c[1], u[1])
+					child := residentFrontierEffect(d[1], c[1], u[1])
 					if unsubscribe {
 						child.Deps = toPbRefs([]Tip{u})
 					}
@@ -110,7 +110,7 @@ func TestSubscriptionObservationNormalization(t *testing.T) {
 						slices.Reverse(child.GetDeps())
 					}
 
-					for tip, eff := range map[Tip]*pb.Effect{u: sub, s: snap, c: frontierEffect(c[1], s[1]), d: child} {
+					for tip, eff := range map[Tip]*pb.Effect{u: sub, s: snap, c: residentFrontierEffect(c[1], s[1]), d: child} {
 						if err := e.effectCache.Put(tip, eff); err != nil {
 							t.Fatal(err)
 						}

@@ -322,7 +322,7 @@ func reduceFirst(e *pb.Effect, d *pb.DataEffect) *pb.ReducedEffect {
 		r.Op = pb.EffectOp_UNKNOWN_OP
 	}
 
-	if d.GetMerge() == pb.MergeRule_LEXICAL && (d.GetCollection() == pb.CollectionKind_KEYED || d.GetCollection() == pb.CollectionKind_ORDERED) {
+	if lexicalOrder(d) && (d.GetCollection() == pb.CollectionKind_KEYED || d.GetCollection() == pb.CollectionKind_ORDERED) {
 		reduceLexical(r, e, d)
 
 		return r
@@ -333,6 +333,10 @@ func reduceFirst(e *pb.Effect, d *pb.DataEffect) *pb.ReducedEffect {
 		r.Scalar = cloneData(d)
 
 	case pb.CollectionKind_KEYED:
+		if d.GetMerge() == pb.MergeRule_LATCH {
+			r.Merge = pb.MergeRule_LAST_WRITE_WINS // LATCH belongs to the entry.
+		}
+
 		r.NetAdds = make(map[string]*pb.ReducedElement)
 		r.NetRemoves = make(map[string]bool)
 
@@ -355,7 +359,15 @@ func reduceFirst(e *pb.Effect, d *pb.DataEffect) *pb.ReducedEffect {
 	return r
 }
 
+func lexicalOrder(d *pb.DataEffect) bool {
+	return d.GetMerge() == pb.MergeRule_LEXICAL || d.GetLexicalOrder()
+}
+
 func reduceAccumulate(r *pb.ReducedEffect, e *pb.Effect, d *pb.DataEffect) *pb.ReducedEffect {
+	if d.GetMerge() == pb.MergeRule_LATCH && d.GetCollection() == pb.CollectionKind_SCALAR &&
+		(r.GetScalar() != nil || len(r.GetNetAdds()) > 0 || len(r.GetOrderedElements()) > 0) {
+		return r
+	}
 	// When switching to SCALAR, clear KEYED/ORDERED overlay state.
 	// A SCALAR write (SET, BITOP) replaces the entire value — any
 	// previous KEYED toggles or ORDERED elements are stale.
@@ -390,7 +402,16 @@ func reduceScalar(r *pb.ReducedEffect, _ *pb.Effect, d *pb.DataEffect) {
 		return
 	}
 
+	// Once an ordinary operation consumes a default it uses the usual
+	// absolute base. An ignored default leaves the existing rule intact.
+	if r.GetMerge() == pb.MergeRule_LATCH && d.GetMerge() != pb.MergeRule_LATCH {
+		r.Merge = pb.MergeRule_LAST_WRITE_WINS
+		r.Scalar.Merge = pb.MergeRule_LAST_WRITE_WINS
+	}
+
 	switch d.GetMerge() {
+	case pb.MergeRule_LATCH:
+		// The scalar is already present.
 	case pb.MergeRule_ADDITIVE_INT:
 		switch r.GetMerge() {
 		case pb.MergeRule_ADDITIVE_INT:
@@ -400,7 +421,7 @@ func reduceScalar(r *pb.ReducedEffect, _ *pb.Effect, d *pb.DataEffect) {
 			r.Scalar.Merge = pb.MergeRule_LAST_WRITE_WINS
 			r.Merge = pb.MergeRule_LAST_WRITE_WINS
 			r.Commutative = false
-		case pb.MergeRule_ADDITIVE_FLOAT, pb.MergeRule_MAX_INT, pb.MergeRule_FIRST_WRITE_WINS, pb.MergeRule_MAX_BYTES, pb.MergeRule_LEXICAL:
+		case pb.MergeRule_ADDITIVE_FLOAT, pb.MergeRule_MAX_INT, pb.MergeRule_FIRST_WRITE_WINS, pb.MergeRule_MAX_BYTES, pb.MergeRule_LEXICAL, pb.MergeRule_LATCH:
 			// Other base rules do not accumulate integer increments.
 		}
 
@@ -413,7 +434,7 @@ func reduceScalar(r *pb.ReducedEffect, _ *pb.Effect, d *pb.DataEffect) {
 			r.Scalar.Merge = pb.MergeRule_LAST_WRITE_WINS
 			r.Merge = pb.MergeRule_LAST_WRITE_WINS
 			r.Commutative = false
-		case pb.MergeRule_ADDITIVE_INT, pb.MergeRule_MAX_INT, pb.MergeRule_FIRST_WRITE_WINS, pb.MergeRule_MAX_BYTES, pb.MergeRule_LEXICAL:
+		case pb.MergeRule_ADDITIVE_INT, pb.MergeRule_MAX_INT, pb.MergeRule_FIRST_WRITE_WINS, pb.MergeRule_MAX_BYTES, pb.MergeRule_LEXICAL, pb.MergeRule_LATCH:
 			// Other base rules do not accumulate floating-point increments.
 		}
 
@@ -491,7 +512,7 @@ func reduceScalar(r *pb.ReducedEffect, _ *pb.Effect, d *pb.DataEffect) {
 }
 
 func reduceKeyed(r *pb.ReducedEffect, e *pb.Effect, d *pb.DataEffect) {
-	if d.GetMerge() == pb.MergeRule_LEXICAL {
+	if lexicalOrder(d) {
 		reduceLexical(r, e, d)
 
 		return
@@ -543,11 +564,21 @@ func reduceKeyed(r *pb.ReducedEffect, e *pb.Effect, d *pb.DataEffect) {
 // membership or ordering. Snapshot elements and effect payloads are shared, so
 // reduceScalar must receive a private DataEffect before it accumulates a value.
 func reduceElement(existing *pb.ReducedElement, e *pb.Effect, d *pb.DataEffect) *pb.ReducedElement {
+	if d.GetMerge() == pb.MergeRule_LATCH {
+		return existing
+	}
+
 	value := &pb.ReducedEffect{
 		Scalar:    cloneData(existing.GetData()),
 		Merge:     existing.GetData().GetMerge(),
 		ExpiresAt: existing.GetExpiresAt(),
 	}
+	// Previous lexical snapshots encoded the ordering rule in each value.
+	if d.GetLexicalOrder() && value.GetMerge() == pb.MergeRule_LEXICAL {
+		value.Merge = pb.MergeRule_LAST_WRITE_WINS
+		value.Scalar.Merge = pb.MergeRule_LAST_WRITE_WINS
+	}
+
 	reduceScalar(value, e, d)
 
 	result := &pb.ReducedElement{
@@ -601,7 +632,19 @@ func reduceLexical(r *pb.ReducedEffect, e *pb.Effect, d *pb.DataEffect) {
 	} else {
 		delete(r.GetNetRemoves(), id)
 
+		if found && d.GetMerge() == pb.MergeRule_LATCH {
+			return
+		}
+
 		elem := elementFromData(e, d)
+		if d.GetMerge() == pb.MergeRule_LEXICAL && d.GetCollection() == pb.CollectionKind_KEYED {
+			elem.Data.Merge = pb.MergeRule_LAST_WRITE_WINS
+		}
+
+		if found && d.GetLexicalOrder() && d.GetMerge() != pb.MergeRule_LATCH {
+			elem = reduceElement(r.GetOrderedElements()[i], e, d)
+		}
+
 		if found {
 			if d.GetCollection() == pb.CollectionKind_KEYED {
 				elem.ExpiresAt = r.GetOrderedElements()[i].GetExpiresAt()
@@ -615,7 +658,7 @@ func reduceLexical(r *pb.ReducedEffect, e *pb.Effect, d *pb.DataEffect) {
 }
 
 func reduceOrdered(r *pb.ReducedEffect, e *pb.Effect, d *pb.DataEffect) {
-	if d.GetMerge() == pb.MergeRule_LEXICAL {
+	if lexicalOrder(d) {
 		reduceLexical(r, e, d)
 
 		return
@@ -694,7 +737,7 @@ func isCommutative(m pb.MergeRule) bool {
 	switch m {
 	case pb.MergeRule_ADDITIVE_INT, pb.MergeRule_ADDITIVE_FLOAT, pb.MergeRule_MAX_INT, pb.MergeRule_MAX_BYTES:
 		return true
-	case pb.MergeRule_LAST_WRITE_WINS, pb.MergeRule_FIRST_WRITE_WINS, pb.MergeRule_LEXICAL:
+	case pb.MergeRule_LAST_WRITE_WINS, pb.MergeRule_FIRST_WRITE_WINS, pb.MergeRule_LEXICAL, pb.MergeRule_LATCH:
 		// Lexical writes to the same entry can depend on their order.
 		return false
 	default:
@@ -772,12 +815,13 @@ func cloneReducedFlat(r *pb.ReducedEffect) *pb.ReducedEffect {
 // cloneData creates a shallow copy of a DataEffect, sharing byte slices.
 func cloneData(d *pb.DataEffect) *pb.DataEffect {
 	result := &pb.DataEffect{
-		Op:         d.GetOp(),
-		Merge:      d.GetMerge(),
-		Collection: d.GetCollection(),
-		Placement:  d.GetPlacement(),
-		Reference:  d.GetReference(),
-		Id:         d.GetId(),
+		Op:           d.GetOp(),
+		Merge:        d.GetMerge(),
+		LexicalOrder: d.GetLexicalOrder(),
+		Collection:   d.GetCollection(),
+		Placement:    d.GetPlacement(),
+		Reference:    d.GetReference(),
+		Id:           d.GetId(),
 	}
 	switch v := d.GetValue().(type) {
 	case *pb.DataEffect_Raw:

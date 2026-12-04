@@ -74,7 +74,7 @@ func BenchmarkHorizonLifecycle(b *testing.B) {
 
 func BenchmarkVertexOwnership(b *testing.B) {
 	p := newVertexPool()
-	eff := &pb.Effect{Key: []byte("key")}
+	eff := &pb.Effect{IKey: []byte(logicalAddress("key")), Key: []byte("key")}
 
 	tip := Tip{1, 1}
 	if err := p.Put(tip, eff); err != nil {

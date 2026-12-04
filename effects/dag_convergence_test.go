@@ -19,6 +19,8 @@ func convergenceFixture(t testing.TB, history int) (*Engine, Tip, Tip, Tip, Tip)
 		tip := Tip{42, uint64(i + 1)}
 
 		eff := dataEffect("key")
+		eff.IKey = []byte(logicalAddress("key"))
+
 		if prev != (Tip{}) {
 			eff.Deps = toPbRefs([]Tip{prev})
 		}
@@ -32,7 +34,7 @@ func convergenceFixture(t testing.TB, history int) (*Engine, Tip, Tip, Tip, Tip)
 
 	snapshot := Tip{42, uint64(history + 1)}
 	if err := e.effectCache.Put(snapshot, &pb.Effect{
-		Key: []byte("key"), Deps: toPbRefs([]Tip{prev}),
+		Key: []byte("key"), IKey: []byte(logicalAddress("key")), Deps: toPbRefs([]Tip{prev}),
 		Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}},
 	}); err != nil {
 		t.Fatal(err)
@@ -41,6 +43,7 @@ func convergenceFixture(t testing.TB, history int) (*Engine, Tip, Tip, Tip, Tip)
 	left, right, merged := Tip{42, uint64(history + 2)}, Tip{42, uint64(history + 3)}, Tip{42, uint64(history + 4)}
 	for _, tip := range []Tip{left, right, merged} {
 		eff := dataEffect("key")
+		eff.IKey = []byte(logicalAddress("key"))
 
 		eff.Deps = toPbRefs([]Tip{snapshot, snapshot})
 		if tip == merged {

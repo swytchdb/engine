@@ -175,6 +175,8 @@ func TestCompactionRequiresSubscriberEvidence(t *testing.T) {
 				eff.NodeId = tip[0]
 
 				eff.Hlc = sTs(int64(tip[1]))
+				eff.IKey = []byte(logicalAddress("k"))
+
 				if err := e.effectCache.Put(tip, eff); err != nil {
 					t.Fatal(err)
 				}
@@ -380,6 +382,7 @@ func TestCompactionRetainsTwoSnapshots(t *testing.T) {
 		between:  {Key: []byte("k"), Deps: toPbRefs([]Tip{previous}), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("new"))}},
 		latest:   {Key: []byte("k"), Deps: toPbRefs([]Tip{between}), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}},
 	} {
+		eff.IKey = []byte(logicalAddress("k"))
 		if err := e.effectCache.Put(tip, eff); err != nil {
 			t.Fatal(err)
 		}
@@ -498,7 +501,7 @@ func TestHistoryProgressRetriesIncompleteIngestion(t *testing.T) {
 	defer func() { _ = e.Close() }()
 
 	snapshot, missing := Tip{7, 3}, Tip{8, 2}
-	if err := e.effectCache.Put(snapshot, &pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}}); err != nil {
+	if err := e.effectCache.Put(snapshot, &pb.Effect{IKey: []byte(logicalAddress("k")), Key: []byte("k"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -508,7 +511,7 @@ func TestHistoryProgressRetriesIncompleteIngestion(t *testing.T) {
 		t.Fatal("incomplete ingestion advertised processed history")
 	}
 
-	if err := e.effectCache.Put(missing, &pb.Effect{Key: []byte("k"), Deps: toPbRefs([]Tip{snapshot}), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("new"))}}); err != nil {
+	if err := e.effectCache.Put(missing, &pb.Effect{IKey: []byte(logicalAddress("k")), Key: []byte("k"), Deps: toPbRefs([]Tip{snapshot}), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("new"))}}); err != nil {
 		t.Fatal(err)
 	}
 	// Retrying the same arrivals repairs ancestry and advances evidence.
@@ -750,7 +753,7 @@ func BenchmarkReclamationReadRoots(b *testing.B) {
 
 			previous, latest := Tip{42, 1}, Tip{42, 2}
 			for _, t := range []Tip{previous, latest} {
-				snap := cutEffect(t)
+				snap := residentCutEffect(t)
 				snap.Hlc = sTs(1)
 
 				snap.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
@@ -773,7 +776,7 @@ func BenchmarkReclamationReadRoots(b *testing.B) {
 			roots := make([]Tip, width)
 			for i := range roots {
 				roots[i] = Tip{42, uint64(3 + i)}
-				if err := e.effectCache.Put(roots[i], cutEffect(roots[i], latest)); err != nil {
+				if err := e.effectCache.Put(roots[i], residentCutEffect(roots[i], latest)); err != nil {
 					b.Fatal(err)
 				}
 			}

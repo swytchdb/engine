@@ -86,7 +86,7 @@ func TestBindConsumedTipsSubstitutesForeignInflightTip(t *testing.T) {
 	base := Tip{99, 400}
 
 	baseEff := &pb.Effect{
-		Key:            []byte(key),
+		Key: []byte(key), IKey: []byte(logicalAddress(key)),
 		Hlc:            sTs(400),
 		NodeId:         99,
 		ForkChoiceHash: ComputeForkChoiceHash(99, sTs(400)),

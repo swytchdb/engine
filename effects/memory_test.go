@@ -235,7 +235,7 @@ func TestMemoryRuntimeFootprintDoesNotBlockWrites(t *testing.T) {
 	})
 
 	marker := Tip{123456789, 1}
-	if err := e.effectCache.PutSizedCache(marker, &pb.Effect{Key: []byte("reclaim-marker")}, 0); err != nil {
+	if err := e.effectCache.PutSizedCache(marker, &pb.Effect{IKey: []byte(logicalAddress("reclaim-marker")), Key: []byte("reclaim-marker")}, 0); err != nil {
 		t.Fatal(err)
 	}
 	// Retain unrelated Go memory above the engine target, with a higher
@@ -362,7 +362,7 @@ func TestMemoryConcurrentPublicationAndEviction(t *testing.T) {
 		key := fmt.Sprintf("race:%d", round)
 
 		id := Tip{7, uint64(round + 1)}
-		if err := e.effectCache.Put(id, &pb.Effect{Key: []byte(key)}); err != nil {
+		if err := e.effectCache.Put(id, &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key)}); err != nil {
 			t.Fatal(err)
 		}
 

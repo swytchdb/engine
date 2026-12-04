@@ -170,7 +170,7 @@ func TestNackAdjudicatedReplayKeepsOtherFrontiers(t *testing.T) {
 				}
 
 				owner := Tip{99, 2}
-				if err := e.effectCache.Put(owner, &pb.Effect{Key: []byte("evidence"), Kind: &pb.Effect_Snapshot{Snapshot: snap}}); err != nil {
+				if err := e.effectCache.Put(owner, &pb.Effect{IKey: []byte(logicalAddress("evidence")), Key: []byte("evidence"), Kind: &pb.Effect_Snapshot{Snapshot: snap}}); err != nil {
 					t.Fatal(err)
 				}
 

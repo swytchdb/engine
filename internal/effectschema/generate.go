@@ -11,6 +11,7 @@ import (
 
 // Schema type and merge-policy keywords shared by parsing and code generation.
 const (
+	setMethod      = "Set"
 	typeBool       = "bool"
 	typeUint8      = "uint8"
 	typeUint32     = "uint32"
@@ -25,6 +26,7 @@ const (
 	policyAdditive = "additive"
 	policyMax      = "max"
 	policyLexical  = "lexical"
+	policyLatch    = "latch"
 )
 
 type lexeme struct {
@@ -33,6 +35,7 @@ type lexeme struct {
 }
 
 type field struct {
+	latch             bool
 	name, typ, policy string
 	element, keyType  string
 	args              []string
@@ -175,7 +178,7 @@ func parse(source []byte) ([]declaration, error) {
 			return nil, err
 		}
 		// Do not shadow the embedded buffer or its effect/low-level methods.
-		methods := map[string]bool{"Composite": true, "MapEffect": true, "Emit": true, "EmitPartition": true, "Field": true, "ApplyField": true, "Get": true, "Set": true, "Remove": true, "Replace": true, "Child": true, "Snapshot": true, "Clear": true, "Runtime": true, "Lookup": true}
+		methods := map[string]bool{"Composite": true, "MapEffect": true, "Emit": true, "EmitPartition": true, "Field": true, "ApplyField": true, "Get": true, setMethod: true, "Remove": true, "Replace": true, "Child": true, "Snapshot": true, "Clear": true, "Runtime": true, "Lookup": true}
 
 		for tokens[i].text != "}" {
 			f := field{policy: policyReplace}
@@ -258,9 +261,51 @@ func parse(source []byte) ([]declaration, error) {
 				}
 			}
 
-			if token.IsIdentifier(tokens[i].text) && tokens[i+1].text != ":" {
-				f.policy = tokens[i].text
+			var policies []string
+
+			if tokens[i].text == "[" {
 				i++
+
+				for {
+					policy, err := identifier()
+					if err != nil {
+						return nil, err
+					}
+
+					policies = append(policies, policy)
+
+					if tokens[i].text != "," {
+						break
+					}
+
+					i++
+				}
+
+				if err := expect("]"); err != nil {
+					return nil, err
+				}
+			} else if token.IsIdentifier(tokens[i].text) && tokens[i+1].text != ":" {
+				policies = append(policies, tokens[i].text)
+				i++
+			}
+
+			basePolicy := false
+
+			for _, policy := range policies {
+				if policy == policyLatch {
+					if f.latch || (!scalarType(f.typ) && f.typ != typeMap) {
+						return nil, fail("latch requires a scalar or map and may occur once")
+					}
+
+					f.latch = true
+				} else {
+					if basePolicy {
+						return nil, fail("multiple base merge policies")
+					}
+
+					basePolicy = true
+					f.policy = policy
+				}
 			}
 
 			switch f.policy {
@@ -289,8 +334,14 @@ func parse(source []byte) ([]declaration, error) {
 			names := []string{getter}
 			if scalarType(f.typ) {
 				names = append(names, operation(f)+getter, getter+"Value")
+				if f.latch {
+					names = append(names, setMethod+getter+"Latched")
+					if operation(f) != setMethod {
+						names = append(names, setMethod+getter)
+					}
+				}
 			} else {
-				names = append(names, "Set"+getter)
+				names = append(names, setMethod+getter)
 			}
 
 			for _, method := range names {
@@ -377,6 +428,6 @@ func operation(f field) string {
 	case policyMax:
 		return "Max"
 	default:
-		return "Set"
+		return setMethod
 	}
 }

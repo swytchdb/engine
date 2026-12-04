@@ -21,6 +21,7 @@ enum MergeRule {
   MAX_INT = 3;           // Take maximum (HLL registers)
   FIRST_WRITE_WINS = 4;  // Lower HLC wins (serialization request/release)
   LEXICAL = 6;           // ORDERED or KEYED upserts/removals by unique ID, in unsigned byte order
+  LATCH = 7;             // Supply a default when the addressed value is absent in the causal past
   MAX_BYTES = 5;         // Element-wise max of raw byte arrays (HLL registers)
 }
 
@@ -72,6 +73,7 @@ message DataEffect {
   Placement placement = 4;
   bytes reference = 5;   // pivot element ID for AFTER/BEFORE placement
   bytes id = 6;          // element ID (nil for scalar operations)
+  bool lexical_order = 7; // Combine lexical collection order with a per-value merge rule
   oneof value {
     bytes raw = 10;
     sint64 int_val = 11;

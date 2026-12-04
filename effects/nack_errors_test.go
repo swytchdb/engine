@@ -18,7 +18,7 @@ func contradictoryVerdictNack(t *testing.T, e *Engine) *pb.NackNotify {
 	for i, outcome := range []pb.Verdict{pb.Verdict_WON, pb.Verdict_LOST} {
 		owner := Tip{99, uint64(i + 1)}
 
-		err := e.effectCache.Put(owner, &pb.Effect{Key: []byte("evidence"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
+		err := e.effectCache.Put(owner, &pb.Effect{IKey: []byte(logicalAddress("evidence")), Key: []byte("evidence"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
 			TxnVerdicts: map[string]pb.Verdict{"settled": outcome}, OutstandingSubscribers: &pb.SubscriberSet{},
 		}}})
 		if err != nil {

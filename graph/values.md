@@ -155,6 +155,22 @@ The cursor retains its snapshot across later edits. Check `Valid()` before
 reading `Key()` or `Value()`, and call `Next()` to advance. Only `Value()`
 decodes the payload. Live lexical map entries occupy one sorted slice.
 
+Use `entries: map<string, bytes> [lexical, latch]` to expose both
+`entries.Set(key, value)` and `entries.SetLatched(key, defaultValue)`.
+An ordinary map can declare `[latch]`. A scalar such as `label: string latch`
+exposes `SetLabel` and `SetLabelLatched`. Empty bytes, false, and zero are
+present values. Removing an entry allows a later default to initialize it again.
+
+A default supplies the base when its causal past contains no value. A surviving
+default carries the LATCH merge rule. Concurrent defaults for one entry use
+canonical fork order. A competing absolute set supersedes the default.
+A competing increment of 2 and a default of 10 yield an absolute 12 (LWW).
+An increment of 2 **followed by** that default retains its additive value of 2.
+Lexical maps retain LEXICAL at the collection level and the value rule per entry.
+
+Existing schemas and snapshots remain readable. All folding peers must support
+LATCH before applications emit it.
+
 ## Generated values and generics
 
 ```text

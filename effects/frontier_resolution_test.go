@@ -23,12 +23,12 @@ func TestIngestedFrontierResolvesUncachedHistory(t *testing.T) {
 				bc.fetchable = map[Tip][]byte{{7, 2}: wireEffect(frontierEffect(2, 1))}
 				e.broadcaster = bc
 
-				if err := e.effectCache.Put(Tip{7, 1}, frontierEffect(1)); err != nil {
+				if err := e.effectCache.Put(Tip{7, 1}, residentFrontierEffect(1)); err != nil {
 					t.Fatal(err)
 				}
 
 				if cached {
-					if err := e.effectCache.Put(Tip{7, 2}, frontierEffect(2, 1)); err != nil {
+					if err := e.effectCache.Put(Tip{7, 2}, residentFrontierEffect(2, 1)); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -74,11 +74,11 @@ func TestNormalizeTipCandidatesPreservesPartialProofAndErrors(t *testing.T) {
 		case secondMissing:
 			return nil, secondErr
 		case descendant:
-			return frontierEffect(3, 2), nil
+			return residentFrontierEffect(3, 2), nil
 		case (Tip{7, 2}):
-			return frontierEffect(2, 1), nil
+			return residentFrontierEffect(2, 1), nil
 		default:
-			return frontierEffect(1), nil
+			return residentFrontierEffect(1), nil
 		}
 	})
 	if !errors.Is(err, firstErr) || !errors.Is(err, secondErr) {

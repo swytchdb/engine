@@ -38,7 +38,7 @@ func ancestryTestEngine(t *testing.T) *effects.Engine {
 
 func ancestryTestEffect(offset uint64) *pb.Effect {
 	eff := &pb.Effect{
-		Key: []byte("k"), NodeId: 42,
+		Key: []byte("k"), IKey: []byte(keytrie.LogicalAddress("k")), NodeId: 42,
 		Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
 	}
 	if offset > 1 {
@@ -136,10 +136,10 @@ func TestAncestryResidentReaderScopesBindAndReportsBoundary(t *testing.T) {
 	e := ancestryTestEngine(t)
 	root := effects.Tip{42, 3}
 
-	bind := &pb.Effect{Key: []byte("k"), NodeId: 42, Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
+	bind := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k"), NodeId: 42, Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
 		Keys: []*pb.TransactionalBindEffect_KeyBind{
-			{Key: []byte("k"), NewTip: &pb.EffectRef{NodeId: 42, Offset: 2}},
-			{Key: []byte("other"), NewTip: &pb.EffectRef{NodeId: 42, Offset: 50}},
+			{Key: []byte(keytrie.LogicalAddress("k")), NewTip: &pb.EffectRef{NodeId: 42, Offset: 2}},
+			{Key: []byte(keytrie.LogicalAddress("other")), NewTip: &pb.EffectRef{NodeId: 42, Offset: 50}},
 		},
 	}}}
 	if err := e.EffectCache().Put(root, bind); err != nil {

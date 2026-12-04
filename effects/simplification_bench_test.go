@@ -33,7 +33,7 @@ func BenchmarkNackWinningBind(b *testing.B) {
 	e := newTxnTestEngine(nil)
 	tip := Tip{2, 1}
 
-	eff := &pb.Effect{TxnId: "theirs", ForkChoiceHash: []byte{2}, Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{}}}
+	eff := &pb.Effect{IKey: []byte(logicalAddress("")), TxnId: "theirs", ForkChoiceHash: []byte{2}, Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{}}}
 	if err := e.effectCache.Put(tip, eff); err != nil {
 		b.Fatal(err)
 	}

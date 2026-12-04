@@ -61,7 +61,7 @@ func TestNonTransactionalWriteAtBindPublication(t *testing.T) {
 
 						for j, key := range []string{"x", "y"} {
 							base := Tip{99, uint64(j + 1)}
-							if err := engines[i].effectCache.Put(base, scalarSet(key, "base")); err != nil {
+							if err := engines[i].effectCache.Put(base, residentScalarSet(key, "base")); err != nil {
 								t.Fatal(err)
 							}
 

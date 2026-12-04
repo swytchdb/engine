@@ -74,7 +74,7 @@ func TestConcurrentRowWritesSharedBase_WeWin(t *testing.T) {
 	theirHLC := timestamppb.New(time.Unix(0, 10))
 
 	theirRW := &pb.Effect{
-		Key:            []byte("k"),
+		Key: []byte("k"), IKey: []byte(logicalAddress("k")),
 		Hlc:            theirHLC,
 		NodeId:         5,
 		TxnId:          theirTxnID,
@@ -97,7 +97,7 @@ func TestConcurrentRowWritesSharedBase_WeWin(t *testing.T) {
 	}
 
 	theirBind := &pb.Effect{
-		Key:            []byte("k"),
+		Key: []byte("k"), IKey: []byte(logicalAddress("k")),
 		Hlc:            theirBindHLC,
 		NodeId:         5,
 		TxnId:          theirTxnID,
@@ -107,7 +107,7 @@ func TestConcurrentRowWritesSharedBase_WeWin(t *testing.T) {
 			OriginatorNodeId: 5,
 			Keys: []*pb.TransactionalBindEffect_KeyBind{
 				{
-					Key:          []byte("k"),
+					Key:          []byte(logicalAddress("k")),
 					ConsumedTips: sharedBase,
 					NewTip:       toPbRef(theirRWOffset),
 				},

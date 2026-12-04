@@ -131,7 +131,7 @@ func TestAdmissionStopsAtConsumedFrontier(t *testing.T) {
 				t.Fatal("unchanged frontier required history")
 			}
 
-			local := scalarSet("k", "ours")
+			local := residentScalarSet("k", "ours")
 
 			local.TxnId, local.Deps = "ours", toPbRefs([]Tip{past})
 			if err := e.effectCache.Put(ours, local); err != nil {

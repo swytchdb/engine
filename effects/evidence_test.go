@@ -9,7 +9,7 @@ import (
 )
 
 func evidenceSnapshot(key string, refs ...Tip) *pb.Effect {
-	return &pb.Effect{Key: []byte(key), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{Evidence: &pb.BindEvidence{Deps: toPbRefs(refs)}}}}
+	return &pb.Effect{Key: []byte(key), IKey: []byte(logicalAddress(key)), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{Evidence: &pb.BindEvidence{Deps: toPbRefs(refs)}}}}
 }
 
 func bindEvidenceSnapshot(key string, proof *pb.BindEvidence) *pb.Effect {
@@ -100,7 +100,7 @@ func TestSnapshotEvidenceOwnership(t *testing.T) {
 	p := newVertexPool()
 
 	proof, first, second := Tip{1, 1}, Tip{1, 2}, Tip{1, 3}
-	if err := p.PutSizedCache(proof, scalarSet("foreign", "proof"), 0); err != nil {
+	if err := p.PutSizedCache(proof, residentScalarSet("foreign", "proof"), 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -140,7 +140,7 @@ func TestSnapshotEvidenceMissingMemberRollsBack(t *testing.T) {
 	p := newVertexPool()
 
 	proof, missing, owner := Tip{1, 1}, Tip{1, 2}, Tip{1, 3}
-	if err := p.PutSizedCache(proof, scalarSet("foreign", "proof"), 0); err != nil {
+	if err := p.PutSizedCache(proof, residentScalarSet("foreign", "proof"), 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -160,7 +160,7 @@ func TestSnapshotEvidencePackage(t *testing.T) {
 	proof, previous, owner := Tip{1, 1}, Tip{1, 2}, Tip{1, 3}
 	// This unavailable ordinary dependency must never be fetched merely
 	// because the proof package includes this vertex.
-	payload := scalarSet("foreign", "proof")
+	payload := residentScalarSet("foreign", "proof")
 
 	payload.Deps = toPbRefs([]Tip{{99, 99}})
 	if err := source.Put(proof, payload); err != nil {
@@ -195,7 +195,7 @@ func TestSnapshotEvidencePackage(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
-			if err := e.putIngested(owner, decoded, len(data)); err != nil {
+			if err := e.putIngested(owner, decoded); err != nil {
 				t.Error(err)
 			}
 		})
@@ -338,7 +338,7 @@ func TestSnapshotEvidenceDurabilityKeepsProofOutOfFrontiers(t *testing.T) {
 	source := newVertexPool()
 
 	member, owner := Tip{1, 1}, Tip{1, 2}
-	if err := source.Put(member, scalarSet("foreign", "proof")); err != nil {
+	if err := source.Put(member, residentScalarSet("foreign", "proof")); err != nil {
 		t.Fatal(err)
 	}
 

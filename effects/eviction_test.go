@@ -414,19 +414,19 @@ func TestDrainReclaim_QueueDrivenReclaim(t *testing.T) {
 
 	// Born-at-zero cache fetch: enqueued at birth, freed by the queue drain.
 	cacheTip := Tip{1, 1}
-	if err := p.PutSizedCache(cacheTip, &pb.Effect{Key: []byte("user:c")}, 10); err != nil {
+	if err := p.PutSizedCache(cacheTip, &pb.Effect{IKey: []byte(logicalAddress("user:c")), Key: []byte("user:c")}, 10); err != nil {
 		t.Fatalf("PutSizedCache: %v", err)
 	}
 
 	// An unowned membership effect is reclaimable just like any other effect.
 	sysTip := Tip{1, 2}
-	if err := p.PutSizedCache(sysTip, &pb.Effect{Key: []byte("__swytch:members")}, 10); err != nil {
+	if err := p.PutSizedCache(sysTip, &pb.Effect{IKey: []byte(logicalAddress("__swytch:members")), Key: []byte("__swytch:members")}, 10); err != nil {
 		t.Fatalf("PutSizedCache: %v", err)
 	}
 
 	// Owned vertex (creation ref): never enqueued, must survive the drain.
 	ownedTip := Tip{1, 3}
-	if err := p.PutSized(ownedTip, &pb.Effect{Key: []byte("user:o")}, 10); err != nil {
+	if err := p.PutSized(ownedTip, &pb.Effect{IKey: []byte(logicalAddress("user:o")), Key: []byte("user:o")}, 10); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}
 
@@ -434,7 +434,7 @@ func TestDrainReclaim_QueueDrivenReclaim(t *testing.T) {
 	// it back to 0 — only the last transition enqueues it.
 	dropTip := Tip{1, 4}
 	// refs=1 (creation)
-	if err := p.PutSized(dropTip, &pb.Effect{Key: []byte("user:d")}, 10); err != nil {
+	if err := p.PutSized(dropTip, &pb.Effect{IKey: []byte(logicalAddress("user:d")), Key: []byte("user:d")}, 10); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}
 
@@ -480,7 +480,7 @@ func TestPublishSubdag_PinFailureAbortsPublish(t *testing.T) {
 
 	resident := Tip{1, 1}
 	// refs=1 (creation)
-	if err := p.PutSized(resident, &pb.Effect{Key: []byte("user:k")}, 10); err != nil {
+	if err := p.PutSized(resident, &pb.Effect{IKey: []byte(logicalAddress("user:k")), Key: []byte("user:k")}, 10); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}
 
@@ -514,7 +514,7 @@ func TestPublishSubdag_EvictedLeafRefusesPublish(t *testing.T) {
 
 	tip := Tip{1, 1}
 	// refs=1 (creation)
-	if err := p.PutSized(tip, &pb.Effect{Key: []byte("user:k")}, 10); err != nil {
+	if err := p.PutSized(tip, &pb.Effect{IKey: []byte(logicalAddress("user:k")), Key: []byte("user:k")}, 10); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}
 
@@ -576,7 +576,7 @@ func TestEvictBounded_PinsSystemKey(t *testing.T) {
 // a vertex we now own. A plain cache entry (no owned put) must still be reclaimed.
 func TestPutSized_PromotesCacheEntryToOwned(t *testing.T) {
 	e := newTestEngine(&mockBroadcaster{})
-	eff := &pb.Effect{Key: []byte("user:k")}
+	eff := &pb.Effect{IKey: []byte(logicalAddress("user:k")), Key: []byte("user:k")}
 
 	owned := Tip{1, 7}
 	// first seen as cross-key cache
@@ -618,11 +618,11 @@ func TestRemoveTips_KeepsReachableAncestor(t *testing.T) {
 	ancestor := Tip{1, 5}
 	head := Tip{1, 6}
 
-	if err := e.effectCache.PutSized(ancestor, &pb.Effect{Key: []byte(key)}, 10); err != nil {
+	if err := e.effectCache.PutSized(ancestor, &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key)}, 10); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}
 
-	if err := e.effectCache.PutSized(head, &pb.Effect{Key: []byte(key), Deps: []*pb.EffectRef{toPbRef(ancestor)}}, 10); err != nil {
+	if err := e.effectCache.PutSized(head, &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key), Deps: []*pb.EffectRef{toPbRef(ancestor)}}, 10); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}
 
@@ -845,7 +845,7 @@ func TestEvictBounded_CASProtectsConcurrentWrites(t *testing.T) {
 		seedTip := Tip{1, uint64(1000 + i)}
 		e.index.Insert(key, nil, keytrie.NewTipSet(seedTip))
 
-		if err := e.effectCache.Put(seedTip, &pb.Effect{Key: []byte(key)}); err != nil {
+		if err := e.effectCache.Put(seedTip, &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key)}); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 

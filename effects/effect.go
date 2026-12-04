@@ -63,12 +63,12 @@ func (e *Engine) isServed(key []byte) bool {
 // putIngested pools a fetched/ingested effect, taking ownership for each served
 // key in a bind, or its single key otherwise. The routing point for every ingest path
 // (HandleRemote, backfill, NACK causal-chain prefetch, getEffect's storeWireData).
-func (e *Engine) putIngested(tip Tip, eff *pb.Effect, protoLen int) error {
+func (e *Engine) putIngested(tip Tip, eff *pb.Effect) error {
 	if e.effectCache == nil {
 		return nil
 	}
 
-	if err := e.effectCache.putSized(tip, eff, protoLen, e.isServed); err != nil {
+	if err := e.effectCache.put(tip, eff, true, e.isServed); err != nil {
 		return err
 	}
 	// Preserve the actual receipt observation even when the application has
@@ -639,7 +639,7 @@ func (e *Engine) InstallCloudTipsInternal(key string, tips []Tip, sidecar []Clou
 	defer nodeLock.release()
 
 	for _, ce := range sidecar {
-		if err := e.putIngested(ce.Tip, ce.Eff, ce.ProtoLen); err != nil {
+		if err := e.putIngested(ce.Tip, ce.Eff); err != nil {
 			return err
 		}
 	}
@@ -666,7 +666,7 @@ func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Eff
 
 	offset := e.nextOffset()
 	if e.effectCache != nil {
-		if err := e.effectCache.PutSized(offset, eff, len(data)); err != nil {
+		if err := e.effectCache.Put(offset, eff); err != nil {
 			return Tip{}, err
 		}
 	}
@@ -1136,17 +1136,9 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 		}
 	}
 
-	// Bind ingestion and its response must observe one side of the local
-	// check-and-publication boundary. Fetching/decoding above needs no lock.
-	var nodeLock *nodeLockGuard
-	if eff.GetTxnBind() != nil {
-		nodeLock = e.takeNodeLock()
-		defer nodeLock.release()
-	}
-
 	// Cache deserialized effect — owned if we serve its key, reclaimable cache
 	// (no creation ref) if we only need it to read through (e.g. cross-key).
-	if err := e.putIngested(r(notify.GetOrigin()), eff, len(protoData)); err != nil {
+	if err := e.putIngested(r(notify.GetOrigin()), eff); err != nil {
 		return nil, err
 	}
 
@@ -1160,8 +1152,12 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 		e.pendingTxTips.Store(r(notify.GetOrigin()), fromPbRefs(eff.GetDeps()))
 	}
 
-	// Handle bind: remove entries from pendingTxTips (or defer via horizon)
+	// Order the bind's promise, frontier publication and response decision
+	// with local commits. Storing the received envelope above publishes no tips.
+	var nodeLock *nodeLockGuard
 	if bind := eff.GetTxnBind(); bind != nil {
+		nodeLock = e.takeNodeLock()
+		defer nodeLock.release()
 		slog.Debug("HandleRemote: processing remote bind", "offset", notify.GetOrigin())
 		e.handleRemoteBind(bind, r(notify.GetOrigin()), eff.GetTxnId())
 	}
@@ -1208,6 +1204,12 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 
 	// Collect NACKs to return synchronously (replaces async SendNack calls).
 	var nacks []*pb.NackNotify
+	type bindNack struct {
+		key  string
+		tips []Tip
+		nack *pb.NackNotify
+	}
+	var bindNacks []bindNack
 
 	// Check if deps match tips → NACK if diverged.
 	// For bind effects, check EACH key's ConsumedTips against that key's
@@ -1249,7 +1251,9 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 					}
 				}
 
-				nacks = append(nacks, e.buildEnrichedNack(kbKey, notify.GetOrigin(), tips))
+				nack := e.nackWithTipDetails(kbKey, notify.GetOrigin(), tips)
+				bindNacks = append(bindNacks, bindNack{kbKey, tips, nack})
+				nacks = append(nacks, nack)
 			}
 		}
 	} else if eff.GetSubscription() == nil && initialTips != nil && len(eff.GetDeps()) > 0 {
@@ -1308,6 +1312,11 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	// nodeMu so higher-priority binds and their evidence can arrive.
 	nodeLock.release()
 
+	// The decision and its tip details are fixed. Causal-chain refs are
+	// prefetch hints derived from those same tips after publication.
+	for _, response := range bindNacks {
+		response.nack.CausalChain = e.collectCausalChain(response.key, response.tips)
+	}
 	nacks = e.finishPriorityResponse(notify.GetOrigin(), nacks, prior)
 
 	// Fire notification callbacks for remote effects
@@ -1440,7 +1449,7 @@ func (e *Engine) ingestBackfill(notify *pb.OffsetNotify) error {
 	}
 
 	if !fromCache {
-		if err := e.putIngested(r(notify.GetOrigin()), eff, len(protoData)); err != nil {
+		if err := e.putIngested(r(notify.GetOrigin()), eff); err != nil {
 			return err
 		}
 	}
@@ -1598,6 +1607,12 @@ func (e *Engine) buildSubscriptionNack(key string, conflicting *pb.EffectRef, ti
 // block the receive path with network I/O for every tip in every
 // NACK.
 func (e *Engine) buildEnrichedNack(key string, conflicting *pb.EffectRef, tips []keytrie.EffectRef) *pb.NackNotify {
+	nack := e.nackWithTipDetails(key, conflicting, tips)
+	nack.CausalChain = e.collectCausalChain(key, tips)
+	return nack
+}
+
+func (e *Engine) nackWithTipDetails(key string, conflicting *pb.EffectRef, tips []Tip) *pb.NackNotify {
 	nack := &pb.NackNotify{
 		Key:         e.nackWireKey(key, conflicting),
 		Conflicting: conflicting,
@@ -1616,8 +1631,6 @@ func (e *Engine) buildEnrichedNack(key string, conflicting *pb.EffectRef, tips [
 		nack.Tips = append(nack.Tips, toPbRef(tp))
 		nack.TipDetails = append(nack.TipDetails, nackTipDetail(tp, eff))
 	}
-
-	nack.CausalChain = e.collectCausalChain(key, tips)
 
 	return nack
 }
@@ -1949,7 +1962,7 @@ func (e *Engine) prefetchEffects(refs []Tip) {
 			continue
 		}
 
-		if err := e.putIngested(res.ref, eff, len(protoData)); err != nil {
+		if err := e.putIngested(res.ref, eff); err != nil {
 			slog.Error("durability: failed to store fetched effect", "tip", res.ref, "error", err)
 		}
 	}
@@ -2419,7 +2432,7 @@ func (e *Engine) storeWireData(offset Tip, wireData []byte) error {
 		return err
 	}
 
-	return e.putIngested(offset, eff, len(protoData))
+	return e.putIngested(offset, eff)
 }
 
 // incrementAbortCount increments the abort counter for a key and returns

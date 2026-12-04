@@ -231,7 +231,7 @@ func checkNackFrontier(t *testing.T, tc nackFrontierCase, reverseTips, reverseDe
 
 	for _, node := range tc.nodes {
 		tip := ref(node.name)
-		eff := &pb.Effect{Key: []byte("k"), NodeId: 7, Hlc: sTs(int64(tip[1]))}
+		eff := &pb.Effect{IKey: []byte(logicalAddress("k")), Key: []byte("k"), NodeId: 7, Hlc: sTs(int64(tip[1]))}
 
 		for _, dep := range node.deps {
 			eff.Deps = append(eff.Deps, toPbRef(ref(dep)))
@@ -261,8 +261,8 @@ func checkNackFrontier(t *testing.T, tc nackFrontierCase, reverseTips, reverseDe
 			eff.Kind = &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
 				TxnHlc: eff.GetHlc(), OriginatorNodeId: 7,
 				Keys: []*pb.TransactionalBindEffect_KeyBind{
-					{Key: []byte("k"), NewTip: toPbRef(ref(node.deps[0]))},
-					{Key: []byte("other"), NewTip: toPbRef(ref(node.deps[1]))},
+					{Key: []byte(logicalAddress("k")), NewTip: toPbRef(ref(node.deps[0]))},
+					{Key: []byte(logicalAddress("other")), NewTip: toPbRef(ref(node.deps[1]))},
 				},
 			}}
 		default:

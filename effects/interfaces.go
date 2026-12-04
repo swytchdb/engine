@@ -101,8 +101,8 @@ const (
 )
 
 // CloudEffect is one closure effect delivered inline by a GetTips response:
-// the decrypted inner effect plus its marshaled proto length for cache
-// accounting.
+// the decoded inner effect with normalized internal addresses, plus its
+// marshaled proto length.
 type CloudEffect struct {
 	Tip      Tip
 	Eff      *pb.Effect

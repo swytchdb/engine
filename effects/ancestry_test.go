@@ -190,10 +190,10 @@ func TestAncestryRootEvidenceSuppressesSubsequentFetches(t *testing.T) {
 
 			source := newVertexPool()
 			cut, middle, tip := Tip{7, 2}, Tip{7, 3}, Tip{7, 4}
-			snapshot := cutEffect(cut, Tip{7, 1})
+			snapshot := residentCutEffect(cut, Tip{7, 1})
 
 			snapshot.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
-			for id, eff := range map[Tip]*pb.Effect{cut: snapshot, middle: cutEffect(middle, cut)} {
+			for id, eff := range map[Tip]*pb.Effect{cut: snapshot, middle: residentCutEffect(middle, cut)} {
 				if err := source.Put(id, eff); err != nil {
 					t.Fatal(err)
 				}

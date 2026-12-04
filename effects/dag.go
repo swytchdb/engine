@@ -134,8 +134,9 @@ type dag struct {
 	// per-tip state along dependency edges (e.g. HorizonSet
 	// invisibility propagation in reconstruct) read this between
 	// prepare and iterate.
-	topoOrder []Tip
-	compact   bool // only a live frontier may release folded history
+	topoOrder   []Tip
+	foldLatches bool // causal placement is needed only for a fork with defaults
+	compact     bool // only a live frontier may release folded history
 }
 
 var errEffectNotResident = errors.New("required effect is not resident")
@@ -176,6 +177,9 @@ func (d *dag) prepare(tips []Tip) error {
 		return err
 	}
 
+	fork := len(tips) > 1
+	hasLatch := false
+
 	order := d.topoOrder[:0]
 	for _, tip := range d.topoOrder {
 		eff, selected := d.nodes[tip]
@@ -189,9 +193,13 @@ func (d *dag) prepare(tips []Tip) error {
 			return fmt.Errorf("reconstruct %q: effect %v: %w", d.key, tip, errEffectNotResident)
 		}
 
+		fork = fork || len(eff.GetDeps()) > 1
+		hasLatch = hasLatch || eff.GetData().GetMerge() == pb.MergeRule_LATCH
+
 		order = append(order, tip)
 	}
 
+	d.foldLatches = fork && hasLatch
 	d.topoOrder = order
 
 	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {

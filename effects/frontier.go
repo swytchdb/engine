@@ -235,6 +235,9 @@ func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex
 		return true
 	}
 
+	pool := op.engine.effectCache
+	shard := pool.lockAdmission(key)
+	defer pool.unlockAdmission(shard)
 	v.creationMu.Lock()
 	defer v.creationMu.Unlock()
 
@@ -242,7 +245,7 @@ func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex
 		return false
 	}
 
-	if op.engine.effectCache.ownsCreation(key, tip) || !effectHasAddress(v.eff, key) {
+	if shard.entries[key].owns(tip) || !effectHasAddress(v.eff, key) {
 		return true
 	}
 

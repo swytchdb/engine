@@ -389,7 +389,7 @@ func TestConflictEffects_MissingHistoryRetries(t *testing.T) {
 	}
 
 	if err := log.effectCache.Put(missing, &pb.Effect{
-		Key: []byte("winner"), NodeId: 1, Hlc: sTs(1),
+		Key: []byte("winner"), IKey: []byte(logicalAddress("winner")), NodeId: 1, Hlc: sTs(1),
 		Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("undecided"))},
 	}); err != nil {
 		t.Fatalf("Put: %v", err)

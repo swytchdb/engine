@@ -103,10 +103,11 @@ type leafState struct {
 // that raced reclaim silently no-op'd), accumulating gigabytes of heap-live
 // effects invisible to vertex_count and unreachable by eviction.
 type cachedDag struct {
-	bytes     int64
-	tips      []Tip
-	topoOrder []Tip
-	lcaTip    Tip
+	foldLatches bool
+	bytes       int64
+	tips        []Tip
+	topoOrder   []Tip
+	lcaTip      Tip
 }
 
 // evictedSubdag is the terminal sentinel releaseChainRefs installs on a
@@ -159,6 +160,7 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 			d.nodes = nodes
 			d.topoOrder = cs.topoOrder
 			d.lcaTip = cs.lcaTip
+			d.foldLatches = cs.foldLatches
 			d.recordHistoryProcessed()
 
 			return nil
@@ -236,9 +238,10 @@ func (e *Engine) publishSubdag(ls *leafState, d *dag, tips []Tip) {
 	}
 
 	cs := &cachedDag{
-		tips:      append([]Tip(nil), tips...),
-		topoOrder: d.topoOrder,
-		lcaTip:    d.lcaTip,
+		tips:        append([]Tip(nil), tips...),
+		topoOrder:   d.topoOrder,
+		lcaTip:      d.lcaTip,
+		foldLatches: d.foldLatches,
 	}
 	cs.bytes = memsize.Alloc(int64(unsafe.Sizeof(*cs))) + memsize.Alloc(int64(cap(cs.tips))*16) + memsize.Alloc(int64(cap(cs.topoOrder))*16)
 	e.cachedDagBytes.Add(cs.bytes)
@@ -801,7 +804,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	offset := e.nextOffset()
 
 	if e.effectCache != nil {
-		if err := e.effectCache.PutSized(offset, eff, len(data)); err != nil {
+		if err := e.effectCache.Put(offset, eff); err != nil {
 			e.dropSubscription(ownedKey)
 			state.markFailed()
 			state.bootstrapMu.Unlock()
@@ -1292,10 +1295,32 @@ func (e *Engine) reconstructWithView(key string, tips []Tip, txID string, waitFo
 			}
 		}
 
+		var pending latchFold
+		if d.foldLatches {
+			pending.ancestry = newCausalIndex(e, key)
+			// Reachability stops at the snapshot cut selected for this fold.
+			pending.ancestry.load = func(t Tip) (*pb.Effect, error) { return d.nodes[t], nil }
+		}
+
+		apply := func(tip Tip, batch []*pb.Effect) {
+			if d.foldLatches {
+				for _, eff := range batch {
+					pending.add(tip, eff)
+				}
+
+				return
+			}
+
+			ensureResultOwned()
+
+			result = reduceChainOwned(result, batch)
+		}
+
 		err = d.iterate(func(tip Tip, eff *pb.Effect) error {
 			count++
 
 			if snap := eff.GetSnapshot(); snap != nil && snap.GetState() != nil {
+				pending.items = nil
 				result = snap.GetState()
 				resultFromSnapshot = true
 
@@ -1355,21 +1380,17 @@ func (e *Engine) reconstructWithView(key string, tips []Tip, txID string, waitFo
 					slog.Debug("reconstruct: include bind", "key", key, "txn", eff.GetTxnId())
 				}
 
-				ensureResultOwned()
-
 				bindEffects, fetchErr := e.collectBindEffects(eff, key)
 				if fetchErr != nil {
 					return fetchErr
 				}
 
-				result = reduceChainOwned(result, bindEffects)
+				apply(tip, bindEffects)
 
 				return nil
 			}
 
-			ensureResultOwned()
-
-			result = reduceChainOwned(result, []*pb.Effect{eff})
+			apply(tip, []*pb.Effect{eff})
 
 			return nil
 		})
@@ -1383,6 +1404,12 @@ func (e *Engine) reconstructWithView(key string, tips []Tip, txID string, waitFo
 
 		if err != nil {
 			return nil, 0, err
+		}
+
+		if len(pending.items) > 0 {
+			ensureResultOwned()
+
+			result = pending.reduce(result)
 		}
 
 		break

@@ -54,6 +54,17 @@ type snapshotLog struct {
 	nodeID      uint64
 }
 
+func decodeFixture(t testing.TB, data []byte) *pb.Effect {
+	t.Helper()
+
+	eff := new(pb.Effect)
+	if err := UnmarshalEffect(data, eff); err != nil {
+		t.Fatal(err)
+	}
+
+	return eff
+}
+
 func newSnapshotLog() *snapshotLog {
 	return &snapshotLog{
 		effectCache: newVertexPool(),
@@ -1985,7 +1996,7 @@ func TestGetSnapshot_JepsenDAG14(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[off[id]] = data
-		if err := log.effectCache.Put(off[id], proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(off[id], decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 	}
@@ -2502,7 +2513,7 @@ func TestGetSnapshot_AbortedCrossKeyBind_JepsenG1aRepro(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2621,7 +2632,7 @@ func TestLosersOnKey_TwoConcurrentBindsLowerHashWins(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2707,7 +2718,7 @@ func TestLosersOnKey_XDependsOnYsAncestorsButNotNewTip(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2874,7 +2885,7 @@ func TestLosersOnKey_SharedAncestorConcurrentBinds(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3008,7 +3019,7 @@ func TestLosersOnKey_SideChannelMakesSequential(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3127,7 +3138,7 @@ func TestIsRealConflict_TransitiveReachMakesSequential(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3242,7 +3253,7 @@ func TestBindKeyClosure_ExpandsViaBindKeysField(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3310,7 +3321,7 @@ func TestReconstruct_VerdictSnapshotSurvivesCompaction(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3558,7 +3569,7 @@ func TestReconstruct_TxCutoffDoesNotHideCrossKeyForkLoser(t *testing.T) {
 		}
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 

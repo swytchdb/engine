@@ -154,6 +154,7 @@ func TestInstallCloudTipsPreservesAllSiblings(t *testing.T) {
 	hlc := timestamppb.New(time.Now())
 	readableTip := Tip{1111, 1}
 	readableEff := &pb.Effect{
+		IKey:           []byte(logicalAddress("k")),
 		Key:            []byte("k"),
 		Hlc:            hlc,
 		ForkChoiceHash: ComputeForkChoiceHash(1111, hlc),

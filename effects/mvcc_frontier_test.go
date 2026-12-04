@@ -2,6 +2,7 @@ package effects
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -11,6 +12,38 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 	"github.com/swytchdb/engine/stn"
 )
+
+func TestMVCCBlindWriteDefersReadViewAndConflictCheck(t *testing.T) {
+	e := NewEngine(EngineConfig{DefaultMode: SafeMode, BuildVersion: "dev"})
+	t.Cleanup(func() { _ = e.Close() })
+	historicalTestWrite(t, e, map[string]string{"k": "base"}, true)
+	base := e.index.Contains("k").Tips()
+
+	writer := e.NewContext()
+	writer.BeginTx()
+	defer writer.Abort()
+	historicalTestWrite(t, e, map[string]string{"k": "concurrent"}, true)
+	if err := writer.Emit(scalarSet("k", "mine")); err != nil {
+		t.Fatal(err)
+	}
+	key := logicalAddress("k")
+	if got := writer.keys[key].initialTips.Tips(); !slices.Equal(got, base) {
+		t.Fatalf("blind write consumed %v, want %v", got, base)
+	}
+	if writer.txSnapshot.views[key] != nil {
+		t.Fatal("blind write prepared a value read")
+	}
+	got, _, err := writer.GetSnapshot("k")
+	if err != nil || string(got.GetScalar().GetRaw()) != "mine" {
+		t.Fatalf("read own write: value=%v error=%v", got, err)
+	}
+	if tips := writer.txSnapshot.views[key].frontiers[key].resolved; !slices.Equal(tips, base) {
+		t.Fatalf("read selected %v, write consumed %v", tips, base)
+	}
+	if err := writer.Flush(); !errors.Is(err, ErrTxnAborted) {
+		t.Fatalf("commit after competing write: %v", err)
+	}
+}
 
 func TestMVCCCompletedBindSelectsOnlyAccessedFrontiers(t *testing.T) {
 	for _, width := range []int{2, 128} {
@@ -138,11 +171,10 @@ func TestMVCCReconstructionStillRequiresValueHistory(t *testing.T) {
 	eff := scalarSet("a", "value")
 	eff.NodeId, eff.Hlc, eff.Deps = 1, sTs(100), toPbRefs([]Tip{{99, 99}})
 	tip := log.putEffect(eff)
+	e.index.Insert("a", nil, keytrie.NewTipSet(tip))
 	s := &transactionSnapshot{engine: e, at: stn.Sample{Domain: 1, Tick: 500}, clocks: e.clockEvidence(), decided: make(map[Tip]bool)}
 
-	tips, err := e.historicalFrontier(context.Background(), logicalAddress("a"), []Tip{tip}, func(tip Tip, eff *pb.Effect) (bool, error) {
-		return s.member(context.Background(), tip, eff)
-	})
+	tips, err := s.writeTips(context.Background(), logicalAddress("a"))
 	if err != nil || !slices.Equal(tips, []Tip{tip}) {
 		t.Fatalf("frontier selection demanded value history: %v, %v", tips, err)
 	}

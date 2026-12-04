@@ -55,7 +55,7 @@ func TestClosureCacheAdoptsResidentSuffix(t *testing.T) {
 			}
 
 			for _, offset := range []Tip{middle, tip} {
-				if err := e.effectCache.PutSizedCache(offset, cutEffect(offset, Tip{7, offset[1] - 1}), 0); err != nil {
+				if err := e.effectCache.PutSizedCache(offset, residentCutEffect(offset, Tip{7, offset[1] - 1}), 0); err != nil {
 					t.Fatal(err)
 				}
 			}

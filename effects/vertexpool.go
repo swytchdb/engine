@@ -40,7 +40,6 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/durability"
 	"github.com/swytchdb/engine/memsize"
-	"google.golang.org/protobuf/proto"
 )
 
 // vertexOverhead accounts for the wrapper and conservative concurrent-map slack.
@@ -84,11 +83,10 @@ type vertex struct {
 // vertices no other key or read still needs; a vertex is referenced by every
 // tipset that reaches it and every cached subdag that adopted it.
 type VertexPool struct {
-	vertexBytes       atomic.Int64
-	admissionMu       sync.Mutex
-	admissionCapacity int
-	admissions        map[string]*keyAdmission
-	evictionEpoch     atomic.Uint64
+	vertexBytes     atomic.Int64
+	admissionGate   sync.RWMutex
+	admissionShards [64]admissionShard
+	evictionEpoch   atomic.Uint64
 	// Set before serving; nil during recovery so restored records are not rewritten.
 	loadGraph   func(string) error
 	mirror      *durability.Store
@@ -208,7 +206,8 @@ func (v *vertex) firstParent(key string, epoch uint64) (Tip, bool) {
 	return v.parent, v.parent != (Tip{}) && v.parentKey == key && v.parentEpoch == epoch
 }
 
-// Put stores eff at tip and accounts for its resident protobuf allocations.
+// Put stores an effect whose internal address has already been normalized.
+// The caller is responsible for establishing this invariant before insertion.
 //
 // A re-Put of an already-resident tip keeps the existing vertex so its
 // accumulated refcount survives: effects are immutable (a Tip is written once),
@@ -218,7 +217,7 @@ func (v *vertex) firstParent(key string, epoch uint64) (Tip, bool) {
 // resident fast-path reuses the known size on a re-delivery while still taking
 // any missing creation ownership.
 func (p *VertexPool) Put(tip Tip, eff *pb.Effect) error {
-	return p.PutSized(tip, eff, 0)
+	return p.put(tip, eff, true, nil)
 }
 
 // PutSized preserves the serialized-length ingestion API. Owned allocations,
@@ -236,14 +235,8 @@ func (p *VertexPool) Put(tip Tip, eff *pb.Effect) error {
 //
 // Re-putting adds only missing key ownership, even if an adoption pin already
 // holds the vertex. Creation ownership is tracked separately from total refs.
-func (p *VertexPool) PutSized(tip Tip, eff *pb.Effect, protoLen int) error {
-	return p.putSized(tip, eff, protoLen, nil)
-}
-
-// putSized takes creation references only for keys accepted by owns. Local
-// emission owns the whole keyset (nil); remote ingestion owns served keys.
-func (p *VertexPool) putSized(tip Tip, eff *pb.Effect, _ int, owns func([]byte) bool) error {
-	return p.put(tip, eff, true, owns)
+func (p *VertexPool) PutSized(tip Tip, eff *pb.Effect, _ int) error {
+	return p.put(tip, eff, true, nil)
 }
 
 // missingCreationKeys returns only new owners. Ordinary effects own one key;
@@ -274,36 +267,29 @@ func missingCreationKeys(eff *pb.Effect, existing func(string) bool, owns func([
 	return slices.Compact(keys)
 }
 
-// put owns persistence, publication, and accounting for both owned and cache-only
+// put takes an effect with complete trie addresses and owns persistence, publication, and accounting for both owned and cache-only
 // effects. Creation references are initialized before a vertex is published.
 func (p *VertexPool) put(tip Tip, eff *pb.Effect, takeOwnership bool, owns func([]byte) bool) error {
 	return p.putWithPin(tip, eff, takeOwnership, owns, false)
+}
+
+func (p *VertexPool) lockEffectAdmission(eff *pb.Effect) *admissionShard {
+	keys := eff.GetTxnBind().GetKeys()
+	switch len(keys) {
+	case 0:
+		return p.lockAdmission(string(eff.GetIKey()))
+	case 1:
+		return p.lockAdmission(string(keys[0].GetKey()))
+	default:
+		p.admissionGate.Lock()
+		return nil
+	}
 }
 
 // pin reserves an independent reference before a new vertex is visible. Proof
 // package installation uses it to protect cache-only records until their owner
 // has acquired its references, even with reclamation running concurrently.
 func (p *VertexPool) putWithPin(tip Tip, eff *pb.Effect, takeOwnership bool, owns func([]byte) bool, pin bool) error {
-	// Legacy callers may share their envelope across concurrent Put calls.
-	// Normalize a private envelope while preserving payload allocation ownership.
-	if len(eff.GetIKey()) == 0 {
-		original := eff
-		eff = &pb.Effect{
-			Key: original.GetKey(), Hlc: original.GetHlc(), NodeId: original.GetNodeId(),
-			Deps: original.GetDeps(), TxnId: original.GetTxnId(), ForkChoiceHash: original.GetForkChoiceHash(),
-			Virtual: original.GetVirtual(), EvidencePackage: original.GetEvidencePackage(), Kind: original.GetKind(),
-		}
-		eff.ProtoReflect().SetUnknown(original.ProtoReflect().GetUnknown())
-
-		if bind := original.GetTxnBind(); bind != nil {
-			eff.Kind = &pb.Effect_TxnBind{TxnBind: proto.Clone(bind).(*pb.TransactionalBindEffect)}
-		}
-	}
-
-	if err := prepareEffectAddress(eff); err != nil {
-		return err
-	}
-
 	if len(eff.GetEvidencePackage()) != 0 {
 		clean, release, err := p.installEvidencePackage(tip, eff)
 		if err != nil {
@@ -342,10 +328,10 @@ retry:
 
 		nv := &vertex{eff: eff, size: vertexOverhead + eff.EstimatedResidentBytes()}
 
-		p.admissionMu.Lock()
-
+		var shard *admissionShard
 		var keys []string
 		if takeOwnership {
+			shard = p.lockEffectAdmission(eff)
 			keys = missingCreationKeys(eff, nil, owns)
 		}
 
@@ -365,7 +351,9 @@ retry:
 				p.addOwnerLocked(key, tip)
 			}
 		}
-		p.admissionMu.Unlock()
+		if takeOwnership {
+			p.unlockAdmission(shard)
+		}
 
 		if loaded {
 			p.releaseEvidence(evidence)
@@ -383,23 +371,30 @@ retry:
 	}
 
 	if loaded && (takeOwnership || pin) {
+		var shard *admissionShard
+		if takeOwnership {
+			shard = p.lockEffectAdmission(eff)
+		}
 		v.creationMu.Lock()
 		// Reclaim removes a claimed vertex while holding creationMu. A
 		// successful re-ingestion must install into the current pool entry.
 		if v.refs.Load() < 0 {
 			v.creationMu.Unlock()
+			if takeOwnership {
+				p.unlockAdmission(shard)
+			}
 
 			goto retry
+		}
+		if takeOwnership {
+			defer p.unlockAdmission(shard)
 		}
 		defer v.creationMu.Unlock()
 
 		var keys []string
 
 		if takeOwnership {
-			p.admissionMu.Lock()
-			defer p.admissionMu.Unlock()
-
-			keys = missingCreationKeys(eff, func(key string) bool { return p.admissions[key].owns(tip) }, owns)
+			keys = missingCreationKeys(eff, func(key string) bool { return p.shard(key).entries[key].owns(tip) }, owns)
 			for _, key := range keys {
 				p.addOwnerLocked(key, tip)
 			}
@@ -501,16 +496,16 @@ func (p *VertexPool) decrefChainNode(key string, tip Tip) (*pb.Effect, bool) {
 		return nil, false
 	}
 
+	s := p.lockAdmission(key)
 	v.creationMu.Lock()
-	p.admissionMu.Lock()
 
-	owner := p.admissions[key]
+	owner := s.entries[key]
 	if owner.owns(tip) {
 		p.removeOwnerLocked(key, owner, tip)
 		p.decref(tip)
 	}
-	p.admissionMu.Unlock()
 	v.creationMu.Unlock()
+	p.unlockAdmission(s)
 
 	return v.eff, true
 }
@@ -523,13 +518,12 @@ func (p *VertexPool) acquireCreation(key string, tip Tip) {
 		panic("pending history lost its vertex pin")
 	}
 
+	s := p.lockAdmission(key)
+	defer p.unlockAdmission(s)
 	v.creationMu.Lock()
 	defer v.creationMu.Unlock()
 
-	p.admissionMu.Lock()
-	defer p.admissionMu.Unlock()
-
-	if !p.admissions[key].owns(tip) {
+	if !s.entries[key].owns(tip) {
 		p.addOwnerLocked(key, tip)
 
 		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
