@@ -282,6 +282,7 @@ func (p *VertexPool) lockEffectAdmission(eff *pb.Effect) *admissionShard {
 		return p.lockAdmission(string(keys[0].GetKey()))
 	default:
 		p.admissionGate.Lock()
+
 		return nil
 	}
 }
@@ -328,8 +329,11 @@ retry:
 
 		nv := &vertex{eff: eff, size: vertexOverhead + eff.EstimatedResidentBytes()}
 
-		var shard *admissionShard
-		var keys []string
+		var (
+			shard *admissionShard
+			keys  []string
+		)
+
 		if takeOwnership {
 			shard = p.lockEffectAdmission(eff)
 			keys = missingCreationKeys(eff, nil, owns)
@@ -351,6 +355,7 @@ retry:
 				p.addOwnerLocked(key, tip)
 			}
 		}
+
 		if takeOwnership {
 			p.unlockAdmission(shard)
 		}
@@ -375,17 +380,20 @@ retry:
 		if takeOwnership {
 			shard = p.lockEffectAdmission(eff)
 		}
+
 		v.creationMu.Lock()
 		// Reclaim removes a claimed vertex while holding creationMu. A
 		// successful re-ingestion must install into the current pool entry.
 		if v.refs.Load() < 0 {
 			v.creationMu.Unlock()
+
 			if takeOwnership {
 				p.unlockAdmission(shard)
 			}
 
 			goto retry
 		}
+
 		if takeOwnership {
 			defer p.unlockAdmission(shard)
 		}
@@ -497,6 +505,7 @@ func (p *VertexPool) decrefChainNode(key string, tip Tip) (*pb.Effect, bool) {
 	}
 
 	s := p.lockAdmission(key)
+
 	v.creationMu.Lock()
 
 	owner := s.entries[key]
@@ -520,6 +529,7 @@ func (p *VertexPool) acquireCreation(key string, tip Tip) {
 
 	s := p.lockAdmission(key)
 	defer p.unlockAdmission(s)
+
 	v.creationMu.Lock()
 	defer v.creationMu.Unlock()
 

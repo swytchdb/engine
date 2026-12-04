@@ -1158,6 +1158,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	if bind := eff.GetTxnBind(); bind != nil {
 		nodeLock = e.takeNodeLock()
 		defer nodeLock.release()
+
 		slog.Debug("HandleRemote: processing remote bind", "offset", notify.GetOrigin())
 		e.handleRemoteBind(bind, r(notify.GetOrigin()), eff.GetTxnId())
 	}
@@ -1204,11 +1205,13 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 
 	// Collect NACKs to return synchronously (replaces async SendNack calls).
 	var nacks []*pb.NackNotify
+
 	type bindNack struct {
 		key  string
 		tips []Tip
 		nack *pb.NackNotify
 	}
+
 	var bindNacks []bindNack
 
 	// Check if deps match tips → NACK if diverged.
@@ -1317,6 +1320,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	for _, response := range bindNacks {
 		response.nack.CausalChain = e.collectCausalChain(response.key, response.tips)
 	}
+
 	nacks = e.finishPriorityResponse(notify.GetOrigin(), nacks, prior)
 
 	// Fire notification callbacks for remote effects
@@ -1609,6 +1613,7 @@ func (e *Engine) buildSubscriptionNack(key string, conflicting *pb.EffectRef, ti
 func (e *Engine) buildEnrichedNack(key string, conflicting *pb.EffectRef, tips []keytrie.EffectRef) *pb.NackNotify {
 	nack := e.nackWithTipDetails(key, conflicting, tips)
 	nack.CausalChain = e.collectCausalChain(key, tips)
+
 	return nack
 }
 

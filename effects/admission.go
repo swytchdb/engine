@@ -26,6 +26,7 @@ func (p *VertexPool) lockAdmission(key string) *admissionShard {
 	s := p.shard(key)
 	p.admissionGate.RLock()
 	s.mu.Lock()
+
 	return s
 }
 
@@ -33,6 +34,7 @@ func (p *VertexPool) lockAdmission(key string) *admissionShard {
 func (p *VertexPool) unlockAdmission(s *admissionShard) {
 	if s == nil {
 		p.admissionGate.Unlock()
+
 		return
 	}
 	s.mu.Unlock()
@@ -125,9 +127,11 @@ func (p *VertexPool) forgetAdmissionLocked(key string) {
 
 func (p *VertexPool) admissionLocked(key string) *keyAdmission {
 	s := p.shard(key)
+
 	a := s.entries[key]
 	if a == nil {
 		a = &keyAdmission{epoch: p.evictionEpoch.Load()}
+
 		if s.entries == nil {
 			s.entries = make(map[string]*keyAdmission)
 		}
@@ -204,6 +208,7 @@ func (p *VertexPool) finishPublication(key string) {
 
 func (e *Engine) detachAdmission(key string) (*keyAdmission, bool) {
 	p := e.effectCache
+
 	s := p.lockAdmission(key)
 	defer p.unlockAdmission(s)
 

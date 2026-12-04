@@ -76,6 +76,7 @@ func BenchmarkTemporalEngine(b *testing.B) {
 				if transactional {
 					c.BeginTx()
 				}
+
 				if err := c.Emit(&pb.Effect{Key: []byte(key), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("value"))}}); err != nil {
 					return Tip{}, err
 				}

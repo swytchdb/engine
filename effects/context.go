@@ -719,6 +719,7 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 
 				return err
 			}
+
 			if len(selected) != 0 {
 				tips = keytrie.NewTipSet(selected...)
 			}
@@ -955,6 +956,7 @@ func (c *Context) rawEmit(eff *pb.Effect) (Tip, *pb.OffsetNotify, error) {
 	if c.engine.broadcaster == nil {
 		return offset, nil, nil
 	}
+
 	notify := notifyWithFrame(offset, eff, frame, c.TraceCtx())
 
 	return offset, notify, nil
@@ -964,9 +966,11 @@ func (c *Context) prepareNotifyFrame(eff *pb.Effect, canonicalBind bool) ([]byte
 	if c.engine.broadcaster == nil {
 		return nil, nil
 	}
+
 	if canonicalBind {
 		return marshalNotifyFrame(eff.GetKey(), eff)
 	}
+
 	return c.engine.effectCache.marshalEffect(eff, func(wire *pb.Effect) ([]byte, error) {
 		return marshalNotifyFrame(eff.GetKey(), effectForWire(wire))
 	})
@@ -1358,26 +1362,32 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	// Incoming responders must see either the prior frontier or the published
 	// bind on every key together with its pending priority record.
 	nodeLock := c.takeNodeLock()
+
 	for key, check := range admissionChecks {
 		if check.changed() {
 			nodeLock.release()
+
 			return c.rejectAdmission(key, check)
 		}
 	}
+
 	bindOffset := c.engine.nextOffset()
 	if c.engine.effectCache != nil {
 		if err := c.engine.effectCache.Put(bindOffset, bindEff); err != nil {
 			nodeLock.release()
+
 			return err
 		}
 	}
 	// The Cloud mint hook must claim its outbox slot before another writer
 	// can discover this bind in the index and enqueue it as ancestry.
 	c.engine.fireLocalEffect(bindOffset, bindEff)
+
 	for _, kb := range bind.GetKeys() {
 		key := string(kb.GetKey())
 		c.engine.updateIndex(key, keytrie.NewTipSet(c.keys[key].lastOffset), bindOffset)
 	}
+
 	ptxn.bindOffset = bindOffset
 	c.engine.pendingTxns.Store(bindOffset, ptxn)
 	nodeLock.release()

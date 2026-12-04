@@ -236,8 +236,10 @@ func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex
 	}
 
 	pool := op.engine.effectCache
+
 	shard := pool.lockAdmission(key)
 	defer pool.unlockAdmission(shard)
+
 	v.creationMu.Lock()
 	defer v.creationMu.Unlock()
 

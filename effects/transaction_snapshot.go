@@ -81,6 +81,7 @@ func (s *transactionSnapshot) writeTips(ctx context.Context, key string) ([]Tip,
 	if view := s.views[key]; view != nil {
 		return view.frontiers[key].resolved, nil
 	}
+
 	if tips, ok := s.writeFrontiers[key]; ok {
 		return tips, nil
 	}
@@ -91,18 +92,24 @@ func (s *transactionSnapshot) writeTips(ctx context.Context, key string) ([]Tip,
 		if _, _, _, err := s.engine.GetSnapshotInternal(key); err != nil {
 			return nil, err
 		}
+
 		current = s.engine.index.ContainsInternal(key).Tips()
 	}
+
 	s.clocks = s.engine.clockEvidence()
+
 	tips, err := s.selectFrontier(ctx, key, current)
 	if err != nil {
 		return nil, err
 	}
+
 	if s.writeFrontiers == nil {
 		s.writeFrontiers = make(map[string][]Tip)
 	}
+
 	s.writeFrontiers[key] = tips
 	s.engine.retainReadTips(s.history, key, tips, s.engine.resolveTipDeps(tips))
+
 	return tips, nil
 }
 
@@ -110,6 +117,7 @@ func (s *transactionSnapshot) selectFrontier(ctx context.Context, key string, ti
 	if s.decided == nil {
 		s.decided = make(map[Tip]bool)
 	}
+
 	return s.engine.historicalFrontier(ctx, key, tips, func(t Tip, eff *pb.Effect) (bool, error) {
 		return s.member(ctx, t, eff)
 	})
@@ -218,6 +226,7 @@ func (s *transactionSnapshot) prepare(ctx context.Context, requested []string) e
 		if old := s.views[key]; old != nil {
 			return old.frontiers[key].resolved, nil
 		}
+
 		if tips, ok := s.writeFrontiers[key]; ok {
 			return tips, nil
 		}

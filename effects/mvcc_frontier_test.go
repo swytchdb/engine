@@ -15,31 +15,40 @@ import (
 
 func TestMVCCBlindWriteDefersReadViewAndConflictCheck(t *testing.T) {
 	e := NewEngine(EngineConfig{DefaultMode: SafeMode, BuildVersion: "dev"})
+
 	t.Cleanup(func() { _ = e.Close() })
 	historicalTestWrite(t, e, map[string]string{"k": "base"}, true)
 	base := e.index.Contains("k").Tips()
 
 	writer := e.NewContext()
+
 	writer.BeginTx()
 	defer writer.Abort()
+
 	historicalTestWrite(t, e, map[string]string{"k": "concurrent"}, true)
+
 	if err := writer.Emit(scalarSet("k", "mine")); err != nil {
 		t.Fatal(err)
 	}
+
 	key := logicalAddress("k")
 	if got := writer.keys[key].initialTips.Tips(); !slices.Equal(got, base) {
 		t.Fatalf("blind write consumed %v, want %v", got, base)
 	}
+
 	if writer.txSnapshot.views[key] != nil {
 		t.Fatal("blind write prepared a value read")
 	}
+
 	got, _, err := writer.GetSnapshot("k")
 	if err != nil || string(got.GetScalar().GetRaw()) != "mine" {
 		t.Fatalf("read own write: value=%v error=%v", got, err)
 	}
+
 	if tips := writer.txSnapshot.views[key].frontiers[key].resolved; !slices.Equal(tips, base) {
 		t.Fatalf("read selected %v, write consumed %v", tips, base)
 	}
+
 	if err := writer.Flush(); !errors.Is(err, ErrTxnAborted) {
 		t.Fatalf("commit after competing write: %v", err)
 	}

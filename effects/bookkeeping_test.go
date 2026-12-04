@@ -224,6 +224,7 @@ func TestCreationOwnershipReleasesCapacity(t *testing.T) {
 		count += len(p.admissionShards[i].entries)
 		capacity += p.admissionShards[i].capacity
 	}
+
 	if count != 1 || capacity > 8 {
 		t.Fatalf("one remaining owner retained %d entries and capacity %d", count, capacity)
 	}
@@ -235,6 +236,7 @@ func TestCreationOwnershipReleasesCapacity(t *testing.T) {
 			t.Fatal("released ownership retained shard storage")
 		}
 	}
+
 	if v.refs.Load() != 1 {
 		t.Fatal("released ownership retained storage or consumed the independent pin")
 	}
