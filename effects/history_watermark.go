@@ -187,43 +187,123 @@ func (e *Engine) recordHistoryProcessed(tip Tip, eff *pb.Effect) {
 // Snapshot the transaction obligations before sampling the index. Commit may
 // publish between the two observations, in which case both protect the branch.
 type historyBoundary struct {
-	releases         []*atomic.Bool
+	protections      []historyProtection
+	oldestOwner      *atomic.Bool
+	heartbeatPeer    HistoryProgress
 	peers            []HistoryProgress
 	oldest           time.Time
 	heartbeat        time.Time
 	overlays         bool
 	limits           map[uint64]HistoryProgress
-	missingHeartbeat bool
+	missingHeartbeat *HistoryProgress
 }
 
-// A previous attempt can defer another proof, but never authorizes a release.
-// A zero snapshot means progress was limited by peer or transaction evidence.
-type reclamationAttempt struct {
-	snapshot Tip
-	peers    []HistoryProgress
-	releases []*atomic.Bool
+// Progress is immutable after pinHistory; the read roots themselves are
+// copied under historyMu into consecutive ranges in the proof's root list.
+type historyProtection struct {
+	released *atomic.Bool
+	progress []HistoryProgress
+	rootsEnd int
 }
+
+func (h *historyBoundary) limitOwner(node, limit uint64, processed bool) *atomic.Bool {
+	for _, owner := range h.protections {
+		var value uint64
+		for _, p := range owner.progress {
+			if p.Node == node {
+				value = p.Minted
+				if processed {
+					value = p.Processed
+				}
+				break
+			}
+		}
+		if value == limit {
+			return owner.released
+		}
+	}
+	return nil
+}
+
+// Remember the constraint that last narrowed the cut. This can only
+// postpone a proof; it never authorizes releasing a vertex.
+type reclamationAttempt struct {
+	snapshot       Tip
+	peer           HistoryProgress
+	peerConstraint peerConstraint
+	releases       [2]*atomic.Bool
+}
+
+type peerConstraint uint8
+
+const (
+	noPeerConstraint peerConstraint = iota
+	peerHeartbeat
+	peerWitnessProgress
+)
 
 func (a *reclamationAttempt) bytes() int64 {
 	if a == nil {
 		return 0
 	}
-	return memsize.Alloc(int64(unsafe.Sizeof(*a))) +
-		memsize.Alloc(int64(cap(a.peers))*int64(unsafe.Sizeof(HistoryProgress{}))) +
-		memsize.Alloc(int64(cap(a.releases))*int64(unsafe.Sizeof((*atomic.Bool)(nil)))) +
-		int64(len(a.releases))*memsize.Alloc(int64(unsafe.Sizeof(atomic.Bool{})))
+	n := memsize.Alloc(int64(unsafe.Sizeof(*a)))
+	for _, release := range a.releases {
+		if release != nil {
+			n += memsize.Alloc(int64(unsafe.Sizeof(atomic.Bool{})))
+		}
+	}
+	return n
 }
 
-func (a *reclamationAttempt) unchanged(snapshot Tip, peers []HistoryProgress) bool {
-	if a == nil || (a.snapshot != (Tip{}) && a.snapshot != snapshot) || !slices.Equal(a.peers, peers) {
+func (a *reclamationAttempt) unchanged(d *dag, peers []HistoryProgress) bool {
+	if a == nil || (a.snapshot != (Tip{}) && a.snapshot != d.lcaTip) {
 		return false
 	}
 	for _, released := range a.releases {
-		if released.Load() {
+		if released != nil && released.Load() {
 			return false
 		}
 	}
+	if a.peerConstraint != noPeerConstraint {
+		for _, p := range peers {
+			if p.Node != a.peer.Node {
+				continue
+			}
+			if a.peerConstraint == peerHeartbeat {
+				return p.Heartbeat.Equal(a.peer.Heartbeat)
+			}
+			if p.Minted != a.peer.Minted {
+				// Minted covers a prefix; any intervening effect can be ours.
+				return false
+			}
+			return p.Processed == a.peer.Processed || !d.newProcessedWitness(a.peer, p)
+		}
+		return false // the constraining subscriber left
+	}
 	return true
+}
+
+// Processed names one local vertex. A report for a different key cannot
+// improve this proof. Active overlays can also expose an intermediate exact
+// counter as their caps are lifted, so check those before deferring.
+func (d *dag) newProcessedWitness(before, after HistoryProgress) bool {
+	onKey := func(offset uint64) bool {
+		eff, ok := d.engine.effectCache.Get(Tip{uint64(d.engine.nodeID), offset})
+		return !ok || effectHasAddress(eff, d.key)
+	}
+	if onKey(after.Processed) {
+		return true
+	}
+	d.engine.historyMu.Lock()
+	defer d.engine.historyMu.Unlock()
+	for o := d.engine.historyOverlays; o != nil; o = o.next {
+		for _, p := range o.progress {
+			if p.Node == after.Node && p.Processed > before.Processed && p.Processed < after.Processed && onKey(p.Processed) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *historyBoundary, roots *[]Tip) {
@@ -234,14 +314,15 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 		if o.released == nil {
 			o.released = new(atomic.Bool)
 		}
-		h.releases = append(h.releases, o.released)
 		if h.oldest.IsZero() || o.started.Before(h.oldest) {
 			h.oldest = o.started
+			h.oldestOwner = o.released
 		}
 
 		for t := range o.reads[key] {
 			*roots = append(*roots, t)
 		}
+		h.protections = append(h.protections, historyProtection{o.released, o.progress, len(*roots)})
 
 		if o == e.historyOverlays {
 			for _, p := range o.progress {
@@ -270,12 +351,13 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 
 	for _, p := range peers {
 		if p.Heartbeat.IsZero() {
-			h.missingHeartbeat = true
+			h.missingHeartbeat = &p
 			return
 		}
 		at := e.clock.Now().Add(-time.Since(p.Heartbeat))
 		if h.heartbeat.IsZero() || at.Before(h.heartbeat) {
 			h.heartbeat = at
+			h.heartbeatPeer = p
 		}
 		if h.overlays {
 			pinned := h.limits[p.Node]

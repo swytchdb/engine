@@ -288,7 +288,7 @@ func TestCommitCoversReadRootsBeforeRetiringTransaction(t *testing.T) {
 // A delayed publication can be older than every active transaction but newer
 // in the DAG than the concrete frontier a transaction already selected.
 func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
-	for _, source := range []string{"transaction", "heartbeat"} {
+	for _, source := range []string{"transaction", "heartbeat", "witness", "frozen-witness"} {
 		t.Run(source, func(t *testing.T) {
 			now := time.Now()
 			b := &historyBroadcaster{}
@@ -300,7 +300,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 
 			key := logicalAddress("k")
 			const prefix = 128
-			base, previous, latest := Tip{42, prefix + 1}, Tip{42, prefix + 2}, Tip{42, prefix + 3}
+			base, previous, latest := Tip{42, prefix + 1}, Tip{42, prefix + 2}, Tip{42, prefix + 4}
 			e.nextOff.Store(prefix + 10)
 
 			// A repeated retention proof would load the whole prefix, even
@@ -334,19 +334,34 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			} else {
 				b.peerIDs = []pb.NodeID{2, 3}
 				b.progress = []HistoryProgress{{Node: 2, Processed: latest[1], Heartbeat: now}, {Node: 3, Processed: latest[1], Heartbeat: now.Add(-2 * time.Minute)}}
+				if source == "witness" || source == "frozen-witness" {
+					b.progress[1].Heartbeat = now
+					b.progress[1].Processed = 1 // predates the first snapshot
+				}
+				if source == "frozen-witness" {
+					tx.BeginTx()
+					b.progress[1].Processed = latest[1]
+				}
 
 				e.addPeerSubscriber(key, 2)
 				e.addPeerSubscriber(key, 3)
 			}
 
 			for i, tip := range []Tip{previous, latest} {
-				snap := cutEffect(tip, Tip{42, tip[1] - 1})
+				parent := base
+				if i == 1 {
+					parent = previous
+				}
+				snap := cutEffect(tip, parent)
 				snap.Hlc = sTs(now.Add(-time.Minute + time.Duration(i)*time.Second).UnixNano())
 				snap.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
 				putCutEffects(t, e, map[Tip]*pb.Effect{tip: snap})
 			}
 
 			e.installIngestedTips(key, latest)
+			unrelated := e.NewContext()
+			unrelated.BeginTx()
+			defer unrelated.Abort()
 
 			compact := func() {
 				t.Helper()
@@ -369,6 +384,27 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 				t.Fatal("released below an in-use frontier")
 			}
 
+			unrelated.Abort()
+			checkSkipped := func(reason string) {
+				t.Helper()
+				before, _, _ := e.effectCache.Stats()
+				compact()
+				after, _, _ := e.effectCache.Stats()
+				if after-before >= prefix || e.effectCache.getVertex(previous).root() {
+					t.Fatalf("%s reconsidered the blocked cut: %d loads", reason, after-before)
+				}
+			}
+			checkSkipped("unrelated context closing")
+			if source == "witness" {
+				b.progress[1].Heartbeat = now.Add(time.Second)
+				checkSkipped("heartbeat without a new witness")
+				foreign := Tip{42, prefix + 3}
+				f := cutEffect(foreign)
+				f.Key = []byte("other")
+				putCutEffects(t, e, map[Tip]*pb.Effect{foreign: f})
+				b.progress[1].Processed = foreign[1]
+				checkSkipped("processed witness on another key")
+			}
 			next := Tip{42, latest[1] + 1}
 			write := cutEffect(next, latest)
 			write.Hlc = sTs(now.UnixNano())
@@ -385,10 +421,12 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 				t.Fatal("changed value released protected history")
 			}
 
-			if source == "transaction" {
+			if source == "transaction" || source == "frozen-witness" {
 				tx.Abort()
-			} else {
+			} else if source == "heartbeat" {
 				b.progress[1].Heartbeat = now
+			} else {
+				b.progress[1].Processed = latest[1]
 			}
 
 			compact()

@@ -521,7 +521,7 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 		return nil
 	}
 	peers := d.engine.reclamationPeers(d.key)
-	if d.lastReclamation.unchanged(d.lcaTip, peers) {
+	if d.lastReclamation.unchanged(d, peers) {
 		return nil
 	}
 
@@ -534,13 +534,18 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 	if !coverage.matchesIndex(indexed, tips) {
 		return nil
 	}
-	if boundary.missingHeartbeat {
-		d.lastReclamation = &reclamationAttempt{peers: peers}
+	if boundary.missingHeartbeat != nil {
+		d.lastReclamation = &reclamationAttempt{peerConstraint: peerHeartbeat, peer: *boundary.missingHeartbeat}
 		return nil
 	}
-	if !coverage.project(d.engine, d.key, indexed, boundary.oldest) || !coverage.project(d.engine, d.key, indexed, boundary.heartbeat) {
+	if !coverage.project(d.engine, d.key, indexed, boundary.oldest) {
 		return nil
 	}
+	transactionRoots := len(coverage.roots)
+	if !coverage.project(d.engine, d.key, indexed, boundary.heartbeat) {
+		return nil
+	}
+	projectedRoots := len(coverage.roots)
 	coverage.roots = append(coverage.roots, indexed...)
 	history := &dag{engine: d.engine, key: d.key, nodes: d.nodes}
 	paths, err := history.profiledCollectPaths([]Tip{d.lcaTip}, false, coverage, reclamationWalk)
@@ -548,8 +553,24 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 		return err
 	}
 	cut := paths[history.lcaTip].parent
+	attempt := reclamationAttempt{snapshot: d.lcaTip}
+	if i := coverage.limitingRoot; i >= 0 && i < projectedRoots {
+		if i >= transactionRoots {
+			attempt = reclamationAttempt{peerConstraint: peerHeartbeat, peer: boundary.heartbeatPeer}
+		} else {
+			owner := boundary.oldestOwner
+			for _, p := range boundary.protections {
+				if i < p.rootsEnd {
+					owner = p.released
+					break
+				}
+			}
+			attempt = reclamationAttempt{}
+			attempt.releases[0] = owner
+		}
+	}
 
-	coverage.witnesses = append(coverage.witnesses[:0], make([]Tip, len(boundary.peers))...)
+	coverage.witnesses = append(coverage.witnesses[:0], make([]peerWitness, len(boundary.peers))...)
 	known := coverage.witnesses
 
 	for _, tip := range history.topoOrder {
@@ -559,18 +580,45 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 				// A witness proves only its own ancestry. Intersect it with the
 				// common snapshot chain before it can authorize reclamation.
 				safe := paths.intersect(cut, paths[tip].root)
-				if safe != (Tip{}) && (known[i] == (Tip{}) || paths[safe].order > paths[known[i]].order) {
-					known[i] = safe
+				if safe != (Tip{}) && (known[i].cut == (Tip{}) || paths[safe].order > paths[known[i].cut].order) {
+					known[i].cut = safe
+				}
+			} else if tip[0] == peer.Node && tip[1] > peer.Minted && tip[1] <= peers[i].Minted {
+				known[i].mintedOrder = max(known[i].mintedOrder, paths.witnessOrder(cut, tip))
+			} else if tip[0] == uint64(d.engine.nodeID) && tip[1] > peer.Processed && tip[1] <= peers[i].Processed {
+				// Processed is exact. Releasing a cap can expose only the
+				// reported offset or another live overlay's pinned offset.
+				if tip[1] == peers[i].Processed || boundary.limitOwner(peer.Node, tip[1], true) != nil {
+					known[i].processedOrder = max(known[i].processedOrder, paths.witnessOrder(cut, tip))
 				}
 			}
 		}
 	}
 
-	for _, witness := range known {
-		cut = paths.intersect(cut, witness)
+	for i, witness := range known {
+		next := paths.intersect(cut, witness.cut)
+		if next != cut {
+			raw, capped := peers[i], boundary.peers[i]
+			attempt = reclamationAttempt{peerConstraint: peerWitnessProgress, peer: raw}
+			// A frozen counter matters only if lifting it could expose
+			// a better witness. Other active contexts cannot help.
+			order := 0
+			if witness.cut != (Tip{}) {
+				order = paths[witness.cut].order + 1
+			}
+			if witness.mintedOrder > order {
+				attempt.releases[0] = boundary.limitOwner(raw.Node, capped.Minted, false)
+			}
+			if witness.processedOrder > order {
+				attempt.releases[1] = boundary.limitOwner(raw.Node, capped.Processed, true)
+			}
+		}
+		cut = next
 	}
 
 	for cut != (Tip{}) && boundary.overlays && cut[1] > boundary.limits[cut[0]].Minted {
+		attempt = reclamationAttempt{}
+		attempt.releases[0] = boundary.limitOwner(cut[0], boundary.limits[cut[0]].Minted, false)
 		cut = paths[cut].parent
 	}
 
@@ -602,27 +650,36 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 		}
 	}
 
-	attempt := &reclamationAttempt{snapshot: d.lcaTip, peers: peers}
-	if (boundary.overlays || len(peers) > 0) && (history.lcaTip != d.lcaTip || cut != paths[d.lcaTip].parent) {
-		attempt.snapshot = Tip{}
-		attempt.releases = boundary.releases
-	}
-	d.lastReclamation = attempt
+	d.lastReclamation = &attempt
 
 	return nil
+}
+
+type peerWitness struct {
+	cut                         Tip
+	mintedOrder, processedOrder int // best cut a frozen counter could expose, one-based
+}
+
+func (paths dagPaths) witnessOrder(cut, tip Tip) int {
+	if safe := paths.intersect(cut, paths[tip].root); safe != (Tip{}) {
+		return paths[safe].order + 1
+	}
+	return 0
 }
 
 // compactionCoverage records the resident, key-scoped edges accepted by the
 // dominance calculation. Postorder puts every dependency before its child.
 type compactionCoverage struct {
-	edges                          []compactionEdge
-	roots, stack, order, witnesses []Tip
-	covered                        []bool
-	release                        []Tip
-	seen                           map[Tip]struct{}
-	nodes                          map[Tip]*pb.Effect
-	paths                          dagPaths
-	boundary                       historyBoundary
+	limitingRoot        int // index of the last retention root that narrowed the read LCA
+	edges               []compactionEdge
+	roots, stack, order []Tip
+	witnesses           []peerWitness
+	covered             []bool
+	release             []Tip
+	seen                map[Tip]struct{}
+	nodes               map[Tip]*pb.Effect
+	paths               dagPaths
+	boundary            historyBoundary
 }
 
 var compactionPool = sync.Pool{New: func() any {
@@ -891,14 +948,19 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 
 		d.lcaTip = p.root
 
-		for _, tip := range coverage.roots {
+		coverage.limitingRoot = -1
+		for i, tip := range coverage.roots {
 			p, err := visit(tip)
 			if err != nil {
 				return nil, err
 			}
 
 			if p.data {
-				d.lcaTip = paths.intersect(d.lcaTip, p.root)
+				next := paths.intersect(d.lcaTip, p.root)
+				if next != d.lcaTip {
+					coverage.limitingRoot = i
+				}
+				d.lcaTip = next
 			}
 
 			if d.lcaTip == (Tip{}) {
