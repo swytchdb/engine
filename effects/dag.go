@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"runtime/pprof"
 	"slices"
 	"sort"
 	"strings"
@@ -501,7 +502,7 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 	}
 
 	history := &dag{key: d.key, nodes: d.nodes}
-	if _, err := history.collectPaths([]Tip{d.lcaTip}, false, nil); err != nil {
+	if _, err := history.profiledCollectPaths([]Tip{d.lcaTip}, false, nil, reconstructionWalk); err != nil {
 		return err
 	}
 	for _, tip := range history.topoOrder {
@@ -542,7 +543,7 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 	}
 	coverage.roots = append(coverage.roots, indexed...)
 	history := &dag{engine: d.engine, key: d.key, nodes: d.nodes}
-	paths, err := history.collectPaths([]Tip{d.lcaTip}, false, coverage)
+	paths, err := history.profiledCollectPaths([]Tip{d.lcaTip}, false, coverage, reclamationWalk)
 	if err != nil {
 		return err
 	}
@@ -728,7 +729,22 @@ func (paths dagPaths) intersect(a, b Tip) Tip {
 // Intersecting those chains at forks establishes the LCA without depending on
 // discovery order. The order numbers are local DFS positions, not clocks.
 func (d *dag) topoCollect(tips []Tip) (dagPaths, error) {
-	return d.collectPaths(tips, true, nil)
+	return d.profiledCollectPaths(tips, true, nil, reconstructionWalk)
+}
+
+var (
+	reconstructionWalk = pprof.Labels("engine_walk", "reconstruction")
+	bindEvidenceWalk   = pprof.Labels("engine_walk", "bind-evidence")
+	reclamationWalk    = pprof.Labels("engine_walk", "reclamation")
+)
+
+// Label once at walk entry: a deep recursive CPU sample can lose every
+// caller frame while retaining the goroutine's profile labels.
+func (d *dag) profiledCollectPaths(tips []Tip, stopAtSnapshot bool, coverage *compactionCoverage, label pprof.LabelSet) (paths dagPaths, err error) {
+	pprof.Do(context.Background(), label, func(context.Context) {
+		paths, err = d.collectPaths(tips, stopAtSnapshot, coverage)
+	})
+	return paths, err
 }
 
 func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compactionCoverage) (dagPaths, error) {

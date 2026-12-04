@@ -1492,7 +1492,7 @@ func (e *Engine) walkBindEvidence(key string, tips []Tip, visit func(Tip, *pb.Ef
 		d.topoOrder = nil
 		d.lcaTip = Tip{}
 
-		paths, err := d.topoCollect(tips)
+		paths, err := d.profiledCollectPaths(tips, true, nil, bindEvidenceWalk)
 		if err != nil {
 			// Tolerant callers still inspect cyclic evidence. Use the collected
 			// key records without claiming a common snapshot or walking again.
