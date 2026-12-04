@@ -24,6 +24,7 @@ const (
 	policyReplace  = "replace"
 	policyAdditive = "additive"
 	policyMax      = "max"
+	policyLexical  = "lexical"
 )
 
 type lexeme struct {
@@ -264,6 +265,10 @@ func parse(source []byte) ([]declaration, error) {
 
 			switch f.policy {
 			case policyReplace:
+			case policyLexical:
+				if f.typ != typeList && f.typ != typeMap {
+					return nil, fail("lexical requires a list or map")
+				}
 			case policyAdditive:
 				if f.typ != typeInt64 && f.typ != typeFloat64 {
 					return nil, fail("additive requires int64 or float64")
@@ -274,10 +279,6 @@ func parse(source []byte) ([]declaration, error) {
 				}
 			default:
 				return nil, fail("unsupported merge policy " + f.policy)
-			}
-
-			if !scalarType(f.typ) && f.policy != policyReplace {
-				return nil, fail("merge policies apply only to scalar fields")
 			}
 
 			getter := exported(f.name)

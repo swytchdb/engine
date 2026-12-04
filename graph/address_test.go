@@ -23,7 +23,7 @@ func TestGraphReferencesIndependentAddresses(t *testing.T) {
 
 	e.SetOnLocalEffect(func(_ effects.Tip, effect *pb.Effect) {
 		if bind := effect.GetTxnBind(); bind != nil {
-			var addresses []string
+			addresses := make([]string, 0, len(bind.GetKeys()))
 			for _, key := range bind.GetKeys() {
 				addresses = append(addresses, string(key.GetKey()))
 			}

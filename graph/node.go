@@ -141,6 +141,9 @@ func (n *Node[T]) AttachRight(address Address) *Node[T] {
 	return n
 }
 
+// Region reads a label from the node’s region map.
+func (n *Node[T]) Region(tag string) (string, bool) { return n.fields.Regions().Get(tag) }
+
 // SetRegion assigns a label in the generated region map. Node relationships and
 // value are unaffected. Labels are stored as ordinary node data.
 func (n *Node[T]) SetRegion(tag, region string) *Node[T] {

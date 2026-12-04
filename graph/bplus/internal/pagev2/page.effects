@@ -1,0 +1,9 @@
+type Page {
+    leaf: bool
+    parent: bytes
+    prev: bytes
+    next: bytes
+    splits: int64
+    firstChild: bytes
+    entries: map<string, bytes> lexical
+}

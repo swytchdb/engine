@@ -222,16 +222,13 @@ func reduceFlatOwned(r *pb.ReducedEffect, effects []*pb.Effect) *pb.ReducedEffec
 				// mutate it: element pointers are shared with cached snapshot
 				// state (see cloneReduced), so an in-place ExpiresAt write
 				// would leak into every observer of the cached copy.
-				if r.NetAdds != nil {
-					if elem, ok := r.GetNetAdds()[string(meta.GetElementId())]; ok {
-						r.NetAdds[string(meta.GetElementId())] = &pb.ReducedElement{
-							Data:           elem.GetData(),
-							Hlc:            elem.GetHlc(),
-							NodeId:         elem.GetNodeId(),
-							ForkChoiceHash: elem.GetForkChoiceHash(),
-							ExpiresAt:      meta.GetExpiresAt(),
-						}
+				if r.GetCollection() == pb.CollectionKind_KEYED && r.GetMerge() == pb.MergeRule_LEXICAL {
+					i, found := pb.SearchElementID(r.GetOrderedElements(), meta.GetElementId())
+					if found {
+						r.OrderedElements[i] = elementWithExpiry(r.GetOrderedElements()[i], meta)
 					}
+				} else if elem, ok := r.GetNetAdds()[string(meta.GetElementId())]; ok {
+					r.NetAdds[string(meta.GetElementId())] = elementWithExpiry(elem, meta)
 				}
 			} else if meta.GetExpiresAt() != nil || meta.GetTypeTag() == pb.ValueType_TYPE_UNSPECIFIED {
 				// Key-level TTL set (ExpiresAt>0) or persist (ExpiresAt=0 with no TypeTag).
@@ -305,6 +302,10 @@ func reduceFlatOwned(r *pb.ReducedEffect, effects []*pb.Effect) *pb.ReducedEffec
 	return r
 }
 
+func elementWithExpiry(elem *pb.ReducedElement, meta *pb.MetaEffect) *pb.ReducedElement {
+	return &pb.ReducedElement{Data: elem.GetData(), Hlc: elem.GetHlc(), NodeId: elem.GetNodeId(), ForkChoiceHash: elem.GetForkChoiceHash(), ExpiresAt: meta.GetExpiresAt()}
+}
+
 func reduceFirst(e *pb.Effect, d *pb.DataEffect) *pb.ReducedEffect {
 	r := &pb.ReducedEffect{
 		Op:             d.GetOp(),
@@ -319,6 +320,12 @@ func reduceFirst(e *pb.Effect, d *pb.DataEffect) *pb.ReducedEffect {
 	// Retain it across seeded folds without hiding later inserts in this batch.
 	if d.GetOp() == pb.EffectOp_REMOVE_OP && d.GetCollection() != pb.CollectionKind_SCALAR {
 		r.Op = pb.EffectOp_UNKNOWN_OP
+	}
+
+	if d.GetMerge() == pb.MergeRule_LEXICAL && (d.GetCollection() == pb.CollectionKind_KEYED || d.GetCollection() == pb.CollectionKind_ORDERED) {
+		reduceLexical(r, e, d)
+
+		return r
 	}
 
 	switch d.GetCollection() {
@@ -393,7 +400,7 @@ func reduceScalar(r *pb.ReducedEffect, _ *pb.Effect, d *pb.DataEffect) {
 			r.Scalar.Merge = pb.MergeRule_LAST_WRITE_WINS
 			r.Merge = pb.MergeRule_LAST_WRITE_WINS
 			r.Commutative = false
-		case pb.MergeRule_ADDITIVE_FLOAT, pb.MergeRule_MAX_INT, pb.MergeRule_FIRST_WRITE_WINS, pb.MergeRule_MAX_BYTES:
+		case pb.MergeRule_ADDITIVE_FLOAT, pb.MergeRule_MAX_INT, pb.MergeRule_FIRST_WRITE_WINS, pb.MergeRule_MAX_BYTES, pb.MergeRule_LEXICAL:
 			// Other base rules do not accumulate integer increments.
 		}
 
@@ -406,7 +413,7 @@ func reduceScalar(r *pb.ReducedEffect, _ *pb.Effect, d *pb.DataEffect) {
 			r.Scalar.Merge = pb.MergeRule_LAST_WRITE_WINS
 			r.Merge = pb.MergeRule_LAST_WRITE_WINS
 			r.Commutative = false
-		case pb.MergeRule_ADDITIVE_INT, pb.MergeRule_MAX_INT, pb.MergeRule_FIRST_WRITE_WINS, pb.MergeRule_MAX_BYTES:
+		case pb.MergeRule_ADDITIVE_INT, pb.MergeRule_MAX_INT, pb.MergeRule_FIRST_WRITE_WINS, pb.MergeRule_MAX_BYTES, pb.MergeRule_LEXICAL:
 			// Other base rules do not accumulate floating-point increments.
 		}
 
@@ -451,6 +458,9 @@ func reduceScalar(r *pb.ReducedEffect, _ *pb.Effect, d *pb.DataEffect) {
 		// If a TTL is desired, an explicit MetaEffect follows (EX/PX/KEEPTTL).
 		r.ExpiresAt = nil
 
+	case pb.MergeRule_LEXICAL:
+		// Lexical ordering applies only to collections.
+
 	case pb.MergeRule_FIRST_WRITE_WINS:
 		// Keep the scalar already accumulated from the first write.
 
@@ -481,6 +491,22 @@ func reduceScalar(r *pb.ReducedEffect, _ *pb.Effect, d *pb.DataEffect) {
 }
 
 func reduceKeyed(r *pb.ReducedEffect, e *pb.Effect, d *pb.DataEffect) {
+	if d.GetMerge() == pb.MergeRule_LEXICAL {
+		reduceLexical(r, e, d)
+
+		return
+	}
+
+	if r.GetMerge() == pb.MergeRule_LEXICAL {
+		r.NetAdds = make(map[string]*pb.ReducedElement, len(r.GetOrderedElements()))
+		for _, el := range r.GetOrderedElements() {
+			r.NetAdds[string(el.GetData().GetId())] = el
+		}
+
+		r.OrderedElements = nil
+		r.Merge = d.GetMerge()
+	}
+
 	if r.NetAdds == nil {
 		r.NetAdds = make(map[string]*pb.ReducedElement)
 	}
@@ -542,12 +568,67 @@ func reduceElement(existing *pb.ReducedElement, e *pb.Effect, d *pb.DataEffect) 
 
 // --- Ordered reduction ---
 
+// Both lexical collection kinds store their live elements in one sorted slice.
+func reduceLexical(r *pb.ReducedEffect, e *pb.Effect, d *pb.DataEffect) {
+	id := string(d.GetId())
+	// A lexical partition uses element IDs as both identity and sort key.
+	// Positional lists retain their independent placement semantics.
+	if len(r.GetNetAdds()) > 0 {
+		r.OrderedElements = r.LexicalElements()
+		r.NetAdds = nil
+	} else if r.GetMerge() != pb.MergeRule_LEXICAL {
+		slices.SortStableFunc(r.GetOrderedElements(), func(a, b *pb.ReducedElement) int {
+			return bytes.Compare(a.GetData().GetId(), b.GetData().GetId())
+		})
+		r.OrderedElements = slices.CompactFunc(r.GetOrderedElements(), func(a, b *pb.ReducedElement) bool {
+			return bytes.Equal(a.GetData().GetId(), b.GetData().GetId())
+		})
+	}
+
+	r.Merge = pb.MergeRule_LEXICAL
+
+	i, found := pb.SearchElementID(r.GetOrderedElements(), d.GetId())
+	if d.GetOp() == pb.EffectOp_REMOVE_OP {
+		if found {
+			r.OrderedElements = slices.Delete(r.GetOrderedElements(), i, i+1)
+		} else {
+			if r.NetRemoves == nil {
+				r.NetRemoves = make(map[string]bool)
+			}
+
+			r.NetRemoves[id] = true
+		}
+	} else {
+		delete(r.GetNetRemoves(), id)
+
+		elem := elementFromData(e, d)
+		if found {
+			if d.GetCollection() == pb.CollectionKind_KEYED {
+				elem.ExpiresAt = r.GetOrderedElements()[i].GetExpiresAt()
+			}
+
+			r.OrderedElements[i] = elem
+		} else {
+			r.OrderedElements = slices.Insert(r.GetOrderedElements(), i, elem)
+		}
+	}
+}
+
 func reduceOrdered(r *pb.ReducedEffect, e *pb.Effect, d *pb.DataEffect) {
+	if d.GetMerge() == pb.MergeRule_LEXICAL {
+		reduceLexical(r, e, d)
+
+		return
+	}
+
 	if r.NetRemoves == nil {
 		r.NetRemoves = make(map[string]bool)
 	}
 
 	id := string(d.GetId())
+	if r.GetMerge() == pb.MergeRule_LEXICAL {
+		r.Merge = d.GetMerge()
+	}
 
 	if d.GetOp() == pb.EffectOp_REMOVE_OP {
 		idx := findOrderedByID(r.GetOrderedElements(), d.GetId())
@@ -613,7 +694,8 @@ func isCommutative(m pb.MergeRule) bool {
 	switch m {
 	case pb.MergeRule_ADDITIVE_INT, pb.MergeRule_ADDITIVE_FLOAT, pb.MergeRule_MAX_INT, pb.MergeRule_MAX_BYTES:
 		return true
-	case pb.MergeRule_LAST_WRITE_WINS, pb.MergeRule_FIRST_WRITE_WINS:
+	case pb.MergeRule_LAST_WRITE_WINS, pb.MergeRule_FIRST_WRITE_WINS, pb.MergeRule_LEXICAL:
+		// Lexical writes to the same entry can depend on their order.
 		return false
 	default:
 		return false

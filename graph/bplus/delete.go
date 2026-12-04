@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 
+	pb "github.com/swytchdb/engine/cluster/proto"
+
 	"github.com/swytchdb/engine/effects"
 )
 
@@ -30,6 +32,24 @@ func (t *Tree) Delete(c *effects.Context, key []byte) (found bool, err error) {
 		return false, err
 	}
 
+	if o.graph != nil {
+		entries := n.builder.Value().Entries()
+
+		at := entries.SeekGE(string(key))
+		if !at.Valid() || at.Key() != string(key) {
+			return false, o.observe(n.address, keyCmp(pb.PredicateCmpOp_CMP_EQ, key))
+		}
+
+		if n.Parent == "" || entries.Len() >= o.minimum(n) {
+			return true, o.editLeaf(n, key, nil, entryDelete)
+		}
+
+		n, err = o.load(n.address)
+		if err != nil {
+			return false, err
+		}
+	}
+
 	i, found := slices.BinarySearchFunc(n.Keys, key, bytes.Compare)
 	if !found {
 		return false, nil
@@ -39,7 +59,7 @@ func (t *Tree) Delete(c *effects.Context, key []byte) (found bool, err error) {
 	n.Values = slices.Delete(n.Values, i, i+1)
 
 	n.dirty = true
-	if i == 0 && len(n.Keys) > 0 {
+	if !t.v2 && i == 0 && len(n.Keys) > 0 {
 		if err := o.propagateMin(n, n.Keys[0]); err != nil {
 			return false, err
 		}

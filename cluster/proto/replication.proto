@@ -20,6 +20,7 @@ enum MergeRule {
   ADDITIVE_FLOAT = 2;    // Sum float64 deltas (INCRBYFLOAT, ZINCRBY)
   MAX_INT = 3;           // Take maximum (HLL registers)
   FIRST_WRITE_WINS = 4;  // Lower HLC wins (serialization request/release)
+  LEXICAL = 6;           // ORDERED or KEYED upserts/removals by unique ID, in unsigned byte order
   MAX_BYTES = 5;         // Element-wise max of raw byte arrays (HLL registers)
 }
 
@@ -152,11 +153,11 @@ message ReducedEffect {
   // SCALAR result
   DataEffect scalar = 10;
 
-  // KEYED result (hash, set, zset, HLL, stream)
+  // Live entries for ordinary KEYED collections.
   map<string, ReducedElement> net_adds = 11;
   map<string, bool> net_removes = 12;
 
-  // ORDERED result (list)
+  // Live entries for ORDERED and lexical KEYED collections.
   repeated ReducedElement ordered_elements = 13;
 
   // Metadata

@@ -391,6 +391,16 @@ func filterSnapshotAt(result *pb.ReducedEffect, now time.Time) *pb.ReducedEffect
 			}
 		}
 	}
+
+	if result.GetCollection() == pb.CollectionKind_KEYED && result.GetMerge() == pb.MergeRule_LEXICAL {
+		expired := func(el *pb.ReducedElement) bool {
+			return el.GetExpiresAt() != nil && now.After(el.GetExpiresAt().AsTime())
+		}
+		if slices.ContainsFunc(result.GetOrderedElements(), expired) {
+			result = cloneReduced(result)
+			result.OrderedElements = slices.DeleteFunc(result.GetOrderedElements(), expired)
+		}
+	}
 	// Partitions are data even when the root has no scalar or collection
 	// elements. Apply root expiry above, but do not auto-delete their parent.
 	if len(result.GetPartitions()) > 0 {
@@ -398,7 +408,7 @@ func filterSnapshotAt(result *pb.ReducedEffect, now time.Time) *pb.ReducedEffect
 	}
 	// Empty keyed collection = non-existent (Redis auto-delete)
 	if result.GetCollection() == pb.CollectionKind_KEYED &&
-		len(result.GetNetAdds()) == 0 && result.GetScalar() == nil {
+		len(result.GetNetAdds()) == 0 && len(result.GetOrderedElements()) == 0 && result.GetScalar() == nil {
 		return nil
 	}
 	// Empty ordered collection = non-existent (Redis auto-delete)

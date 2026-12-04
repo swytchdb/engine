@@ -5,6 +5,29 @@ It provides descriptor creation, tree initialization, lookup, insertion,
 replacement, deletion, and bounded scans. Structural invariant checking lives
 only in the package's test helpers.
 
+## Lexical pages in v2
+
+Import `github.com/swytchdb/engine/graph/bplus/v2` to create or open a
+`bplus/v2` descriptor. It exposes the same tree operations and caller-owned
+transaction boundaries as v1. A v2 page uses the graph DSL. Its lexical map
+stores entry keys as element IDs and values as payloads. Point lookups and
+range scans seek directly into the sorted entries. In an internal page,
+each separator’s payload is its right child address.
+
+The engine’s `LEXICAL` rule orders unique IDs by unsigned byte comparison.
+Point operations observe their key, including an absent key. Scans observe
+their half-open interval up to the last returned key when a limit is reached.
+Splits, borrows, merges, and separator changes protect the affected pages.
+
+A v2 separator is an inclusive lower bound for its right child. Deleting the
+key that supplied a separator leaves that routing boundary valid. A leaf can
+be empty and still serve lookups and link a scan to its successor.
+
+Independent point edits can take a leaf above or below its target size. An
+insertion that observes more than `MaxKeys` entries splits the leaf. A
+deletion that observes a nonroot leaf already below its minimum target can
+borrow or merge. Each structural change commits with its initiating mutation.
+
 ## Creation and context ownership
 
 `Create` queues the descriptor and options at the supplied address. `Initialize`
@@ -56,7 +79,7 @@ The root address stays fixed through growth and shrinkage. Merges explicitly
 delete retired pages, and allocation counters prevent their addresses from
 being recycled during subsequent growth.
 
-Pages are scalar JSON records with byte-encoded references, keys, and values.
+V1 pages are scalar JSON records with byte-encoded references, keys, and values.
 Addresses remain opaque binary strings in the library. `MaxKeys` bounds entry
 counts (default 32, range 3–256); entry byte sizes are not currently bounded.
 Whole-page updates mean writes to separate entries on one page may conflict.

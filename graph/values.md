@@ -132,7 +132,13 @@ messages.Append("World")
 They implement Value. `ListType(codec)`, `MapType(codec)`, and `StringSetType`
 provide factories for loading and generic composition. The generator targets
 these same types, factories, and codecs, with no generated-code dependency in
-the runtime library. Ordered operations still delegate to ListEffect.
+the runtime library. Positional list operations delegate to ListEffect.
+
+Declare a field as `entries: list<bytes> lexical` to order entries by the
+unsigned bytes of their IDs. The accessor provides `Put(id, value)`,
+`Remove(id)`, and `Entries` for ordered iteration. Replacing a payload
+preserves the entry's position. Each mutation carries the engine's `LEXICAL`
+merge rule. Use `LexicalListType(codec)` for standalone and generic values.
 
 This iteration retains materialized scalar collection APIs: e.g. NewList with
 StringCodec returns `*ListField[string]`, whose Values returns `[]string`.
@@ -140,6 +146,14 @@ It does not yet implement lists of retained runtime element instances such as
 `List[*String]`. Collection elements do not acquire independently mutable runtime
 handles through Get. The new Value contract applies to the collection itself;
 element-level runtime composition remains a separate step.
+
+A `map<string, T> lexical` field uses unsigned key bytes for ordering,
+including empty and binary strings. Use `Set`, `Remove`, and `Get` for
+individual keys. `Floor(key)` reads the value at the greatest key at or below
+the bound. `SeekGE(key)` returns a cursor on the first key at or above it.
+The cursor retains its snapshot across later edits. Check `Valid()` before
+reading `Key()` or `Value()`, and call `Next()` to advance. Only `Value()`
+decodes the payload. Live lexical map entries occupy one sorted slice.
 
 ## Generated values and generics
 

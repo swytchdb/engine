@@ -1,5 +1,5 @@
 // Package bplus implements a byte-ordered B+ tree over independently addressed
-// engine graph nodes. A Tree holds only its descriptor address, never cached pages.
+// engine graph nodes. A Tree loads pages through the caller’s context.
 // Operations use the supplied context's MVCC view and compose with an outer
 // transaction. The caller owns Flush/Abort and any retry of a failed transaction.
 package bplus
@@ -14,6 +14,8 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/graph"
+	"github.com/swytchdb/engine/graph/bplus/internal/pagev2"
 	"github.com/swytchdb/engine/keytrie"
 )
 
@@ -31,8 +33,8 @@ var (
 	ErrUninitialized = errors.New("bplus: descriptor has no tree yet")
 )
 
-// Options is persisted in the descriptor. MaxKeys limits both leaf entries and
-// internal separators. Zero selects 32; small orders are useful for split tests.
+// Options is persisted in the descriptor. MaxKeys sets page order. In v2
+// a leaf above this threshold splits on its next insertion. Zero selects 32.
 type Options struct {
 	MaxKeys int `json:"max_keys"`
 }
@@ -51,7 +53,10 @@ func (o Options) Normalized() (Options, error) {
 
 // Tree is safe to share; contexts are not. Byte keys are compared lexically.
 // SQL callers encode typed tuples (and row IDs for nonunique indexes) themselves.
-type Tree struct{ key string }
+type Tree struct {
+	key string
+	v2  bool
+}
 
 // Open constructs a handle at a complete descriptor address. Every operation
 // reads the descriptor in its own view. Convert application names with
@@ -129,6 +134,21 @@ func (t *Tree) Initialize(c *effects.Context) (err error) {
 		return err
 	}
 
+	if t.v2 {
+		if op.graph.GetDescriptor().GetEntryPoint("root") != nil {
+			return ErrExists
+		}
+
+		op.graph.GetDescriptor().AddEntryPoint("root", t.RootAddress())
+		op.newPage(RootRegion, true, "")
+
+		if err := op.structural(t.key); err != nil {
+			return err
+		}
+
+		return op.emit()
+	}
+
 	if len(state.GetPartitions()[pb.GraphEntryPointKey].GetOrderedElements()) != 0 {
 		return ErrExists
 	}
@@ -164,6 +184,7 @@ type node struct {
 	address, region       string
 	tips                  []effects.Tip
 	fresh, dirty, deleted bool
+	builder               *graph.Node[*pagev2.Page]
 }
 
 // operation owns only the pages read during this operation. It never survives
@@ -171,6 +192,7 @@ type node struct {
 type operation struct {
 	tree  *Tree
 	ctx   *effects.Context
+	graph *graph.Graph
 	opts  Options
 	nodes map[string]*node
 }
@@ -179,6 +201,19 @@ func (t *Tree) operation(c *effects.Context) (*operation, error) {
 	op, state, err := t.descriptor(c)
 	if err != nil {
 		return nil, err
+	}
+
+	if t.v2 {
+		root := op.graph.GetDescriptor().GetEntryPoint("root")
+		if root == nil {
+			return nil, ErrUninitialized
+		}
+
+		if string(root) != t.RootAddress() {
+			return nil, ErrCorrupt
+		}
+
+		return op, nil
 	}
 
 	entries := state.GetPartitions()[pb.GraphEntryPointKey].GetOrderedElements()
@@ -196,13 +231,17 @@ func (t *Tree) operation(c *effects.Context) (*operation, error) {
 func (t *Tree) descriptor(c *effects.Context) (*operation, *pb.ReducedEffect, error) {
 	c.BeginTx() // idempotent: an outer transaction supplies the same causal cut
 
-	state, _, err := c.GetSnapshotInternal(t.key)
+	state, tips, err := c.GetSnapshotInternal(t.key)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	if state == nil {
 		return nil, nil, ErrNotFound
+	}
+
+	if t.v2 {
+		return t.descriptorV2(c, state, tips)
 	}
 
 	if state.GetTypeTag() != pb.ValueType_TYPE_GRAPH || string(state.GetNetAdds()[pb.GraphAlgorithmKey].GetData().Decompress()) != Algorithm {
@@ -230,26 +269,42 @@ func (o *operation) load(address string) (*node, error) {
 		return n, nil
 	}
 
-	state, tips, err := o.ctx.GetSnapshotInternal(address)
-	if err != nil {
-		return nil, err
+	n := &node{address: address}
+	if o.graph != nil {
+		if err := o.loadV2(n); err != nil {
+			return nil, err
+		}
+
+		for c := n.builder.Value().Entries().SeekGE(""); c.Valid(); c.Next() {
+			n.Keys = append(n.Keys, []byte(c.Key()))
+			if n.Leaf {
+				n.Values = append(n.Values, c.Value())
+			} else {
+				n.Children = append(n.Children, string(c.Value()))
+			}
+		}
+	} else {
+		state, tips, err := o.ctx.GetSnapshotInternal(address)
+		if err != nil {
+			return nil, err
+		}
+
+		if state == nil {
+			return nil, fmt.Errorf("%w: missing referenced page %q", ErrCorrupt, address)
+		}
+
+		n.tips = tips
+		if err := decodePage(state.GetScalar().Decompress(), &n.page); err != nil {
+			return nil, fmt.Errorf("%w: page: %v", ErrCorrupt, err)
+		}
+
+		n.region = string(state.GetPartitions()[pb.GraphRegionsKey].GetNetAdds()[RegionLabel].GetData().Decompress())
+		if n.region == "" || o.tree.Address(n.region) != address {
+			return nil, fmt.Errorf("%w: page lineage", ErrCorrupt)
+		}
 	}
 
-	if state == nil {
-		return nil, fmt.Errorf("%w: missing referenced page %q", ErrCorrupt, address)
-	}
-
-	n := &node{address: address, tips: tips}
-	if err := decodePage(state.GetScalar().Decompress(), &n.page); err != nil {
-		return nil, fmt.Errorf("%w: page: %v", ErrCorrupt, err)
-	}
-
-	n.region = string(state.GetPartitions()[pb.GraphRegionsKey].GetNetAdds()[RegionLabel].GetData().Decompress())
-	if n.region == "" || o.tree.Address(n.region) != address {
-		return nil, fmt.Errorf("%w: page lineage", ErrCorrupt)
-	}
-
-	if !slices.IsSortedFunc(n.Keys, bytes.Compare) || len(n.Keys) > o.opts.MaxKeys {
+	if !slices.IsSortedFunc(n.Keys, bytes.Compare) || !o.tree.v2 && len(n.Keys) > o.opts.MaxKeys {
 		return nil, fmt.Errorf("%w: key order or capacity", ErrCorrupt)
 	}
 
@@ -286,13 +341,24 @@ func (o *operation) find(key []byte) (*node, error) {
 
 		seen[address] = true
 
-		n, err := o.load(address)
+		n, err := o.readPage(address)
 		if err != nil {
 			return nil, err
 		}
 
 		if n.Leaf {
 			return n, nil
+		}
+
+		if o.graph != nil {
+			child, ok := n.builder.Value().Entries().Floor(string(key))
+			if ok {
+				address = string(child)
+			} else {
+				address = n.Children[0]
+			}
+
+			continue
 		}
 
 		i, found := slices.BinarySearchFunc(n.Keys, key, bytes.Compare)
@@ -315,6 +381,16 @@ func (t *Tree) Get(c *effects.Context, key []byte) ([]byte, bool, error) {
 	n, err := o.find(key)
 	if err != nil {
 		return nil, false, err
+	}
+
+	if o.graph != nil {
+		if err := o.observe(n.address, keyCmp(pb.PredicateCmpOp_CMP_EQ, key)); err != nil {
+			return nil, false, err
+		}
+
+		value, found := n.builder.Value().Entries().Get(string(key))
+
+		return value, found, nil
 	}
 
 	i, found := slices.BinarySearchFunc(n.Keys, key, bytes.Compare)
@@ -349,18 +425,32 @@ func (t *Tree) Scan(c *effects.Context, lower, upper []byte, limit int) ([]Entry
 		}
 
 		seen[n.address] = true
-		for i, key := range n.Keys {
-			if lower != nil && bytes.Compare(key, lower) < 0 {
-				continue
+
+		if o.graph != nil {
+			var stop bool
+
+			result, stop, err = o.scanV2Leaf(n, lower, upper, limit, result)
+			if err != nil {
+				return nil, err
 			}
 
-			if upper != nil && bytes.Compare(key, upper) >= 0 {
+			if stop {
 				return result, nil
 			}
+		} else {
+			for i, key := range n.Keys {
+				if lower != nil && bytes.Compare(key, lower) < 0 {
+					continue
+				}
 
-			result = append(result, Entry{bytes.Clone(key), bytes.Clone(n.Values[i])})
-			if limit > 0 && len(result) >= limit {
-				return result, nil
+				if upper != nil && bytes.Compare(key, upper) >= 0 {
+					return result, nil
+				}
+
+				result = append(result, Entry{bytes.Clone(key), bytes.Clone(n.Values[i])})
+				if limit > 0 && len(result) >= limit {
+					return result, nil
+				}
 			}
 		}
 
@@ -370,7 +460,7 @@ func (t *Tree) Scan(c *effects.Context, lower, upper []byte, limit int) ([]Entry
 
 		prev := n.address
 
-		n, err = o.load(n.Next)
+		n, err = o.readPage(n.Next)
 		if err != nil {
 			return nil, err
 		}
@@ -403,6 +493,26 @@ func (t *Tree) Put(c *effects.Context, key, value []byte) (err error) {
 		return err
 	}
 
+	if o.graph != nil {
+		entries := n.builder.Value().Entries()
+		if prior, ok := entries.Get(string(key)); ok {
+			if bytes.Equal(value, prior) {
+				return o.observe(n.address, keyCmp(pb.PredicateCmpOp_CMP_EQ, key))
+			}
+
+			return o.editLeaf(n, key, value, entryUpdate)
+		}
+
+		if entries.Len() <= o.opts.MaxKeys {
+			return o.editLeaf(n, key, value, entryInsert)
+		}
+
+		n, err = o.load(n.address)
+		if err != nil {
+			return err
+		}
+	}
+
 	i, exists := slices.BinarySearchFunc(n.Keys, key, bytes.Compare)
 	if exists {
 		n.Values[i] = bytes.Clone(value)
@@ -412,7 +522,7 @@ func (t *Tree) Put(c *effects.Context, key, value []byte) (err error) {
 	}
 
 	n.dirty = true
-	if !exists && i == 0 {
+	if !t.v2 && !exists && i == 0 {
 		if err := o.propagateMin(n, n.Keys[0]); err != nil {
 			return err
 		}
@@ -561,6 +671,10 @@ func (o *operation) split(n *node) (*node, error) {
 }
 
 func (o *operation) emit() error {
+	if o.graph != nil {
+		return o.emitV2()
+	}
+
 	addresses := make([]string, 0, len(o.nodes))
 	for address, n := range o.nodes {
 		if n.dirty {

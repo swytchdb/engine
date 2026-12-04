@@ -177,8 +177,13 @@ func Generate(source []byte, packageName string) ([]byte, error) {
 						gt = "[]byte"
 					}
 
-					rt = "*graph." + exported(f.typ) + "Field[" + gt + "]"
-					desc = "graph." + exported(f.typ) + "Type(graph." + runtimeScalar(f.element) + "Codec)"
+					collection := exported(f.typ)
+					if f.policy == policyLexical {
+						collection = "Lexical" + collection
+					}
+
+					rt = "*graph." + collection + "Field[" + gt + "]"
+					desc = "graph." + collection + "Type(graph." + runtimeScalar(f.element) + "Codec)"
 				}
 			} else {
 				rt = runtimeName(d, f.typ)
