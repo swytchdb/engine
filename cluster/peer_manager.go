@@ -260,6 +260,8 @@ func (pm *PeerManager) Start(ctx context.Context) error {
 			},
 		)
 
+		pm.quicTransport.supportsNotifyStreams = pm.supportsNotifyStreams
+
 		// Start heartbeat manager
 		pm.heartbeat = NewHeartbeatManager(pm.config.NodeID, pm.healthTable, pm.config.Clock)
 		if handler, ok := pm.handler.(interface {

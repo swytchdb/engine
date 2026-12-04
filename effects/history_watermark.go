@@ -2,9 +2,12 @@ package effects
 
 import (
 	"slices"
+	"sync/atomic"
 	"time"
+	"unsafe"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/memsize"
 	"github.com/swytchdb/engine/stn"
 )
 
@@ -27,6 +30,7 @@ type historyProgressProvider interface {
 // production. The intrusive list has one entry per active context, no effect
 // references, and is protected by Engine.historyMu.
 type historyOverlay struct {
+	released   *atomic.Bool // allocated only when sampled by a reclamation attempt
 	started    time.Time
 	reads      map[string]map[Tip]struct{}
 	progress   []HistoryProgress
@@ -79,6 +83,9 @@ func (e *Engine) unpinHistory(overlay *historyOverlay) {
 		overlay.next.prev = overlay.prev
 	}
 
+	if overlay.released != nil {
+		overlay.released.Store(true)
+	}
 	*overlay = historyOverlay{}
 }
 
@@ -180,6 +187,7 @@ func (e *Engine) recordHistoryProcessed(tip Tip, eff *pb.Effect) {
 // Snapshot the transaction obligations before sampling the index. Commit may
 // publish between the two observations, in which case both protect the branch.
 type historyBoundary struct {
+	releases         []*atomic.Bool
 	peers            []HistoryProgress
 	oldest           time.Time
 	heartbeat        time.Time
@@ -188,11 +196,45 @@ type historyBoundary struct {
 	missingHeartbeat bool
 }
 
-func (e *Engine) historyBoundary(key string, h *historyBoundary, roots *[]Tip) {
+// A previous attempt can defer another proof, but never authorizes a release.
+// A zero snapshot means progress was limited by peer or transaction evidence.
+type reclamationAttempt struct {
+	snapshot Tip
+	peers    []HistoryProgress
+	releases []*atomic.Bool
+}
+
+func (a *reclamationAttempt) bytes() int64 {
+	if a == nil {
+		return 0
+	}
+	return memsize.Alloc(int64(unsafe.Sizeof(*a))) +
+		memsize.Alloc(int64(cap(a.peers))*int64(unsafe.Sizeof(HistoryProgress{}))) +
+		memsize.Alloc(int64(cap(a.releases))*int64(unsafe.Sizeof((*atomic.Bool)(nil)))) +
+		int64(len(a.releases))*memsize.Alloc(int64(unsafe.Sizeof(atomic.Bool{})))
+}
+
+func (a *reclamationAttempt) unchanged(snapshot Tip, peers []HistoryProgress) bool {
+	if a == nil || (a.snapshot != (Tip{}) && a.snapshot != snapshot) || !slices.Equal(a.peers, peers) {
+		return false
+	}
+	for _, released := range a.releases {
+		if released.Load() {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *historyBoundary, roots *[]Tip) {
 	e.historyMu.Lock()
 
 	h.overlays = e.historyOverlays != nil
 	for o := e.historyOverlays; o != nil; o = o.next {
+		if o.released == nil {
+			o.released = new(atomic.Bool)
+		}
+		h.releases = append(h.releases, o.released)
 		if h.oldest.IsZero() || o.started.Before(h.oldest) {
 			h.oldest = o.started
 		}
@@ -226,9 +268,28 @@ func (e *Engine) historyBoundary(key string, h *historyBoundary, roots *[]Tip) {
 
 	e.historyMu.Unlock()
 
+	for _, p := range peers {
+		if p.Heartbeat.IsZero() {
+			h.missingHeartbeat = true
+			return
+		}
+		at := e.clock.Now().Add(-time.Since(p.Heartbeat))
+		if h.heartbeat.IsZero() || at.Before(h.heartbeat) {
+			h.heartbeat = at
+		}
+		if h.overlays {
+			pinned := h.limits[p.Node]
+			p.Minted = min(p.Minted, pinned.Minted)
+			p.Processed = min(p.Processed, pinned.Processed)
+		}
+		h.peers = append(h.peers, p)
+	}
+}
+
+func (e *Engine) reclamationPeers(key string) []HistoryProgress {
 	subscribers := e.PeerSubscribersInternal(key)
 	if len(subscribers) == 0 {
-		return
+		return nil
 	}
 
 	var members []pb.NodeID
@@ -237,6 +298,7 @@ func (e *Engine) historyBoundary(key string, h *historyBoundary, roots *[]Tip) {
 	}
 
 	progress := e.historyProgress()
+	var peers []HistoryProgress
 
 	for _, peer := range subscribers {
 		if !slices.Contains(members, peer) {
@@ -252,25 +314,10 @@ func (e *Engine) historyBoundary(key string, h *historyBoundary, roots *[]Tip) {
 			}
 		}
 
-		if p.Heartbeat.IsZero() {
-			h.missingHeartbeat = true
-
-			return
-		}
-		// Translate monotonic elapsed time into the Engine clock domain.
-		at := e.clock.Now().Add(-time.Since(p.Heartbeat))
-		if h.heartbeat.IsZero() || at.Before(h.heartbeat) {
-			h.heartbeat = at
-		}
-
-		if h.overlays {
-			pinned := h.limits[p.Node]
-			p.Minted = min(p.Minted, pinned.Minted)
-			p.Processed = min(p.Processed, pinned.Processed)
-		}
-
-		h.peers = append(h.peers, p)
+		p.Received = 0 // outgoing evidence is irrelevant to local reclamation
+		peers = append(peers, p)
 	}
+	return peers
 }
 
 // Add the MVCC roots required at the oldest time. Ambiguous inclusion must

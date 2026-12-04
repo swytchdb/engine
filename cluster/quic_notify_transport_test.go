@@ -25,7 +25,10 @@ package cluster
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -35,6 +38,123 @@ import (
 	"github.com/quic-go/quic-go"
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
+
+func TestNotifyStreams(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tls := generateTestTLSConfig(t)
+	tls.NextProtos = []string{"swytch-cluster"}
+	listener, err := quic.ListenAddr("127.0.0.1:0", tls, clusterQUICConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	dial := func() (*quic.Conn, *quic.Conn) {
+		t.Helper()
+		client, err := quic.DialAddr(ctx, listener.Addr().String(), tls, clusterQUICConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = client.CloseWithError(0, "") })
+		server, err := listener.Accept(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return client, server
+	}
+	client, server := dial()
+	pm := &PeerManager{versions: make(map[NodeId]string)}
+	tx := NewQUICNotifyTransport(1, nil, func(NodeId) *quic.Conn { return client }, nil)
+	tx.supportsNotifyStreams = pm.supportsNotifyStreams
+	defer tx.Stop()
+	send := func(packet []byte) {
+		t.Helper()
+		if _, err := tx.Send(2, packet); err != nil {
+			t.Fatal(err)
+		}
+	}
+	accept := func(flag byte) *quic.ReceiveStream {
+		t.Helper()
+		s, err := server.AcceptUniStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline, _ := ctx.Deadline()
+		_ = s.SetReadDeadline(deadline)
+		var header [9]byte
+		if _, err := io.ReadFull(s, header[:]); err != nil {
+			t.Fatal(err)
+		}
+		if binary.LittleEndian.Uint64(header[:8]) != 1 || header[8] != flag {
+			t.Fatalf("unexpected stream header %x, want flag %d", header, flag)
+		}
+		return s
+	}
+	request := []byte{PacketTypeNotify, 1}
+	for _, version := range []string{"", "1.7.9", "1.8.0-rc.1", "invalid"} {
+		pm.HandleNodeVersion(2, version)
+		send(request)
+		got, err := io.ReadAll(accept(wireRaw))
+		if err != nil || !bytes.Equal(got, request) {
+			t.Fatalf("legacy %q: %x, %v", version, got, err)
+		}
+	}
+	pm.HandleNodeVersion(2, "1.8.0")
+	send(request)
+	s := accept(wireNotifyStream)
+	read := func(s *quic.ReceiveStream, want []byte) {
+		t.Helper()
+		got, err := readReplicationFrame(s)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("frame: got %x, err %v, want %x", got, err, want)
+		}
+	}
+	read(s, request)
+	pm.HandleNodeVersion(2, "dev")
+	const n = 16
+	var wg sync.WaitGroup
+	want := make(map[string]bool)
+	for i := range n {
+		packet := append([]byte{PacketTypeNotify}, bytes.Repeat([]byte{byte(i)}, 1024)...)
+		want[string(packet)] = true
+		wg.Go(func() {
+			if _, err := tx.Send(2, packet); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	for range n {
+		got, err := readReplicationFrame(s)
+		if err != nil || !want[string(got)] {
+			t.Fatalf("invalid concurrent frame, length %d, err %v", len(got), err)
+		}
+		delete(want, string(got))
+	}
+	reply := []byte{PacketTypeNotifyACK, 2}
+	send(reply)
+	replies := accept(wireNotifyStream)
+	read(replies, reply)
+	send(reply)
+	read(replies, reply)
+
+	s.CancelRead(1)
+	pair, _ := tx.streams.Load(client)
+	select {
+	case <-pair.requests.stream.Context().Done():
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	send(request)
+	read(accept(wireNotifyStream), request)
+	send(reply)
+	read(replies, reply)
+
+	_ = client.CloseWithError(0, "reconnect")
+	client, server = dial()
+	send(request)
+	read(accept(wireNotifyStream), request)
+}
 
 type restartNotifyHandler struct {
 	recordingHandler

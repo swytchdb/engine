@@ -54,7 +54,7 @@ const (
 )
 
 // Replicator manages replication with first-ACK semantics for same-region
-// and fire-and-forget for cross-region peers. Uses QUIC stream-per-message transport.
+// and fire-and-forget for cross-region peers.
 //
 // Delivery policy lives here; connection management and wire delivery belong
 // to the transport.

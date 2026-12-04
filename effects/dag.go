@@ -123,11 +123,12 @@ func normalizeTipCandidates(key string, candidates, roots []Tip, load func(Tip) 
 }
 
 type dag struct {
-	engine      *Engine
-	key         string
-	activeTxnID string
-	nodes       map[Tip]*pb.Effect
-	lcaTip      Tip
+	lastReclamation *reclamationAttempt
+	engine          *Engine
+	key             string
+	activeTxnID     string
+	nodes           map[Tip]*pb.Effect
+	lcaTip          Tip
 	// topoOrder is the post-order DFS sequence of every tip reached
 	// during preparation, including tx-data effects that iterate filters
 	// out of the processor stream. Callers that need to propagate
@@ -493,68 +494,83 @@ func walkDataFrontier(key string, tips []Tip, load func(Tip) (*pb.Effect, error)
 	return nodes, Tip{}, walkError()
 }
 
-// trimAncestorsOfLCA removes folded history from reconstruction. Its existing
-// resident history walk also selects reclamation's boundary: keep the live LCA
-// and the preceding COMMON snapshot, moving further back for subscriber
-// witnesses or transaction overlays. A snapshot on one branch is not a cut.
+// trimAncestorsOfLCA removes folded nodes already present in the read DAG.
 func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 	if d.lcaTip == (Tip{}) || d.nodes[d.lcaTip].GetSnapshot().GetState() == nil {
 		return nil
 	}
 
-	var coverage *compactionCoverage
-
 	history := &dag{key: d.key, nodes: d.nodes}
-	if d.compact {
-		proof := compactionPool.Get().(*compactionCoverage)
-		defer proof.recycle()
-
-		d.engine.historyBoundary(d.key, &proof.boundary, &proof.roots)
-
-		indexed := d.engine.index.ContainsInternal(d.key).Tips()
-		if !proof.boundary.missingHeartbeat && proof.matchesIndex(indexed, tips) &&
-			proof.project(d.engine, d.key, indexed, proof.boundary.oldest) && proof.project(d.engine, d.key, indexed, proof.boundary.heartbeat) {
-			proof.roots = append(proof.roots, indexed...)
-			history.engine = d.engine
-			coverage = proof
+	if _, err := history.collectPaths([]Tip{d.lcaTip}, false, nil); err != nil {
+		return err
+	}
+	for _, tip := range history.topoOrder {
+		if tip != d.lcaTip {
+			delete(d.nodes, tip)
 		}
 	}
+	if d.compact {
+		return d.reclaimIfEligible(tips)
+	}
+	return nil
+}
 
+func (d *dag) reclaimIfEligible(tips []Tip) error {
+	if d.lcaTip == (Tip{}) || d.nodes[d.lcaTip].GetSnapshot().GetState() == nil {
+		return nil
+	}
+	peers := d.engine.reclamationPeers(d.key)
+	if d.lastReclamation.unchanged(d.lcaTip, peers) {
+		return nil
+	}
+
+	coverage := compactionPool.Get().(*compactionCoverage)
+	defer coverage.recycle()
+
+	boundary := &coverage.boundary
+	d.engine.historyBoundary(d.key, peers, boundary, &coverage.roots)
+	indexed := d.engine.index.ContainsInternal(d.key).Tips()
+	if !coverage.matchesIndex(indexed, tips) {
+		return nil
+	}
+	if boundary.missingHeartbeat {
+		d.lastReclamation = &reclamationAttempt{peers: peers}
+		return nil
+	}
+	if !coverage.project(d.engine, d.key, indexed, boundary.oldest) || !coverage.project(d.engine, d.key, indexed, boundary.heartbeat) {
+		return nil
+	}
+	coverage.roots = append(coverage.roots, indexed...)
+	history := &dag{engine: d.engine, key: d.key, nodes: d.nodes}
 	paths, err := history.collectPaths([]Tip{d.lcaTip}, false, coverage)
 	if err != nil {
 		return err
 	}
+	cut := paths[history.lcaTip].parent
 
-	var cut Tip
+	coverage.witnesses = append(coverage.witnesses[:0], make([]Tip, len(boundary.peers))...)
+	known := coverage.witnesses
 
-	if coverage != nil {
-		boundary := &coverage.boundary
-		cut = paths[history.lcaTip].parent
-
-		coverage.witnesses = append(coverage.witnesses[:0], make([]Tip, len(boundary.peers))...)
-		known := coverage.witnesses
-
-		for _, tip := range history.topoOrder {
-			for i, peer := range boundary.peers {
-				if (tip[0] == peer.Node && tip[1] <= peer.Minted) ||
-					(tip[0] == uint64(d.engine.nodeID) && tip[1] == peer.Processed) {
-					// A witness proves only its own ancestry. Intersect it with the
-					// common snapshot chain before it can authorize reclamation.
-					safe := paths.intersect(cut, paths[tip].root)
-					if safe != (Tip{}) && (known[i] == (Tip{}) || paths[safe].order > paths[known[i]].order) {
-						known[i] = safe
-					}
+	for _, tip := range history.topoOrder {
+		for i, peer := range boundary.peers {
+			if (tip[0] == peer.Node && tip[1] <= peer.Minted) ||
+				(tip[0] == uint64(d.engine.nodeID) && tip[1] == peer.Processed) {
+				// A witness proves only its own ancestry. Intersect it with the
+				// common snapshot chain before it can authorize reclamation.
+				safe := paths.intersect(cut, paths[tip].root)
+				if safe != (Tip{}) && (known[i] == (Tip{}) || paths[safe].order > paths[known[i]].order) {
+					known[i] = safe
 				}
 			}
 		}
+	}
 
-		for _, witness := range known {
-			cut = paths.intersect(cut, witness)
-		}
+	for _, witness := range known {
+		cut = paths.intersect(cut, witness)
+	}
 
-		for cut != (Tip{}) && boundary.overlays && cut[1] > boundary.limits[cut[0]].Minted {
-			cut = paths[cut].parent
-		}
+	for cut != (Tip{}) && boundary.overlays && cut[1] > boundary.limits[cut[0]].Minted {
+		cut = paths[cut].parent
 	}
 
 	if cut != (Tip{}) {
@@ -585,16 +601,12 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 		}
 	}
 
-	trimmed := history.topoOrder
-	if coverage != nil {
-		trimmed = trimmed[:coverage.trimEnd]
+	attempt := &reclamationAttempt{snapshot: d.lcaTip, peers: peers}
+	if (boundary.overlays || len(peers) > 0) && (history.lcaTip != d.lcaTip || cut != paths[d.lcaTip].parent) {
+		attempt.snapshot = Tip{}
+		attempt.releases = boundary.releases
 	}
-
-	for _, tip := range trimmed {
-		if tip != d.lcaTip {
-			delete(d.nodes, tip)
-		}
-	}
+	d.lastReclamation = attempt
 
 	return nil
 }
@@ -606,7 +618,6 @@ type compactionCoverage struct {
 	roots, stack, order, witnesses []Tip
 	covered                        []bool
 	release                        []Tip
-	trimEnd                        int
 	seen                           map[Tip]struct{}
 	nodes                          map[Tip]*pb.Effect
 	paths                          dagPaths
@@ -864,7 +875,6 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 
 		d.lcaTip = p.root
 
-		coverage.trimEnd = len(d.topoOrder)
 		for _, tip := range coverage.roots {
 			p, err := visit(tip)
 			if err != nil {

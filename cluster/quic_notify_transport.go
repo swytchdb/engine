@@ -24,10 +24,12 @@
 package cluster
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"io"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
@@ -42,16 +44,15 @@ import (
 // they ship raw.
 const compressThreshold = 512
 
-// compression flag values, written as the byte following the 8-byte sender header.
+// Stream formats, written as the byte following the 8-byte sender header.
 const (
-	wireRaw  byte = 0
-	wireZstd byte = 1
+	wireRaw          byte = 0
+	wireZstd         byte = 1
+	wireNotifyStream byte = 3 // 2 is wireTransaction
 )
 
-// QUICNotifyTransport replaces the custom UDP transport (Noise + chunking + pacing)
-// with QUIC stream-per-message. Each notification opens a unidirectional stream,
-// writes the plaintext, and closes. QUIC handles encryption (TLS 1.3),
-// retransmission, flow control, and congestion control.
+// QUICNotifyTransport sends notifications and replies on separate reusable
+// streams when the peer supports framing. Other packets use one stream each.
 type QUICNotifyTransport struct {
 	nodeID  NodeId
 	handler PacketHandler
@@ -64,7 +65,9 @@ type QUICNotifyTransport struct {
 
 	// connFunc returns the QUIC connection for a given peer.
 	// Set by PeerManager to look up PeerConn connections.
-	connFunc func(peerID NodeId) *quic.Conn
+	connFunc              func(peerID NodeId) *quic.Conn
+	supportsNotifyStreams func(NodeId) bool
+	streams               *xsync.Map[*quic.Conn, *notifyStreams]
 
 	// onPeerIdentified, when non-nil, is invoked the first time we
 	// receive a uni-stream on an accepted connection — the 8-byte
@@ -91,6 +94,7 @@ func NewQUICNotifyTransport(
 		handler:          handler,
 		activeNotifies:   xsync.NewMap[[2]uint64, struct{}](),
 		connFunc:         connFunc,
+		streams:          xsync.NewMap[*quic.Conn, *notifyStreams](),
 		onPeerIdentified: onPeerIdentified,
 		stopCh:           make(chan struct{}),
 	}
@@ -102,17 +106,97 @@ func (t *QUICNotifyTransport) Start() {}
 // Stop shuts down the transport.
 func (t *QUICNotifyTransport) Stop() {
 	close(t.stopCh)
+	t.streams.Range(func(_ *quic.Conn, pair *notifyStreams) bool {
+		pair.requests.close()
+		pair.replies.close()
+		return true
+	})
 }
 
-// Send opens a unidirectional QUIC stream, writes
-// [8:senderNodeID LE][1:compressionFlag][body], and closes the stream. Payloads
-// at or above compressThreshold are zstd-compressed when that actually shrinks
-// them. QUIC handles encryption, retransmission, and flow control. Returns the
-// total bytes written and any error.
+type notifyStreams struct {
+	requests, replies notifyStream
+}
+
+type notifyStream struct {
+	mu     sync.Mutex // holds one complete frame together on the wire
+	stream *quic.SendStream
+	writer *bufio.Writer
+}
+
+func (s *notifyStream) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stream != nil {
+		_ = s.stream.Close()
+		s.stream = nil
+	}
+}
+
+func isNotifyFrame(packet []byte) bool {
+	return len(packet) > 0 && (packet[0] == PacketTypeNotify || packet[0] == PacketTypeNotifyACK)
+}
+
+func (t *QUICNotifyTransport) sendNotifyFrame(conn *quic.Conn, packet []byte) (int, error) {
+	pair, loaded := t.streams.Load(conn)
+	if !loaded {
+		pair, loaded = t.streams.LoadOrStore(conn, new(notifyStreams))
+		if !loaded {
+			context.AfterFunc(conn.Context(), func() { t.streams.Delete(conn) })
+		}
+	}
+	s := &pair.requests
+	if packet[0] == PacketTypeNotifyACK {
+		s = &pair.replies
+	}
+	header, body := replicationFrame(packet)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-t.stopCh:
+		return 0, ErrPeerUnavailable
+	default:
+	}
+
+	var prefix []byte
+	deadline := time.Now().Add(30 * time.Second)
+	if s.stream == nil || s.stream.Context().Err() != nil {
+		ctx, cancel := context.WithDeadline(conn.Context(), deadline)
+		stream, err := conn.OpenUniStreamSync(ctx)
+		cancel()
+		if err != nil {
+			return 0, err
+		}
+		s.stream = stream
+		s.writer = bufio.NewWriter(stream)
+		var prologue [9]byte
+		binary.LittleEndian.PutUint64(prologue[:8], uint64(t.nodeID))
+		prologue[8] = wireNotifyStream
+		prefix = prologue[:]
+		RecordQUICStreamOpened()
+	}
+	_ = s.stream.SetWriteDeadline(deadline)
+	// bufio.Writer retains the first error through Flush.
+	_, _ = s.writer.Write(prefix)
+	_, _ = s.writer.Write(header[:])
+	_, _ = s.writer.Write(body)
+	if err := s.writer.Flush(); err != nil {
+		s.stream.CancelWrite(1)
+		s.stream = nil
+		return 0, err
+	}
+	return len(prefix) + len(header) + len(body), nil
+}
+
+// Send returns the number of application wire bytes written.
 func (t *QUICNotifyTransport) Send(peerID NodeId, plaintext []byte) (wireSize int, err error) {
 	conn := t.connFunc(peerID)
 	if conn == nil {
 		return 0, ErrPeerUnavailable
+	}
+
+	if len(plaintext) <= maxFrameSize && isNotifyFrame(plaintext) && t.supportsNotifyStreams != nil && t.supportsNotifyStreams(peerID) {
+		return t.sendNotifyFrame(conn, plaintext)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -160,8 +244,6 @@ func (t *QUICNotifyTransport) Send(peerID NodeId, plaintext []byte) (wireSize in
 }
 
 // SendDirect sends a control packet (heartbeat, ACK) via a QUIC uni-stream.
-// With QUIC, there is no distinction between paced and direct sends — each
-// message gets its own independent stream.
 func (t *QUICNotifyTransport) SendDirect(peerID NodeId, plaintext []byte) error {
 	_, err := t.Send(peerID, plaintext)
 
@@ -183,8 +265,7 @@ func (t *QUICNotifyTransport) AcceptUniStreams(conn *quic.Conn) {
 	}
 }
 
-// handleInboundUniStream reads a complete message from a uni-stream and dispatches it.
-// Wire format: [8:senderNodeID LE][1:compressionFlag][body]
+// handleInboundUniStream selects the body format from the stream prologue.
 func (t *QUICNotifyTransport) handleInboundUniStream(conn *quic.Conn, stream *quic.ReceiveStream) {
 	defer stream.CancelRead(0)
 	// Read sender nodeID prefix
@@ -215,6 +296,19 @@ func (t *QUICNotifyTransport) handleInboundUniStream(conn *quic.Conn, stream *qu
 		t.handleTransactionStream(peerID, stream)
 
 		return
+	}
+	if flag[0] == wireNotifyStream {
+		reader := bufio.NewReader(stream)
+		for {
+			packet, err := readReplicationFrame(reader)
+			if err != nil || !isNotifyFrame(packet) {
+				if err != io.EOF && conn.Context().Err() == nil {
+					RecordQUICStreamError()
+				}
+				return
+			}
+			t.dispatchPlaintext(peerID, packet)
+		}
 	}
 	// Read body (compressed body limited to maxFrameSize
 	// to prevent abuse; the decoder bounds the decompressed size).

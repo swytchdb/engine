@@ -103,11 +103,13 @@ type leafState struct {
 // that raced reclaim silently no-op'd), accumulating gigabytes of heap-live
 // effects invisible to vertex_count and unreachable by eviction.
 type cachedDag struct {
-	foldLatches bool
-	bytes       int64
-	tips        []Tip
-	topoOrder   []Tip
-	lcaTip      Tip
+	// Carry reclamation eligibility across frontier changes.
+	lastReclamation *reclamationAttempt
+	foldLatches     bool
+	bytes           int64
+	tips            []Tip
+	topoOrder       []Tip
+	lcaTip          Tip
 }
 
 // evictedSubdag is the terminal sentinel releaseChainRefs installs on a
@@ -155,7 +157,11 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 		return d.prepare(tips)
 	}
 
-	if cs := ls.subdag.Load(); cs != nil && cs != evictedSubdag && tipsEqual(cs.tips, tips) {
+	cs := ls.subdag.Load()
+	if cs != nil {
+		d.lastReclamation = cs.lastReclamation
+	}
+	if cs != nil && cs != evictedSubdag && tipsEqual(cs.tips, tips) {
 		if nodes, ok := e.materializeSubdag(cs); ok {
 			d.nodes = nodes
 			d.topoOrder = cs.topoOrder
@@ -163,7 +169,19 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 			d.foldLatches = cs.foldLatches
 			d.recordHistoryProcessed()
 
-			return nil
+			err := d.reclaimIfEligible(tips)
+			if cs.lastReclamation != d.lastReclamation {
+				// Transfer the identical DAG and its existing pins to the
+				// replacement only if this is still the resident cache entry.
+				next := *cs
+				next.lastReclamation = d.lastReclamation
+				delta := next.lastReclamation.bytes() - cs.lastReclamation.bytes()
+				next.bytes += delta
+				if ls.subdag.CompareAndSwap(cs, &next) {
+					e.cachedDagBytes.Add(delta)
+				}
+			}
+			return err
 		}
 	}
 
@@ -243,7 +261,8 @@ func (e *Engine) publishSubdag(ls *leafState, d *dag, tips []Tip) {
 		lcaTip:      d.lcaTip,
 		foldLatches: d.foldLatches,
 	}
-	cs.bytes = memsize.Alloc(int64(unsafe.Sizeof(*cs))) + memsize.Alloc(int64(cap(cs.tips))*16) + memsize.Alloc(int64(cap(cs.topoOrder))*16)
+	cs.lastReclamation = d.lastReclamation
+	cs.bytes = memsize.Alloc(int64(unsafe.Sizeof(*cs))) + memsize.Alloc(int64(cap(cs.tips))*16) + memsize.Alloc(int64(cap(cs.topoOrder))*16) + cs.lastReclamation.bytes()
 	e.cachedDagBytes.Add(cs.bytes)
 
 	old := ls.subdag.Load()

@@ -11,6 +11,14 @@ import (
 // swytch-version metadata. Configure it before starting any runtimes.
 var Version = "dev"
 
+func (pm *PeerManager) supportsNotifyStreams(peerID NodeId) bool {
+	token := pm.mu.RLock()
+	version := pm.versions[peerID]
+	pm.mu.RUnlock(token)
+
+	return compatversion.AtLeast(version, "1.8.0")
+}
+
 // MinimumVersion returns the lowest announced application version across self
 // and every known member. Disconnected configured members still participate.
 // Empty means at least one version is unknown; dev means all members are dev.

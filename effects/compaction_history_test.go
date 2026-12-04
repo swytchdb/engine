@@ -247,7 +247,7 @@ func TestCommitCoversReadRootsBeforeRetiringTransaction(t *testing.T) {
 		proof := compactionPool.Get().(*compactionCoverage)
 		defer proof.recycle()
 
-		e.historyBoundary(logicalAddress(key), &proof.boundary, &proof.roots)
+		e.historyBoundary(logicalAddress(key), nil, &proof.boundary, &proof.roots)
 
 		if slices.Contains(proof.roots, before[key]) != tracked {
 			t.Fatalf("key %s roots %v, tracked=%t", key, proof.roots, tracked)
@@ -299,11 +299,25 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			preSubscribe(e, "k")
 
 			key := logicalAddress("k")
-			base, previous, latest := Tip{42, 1}, Tip{42, 2}, Tip{42, 3}
+			const prefix = 128
+			base, previous, latest := Tip{42, prefix + 1}, Tip{42, prefix + 2}, Tip{42, prefix + 3}
+			e.nextOff.Store(prefix + 10)
 
-			e.nextOff.Store(10)
-
-			data := cutEffect(base)
+			// A repeated retention proof would load the whole prefix, even
+			// though the current value is covered by the latest snapshot.
+			chain := make(map[Tip]*pb.Effect)
+			for i := uint64(1); i <= prefix; i++ {
+				tip := Tip{42, i}
+				eff := cutEffect(tip)
+				if i > 1 {
+					eff.Deps = toPbRefs([]Tip{{42, i - 1}})
+				}
+				eff.Hlc = sTs(now.Add(-4*time.Minute).UnixNano() + int64(i))
+				chain[tip] = eff
+			}
+			putCutEffects(t, e, chain)
+			data := cutEffect(base, Tip{42, prefix})
+			data.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{Scalar: scalarInsertRaw([]byte("base"))}}}
 			data.Hlc = sTs(now.Add(-3 * time.Minute).UnixNano())
 			putCutEffects(t, e, map[Tip]*pb.Effect{base: data})
 			e.index.Insert("k", nil, keytrie.NewTipSet(base))
@@ -339,8 +353,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 
 				d := newDag(e, key, "")
 
-				d.compact = true
-				if err := d.prepare(e.index.ContainsInternal(key).Tips()); err != nil {
+				if err := e.prepareDag(d, key, e.index.ContainsInternal(key).Tips()); err != nil {
 					t.Fatal(err)
 				}
 
@@ -354,6 +367,22 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 
 			if e.effectCache.getVertex(previous).root() {
 				t.Fatal("released below an in-use frontier")
+			}
+
+			next := Tip{42, latest[1] + 1}
+			write := cutEffect(next, latest)
+			write.Hlc = sTs(now.UnixNano())
+			putCutEffects(t, e, map[Tip]*pb.Effect{next: write})
+			e.installIngestedTips(key, next)
+
+			before, _, _ := e.effectCache.Stats()
+			compact()
+			after, _, _ := e.effectCache.Stats()
+			if after-before >= prefix {
+				t.Fatalf("changed value traversed protected history: %d loads", after-before)
+			}
+			if _, ok := e.effectCache.Get(Tip{42, 1}); !ok {
+				t.Fatal("changed value released protected history")
 			}
 
 			if source == "transaction" {
