@@ -1,12 +1,45 @@
 package effects
 
 import (
+	"hash/maphash"
 	"maps"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/swytchdb/engine/memsize"
 )
+
+var admissionSeed = maphash.MakeSeed()
+
+type admissionShard struct {
+	mu       sync.Mutex
+	entries  map[string]*keyAdmission
+	capacity int
+}
+
+func (p *VertexPool) shard(key string) *admissionShard {
+	return &p.admissionShards[maphash.String(admissionSeed, key)%uint64(len(p.admissionShards))]
+}
+
+func (p *VertexPool) lockAdmission(key string) *admissionShard {
+	s := p.shard(key)
+	p.admissionGate.RLock()
+	s.mu.Lock()
+
+	return s
+}
+
+// A multi-key bind holds the gate exclusively and needs no shard locks.
+func (p *VertexPool) unlockAdmission(s *admissionShard) {
+	if s == nil {
+		p.admissionGate.Unlock()
+
+		return
+	}
+	s.mu.Unlock()
+	p.admissionGate.RUnlock()
+}
 
 // Each live admission holds one reference per distinct vertex. Detaching the
 // admission transfers its references to the governor without visiting history.
@@ -87,20 +120,24 @@ func admissionSize(key string) int64 {
 }
 
 func (p *VertexPool) forgetAdmissionLocked(key string) {
-	delete(p.admissions, key)
-	p.vertexBytes.Add(resizeOwnershipMap(&p.admissions, &p.admissionCapacity, 24))
+	s := p.shard(key)
+	delete(s.entries, key)
+	p.vertexBytes.Add(resizeOwnershipMap(&s.entries, &s.capacity, 24))
 }
 
 func (p *VertexPool) admissionLocked(key string) *keyAdmission {
-	a := p.admissions[key]
+	s := p.shard(key)
+
+	a := s.entries[key]
 	if a == nil {
 		a = &keyAdmission{epoch: p.evictionEpoch.Load()}
-		if p.admissions == nil {
-			p.admissions = make(map[string]*keyAdmission)
+
+		if s.entries == nil {
+			s.entries = make(map[string]*keyAdmission)
 		}
 
-		p.admissions[strings.Clone(key)] = a
-		p.vertexBytes.Add(admissionSize(key) + resizeOwnershipMap(&p.admissions, &p.admissionCapacity, 24))
+		s.entries[strings.Clone(key)] = a
+		p.vertexBytes.Add(admissionSize(key) + resizeOwnershipMap(&s.entries, &s.capacity, 24))
 	}
 
 	return a
@@ -128,10 +165,10 @@ func (p *VertexPool) admissionEpoch(key string) uint64 {
 		return 0
 	}
 
-	p.admissionMu.Lock()
-	defer p.admissionMu.Unlock()
+	s := p.lockAdmission(key)
+	defer p.unlockAdmission(s)
 
-	if a := p.admissions[key]; a != nil {
+	if a := s.entries[key]; a != nil {
 		return a.epoch
 	}
 
@@ -139,10 +176,10 @@ func (p *VertexPool) admissionEpoch(key string) uint64 {
 }
 
 func (p *VertexPool) ownsCreation(key string, t Tip) bool {
-	p.admissionMu.Lock()
-	defer p.admissionMu.Unlock()
+	s := p.lockAdmission(key)
+	defer p.unlockAdmission(s)
 
-	return p.admissions[key].owns(t)
+	return s.entries[key].owns(t)
 }
 
 // A publisher that has selected dependencies keeps the admission live until
@@ -152,9 +189,9 @@ func (p *VertexPool) holdAdmission(key string) {
 		return
 	}
 
-	p.admissionMu.Lock()
+	s := p.lockAdmission(key)
 	p.admissionLocked(key).writers++
-	p.admissionMu.Unlock()
+	p.unlockAdmission(s)
 }
 
 func (p *VertexPool) finishPublication(key string) {
@@ -162,19 +199,20 @@ func (p *VertexPool) finishPublication(key string) {
 		return
 	}
 
-	p.admissionMu.Lock()
-	a := p.admissions[key]
+	s := p.lockAdmission(key)
+	a := s.entries[key]
 	a.writers--
 	p.forgetEmptyLocked(key, a)
-	p.admissionMu.Unlock()
+	p.unlockAdmission(s)
 }
 
 func (e *Engine) detachAdmission(key string) (*keyAdmission, bool) {
 	p := e.effectCache
-	p.admissionMu.Lock()
-	defer p.admissionMu.Unlock()
 
-	a := p.admissions[key]
+	s := p.lockAdmission(key)
+	defer p.unlockAdmission(s)
+
+	a := s.entries[key]
 	if a != nil && a.writers != 0 {
 		return nil, false
 	}
@@ -182,16 +220,16 @@ func (e *Engine) detachAdmission(key string) (*keyAdmission, bool) {
 	e.dropSubscription(key)
 	// Detach in constant time under the trie lock. The governor can shrink
 	// the active map after this batch has left the eviction path.
-	delete(p.admissions, key)
+	delete(s.entries, key)
 	p.evictionEpoch.Add(1)
 
 	return a, true
 }
 
 func (p *VertexPool) releaseAdmission(key string, a *keyAdmission) {
-	p.admissionMu.Lock()
-	p.vertexBytes.Add(resizeOwnershipMap(&p.admissions, &p.admissionCapacity, 24))
-	p.admissionMu.Unlock()
+	s := p.lockAdmission(key)
+	p.vertexBytes.Add(resizeOwnershipMap(&s.entries, &s.capacity, 24))
+	p.unlockAdmission(s)
 
 	if a == nil {
 		return

@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/swytchdb/engine/keytrie"
+
 	"github.com/swytchdb/engine/effects"
 )
 
@@ -19,7 +21,7 @@ func loadRelationshipGraph(t *testing.T, e *effects.Engine) (*Graph, *effects.Co
 		t.Fatal(err)
 	}
 
-	g, err := GraphFromSnapshot("links", snap, tips)
+	g, err := GraphFromSnapshot(keytrie.LogicalAddress("links"), snap, tips)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,9 +47,9 @@ func TestGraphRelationshipSlotOrder(t *testing.T) {
 			e := scalarTestEngine(t)
 			seedAPIGraph(t, e, "links")
 			g, c := loadRelationshipGraph(t, e)
-			from := g.CreateNode("from", NewString("source"))
-			z := g.CreateNode("z", NewString("old"))
-			a := g.CreateNode("a", NewString("replacement"))
+			from := g.CreateNode(keytrie.InternalKey("links", "from"), NewString("source"))
+			z := g.CreateNode(keytrie.InternalKey("links", "z"), NewString("old"))
+			a := g.CreateNode(keytrie.InternalKey("links", "a"), NewString("replacement"))
 			fromAddress, zAddress, aAddress := string(from.Address()), string(z.Address()), string(a.Address())
 			g.Link(from, z, direction)
 			g.Link(from, a, direction)
@@ -114,8 +116,8 @@ func TestGraphUnlinkPreservesConcurrentAppend(t *testing.T) {
 			e := scalarTestEngine(t)
 			seedAPIGraph(t, e, "links")
 			g, c := loadRelationshipGraph(t, e)
-			from := g.CreateNode("from", NewString("source"))
-			to := g.CreateNode("to", NewString("target"))
+			from := g.CreateNode(keytrie.InternalKey("links", "from"), NewString("source"))
+			to := g.CreateNode(keytrie.InternalKey("links", "to"), NewString("target"))
 			fromAddress, toAddress := string(from.Address()), string(to.Address())
 			g.Link(from, to, Down)
 			commitRelationshipGraph(t, g, c)

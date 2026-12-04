@@ -83,7 +83,7 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 
 	for _, tip := range order {
 		eff := records[tip]
-		if err := e.putIngested(tip, eff, 0); err != nil {
+		if err := e.putIngested(tip, eff); err != nil {
 			return nil, err
 		}
 

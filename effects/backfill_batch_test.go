@@ -117,7 +117,7 @@ func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
 	defer func() { _ = e.Close() }()
 
 	latest, concurrent := binds[len(binds)-1], Tip{9, 1}
-	if err := e.effectCache.Put(concurrent, scalarSet("b", "concurrent")); err != nil {
+	if err := e.effectCache.Put(concurrent, residentScalarSet("b", "concurrent")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -196,7 +196,7 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 		requireCutTips(t, e.index.Contains("b").Tips(), []Tip{bind, old})
 	}
 
-	bridge := scalarSet("b", "bridge")
+	bridge := residentScalarSet("b", "bridge")
 
 	bridge.Deps = toPbRefs([]Tip{old})
 	if err := e.effectCache.Put(missing, bridge); err != nil {

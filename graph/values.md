@@ -132,7 +132,13 @@ messages.Append("World")
 They implement Value. `ListType(codec)`, `MapType(codec)`, and `StringSetType`
 provide factories for loading and generic composition. The generator targets
 these same types, factories, and codecs, with no generated-code dependency in
-the runtime library. Ordered operations still delegate to ListEffect.
+the runtime library. Positional list operations delegate to ListEffect.
+
+Declare a field as `entries: list<bytes> lexical` to order entries by the
+unsigned bytes of their IDs. The accessor provides `Put(id, value)`,
+`Remove(id)`, and `Entries` for ordered iteration. Replacing a payload
+preserves the entry's position. Each mutation carries the engine's `LEXICAL`
+merge rule. Use `LexicalListType(codec)` for standalone and generic values.
 
 This iteration retains materialized scalar collection APIs: e.g. NewList with
 StringCodec returns `*ListField[string]`, whose Values returns `[]string`.
@@ -140,6 +146,30 @@ It does not yet implement lists of retained runtime element instances such as
 `List[*String]`. Collection elements do not acquire independently mutable runtime
 handles through Get. The new Value contract applies to the collection itself;
 element-level runtime composition remains a separate step.
+
+A `map<string, T> lexical` field uses unsigned key bytes for ordering,
+including empty and binary strings. Use `Set`, `Remove`, and `Get` for
+individual keys. `Floor(key)` reads the value at the greatest key at or below
+the bound. `SeekGE(key)` returns a cursor on the first key at or above it.
+The cursor retains its snapshot across later edits. Check `Valid()` before
+reading `Key()` or `Value()`, and call `Next()` to advance. Only `Value()`
+decodes the payload. Live lexical map entries occupy one sorted slice.
+
+Use `entries: map<string, bytes> [lexical, latch]` to expose both
+`entries.Set(key, value)` and `entries.SetLatched(key, defaultValue)`.
+An ordinary map can declare `[latch]`. A scalar such as `label: string latch`
+exposes `SetLabel` and `SetLabelLatched`. Empty bytes, false, and zero are
+present values. Removing an entry allows a later default to initialize it again.
+
+A default supplies the base when its causal past contains no value. A surviving
+default carries the LATCH merge rule. Concurrent defaults for one entry use
+canonical fork order. A competing absolute set supersedes the default.
+A competing increment of 2 and a default of 10 yield an absolute 12 (LWW).
+An increment of 2 **followed by** that default retains its additive value of 2.
+Lexical maps retain LEXICAL at the collection level and the value rule per entry.
+
+Existing schemas and snapshots remain readable. All folding peers must support
+LATCH before applications emit it.
 
 ## Generated values and generics
 
@@ -212,7 +242,7 @@ Node is still a graph-aware wrapper, not an ordinary Value.
 `AttachLeft`, `AttachRight`, `SetRegion`, `Address`, and `Delete`.
 Its value, regions, and relationships are composed by `NodeFields<T>`, generated
 from [node.effects](node.effects). The wrapper supplies the internal node address
-and observed graph/node tips when emitting. It does not implement Value or Emits.
+and observed node tips to ordinary `Context.Emit`. It does not implement Value or Emits.
 
 ```text
 type NodeFields<T> {
@@ -230,6 +260,8 @@ value occupies the root keyed entry `value`; a composite or collection value
 occupies the `value` partition and its descendants. Regions and relationships
 occupy `regions`, `up`, `down`, `left`, and `right` partitions. This changes the
 older scalar-in-a-partition node layout; existing data is not migrated.
+`Graph.CreateNode(address, value)` accepts an existing complete address unchanged.
+The caller or algorithm chooses node identities.
 `Graph.GetNode(address, ctx, typ)` loads the generated body using a runtime Type:
 
 ```go
@@ -258,9 +290,9 @@ the original standalone value.
 snapshot or implicitly clearing an existing subtree. Node deletion is emitted
 after all body mutations. A fresh builder can reuse the deleted address.
 
-Commit a new graph's descriptor first, then load a fresh Graph with its observed
-snapshot and tips before attaching nodes. Generation does not change that
-lifecycle. Regenerate the body from the repository root with `go generate ./graph`.
+Descriptor and node effects can be emitted in the same operation. The caller
+chooses transaction boundaries; ordinary Bind supplies the cross-address
+transactional relationship. Regenerate the body with `go generate ./graph`.
 
 ## Generated descriptor body
 
@@ -273,7 +305,7 @@ type DescriptorFields {
 }
 ```
 
-`NewDescriptor` wraps that generated body with a logical graph key, observed tips,
+`NewDescriptor` wraps that generated body with an opaque address, observed tips,
 and `TYPE_GRAPH` initialization. `AddEntryPoint`, `RemoveEntryPoint`, and
 `GetEntryPoint` operate on its shared entry-point map. The generated accessor is
 `EntryPoint()`; the storage partition remains `entry_point`.
@@ -288,6 +320,9 @@ operations. It does not embed Emits or expose Runtime, EmitPartition, or ordinar
 value effects. Descriptor metadata wrappers and decoding are not currently part
 of this API.
 
-Commit descriptor initialization before creating nodes, then read fresh descriptor
-tips. Emission consumes the descriptor and its aliases, including on error.
+Descriptor APIs accept complete addresses. Use `keytrie.LogicalAddress` at an
+application-name boundary; existing addresses pass through unchanged. Load the
+descriptor with `Context.GetSnapshotInternal` in the same context as its nodes.
+Entry points store target addresses without deriving them from graph relationships.
+Emission consumes the descriptor and its aliases, including on error.
 `go generate ./graph` regenerates both graph bodies.

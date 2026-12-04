@@ -82,7 +82,7 @@ func TestDAGPrepareReplacesPreviousTraversal(t *testing.T) {
 	e := newSnapshotEngine(newSnapshotLog())
 	tip := Tip{1, 1}
 
-	eff := &pb.Effect{Key: []byte("key"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}}
+	eff := &pb.Effect{IKey: []byte(logicalAddress("key")), Key: []byte("key"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}}
 	if err := e.effectCache.Put(tip, eff); err != nil {
 		t.Fatal(err)
 	}

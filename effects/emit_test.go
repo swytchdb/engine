@@ -1061,6 +1061,7 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	// false (loser is not in our DAG ancestry).
 	loserBindHlc := timestamppb.New(time.Unix(0, 50))
 	if err := e.effectCache.Put(loserBindOffset, &pb.Effect{
+		IKey:           []byte(logicalAddress(sharedKey)),
 		TxnId:          loserTxnID,
 		NodeId:         uint64(loserNodeID),
 		Hlc:            loserBindHlc,
@@ -1071,8 +1072,8 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 			OriginatorNodeId: uint64(loserNodeID),
 			Subscribers:      subscribers,
 			Keys: []*pb.TransactionalBindEffect_KeyBind{
-				{Key: []byte(sharedKey), NewTip: toPbRef(loserDataShared)},
-				{Key: []byte(loserOnlyKey), NewTip: toPbRef(loserDataLoserOnly)},
+				{Key: []byte(logicalAddress(sharedKey)), NewTip: toPbRef(loserDataShared)},
+				{Key: []byte(logicalAddress(loserOnlyKey)), NewTip: toPbRef(loserDataLoserOnly)},
 			},
 		}},
 	}); err != nil {
@@ -1083,6 +1084,7 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	// just its envelope. Supply the effects referenced by this fixture.
 	for tip, key := range map[Tip]string{loserDataShared: sharedKey, loserDataLoserOnly: loserOnlyKey} {
 		eff := dataEffect(key)
+		eff.IKey = []byte(logicalAddress(key))
 
 		eff.TxnId = loserTxnID
 		if err := e.effectCache.Put(tip, eff); err != nil {
@@ -1708,6 +1710,13 @@ func TestGetSnapshot_ExcludesPendingTxTips(t *testing.T) {
 }
 
 // --- SSI snapshot tests ---
+
+func residentScalarSet(key, value string) *pb.Effect {
+	eff := scalarSet(key, value)
+	eff.IKey = []byte(logicalAddress(key))
+
+	return eff
+}
 
 func scalarSet(key, value string) *pb.Effect {
 	return &pb.Effect{

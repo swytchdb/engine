@@ -27,6 +27,7 @@ func TestBindEvidenceUsesReconstructionBoundary(t *testing.T) {
 			Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("value"))},
 		},
 	} {
+		eff.IKey = []byte(logicalAddress(string(eff.GetKey())))
 		if err := e.effectCache.Put(tip, eff); err != nil {
 			t.Fatal(err)
 		}

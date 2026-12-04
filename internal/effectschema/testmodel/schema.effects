@@ -41,3 +41,10 @@ type Link<T> {
     value: T
     next: Link<T>
 }
+
+type Defaults {
+    count: int64 [additive, latch]
+    label: string latch
+    values: map<string, bytes> [lexical, latch]
+    flags: map<string, bool> [latch]
+}

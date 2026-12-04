@@ -71,7 +71,6 @@ func (e *Engine) startMemoryGovernor(targetBytes int64) {
 	if e.tier != nil {
 		e.tier.policy.wake = make(chan struct{}, 1)
 		stop := e.memGovStop
-		e.memGovWg.Go(func() { e.reclaimFlushedGraphs(stop) })
 		e.memGovWg.Go(func() { e.monitorStorageRedundancy(stop) })
 		e.memGovWg.Go(func() { e.protectStoredGraphs(stop) })
 	}

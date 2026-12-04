@@ -32,6 +32,15 @@ func (s *String) Set(value string) *String {
 	return s
 }
 
+// SetLatched supplies a default for an absent value.
+func (s *String) SetLatched(value string) *String {
+	d := StringCodec.Encode(value)
+	d.Merge = pb.MergeRule_LATCH
+	s.Runtime().apply([]*pb.Effect{{Kind: &pb.Effect_Data{Data: d}}})
+
+	return s
+}
+
 // Bytes is a standalone Swytch []byte value. It retains its identity and
 // pending operations when composed. Emission consumes all sharing values.
 // It is not safe for concurrent mutation. Snapshots seed reads, not effects.
@@ -56,6 +65,15 @@ func (s *Bytes) Value() []byte { return append([]byte(nil), s.current().GetScala
 // Set queues a replacement in place and returns this same value.
 func (s *Bytes) Set(value []byte) *Bytes {
 	s.Runtime().apply([]*pb.Effect{{Kind: &pb.Effect_Data{Data: &pb.DataEffect{Op: pb.EffectOp_INSERT_OP, Value: &pb.DataEffect_Raw{Raw: append([]byte(nil), value...)}}}}})
+
+	return s
+}
+
+// SetLatched supplies a default for an absent value.
+func (s *Bytes) SetLatched(value []byte) *Bytes {
+	d := BytesCodec.Encode(value)
+	d.Merge = pb.MergeRule_LATCH
+	s.Runtime().apply([]*pb.Effect{{Kind: &pb.Effect_Data{Data: d}}})
 
 	return s
 }
@@ -88,6 +106,15 @@ func (s *Int64) Set(value int64) *Int64 {
 	return s
 }
 
+// SetLatched supplies a default for an absent value.
+func (s *Int64) SetLatched(value int64) *Int64 {
+	d := Int64Codec.Encode(value)
+	d.Merge = pb.MergeRule_LATCH
+	s.Runtime().apply([]*pb.Effect{{Kind: &pb.Effect_Data{Data: d}}})
+
+	return s
+}
+
 // Float64 is a standalone Swytch float64 value. It retains its identity and
 // pending operations when composed. Emission consumes all sharing values.
 // It is not safe for concurrent mutation. Snapshots seed reads, not effects.
@@ -112,6 +139,15 @@ func (s *Float64) Value() float64 { return s.current().GetScalar().GetFloatVal()
 // Set queues a replacement in place and returns this same value.
 func (s *Float64) Set(value float64) *Float64 {
 	s.Runtime().apply([]*pb.Effect{{Kind: &pb.Effect_Data{Data: &pb.DataEffect{Op: pb.EffectOp_INSERT_OP, Value: &pb.DataEffect_FloatVal{FloatVal: value}}}}})
+
+	return s
+}
+
+// SetLatched supplies a default for an absent value.
+func (s *Float64) SetLatched(value float64) *Float64 {
+	d := Float64Codec.Encode(value)
+	d.Merge = pb.MergeRule_LATCH
+	s.Runtime().apply([]*pb.Effect{{Kind: &pb.Effect_Data{Data: d}}})
 
 	return s
 }
@@ -144,6 +180,15 @@ func (s *Uint32) Set(value uint32) *Uint32 {
 	return s
 }
 
+// SetLatched supplies a default for an absent value.
+func (s *Uint32) SetLatched(value uint32) *Uint32 {
+	d := Uint32Codec.Encode(value)
+	d.Merge = pb.MergeRule_LATCH
+	s.Runtime().apply([]*pb.Effect{{Kind: &pb.Effect_Data{Data: d}}})
+
+	return s
+}
+
 // Uint8 is a standalone Swytch uint8 value. It retains its identity and
 // pending operations when composed. Emission consumes all sharing values.
 // It is not safe for concurrent mutation. Snapshots seed reads, not effects.
@@ -168,6 +213,15 @@ func (s *Uint8) Value() uint8 { return uint8(s.current().GetScalar().GetIntVal()
 // Set queues a replacement in place and returns this same value.
 func (s *Uint8) Set(value uint8) *Uint8 {
 	s.Runtime().apply([]*pb.Effect{{Kind: &pb.Effect_Data{Data: &pb.DataEffect{Op: pb.EffectOp_INSERT_OP, Value: &pb.DataEffect_IntVal{IntVal: int64(value)}}}}})
+
+	return s
+}
+
+// SetLatched supplies a default for an absent value.
+func (s *Uint8) SetLatched(value uint8) *Uint8 {
+	d := Uint8Codec.Encode(value)
+	d.Merge = pb.MergeRule_LATCH
+	s.Runtime().apply([]*pb.Effect{{Kind: &pb.Effect_Data{Data: d}}})
 
 	return s
 }
@@ -201,6 +255,15 @@ func (s *Bool) Set(value bool) *Bool {
 	}
 
 	s.Runtime().apply([]*pb.Effect{{Kind: &pb.Effect_Data{Data: &pb.DataEffect{Op: pb.EffectOp_INSERT_OP, Value: &pb.DataEffect_IntVal{IntVal: encoded}}}}})
+
+	return s
+}
+
+// SetLatched supplies a default for an absent value.
+func (s *Bool) SetLatched(value bool) *Bool {
+	d := BoolCodec.Encode(value)
+	d.Merge = pb.MergeRule_LATCH
+	s.Runtime().apply([]*pb.Effect{{Kind: &pb.Effect_Data{Data: d}}})
 
 	return s
 }

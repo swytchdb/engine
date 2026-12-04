@@ -10,6 +10,13 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 )
 
+func residentFrontierEffect(id uint64, deps ...uint64) *pb.Effect {
+	eff := frontierEffect(id, deps...)
+	eff.IKey = []byte(logicalAddress("k"))
+
+	return eff
+}
+
 func frontierEffect(id uint64, deps ...uint64) *pb.Effect {
 	eff := &pb.Effect{
 		Key: []byte("k"), NodeId: 7, Hlc: sTs(int64(id)),
@@ -134,19 +141,19 @@ func TestBackfillFrontierBindKeys(t *testing.T) {
 				preSubscribe(e, "k", "other")
 				e.broadcaster = &mockBroadcaster{}
 				other := frontierEffect(2)
-				other.Key = []byte("other")
+				other.Key, other.IKey = []byte("other"), []byte(logicalAddress("other"))
 				bind := frontierEffect(3)
-				bind.Key = []byte(canonical)
+				bind.Key, bind.IKey = []byte(canonical), []byte(logicalAddress(canonical))
 				bind.Kind = &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
 					Keys: []*pb.TransactionalBindEffect_KeyBind{
-						{Key: []byte("k"), NewTip: toPbRef(Tip{7, 1})},
-						{Key: []byte("other"), NewTip: toPbRef(Tip{7, 2})},
+						{Key: []byte(logicalAddress("k")), NewTip: toPbRef(Tip{7, 1})},
+						{Key: []byte(logicalAddress("other")), NewTip: toPbRef(Tip{7, 2})},
 					},
 				}}
 				child := frontierEffect(4, 3)
 
-				child.Key = []byte("other")
-				for i, eff := range []*pb.Effect{frontierEffect(1), other, bind, child} {
+				child.Key, child.IKey = []byte("other"), []byte(logicalAddress("other"))
+				for i, eff := range []*pb.Effect{residentFrontierEffect(1), other, bind, child} {
 					if err := e.effectCache.Put(Tip{7, uint64(i + 1)}, eff); err != nil {
 						t.Fatal(err)
 					}
@@ -201,6 +208,7 @@ func TestBackfillFrontierSingleAdvertisedTip(t *testing.T) {
 
 				bc.fetchable[tip] = wireEffect(eff)
 				if cached {
+					eff.IKey = []byte(logicalAddress("k"))
 					if err := e.effectCache.Put(tip, eff); err != nil {
 						t.Fatal(err)
 					}

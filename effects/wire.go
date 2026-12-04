@@ -69,14 +69,37 @@ func effectForWire(eff *pb.Effect) *pb.Effect {
 	}
 
 	state := eff.GetSnapshot().GetState()
-	if len(state.GetNetAdds()) > 0 || len(state.GetNetRemoves()) > 0 {
+	if needsKeyEncoding(state) {
 		clone := proto.Clone(eff).(*pb.Effect)
-		sanitizeReducedKeys(clone.GetSnapshot().GetState())
+		state = clone.GetSnapshot().GetState()
+		sanitizeReducedKeys(state)
+
+		for _, part := range state.GetPartitions() {
+			if part.GetMerge() == pb.MergeRule_LEXICAL {
+				sanitizeReducedKeys(part)
+			}
+		}
 
 		return clone
 	}
 
 	return eff
+}
+
+// Legacy partition maps were sent verbatim. Lexical partitions can carry
+// arbitrary binary element IDs in NetRemoves, just like root collections.
+func needsKeyEncoding(state *pb.ReducedEffect) bool {
+	if len(state.GetNetAdds()) > 0 || len(state.GetNetRemoves()) > 0 {
+		return true
+	}
+
+	for _, part := range state.GetPartitions() {
+		if part.GetMerge() == pb.MergeRule_LEXICAL && len(part.GetNetRemoves()) > 0 {
+			return true
+		}
+	}
+
+	return false
 }
 
 // UnmarshalEffect parses wire bytes into eff and reverses the hex encoding
@@ -88,15 +111,15 @@ func UnmarshalEffect(data []byte, eff *pb.Effect) error {
 
 	if snap := eff.GetSnapshot(); snap != nil && snap.GetState() != nil {
 		desanitizeReducedKeys(snap.GetState())
+
+		for _, part := range snap.GetState().GetPartitions() {
+			if part.GetMerge() == pb.MergeRule_LEXICAL {
+				desanitizeReducedKeys(part)
+			}
+		}
 	}
 
-	if err := prepareEffectAddress(eff); err != nil {
-		return err
-	}
-
-	normalizeFlushEffect(eff)
-
-	return nil
+	return prepareEffectAddress(eff)
 }
 
 // sanitizeReducedKeys hex-encodes the keys of NetAdds and NetRemoves in

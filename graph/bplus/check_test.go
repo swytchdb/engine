@@ -25,10 +25,10 @@ func checkTree(t *Tree, c *effects.Context) (treeStats, error) {
 
 	var (
 		leaves []*node
-		walk   func(string, string, int) ([]byte, []byte, error)
+		walk   func(string, string, int, []byte, []byte) ([]byte, []byte, error)
 	)
 
-	walk = func(address, parent string, depth int) ([]byte, []byte, error) {
+	walk = func(address, parent string, depth int, lower, upper []byte) ([]byte, []byte, error) {
 		if seen[address] {
 			return nil, nil, fmt.Errorf("%w: multiply referenced/cyclic page", ErrCorrupt)
 		}
@@ -46,7 +46,13 @@ func checkTree(t *Tree, c *effects.Context) (treeStats, error) {
 			return nil, nil, fmt.Errorf("%w: parent link", ErrCorrupt)
 		}
 
-		if parent != "" && len(n.Keys) < o.minimum(n) {
+		for _, key := range n.Keys {
+			if lower != nil && bytes.Compare(key, lower) < 0 || upper != nil && bytes.Compare(key, upper) >= 0 {
+				return nil, nil, fmt.Errorf("%w: key %x outside routing interval [%x,%x)", ErrCorrupt, key, lower, upper)
+			}
+		}
+
+		if !t.v2 && parent != "" && len(n.Keys) < o.minimum(n) {
 			return nil, nil, fmt.Errorf("%w: page underflow", ErrCorrupt)
 		}
 
@@ -61,7 +67,7 @@ func checkTree(t *Tree, c *effects.Context) (treeStats, error) {
 
 			leaves = append(leaves, n)
 			if len(n.Keys) == 0 {
-				if parent != "" {
+				if !t.v2 && parent != "" {
 					return nil, nil, fmt.Errorf("%w: empty nonroot leaf", ErrCorrupt)
 				}
 
@@ -78,14 +84,23 @@ func checkTree(t *Tree, c *effects.Context) (treeStats, error) {
 		var minimum, maximum []byte
 
 		for i, child := range n.Children {
-			low, high, err := walk(child, n.address, depth+1)
+			lo, hi := lower, upper
+			if i > 0 {
+				lo = n.Keys[i-1]
+			}
+
+			if i < len(n.Keys) {
+				hi = n.Keys[i]
+			}
+
+			low, high, err := walk(child, n.address, depth+1, lo, hi)
 			if err != nil {
 				return nil, nil, err
 			}
 
 			if i == 0 {
 				minimum = low
-			} else if !bytes.Equal(n.Keys[i-1], low) || bytes.Compare(maximum, low) >= 0 {
+			} else if !t.v2 && (!bytes.Equal(n.Keys[i-1], low) || bytes.Compare(maximum, low) >= 0) {
 				return nil, nil, fmt.Errorf("%w: separator or child range", ErrCorrupt)
 			}
 
@@ -94,7 +109,7 @@ func checkTree(t *Tree, c *effects.Context) (treeStats, error) {
 
 		return minimum, maximum, nil
 	}
-	if _, _, err := walk(t.RootAddress(), "", 1); err != nil {
+	if _, _, err := walk(t.RootAddress(), "", 1, nil, nil); err != nil {
 		return treeStats{}, err
 	}
 

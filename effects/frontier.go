@@ -159,7 +159,6 @@ type closureOperation struct {
 	admitted         ingestedFrontiers // explicit candidates in this publication batch
 	evictionEpoch    uint64
 	admissionEpoch   uint64
-	generation       uint64
 	reclaimed        uint64
 	cacheUsed        bool
 	cacheDisabled    bool
@@ -181,8 +180,7 @@ type closureOperation struct {
 
 func newClosureOperation(e *Engine, attempted map[Tip]error) *closureOperation {
 	op := &closureOperation{
-		generation: e.flushGeneration.Load(),
-		engine:     e, attempted: attempted, work: make(map[string]*closureWork),
+		engine: e, attempted: attempted, work: make(map[string]*closureWork),
 		cas: e.index.InsertInternal,
 	}
 	if e.effectCache != nil {
@@ -237,6 +235,11 @@ func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex
 		return true
 	}
 
+	pool := op.engine.effectCache
+
+	shard := pool.lockAdmission(key)
+	defer pool.unlockAdmission(shard)
+
 	v.creationMu.Lock()
 	defer v.creationMu.Unlock()
 
@@ -244,7 +247,7 @@ func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex
 		return false
 	}
 
-	if op.engine.effectCache.ownsCreation(key, tip) || !effectHasAddress(v.eff, key) {
+	if shard.entries[key].owns(tip) || !effectHasAddress(v.eff, key) {
 		return true
 	}
 

@@ -399,6 +399,7 @@ func TestDefeatedCompetitor_TheirBindReachableViaDeps_NotDefeated(t *testing.T) 
 
 	theirBindHLC := tTs(50)
 	if err := e.effectCache.Put(theirBindOffset, &pb.Effect{
+		IKey:           []byte(logicalAddress("")),
 		TxnId:          theirTxnID,
 		NodeId:         5,
 		Hlc:            theirBindHLC,
@@ -414,7 +415,7 @@ func TestDefeatedCompetitor_TheirBindReachableViaDeps_NotDefeated(t *testing.T) 
 	// Our bind: causally-after theirs. Deps include theirBindOffset.
 	ourBindOffset := Tip{42, 200}
 	if err := e.effectCache.Put(ourBindOffset, &pb.Effect{
-		Key:  []byte("k"),
+		Key: []byte("k"), IKey: []byte(logicalAddress("k")),
 		Deps: []*pb.EffectRef{{NodeId: 5, Offset: 100}},
 	}); err != nil {
 		t.Fatalf("Put: %v", err)
@@ -462,6 +463,7 @@ func TestDefeatedCompetitor_DetailDepsReferenceOurNewTip_StillCompetes(t *testin
 
 	theirBindHLC := tTs(200)
 	if err := e.effectCache.Put(theirBindOffset, &pb.Effect{
+		IKey:           []byte(logicalAddress("")),
 		TxnId:          theirTxnID,
 		NodeId:         5,
 		Hlc:            theirBindHLC,
@@ -517,6 +519,7 @@ func TestDefeatedCompetitor_ConcurrentHigherHash_Defeated(t *testing.T) {
 
 	theirBindHLC := tTs(50)
 	if err := e.effectCache.Put(theirBindOffset, &pb.Effect{
+		IKey:           []byte(logicalAddress("")),
 		TxnId:          theirTxnID,
 		NodeId:         5,
 		Hlc:            theirBindHLC,
@@ -532,6 +535,7 @@ func TestDefeatedCompetitor_ConcurrentHigherHash_Defeated(t *testing.T) {
 	// Our bind: NOT reachable to theirs. Independent deps.
 	ourBindOffset := Tip{42, 200}
 	if err := e.effectCache.Put(ourBindOffset, &pb.Effect{
+		IKey: []byte(logicalAddress("")),
 		Deps: []*pb.EffectRef{{NodeId: 7, Offset: 50}},
 	}); err != nil {
 		t.Fatalf("Put: %v", err)

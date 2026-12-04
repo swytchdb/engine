@@ -273,7 +273,7 @@ func TestCrossKeyClosureEquivalentDiscovery(t *testing.T) {
 					}
 
 					eff, _ := pool.Get(incoming)
-					if err := e.putIngested(incoming, eff, proto.Size(eff)); err != nil {
+					if err := e.putIngested(incoming, eff); err != nil {
 						t.Fatal(err)
 					}
 

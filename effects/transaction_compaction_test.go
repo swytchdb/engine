@@ -128,8 +128,8 @@ func TestTransactionBuildsOnReadSnapshot(t *testing.T) {
 					}
 				}
 
-				// Rollback removes the read marker, but the committed read snapshot
-				// remains the transaction's equivalent frontier and needs no rebuild.
+				// The read marker and its committed snapshot remain the transaction's
+				// observed frontier across rollback.
 				tx.RestoreSavepoint(savepoint)
 
 				value, again, err := tx.GetSnapshot("key")

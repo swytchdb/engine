@@ -337,3 +337,76 @@ func (v *Link[T]) Next() *Link[T] { return graph.Bind(&v.Composite, "next", Link
 
 // SetNext composes a standalone value, retaining its identity and pending edits.
 func (v *Link[T]) SetNext(value *Link[T]) error { return v.Composite.Set("next", value) }
+
+// Defaults is a runtime composite. It works standalone and when composed.
+// Emission consumes the sharing values; do not copy or concurrently mutate it.
+type Defaults struct {
+	graph.Composite
+}
+
+var _ graph.Value = (*Defaults)(nil)
+
+// NewDefaults constructs an empty value without queuing effects.
+func NewDefaults() *Defaults { return &Defaults{} }
+
+// DefaultsType is the runtime type descriptor, usable without a schema at runtime.
+var DefaultsType = graph.Type[*Defaults]{New: NewDefaults}
+
+// DefaultsFromSnap loads an immutable snapshot without emitting it as data.
+func DefaultsFromSnap(snapshot *pb.ReducedEffect) (*Defaults, error) {
+	return DefaultsType.FromSnapshot(snapshot)
+}
+
+// CountValue returns the standard runtime value for this field.
+func (v *Defaults) CountValue() *graph.Int64 {
+	return graph.Bind(&v.Composite, "count", graph.Int64Type)
+}
+
+// Count materializes the current local value.
+func (v *Defaults) Count() int64 { return v.CountValue().Value() }
+
+// AddCount queues a additive operation and returns the same composite.
+func (v *Defaults) AddCount(value int64) *Defaults { v.CountValue().Add(value); return v }
+
+// SetCount queues an absolute replacement.
+func (v *Defaults) SetCount(value int64) *Defaults { v.CountValue().Set(value); return v }
+
+// SetCountLatched supplies a default for an absent field.
+func (v *Defaults) SetCountLatched(value int64) *Defaults { v.CountValue().SetLatched(value); return v }
+
+// LabelValue returns the standard runtime value for this field.
+func (v *Defaults) LabelValue() *graph.String {
+	return graph.Bind(&v.Composite, "label", graph.StringType)
+}
+
+// Label materializes the current local value.
+func (v *Defaults) Label() string { return v.LabelValue().Value() }
+
+// SetLabel queues a replace operation and returns the same composite.
+func (v *Defaults) SetLabel(value string) *Defaults { v.LabelValue().Set(value); return v }
+
+// SetLabelLatched supplies a default for an absent field.
+func (v *Defaults) SetLabelLatched(value string) *Defaults {
+	v.LabelValue().SetLatched(value)
+	return v
+}
+
+// Values returns the retained runtime value; edits participate in this composite.
+func (v *Defaults) Values() *graph.LatchedLexicalMapField[[]byte] {
+	return graph.Bind(&v.Composite, "values", graph.LatchedLexicalMapType(graph.BytesCodec))
+}
+
+// SetValues composes a standalone value, retaining its identity and pending edits.
+func (v *Defaults) SetValues(value *graph.LatchedLexicalMapField[[]byte]) error {
+	return v.Composite.Set("values", value)
+}
+
+// Flags returns the retained runtime value; edits participate in this composite.
+func (v *Defaults) Flags() *graph.LatchedMapField[bool] {
+	return graph.Bind(&v.Composite, "flags", graph.LatchedMapType(graph.BoolCodec))
+}
+
+// SetFlags composes a standalone value, retaining its identity and pending edits.
+func (v *Defaults) SetFlags(value *graph.LatchedMapField[bool]) error {
+	return v.Composite.Set("flags", value)
+}

@@ -56,8 +56,8 @@ func (c *Critbit[T]) PinInternal(key string) bool {
 }
 
 // UnpinInternal releases one dynamic hold on key's live leaf. A missing or deleted
-// leaf is a no-op (the key was explicitly deleted or the index flushed while
-// held — the hold died with the leaf). A negative count on a live leaf is an
+// leaf is a no-op because deleting the leaf also discards its holds.
+// A negative count on a live leaf is an
 // unpin without a matching pin: a protocol bug that would let the sweep evict
 // a key another holder still protects, so it panics like a refcount underflow.
 func (c *Critbit[T]) UnpinInternal(key string) bool {

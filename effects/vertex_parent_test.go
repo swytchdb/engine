@@ -13,7 +13,7 @@ func TestReverseHintMemoryIsBoundedAndReclaimed(t *testing.T) {
 	p := newVertexPool()
 
 	tip, parent := Tip{7, 1}, Tip{7, 2}
-	if err := p.Put(tip, cutEffect(tip)); err != nil {
+	if err := p.Put(tip, residentCutEffect(tip)); err != nil {
 		t.Fatal(err)
 	}
 

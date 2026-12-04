@@ -486,64 +486,6 @@ func (s *Store) Frontier(key string) ([]ID, error) {
 	return decodeTips(m.frontier)
 }
 
-// ReclaimKeys walks bounded manifest pages on an explicit database flush.
-// Release the reader before issuing deletes through the ordinary per-key lane.
-func (s *Store) ReclaimKeys(retired func(string) bool, stop <-chan struct{}) error {
-	for i := range s.shards {
-		sh := &s.shards[i]
-
-		cursor := []byte{}
-		for {
-			rows, err := sh.db.Query("SELECT key FROM graphs WHERE key>? ORDER BY key LIMIT 128", cursor)
-			if err != nil {
-				return err
-			}
-
-			var keys []string
-
-			for rows.Next() {
-				var key string
-				if err = rows.Scan(&key); err != nil {
-					break
-				}
-
-				keys = append(keys, key)
-			}
-
-			if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
-				return err
-			}
-
-			for _, key := range keys {
-				select {
-				case <-stop:
-					return nil
-				default:
-				}
-
-				if retired(key) {
-					batch, err := s.Delete(key)
-					if err != nil {
-						return err
-					}
-
-					if err = batch.Wait(); err != nil {
-						return err
-					}
-				}
-			}
-
-			if len(keys) < 128 {
-				break
-			}
-
-			cursor = []byte(keys[len(keys)-1])
-		}
-	}
-
-	return nil
-}
-
 func (s *Store) Keys(ctx context.Context, visit func(string) error) error {
 	return s.Inventory(ctx, func(key string, _ []ID) error { return visit(key) })
 }

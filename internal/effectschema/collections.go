@@ -162,6 +162,14 @@ func Generate(source []byte, packageName string) ([]byte, error) {
 				op := operation(f)
 				fmt.Fprintf(&b, "// %s%s queues a %s operation and returns the same composite.\nfunc (v *%s) %s%s(value %s) *%s { v.%sValue().%s(value); return v }\n\n", op, getter, f.policy, typ, op, getter, goType, typ, getter, op)
 
+				if f.latch {
+					if op != setMethod {
+						fmt.Fprintf(&b, "// Set%s queues an absolute replacement.\nfunc (v *%s) Set%s(value %s) *%s { v.%sValue().Set(value); return v }\n\n", getter, typ, getter, goType, typ, getter)
+					}
+
+					fmt.Fprintf(&b, "// Set%sLatched supplies a default for an absent field.\nfunc (v *%s) Set%sLatched(value %s) *%s { v.%sValue().SetLatched(value); return v }\n\n", getter, typ, getter, goType, typ, getter)
+				}
+
 				continue
 			}
 
@@ -177,8 +185,17 @@ func Generate(source []byte, packageName string) ([]byte, error) {
 						gt = "[]byte"
 					}
 
-					rt = "*graph." + exported(f.typ) + "Field[" + gt + "]"
-					desc = "graph." + exported(f.typ) + "Type(graph." + runtimeScalar(f.element) + "Codec)"
+					collection := exported(f.typ)
+					if f.policy == policyLexical {
+						collection = "Lexical" + collection
+					}
+
+					if f.latch {
+						collection = "Latched" + collection
+					}
+
+					rt = "*graph." + collection + "Field[" + gt + "]"
+					desc = "graph." + collection + "Type(graph." + runtimeScalar(f.element) + "Codec)"
 				}
 			} else {
 				rt = runtimeName(d, f.typ)

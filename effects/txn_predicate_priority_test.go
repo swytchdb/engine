@@ -53,7 +53,7 @@ func TestPredicateDisjointBindDoesNotRequirePriorityVerdict(t *testing.T) {
 
 					for j, key := range []string{"k", "other"} {
 						base := Tip{99, uint64(j + 1)}
-						if err := es[i].effectCache.Put(base, scalarSet(key, "base")); err != nil {
+						if err := es[i].effectCache.Put(base, residentScalarSet(key, "base")); err != nil {
 							t.Fatal(err)
 						}
 

@@ -37,6 +37,102 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
+func TestSavepointRollbackPreventsWriteSkew(t *testing.T) {
+	e := newHorizonTestEngine()
+
+	seed := e.NewContext()
+	for _, key := range []string{"x", "y"} {
+		if err := seed.Emit(scalarSet(key, "0")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := seed.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Each transaction sets its key only if the other key is zero.
+	// Rollback cannot take back the value already returned to the caller.
+	prepare := func(readKey, writeKey string) *Context {
+		t.Helper()
+
+		tx := e.NewContext()
+		tx.BeginTx()
+		sp := tx.TakeSavepoint()
+
+		value, _, err := tx.GetSnapshot(readKey)
+		if err != nil || string(value.GetScalar().GetRaw()) != "0" {
+			t.Fatalf("read %s: got %v, %v", readKey, value, err)
+		}
+
+		tx.RestoreSavepoint(sp)
+
+		if err := tx.Emit(scalarSet(writeKey, "1")); err != nil {
+			t.Fatal(err)
+		}
+
+		return tx
+	}
+
+	a := prepare("x", "y")
+	b := prepare("y", "x")
+
+	if err := a.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.Flush(); err == nil {
+		t.Fatal("both committed: A read x=0 before B wrote x=1, and B read y=0 before A wrote y=1")
+	} else if !errors.Is(err, ErrTxnAborted) {
+		t.Fatal(err)
+	}
+}
+
+func TestRolledBackReadOwnsOnlyItsMarker(t *testing.T) {
+	e := newTestEngine(&mockBroadcaster{})
+	preSubscribe(e, "missing")
+	tx := e.NewContext()
+	tx.BeginTx()
+	empty := tx.TakeSavepoint()
+
+	discarded := pendingTestEmit(t, tx, "discard")
+	if value, _, err := tx.GetSnapshot("missing"); err != nil || value != nil {
+		t.Fatalf("read missing key: %v, %v", value, err)
+	}
+
+	key := logicalAddress("missing")
+	marker := tx.keys[key].lastOffset
+	write := pendingTestEmit(t, tx, "missing")
+	tx.RestoreSavepoint(empty)
+	retained := tx.TakeSavepoint()
+	tx.RestoreSavepoint(empty)
+	tx.RestoreSavepoint(retained)
+
+	e.effectCache.drainReclaim()
+
+	for _, tip := range []Tip{discarded, write} {
+		if _, ok := e.effectCache.Get(tip); ok {
+			t.Fatalf("retaining read also retained discarded write %v", tip)
+		}
+	}
+
+	state := tx.keys[key]
+	if state == nil || state.lastOffset != marker || len(state.notifies) != 1 || state.notifies[0] == nil {
+		t.Fatalf("restored key state %+v, want the read marker %v", state, marker)
+	}
+
+	tx.Abort()
+	tx.RestoreSavepoint(retained)
+
+	if err := tx.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := e.index.ContainsInternal(key).Tips(); !slices.Equal(got, []Tip{marker}) {
+		t.Fatalf("saved read published %v, want %v", got, marker)
+	}
+}
+
 func TestNestedSavepointsPreserveSubscriptions(t *testing.T) {
 	e := newHorizonTestEngine()
 	c := e.NewContext()

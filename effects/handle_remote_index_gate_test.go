@@ -38,7 +38,7 @@ func seedRemoteBindTips(t *testing.T, e *Engine, bind *pb.TransactionalBindEffec
 	t.Helper()
 
 	for _, kb := range bind.GetKeys() {
-		eff := scalarSet(string(kb.GetKey()), "value")
+		eff := residentScalarSet(string(kb.GetKey()), "value")
 		if err := e.effectCache.Put(r(kb.GetNewTip()), eff); err != nil {
 			t.Fatal(err)
 		}

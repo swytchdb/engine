@@ -4,24 +4,16 @@
 prefixes, and embedded zero bytes. Payloads can be runtime scalars, collections,
 or generated/handwritten composites. Supply their runtime Type once:
 
-```go
-creation := engine.NewContext()
-defer creation.Abort()
-tree := critbit.Create("lookup", graph.StringType)
-if err := tree.Flush(creation); err != nil {
-    return err
-}
-if err := creation.Flush(); err != nil {
-    return err
-}
+`Create` and `Open` accept complete descriptor addresses. Convert application
+names with `keytrie.LogicalAddress`; pass existing internal addresses unchanged.
+A reference to another graph stores its existing address, like any other object.
 
-// Node writes observe the descriptor committed above.
+```go
 write := engine.NewContext()
 defer write.Abort()
-tree, err := critbit.Open("lookup", write, graph.StringType)
-if err != nil {
-    return err
-}
+write.BeginTx() // Bind provides atomicity across the objects in this operation.
+address := keytrie.LogicalAddress("lookup")
+tree := critbit.Create(address, graph.StringType)
 if err := tree.Insert("hello", graph.NewString("world")); err != nil {
     return err
 }
@@ -34,7 +26,7 @@ if err := write.Flush(); err != nil {
 
 read := engine.NewContext()
 defer read.Abort()
-tree, err = critbit.Open("lookup", read, graph.StringType)
+tree, err := critbit.Open(address, read, graph.StringType)
 if err != nil {
     return err
 }
@@ -103,7 +95,8 @@ to bits above the critical bit. The same common prefix is stored in the branch m
 This identity survives routing changes, keeping
 concurrent edits to old branches reachable. Payloads receive fresh random names
 under `value/`.
-Addresses are produced by the graph API; no payload or key needs a private codec.
+Critbit constructs these deterministic addresses and passes them to the graph
+API unchanged; relationship references never determine an object's address.
 
 Readers use the last live payload slot. Reading never reconciles, removes slots,
 or queues graph mutations. Point lookups and an exact scan lower key use direct
@@ -131,8 +124,8 @@ Deletion keeps the routing leaf with no observed Down slots. This prevents an
 older alternative path from resurrecting the deleted payload. Detached branch
 and payload nodes remain stored; physical reclamation is not implemented here.
 
-Context publication remains per key. This library does not make a multi-node
-rewrite atomic. A missing routing node or child produces `ErrIncomplete`, which
+Without a caller transaction, context publication remains per key. Begin a
+transaction when a multi-node rewrite needs atomicity. A missing routing node or child produces `ErrIncomplete`, which
 can be retried with a fresh context while publication completes. Competing writes
 need a later writer to consolidate the paths it observes; there is no background
 reconciliation.

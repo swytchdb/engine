@@ -61,7 +61,7 @@ func TestCausalIndex_AllSmallDAGs(t *testing.T) {
 			// Decreasing offsets and repeated node IDs must not imply order.
 			tips[i] = Tip{uint64(i%2 + 1), uint64(100 - i*3)}
 			if err := log.effectCache.Put(tips[i], &pb.Effect{
-				Key: []byte("k"), NodeId: tips[i][0], Hlc: sTs(int64(i)), Deps: deps,
+				Key: []byte("k"), IKey: []byte(logicalAddress("k")), NodeId: tips[i][0], Hlc: sTs(int64(i)), Deps: deps,
 				Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("v"))},
 			}); err != nil {
 				t.Fatal(err)
@@ -127,12 +127,12 @@ func TestCausalIndex_IncompleteOrCyclicHistory(t *testing.T) {
 			e := newSnapshotEngine(log)
 
 			first, second := Tip{1, 100}, Tip{1, 200}
-			if err := log.effectCache.Put(first, &pb.Effect{Deps: []*pb.EffectRef{toPbRef(second)}}); err != nil {
+			if err := log.effectCache.Put(first, &pb.Effect{IKey: []byte(logicalAddress("")), Deps: []*pb.EffectRef{toPbRef(second)}}); err != nil {
 				t.Fatal(err)
 			}
 
 			if cycle {
-				if err := log.effectCache.Put(second, &pb.Effect{Deps: []*pb.EffectRef{toPbRef(first)}}); err != nil {
+				if err := log.effectCache.Put(second, &pb.Effect{IKey: []byte(logicalAddress("")), Deps: []*pb.EffectRef{toPbRef(first)}}); err != nil {
 					t.Fatal(err)
 				}
 			}

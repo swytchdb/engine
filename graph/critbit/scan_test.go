@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/swytchdb/engine/keytrie"
+
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/graph"
@@ -15,7 +17,7 @@ import (
 )
 
 func TestScanBinaryKeysAndPendingEdits(t *testing.T) {
-	tree := Create("test", graph.StringType)
+	tree := Create(keytrie.LogicalAddress("test"), graph.StringType)
 	if entries, err := tree.Scan("", "", 0); err != nil || len(entries) != 0 {
 		t.Fatalf("empty scan: %v, %v", entries, err)
 	}
@@ -168,10 +170,10 @@ func TestScanUsesLastLiveSlots(t *testing.T) {
 	// Leave all these slots live and assert scanning does not consolidate them.
 	tree.Link(root, leaf, graph.Left)
 	tree.Link(root, branch, graph.Left)
-	replacement := tree.CreateNode("leaf/b", meta.NewCritMeta().SetIsLeaf(true).SetKey("b"))
+	replacement := tree.CreateNode(keytrie.InternalKey(tree.key, "leaf/b"), meta.NewCritMeta().SetIsLeaf(true).SetKey("b"))
 	tree.Link(branch, replacement, graph.Left)
-	first := tree.CreateNode("scan-value-first", graph.NewString("first"))
-	last := tree.CreateNode("scan-value-last", graph.NewString("last"))
+	first := tree.CreateNode(keytrie.InternalKey(tree.key, "scan-value-first"), graph.NewString("first"))
+	last := tree.CreateNode(keytrie.InternalKey(tree.key, "scan-value-last"), graph.NewString("last"))
 	tree.Link(replacement, first, graph.Down)
 	tree.Link(replacement, last, graph.Down)
 	commit(t, tree, c)
@@ -391,7 +393,7 @@ func TestScanSeekCompressedPrefixes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tree := Create("test", graph.StringType)
+			tree := Create(keytrie.LogicalAddress("test"), graph.StringType)
 			for _, key := range tt.keys {
 				if err := tree.Insert(key, graph.NewString(key)); err != nil {
 					t.Fatal(err)
@@ -423,7 +425,7 @@ func TestScanSeekMatchesSortedKeys(t *testing.T) {
 
 		return string(key)
 	}
-	tree := Create("test", graph.StringType)
+	tree := Create(keytrie.LogicalAddress("test"), graph.StringType)
 
 	keys := []string{"", "a", "a\x00", "a\x00b", "\x00", "\xff"}
 	for range 100 {

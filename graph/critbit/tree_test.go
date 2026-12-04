@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/swytchdb/engine/keytrie"
+
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/graph/critbit/meta"
@@ -15,7 +17,7 @@ import (
 )
 
 func TestInsert(t *testing.T) {
-	tree := Create("test", graph.StringType)
+	tree := Create(keytrie.LogicalAddress("test"), graph.StringType)
 	if err := tree.Insert("hello", graph.NewString("world")); err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +62,7 @@ func TestBinaryKeysReplaceDelete(t *testing.T) {
 				random.Shuffle(len(sequence), func(i, j int) { sequence[i], sequence[j] = sequence[j], sequence[i] })
 			}
 
-			tree := Create("test", graph.StringType)
+			tree := Create(keytrie.LogicalAddress("test"), graph.StringType)
 			if v, err := tree.Find("absent"); err != nil || v != nil {
 				t.Fatalf("empty lookup: %v %v", v, err)
 			}
@@ -146,7 +148,7 @@ func createStored[T graph.Value](t *testing.T, e *effects.Engine, typ graph.Type
 	t.Helper()
 
 	c := testContext(t, e)
-	if err := Create("test", typ).Flush(c); err != nil {
+	if err := Create(keytrie.LogicalAddress("test"), typ).Flush(c); err != nil {
 		t.Fatal(err)
 	}
 
@@ -159,7 +161,7 @@ func openStored[T graph.Value](t *testing.T, e *effects.Engine, typ graph.Type[T
 	t.Helper()
 	c := testContext(t, e)
 
-	tree, err := Open("test", c, typ)
+	tree, err := Open(keytrie.LogicalAddress("test"), c, typ)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -584,21 +586,21 @@ func TestOpenValidationAndDescriptorLifecycle(t *testing.T) {
 	e := testEngine(t)
 
 	c := testContext(t, e)
-	if _, err := Open("missing", c, graph.StringType); err == nil {
+	if _, err := Open(keytrie.LogicalAddress("missing"), c, graph.StringType); err == nil {
 		t.Fatal("opened missing graph")
 	}
 
-	if _, err := Open("missing", c, graph.Type[*graph.String]{}); err == nil {
+	if _, err := Open(keytrie.LogicalAddress("missing"), c, graph.Type[*graph.String]{}); err == nil {
 		t.Fatal("accepted missing factory")
 	}
 
-	creation := Create("test", graph.StringType)
+	creation := Create(keytrie.LogicalAddress("test"), graph.StringType)
 	if err := creation.Insert("key", graph.NewString("value")); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := creation.Flush(c); err == nil {
-		t.Fatal("nodes emitted before descriptor commit")
+	if err := creation.Flush(c); err != nil {
+		t.Fatal(err)
 	}
 
 	c.Abort()

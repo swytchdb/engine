@@ -104,7 +104,7 @@ func TestWriteObservationRetriesIncompleteHistory(t *testing.T) {
 		t.Fatal("missing ancestry incorrectly proved the write was observed")
 	}
 
-	if err := e.effectCache.Put(missing, &pb.Effect{Key: []byte("k"), Deps: toPbRefs([]Tip{old}), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}}); err != nil {
+	if err := e.effectCache.Put(missing, &pb.Effect{IKey: []byte(logicalAddress("k")), Key: []byte("k"), Deps: toPbRefs([]Tip{old}), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}}); err != nil {
 		t.Fatal(err)
 	}
 

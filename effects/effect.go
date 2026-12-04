@@ -47,19 +47,14 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// isServed reports whether this node is authoritative for key — subscribed to it
-// or the database epoch. Effects on served keys are pooled "owned" (PutSized seeds a
-// creation ref so a never-read key's chain survives reclaim until eviction);
+// isServed reports whether this node subscribes to key. Effects on served keys are
+// pooled "owned" (PutSized seeds a creation ref so a never-read key's chain survives reclaim until eviction);
 // effects on un-served keys are pooled as reclaimable cache (PutSizedCache, no
 // creation ref) because we fetch them only to read through (cross-key bind
 // adjudication) and can refetch from a peer. Routing ingest/fetch through this
 // keeps the invariant "an owned, creation-ref'd vertex is reachable from a tip we
 // serve", so reclaim never strands an un-served fetch as a permanent leak.
 func (e *Engine) isServed(key []byte) bool {
-	if string(key) == epochAddress {
-		return true
-	}
-
 	_, sub := e.subscriptions.Load(string(key))
 
 	return sub
@@ -68,12 +63,12 @@ func (e *Engine) isServed(key []byte) bool {
 // putIngested pools a fetched/ingested effect, taking ownership for each served
 // key in a bind, or its single key otherwise. The routing point for every ingest path
 // (HandleRemote, backfill, NACK causal-chain prefetch, getEffect's storeWireData).
-func (e *Engine) putIngested(tip Tip, eff *pb.Effect, protoLen int) error {
+func (e *Engine) putIngested(tip Tip, eff *pb.Effect) error {
 	if e.effectCache == nil {
 		return nil
 	}
 
-	if err := e.effectCache.putSized(tip, eff, protoLen, e.isServed); err != nil {
+	if err := e.effectCache.put(tip, eff, true, e.isServed); err != nil {
 		return err
 	}
 	// Preserve the actual receipt observation even when the application has
@@ -206,14 +201,9 @@ type Engine struct {
 	// already hold. One active walk per shard bounds traversal allocations.
 	closedFrontiers *clox.CloxCache[uint64, closedFrontier]
 
-	// Cached resolved value of the replicated database epoch.
-	// Used by WATCH to detect FLUSHALL/FLUSHDB between WATCH and EXEC.
-	flushGeneration atomic.Uint64
-
 	// Notification callbacks — fired after effects are durable
 	OnKeyDataAdded func(key string) // wake oldest waiter (data inserted)
 	OnKeyDeleted   func(key string) // wake all waiters (key removed)
-	OnFlushAll     func()           // wake all waiters across all keys
 	keyChanged     atomic.Pointer[func(string)]
 
 	// OnLocalEffect fires once for every effect this node mints and persists —
@@ -333,23 +323,6 @@ func (e *Engine) nextOffset() Tip {
 	seq := e.nextOff.Add(1)
 
 	return Tip{uint64(e.nodeID), seq}
-}
-
-// FlushKey is the special key used to signal a full index wipe (FLUSHDB/FLUSHALL).
-// Lives under the __swytch: namespace so it's pinned in the cache and can't
-// collide with a user-chosen key.
-const FlushKey = "__swytch:flush"
-
-// FlushIndex advances the replicated epoch and clears application keys.
-func (e *Engine) FlushIndex() error {
-	c := e.NewContext()
-	if err := c.Emit(epochIncrement()); err != nil {
-		c.Abort()
-
-		return err
-	}
-
-	return c.Flush()
 }
 
 // GetLock returns a striped lock for the given key using FNV-1a hashing.
@@ -666,7 +639,7 @@ func (e *Engine) InstallCloudTipsInternal(key string, tips []Tip, sidecar []Clou
 	defer nodeLock.release()
 
 	for _, ce := range sidecar {
-		if err := e.putIngested(ce.Tip, ce.Eff, ce.ProtoLen); err != nil {
+		if err := e.putIngested(ce.Tip, ce.Eff); err != nil {
 			return err
 		}
 	}
@@ -693,7 +666,7 @@ func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Eff
 
 	offset := e.nextOffset()
 	if e.effectCache != nil {
-		if err := e.effectCache.PutSized(offset, eff, len(data)); err != nil {
+		if err := e.effectCache.Put(offset, eff); err != nil {
 			return Tip{}, err
 		}
 	}
@@ -1017,7 +990,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 			initialTips := e.index.ContainsInternal(key)
 
 			var tipOffsets []keytrie.EffectRef
-			if initialTips != nil && (preservedByFlush(key) || sub.GetDatabaseEpoch() == e.flushGeneration.Load()) {
+			if initialTips != nil {
 				tipOffsets = initialTips.Tips()
 			}
 
@@ -1081,9 +1054,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	//
 	// SubscriptionEffects are exempt and respond with an empty ACK so
 	// ensureSubscribed isn't deadlocked when nobody yet has authority
-	// for a brand-new key. Flush-all is likewise exempt: it's a cluster
-	// control message — nobody subscribes to FlushKey, and a flush must
-	// reach every node regardless (the handler below wipes the index).
+	// for a brand-new key.
 	//
 	// TxnBinds touch multiple keys; collectSubscribers replicates them
 	// to peers subscribed to any touched key, so the gate must accept
@@ -1092,7 +1063,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	{
 		key := string(eff.GetIKey())
 		_, subscribed := e.subscription(key)
-		authoritative := subscribed || key == epochAddress || e.index.ContainsInternal(key) != nil
+		authoritative := subscribed || e.index.ContainsInternal(key) != nil
 
 		if !authoritative {
 			if bind := eff.GetTxnBind(); bind != nil {
@@ -1165,17 +1136,9 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 		}
 	}
 
-	// Bind ingestion and its response must observe one side of the local
-	// check-and-publication boundary. Fetching/decoding above needs no lock.
-	var nodeLock *nodeLockGuard
-	if eff.GetTxnBind() != nil {
-		nodeLock = e.takeNodeLock()
-		defer nodeLock.release()
-	}
-
 	// Cache deserialized effect — owned if we serve its key, reclaimable cache
 	// (no creation ref) if we only need it to read through (e.g. cross-key).
-	if err := e.putIngested(r(notify.GetOrigin()), eff, len(protoData)); err != nil {
+	if err := e.putIngested(r(notify.GetOrigin()), eff); err != nil {
 		return nil, err
 	}
 
@@ -1189,8 +1152,13 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 		e.pendingTxTips.Store(r(notify.GetOrigin()), fromPbRefs(eff.GetDeps()))
 	}
 
-	// Handle bind: remove entries from pendingTxTips (or defer via horizon)
+	// Order the bind's promise, frontier publication and response decision
+	// with local commits. Storing the received envelope above publishes no tips.
+	var nodeLock *nodeLockGuard
 	if bind := eff.GetTxnBind(); bind != nil {
+		nodeLock = e.takeNodeLock()
+		defer nodeLock.release()
+
 		slog.Debug("HandleRemote: processing remote bind", "offset", notify.GetOrigin())
 		e.handleRemoteBind(bind, r(notify.GetOrigin()), eff.GetTxnId())
 	}
@@ -1204,8 +1172,6 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	initialTips := e.index.ContainsInternal(key)
 
 	_, canonicalIndexable := e.subscription(key)
-
-	canonicalIndexable = canonicalIndexable || key == epochAddress
 
 	indexed := canonicalIndexable
 	if bind := eff.GetTxnBind(); bind != nil {
@@ -1239,6 +1205,14 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 
 	// Collect NACKs to return synchronously (replaces async SendNack calls).
 	var nacks []*pb.NackNotify
+
+	type bindNack struct {
+		key  string
+		tips []Tip
+		nack *pb.NackNotify
+	}
+
+	var bindNacks []bindNack
 
 	// Check if deps match tips → NACK if diverged.
 	// For bind effects, check EACH key's ConsumedTips against that key's
@@ -1280,7 +1254,9 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 					}
 				}
 
-				nacks = append(nacks, e.buildEnrichedNack(kbKey, notify.GetOrigin(), tips))
+				nack := e.nackWithTipDetails(kbKey, notify.GetOrigin(), tips)
+				bindNacks = append(bindNacks, bindNack{kbKey, tips, nack})
+				nacks = append(nacks, nack)
 			}
 		}
 	} else if eff.GetSubscription() == nil && initialTips != nil && len(eff.GetDeps()) > 0 {
@@ -1338,6 +1314,12 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	// The bind and its promise are installed. Priority waiting must release
 	// nodeMu so higher-priority binds and their evidence can arrive.
 	nodeLock.release()
+
+	// The decision and its tip details are fixed. Causal-chain refs are
+	// prefetch hints derived from those same tips after publication.
+	for _, response := range bindNacks {
+		response.nack.CausalChain = e.collectCausalChain(response.key, response.tips)
+	}
 
 	nacks = e.finishPriorityResponse(notify.GetOrigin(), nacks, prior)
 
@@ -1446,7 +1428,7 @@ func (e *Engine) ingestBackfill(notify *pb.OffsetNotify) error {
 		key := string(eff.GetIKey())
 		_, subscribed := e.subscription(key)
 
-		authoritative := subscribed || key == epochAddress || e.index.ContainsInternal(key) != nil
+		authoritative := subscribed || e.index.ContainsInternal(key) != nil
 		if !authoritative {
 			if bind := eff.GetTxnBind(); bind != nil {
 				for _, kb := range bind.GetKeys() {
@@ -1471,7 +1453,7 @@ func (e *Engine) ingestBackfill(notify *pb.OffsetNotify) error {
 	}
 
 	if !fromCache {
-		if err := e.putIngested(r(notify.GetOrigin()), eff, len(protoData)); err != nil {
+		if err := e.putIngested(r(notify.GetOrigin()), eff); err != nil {
 			return err
 		}
 	}
@@ -1629,6 +1611,13 @@ func (e *Engine) buildSubscriptionNack(key string, conflicting *pb.EffectRef, ti
 // block the receive path with network I/O for every tip in every
 // NACK.
 func (e *Engine) buildEnrichedNack(key string, conflicting *pb.EffectRef, tips []keytrie.EffectRef) *pb.NackNotify {
+	nack := e.nackWithTipDetails(key, conflicting, tips)
+	nack.CausalChain = e.collectCausalChain(key, tips)
+
+	return nack
+}
+
+func (e *Engine) nackWithTipDetails(key string, conflicting *pb.EffectRef, tips []Tip) *pb.NackNotify {
 	nack := &pb.NackNotify{
 		Key:         e.nackWireKey(key, conflicting),
 		Conflicting: conflicting,
@@ -1647,8 +1636,6 @@ func (e *Engine) buildEnrichedNack(key string, conflicting *pb.EffectRef, tips [
 		nack.Tips = append(nack.Tips, toPbRef(tp))
 		nack.TipDetails = append(nack.TipDetails, nackTipDetail(tp, eff))
 	}
-
-	nack.CausalChain = e.collectCausalChain(key, tips)
 
 	return nack
 }
@@ -1980,7 +1967,7 @@ func (e *Engine) prefetchEffects(refs []Tip) {
 			continue
 		}
 
-		if err := e.putIngested(res.ref, eff, len(protoData)); err != nil {
+		if err := e.putIngested(res.ref, eff); err != nil {
 			slog.Error("durability: failed to store fetched effect", "tip", res.ref, "error", err)
 		}
 	}
@@ -2290,11 +2277,6 @@ func (e *Engine) runAntiEntropy() {
 		return
 	}
 
-	// Learn a missed flush before requesting any user histories, including
-	// when this node has never observed an epoch effect.
-	e.probeAndFetchKey(epochAddress)
-	// Include subscriptions whose previous frontier was invalidated by the
-	// epoch. The peer may already hold a replacement under the same key.
 	keys := e.index.KeysInternal()
 	e.subscriptions.Range(func(key string, _ *subscriptionState) bool {
 		if e.index.ContainsInternal(key) == nil {
@@ -2305,9 +2287,7 @@ func (e *Engine) runAntiEntropy() {
 	})
 
 	for _, key := range keys {
-		if key != epochAddress {
-			e.probeAndFetchKey(key)
-		}
+		e.probeAndFetchKey(key)
 	}
 }
 
@@ -2315,7 +2295,6 @@ func (e *Engine) runAntiEntropy() {
 // collects their tips via NACKs, and fetches any missing effect chains.
 // The probe is NOT persisted to the log — it's a lightweight wire-only message.
 func (e *Engine) probeAndFetchKey(key string) {
-	epoch := e.storageEpoch(key)
 	hlc := timestamppb.Now()
 	eff := &pb.Effect{
 		Key: []byte(wireKey(key)), IKey: []byte(key),
@@ -2325,7 +2304,6 @@ func (e *Engine) probeAndFetchKey(key string) {
 		Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{
 			SubscriberNodeId: uint64(e.nodeID),
 			Discovery:        true,
-			DatabaseEpoch:    epoch,
 		}},
 	}
 
@@ -2402,7 +2380,7 @@ func (e *Engine) probeAndFetchKey(key string) {
 		}
 	}
 
-	if len(allTipOffsets) == 0 || e.storageEpoch(key) != epoch {
+	if len(allTipOffsets) == 0 {
 		return
 	}
 
@@ -2459,7 +2437,7 @@ func (e *Engine) storeWireData(offset Tip, wireData []byte) error {
 		return err
 	}
 
-	return e.putIngested(offset, eff, len(protoData))
+	return e.putIngested(offset, eff)
 }
 
 // incrementAbortCount increments the abort counter for a key and returns

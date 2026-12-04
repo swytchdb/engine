@@ -12,6 +12,7 @@ func TestGeneratedFilesAreCurrent(t *testing.T) {
 		schema, output, pkg string
 		runtime             bool
 	}{
+		{"../../graph/bplus/internal/pagev2/page.effects", "../../graph/bplus/internal/pagev2/page_gen.go", "pagev2", false},
 		{"../../graph/critbit/meta/critmeta.effects", "../../graph/critbit/meta/critmeta_gen.go", "meta", false},
 		{"testmodel/schema.effects", "testmodel/account_gen.go", "testmodel", false},
 		{"../../graph/node.effects", "../../graph/node_fields_gen.go", "graph", true},
@@ -59,8 +60,14 @@ func TestRejectInvalidSchemas(t *testing.T) {
 		{"type T { x: list<string }", "expected >"},
 		{"type T { x: map<string> }", "expected ,"},
 		{"type T { child: T }", "duplicate or reserved method"},
+		{"type T { x: bytes lexical }", "lexical requires a list"},
+		{"type T { x: set<string> lexical }", "lexical requires a list"},
 		{"type T { x: bool additive }", "additive requires"},
 		{"type T { x: float64 max }", "max requires int64"},
+		{"type T { x: bool [latch, latch] }", "may occur once"},
+		{"type T { x: int64 [additive, max] }", "multiple base merge policies"},
+		{"type T { x: list<string> [latch] }", "latch requires"},
+		{"type T { x: bool latch set_x_latched: bool }", "duplicate or reserved"},
 		{"type T { x: int64 mystery }", "unsupported merge policy"},
 		{"type T { x: int64 x: string }", "duplicate or reserved method"},
 		{"type T { x: int64 X: string }", "duplicate or reserved method"},

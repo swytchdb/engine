@@ -198,15 +198,19 @@ func (w *observationCheck) changed() bool {
 					writes = writes || bound.GetData() != nil || bound.GetMeta() != nil || bound.GetRowWrite() != nil
 				}
 
-				if !writes && w.newTip != (Tip{}) {
-					conflict, evidence := e.hasPredicateConflict(txnID, eff.GetTxnId(), key,
-						[]Tip{w.newTip}, []Tip{tip})
-					if conflict || !evidence {
-						w.competingTxn = eff.GetTxnId()
+				if w.newTip != (Tip{}) {
+					if !w.disjointFrom(effects) {
+						if !writes {
+							w.competingTxn = eff.GetTxnId()
+						}
 
 						return true
 					}
+
+					writes = false
 				}
+				// Continue through a disjoint bind. An older unseen write on
+				// this path can still invalidate the observation.
 			}
 
 			if writes {
@@ -228,6 +232,42 @@ func (w *observationCheck) changed() bool {
 	}
 
 	return false
+}
+
+// disjointFrom checks admission against the already verified per-key bind
+// chain. Missing evidence retains the conservative shared-key conflict.
+func (w *observationCheck) disjointFrom(bound []*pb.Effect) bool {
+	var (
+		obs  []*pb.ObservationEffect
+		rows []*pb.RowWriteEffect
+	)
+
+	for _, eff := range bound {
+		if o := eff.GetObservation(); o != nil {
+			obs = append(obs, o)
+		}
+
+		if r := eff.GetRowWrite(); r != nil {
+			rows = append(rows, r)
+		}
+	}
+
+	if !hasPredicateEvidence(obs, rows) {
+		return false
+	}
+
+	complete := true
+	ours, writes := collectTxnEffects(w.txnID, w.key, func(t Tip) (*pb.Effect, error) {
+		eff, err := w.load(t)
+		if err != nil {
+			complete = false
+		}
+
+		return eff, err
+	}, w.newTip)
+	conflict, evidence := predicateEvidenceConflict(ours, writes, obs, rows)
+
+	return complete && evidence && !conflict
 }
 
 // isRealConflict determines whether a NACK Tip represents a real conflict

@@ -20,6 +20,13 @@ func ListType[T any](codec Codec[T]) Type[*ListField[T]] {
 	return Type[*ListField[T]]{New: func() *ListField[T] { return NewListField(Composite{}, codec.Encode, codec.Decode) }}
 }
 
+// LexicalListType describes a list ordered by caller-supplied element IDs.
+func LexicalListType[T any](codec Codec[T]) Type[*LexicalListField[T]] {
+	return Type[*LexicalListField[T]]{New: func() *LexicalListField[T] {
+		return &LexicalListField[T]{list: ListField[T]{encode: codec.Encode, decode: codec.Decode}}
+	}}
+}
+
 // NewMap creates an independently usable map. It can later be composed without
 // losing its identity or pending edits.
 func NewMap[T any](codec Codec[T]) *MapField[T] { return MapType(codec).New() }

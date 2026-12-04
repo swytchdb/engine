@@ -195,11 +195,11 @@ func TestCreationOwnershipReleasesCapacity(t *testing.T) {
 
 	bind := &pb.TransactionalBindEffect{}
 	for i := range 128 {
-		bind.Keys = append(bind.Keys, &pb.TransactionalBindEffect_KeyBind{Key: fmt.Appendf(nil, "key-%d", i)})
+		bind.Keys = append(bind.Keys, &pb.TransactionalBindEffect_KeyBind{Key: []byte(logicalAddress(fmt.Sprintf("key-%d", i)))})
 	}
 	// Repeated key declarations must still take only one ownership reference.
 	bind.Keys = append(bind.Keys, bind.GetKeys()[0])
-	eff := &pb.Effect{Kind: &pb.Effect_TxnBind{TxnBind: bind}}
+	eff := &pb.Effect{IKey: []byte(logicalAddress("")), Kind: &pb.Effect_TxnBind{TxnBind: bind}}
 
 	tip := Tip{1, 1}
 	if err := p.Put(tip, eff); err != nil {
@@ -216,16 +216,28 @@ func TestCreationOwnershipReleasesCapacity(t *testing.T) {
 	}
 
 	for _, key := range bind.GetKeys()[:127] {
-		p.decrefChainNode(logicalAddress(string(key.GetKey())), tip)
+		p.decrefChainNode(string(key.GetKey()), tip)
 	}
 
-	if len(p.admissions) != 1 || p.admissionCapacity > 8 {
-		t.Fatalf("one remaining owner retained capacity %d", p.admissionCapacity)
+	var count, capacity int
+	for i := range p.admissionShards {
+		count += len(p.admissionShards[i].entries)
+		capacity += p.admissionShards[i].capacity
 	}
 
-	p.decrefChainNode(logicalAddress(string(bind.GetKeys()[127].GetKey())), tip)
+	if count != 1 || capacity > 8 {
+		t.Fatalf("one remaining owner retained %d entries and capacity %d", count, capacity)
+	}
 
-	if p.admissions != nil || p.admissionCapacity != 0 || v.refs.Load() != 1 {
+	p.decrefChainNode(string(bind.GetKeys()[127].GetKey()), tip)
+
+	for i := range p.admissionShards {
+		if s := &p.admissionShards[i]; s.entries != nil || s.capacity != 0 {
+			t.Fatal("released ownership retained shard storage")
+		}
+	}
+
+	if v.refs.Load() != 1 {
 		t.Fatal("released ownership retained storage or consumed the independent pin")
 	}
 

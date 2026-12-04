@@ -299,7 +299,7 @@ func TestPriorityChainCommitsDisjointEnds(t *testing.T) {
 				base[1] = 2
 			}
 
-			if err := e.effectCache.Put(base, scalarSet(key, "base")); err != nil {
+			if err := e.effectCache.Put(base, residentScalarSet(key, "base")); err != nil {
 				t.Fatal(err)
 			}
 

@@ -311,7 +311,7 @@ func TestTierIncompletePublicationLeavesOldPackage(t *testing.T) {
 	key := logicalAddress("k")
 	before := e.index.ContainsInternal(key)
 	id := Tip{77, 1}
-	eff := scalarSet("k", "incomplete")
+	eff := residentScalarSet("k", "incomplete")
 
 	eff.Deps = toPbRefs([]Tip{{99, 9}})
 	if err := e.effectCache.Put(id, eff); err != nil {

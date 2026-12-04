@@ -95,7 +95,11 @@ func (c *Composite) Child(name string) Composite {
 func (c *Composite) current() *pb.ReducedEffect {
 	r := c.resolve()
 
-	snapshot := effects.ReduceChain(r.state.base, r.state.inner)
+	snapshot := r.state.base
+	if len(r.state.inner) > 0 {
+		snapshot = effects.ReduceChain(snapshot, r.state.inner)
+	}
+
 	if r.path != "" {
 		snapshot = snapshot.GetPartitions()[r.path]
 	}

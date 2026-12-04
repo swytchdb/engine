@@ -171,7 +171,6 @@ func (e *Engine) SubscribeInternal(key string) error { return e.ensureSubscribed
 // SetOnKeyChanged installs an index-change observer. It includes metadata,
 // snapshots and backfill, unlike the data-insertion wakeup callback. The hook
 // must only signal work: it runs synchronously and must not reenter the engine.
-// FlushKey signals an index-wide flush. Installation is safe during ingestion.
 func (e *Engine) SetOnKeyChanged(hook func(string)) {
 	if hook == nil {
 		e.keyChanged.Store(nil)
@@ -183,10 +182,6 @@ func (e *Engine) SetOnKeyChanged(hook func(string)) {
 }
 
 func (e *Engine) notifyKeyChanged(key string) {
-	if key == epochAddress {
-		e.refreshDatabaseEpoch()
-	}
-
 	if hook := e.keyChanged.Load(); hook != nil {
 		(*hook)(wireKey(key))
 	}

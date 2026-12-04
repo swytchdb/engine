@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/swytchdb/engine/keytrie"
+
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/graph"
@@ -64,7 +66,7 @@ func TestCritMetaNodeRoundTrip(t *testing.T) {
 			}
 
 			creation := newContext()
-			if err := graph.CreateGraph("crit", "critbit/v1").Flush(creation); err != nil {
+			if err := graph.CreateGraph(keytrie.LogicalAddress("crit"), "critbit/v1").Flush(creation); err != nil {
 				t.Fatal(err)
 			}
 
@@ -78,7 +80,7 @@ func TestCritMetaNodeRoundTrip(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				g, err := graph.GraphFromSnapshot("crit", snap, tips)
+				g, err := graph.GraphFromSnapshot(keytrie.LogicalAddress("crit"), snap, tips)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -99,7 +101,7 @@ func TestCritMetaNodeRoundTrip(t *testing.T) {
 			value := NewCritMeta().SetIsLeaf(true).SetBytePos(math.MaxUint32).SetOtherBits(128).SetKey(string([]byte{0, 255}))
 			// Unknown fields use the ordinary raw keyed representation and survive updates.
 			value.ApplyField("extension", &pb.DataEffect{Op: pb.EffectOp_INSERT_OP, Value: &pb.DataEffect_Raw{Raw: []byte("kept")}})
-			node := g.CreateNode("root", value)
+			node := g.CreateNode(keytrie.InternalKey("crit", "root"), value)
 			address := string(node.Address())
 
 			var (

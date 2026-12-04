@@ -41,7 +41,7 @@ func BenchmarkProtoMemoryChurn(b *testing.B) {
 
 			for i := range resident {
 				tip := Tip{1, uint64(i + 1)}
-				if err := p.PutSizedCache(tip, scalarSet("k", "value"), 0); err != nil {
+				if err := p.PutSizedCache(tip, residentScalarSet("k", "value"), 0); err != nil {
 					b.Fatal(err)
 				}
 
@@ -53,7 +53,7 @@ func BenchmarkProtoMemoryChurn(b *testing.B) {
 
 			next := uint64(resident) + 1
 			for b.Loop() {
-				if err := p.PutSizedCache(Tip{1, next}, scalarSet("k", "replacement"), 0); err != nil {
+				if err := p.PutSizedCache(Tip{1, next}, residentScalarSet("k", "replacement"), 0); err != nil {
 					b.Fatal(err)
 				}
 
@@ -72,8 +72,8 @@ func TestMemoryProtobufSharedSnapshotBuffer(t *testing.T) {
 	baseline := p.Bytes()
 	value := make([]byte, 1<<20)
 	data := &pb.DataEffect{Value: &pb.DataEffect_Raw{Raw: value}}
-	write := &pb.Effect{Kind: &pb.Effect_Data{Data: data}}
-	snapshot := &pb.Effect{Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
+	write := &pb.Effect{IKey: []byte(logicalAddress("")), Kind: &pb.Effect_Data{Data: data}}
+	snapshot := &pb.Effect{IKey: []byte(logicalAddress("")), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
 		State: &pb.ReducedEffect{Scalar: cloneData(data)},
 	}}}
 
@@ -135,7 +135,7 @@ func TestMemoryProtobufCapacityAndUnknownFields(t *testing.T) {
 	p := newVertexPool()
 	baseline := p.Bytes()
 	buffer := make([]byte, 1, 1<<20)
-	eff := &pb.Effect{Kind: &pb.Effect_Data{Data: &pb.DataEffect{Value: &pb.DataEffect_Raw{Raw: buffer}}}}
+	eff := &pb.Effect{IKey: []byte(logicalAddress("")), Kind: &pb.Effect_Data{Data: &pb.DataEffect{Value: &pb.DataEffect_Raw{Raw: buffer}}}}
 	eff.ProtoReflect().SetUnknown([]byte{0xa0, 6, 1})
 
 	if err := p.PutSizedCache(Tip{1, 1}, eff, 1); err != nil {
@@ -156,7 +156,7 @@ func TestMemoryProtobufCapacityAndUnknownFields(t *testing.T) {
 func TestMemoryConcurrentDuplicatePut(t *testing.T) {
 	p := newVertexPool()
 	baseline := p.Bytes()
-	eff := scalarSet("key", "value")
+	eff := residentScalarSet("key", "value")
 
 	var wg sync.WaitGroup
 	for range 16 {

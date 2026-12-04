@@ -81,7 +81,7 @@ func TestNackBindDecision(t *testing.T) {
 			e := newTxnTestEngine(nil)
 			tip := Tip{2, 1}
 
-			eff := &pb.Effect{TxnId: tt.txn, ForkChoiceHash: []byte{tt.hash}, Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{}}}
+			eff := &pb.Effect{IKey: []byte(logicalAddress("")), TxnId: tt.txn, ForkChoiceHash: []byte{tt.hash}, Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{}}}
 			if err := e.effectCache.Put(tip, eff); err != nil {
 				t.Fatal(err)
 			}

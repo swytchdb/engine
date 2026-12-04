@@ -8,7 +8,6 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
-	"github.com/swytchdb/engine/keytrie"
 )
 
 // ErrAlreadyExists reports an existing value where graph creation requires absence.
@@ -26,18 +25,13 @@ const (
 )
 
 // Graph holds one observed descriptor and the node builders used by an operation.
-// GetNode caches each address with its concrete value-builder type. CreateNode
-// registers a new node from a local name. CreateNode encodes that name with the
-// descriptor key; GetNode and relationship references use complete internal
-// addresses, as returned by Node.Address.
+// GetNode caches each address with its concrete value-builder type. CreateNode,
+// GetNode, and relationship references accept complete addresses unchanged.
 //
-// Creation has two phases: emit and commit the descriptor, then read its snapshot
-// and tips and load a fresh Graph before adding nodes. CreateGraph's builder has
-// no observed descriptor tips; it cannot emit nodes.
-//
-// Use the descriptor and node observations from the same context/read view.
-// Relationship addresses are data, not causal dependencies. GraphTip.Tips tracks
-// the observed node; GraphTip.GraphTips tracks the observed descriptor.
+// Use descriptor and node observations from the same context/read view. The
+// caller chooses transaction boundaries; Bind relates the objects read and
+// mutated in that transaction. Relationship addresses are data, not causal
+// dependencies.
 //
 // Flush transfers pending effects into a context; the caller owns Context.Flush,
 // Abort, savepoints, and transaction boundaries. Builders and their aliases are
@@ -48,24 +42,12 @@ type Graph struct {
 	pending     map[string]EmitsGraph
 }
 
-// CreateNode registers a typed value at the graph-local name address without
-// reading storage. It converts address with keytrie.InternalKey; do not pass an
-// already encoded node address. The graph must have been loaded with the tips
-// of a committed descriptor before its nodes can be emitted. The node's GraphTip
-// has no node tips and retains that observed descriptor frontier.
-//
-// This method does not check whether the address already exists or merge an
-// existing pending node. Reusing a name replaces its pending builder and edits.
+// CreateNode registers a typed value at the supplied complete address without
+// reading storage or deriving another address. New nodes have an empty observed
+// frontier. This method does not check whether the address already exists or
+// merge an existing pending node. Reusing an address replaces its pending builder.
 func (g *Graph) CreateNode[T Value](address string, value T) *Node[T] {
-	gt := effects.GraphTip{
-		Key:       g.description.getKey(),
-		Tips:      nil,
-		GraphTips: g.description.getTips(),
-	}
-
-	address = keytrie.InternalKey(g.description.getKey(), address)
-
-	n := (&Node[T]{tips: gt, address: Address(address), fields: &NodeFields[T]{}}).SetValue(value)
+	n := (&Node[T]{address: Address(address), fields: &NodeFields[T]{}}).SetValue(value)
 
 	if g.pending == nil {
 		g.pending = make(map[string]EmitsGraph)
@@ -151,10 +133,9 @@ func (g *Graph) NeighborAddresses[T Value](
 // from c and seeds its generated body using typ. A cached node of another concrete
 // T returns an error without rereading storage. Read and type-factory errors propagate.
 //
-// The node's GraphTip combines the descriptor's stored frontier with the tips
-// returned by this exact node read. Value lazily binds the runtime implementation;
-// a missing snapshot seeds an empty value without queuing effects. The observed
-// absence tips are retained.
+// The node retains the tips returned by this exact read. Value lazily binds
+// the runtime implementation; a missing snapshot seeds an empty value without
+// queuing effects. The observed absence tips are retained.
 func (g *Graph) GetNode[T Value](from string, c *effects.Context, typ Type[T]) (*Node[T], error) {
 	if g.pending == nil {
 		g.pending = make(map[string]EmitsGraph)
@@ -177,13 +158,7 @@ func (g *Graph) GetNode[T Value](from string, c *effects.Context, typ Type[T]) (
 		return nil, err
 	}
 
-	tip := effects.GraphTip{
-		Key:       g.description.getKey(),
-		Tips:      tips,
-		GraphTips: g.description.getTips(),
-	}
-
-	n, err := FromSnap(snap, tip, typ)
+	n, err := FromSnap(snap, tips, typ)
 	if err != nil {
 		return nil, err
 	}
@@ -219,13 +194,8 @@ func (g *Graph) GetNeighbors[T, U Value](from *Node[T], c *effects.Context, dire
 // committing c. Node iteration order is unspecified. Success clears the pending
 // node map; failure retains it, but earlier effects may already be in c and their
 // builders must be treated as consumed. Abort or restore a savepoint on failure.
-//
-// For a new graph, emit only the descriptor, commit with Context.Flush, then
-// reload through GraphFromSnapshot before adding nodes. Emitting the descriptor
-// here does not make its pending effects an observed descriptor frontier.
-// Nodes retain the descriptor observation captured when created or loaded.
 func (g *Graph) Flush(c *effects.Context) error {
-	err := g.description.Emit(g.description.getKey(), c, g.description.getTips())
+	err := g.description.Emit(g.description.Address(), c, g.description.getTips())
 	if err != nil {
 		return err
 	}
@@ -248,14 +218,9 @@ func (g *Graph) GetDescriptor() Descriptor {
 	return g.description
 }
 
-// CreateGraph queues descriptor initialization at a logical application key.
-// It does not read storage or check existence. Commit the descriptor before
-// attaching nodes: call Graph.Flush to emit it, then Context.Flush to commit it.
-// In the subsequent operation, read the descriptor with Context.GetSnapshot and
-// pass its snapshot and tips to GraphFromSnapshot. Add nodes to that fresh graph.
-//
-// The creation builder has no observed descriptor tips and is consumed by
-// emission. It must not be reused for node writes after the descriptor commits.
+// CreateGraph queues descriptor initialization at a complete opaque address.
+// It does not read storage or check existence. Graph.Flush emits pending
+// descriptor and node effects; the caller owns Context.Flush and Abort.
 func CreateGraph(onKey string, algorithm string) *Graph {
 	d := NewDescriptor(onKey, algorithm)
 
@@ -265,11 +230,9 @@ func CreateGraph(onKey string, algorithm string) *Graph {
 	}
 }
 
-// GraphFromSnapshot borrows desc and tips from a committed descriptor read at
-// logical key. Use it after creating and committing the descriptor, and for each
-// subsequent graph operation. The snapshot seeds builders; it is not emitted.
-// Keep the snapshot and tips immutable and load nodes in the same context/read
-// view. Supplying an empty frontier does not authorize node emission.
+// GraphFromSnapshot borrows desc and tips from a descriptor read at the supplied
+// address. The snapshot seeds builders; it is not emitted. Keep the snapshot and
+// tips immutable and load nodes in the same context/read view.
 func GraphFromSnapshot(key string, desc *pb.ReducedEffect, tips []effects.Tip) (*Graph, error) {
 	d, err := DescriptorFromSnap(key, desc, tips)
 	if err != nil {
@@ -284,8 +247,6 @@ func GraphFromSnapshot(key string, desc *pb.ReducedEffect, tips []effects.Tip) (
 
 // GraphFromDescriptor wraps a shared descriptor builder with an empty pending
 // node cache. It does not clone builders or establish a new read observation.
-// Node writes require a descriptor loaded with committed tips; wrapping a newly
-// constructed descriptor does not bypass the separate descriptor commit.
 func GraphFromDescriptor(key Descriptor) *Graph {
 	return &Graph{
 		description: key,

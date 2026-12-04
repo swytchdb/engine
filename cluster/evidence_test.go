@@ -26,7 +26,7 @@ func TestSnapshotEvidencePeerAndCloudTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	snapshot := &pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{Evidence: &pb.BindEvidence{Deps: []*pb.EffectRef{ref(member)}}}}}
+	snapshot := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{Evidence: &pb.BindEvidence{Deps: []*pb.EffectRef{ref(member)}}}}}
 	if err := source.EffectCache().Put(owner, snapshot); err != nil {
 		t.Fatal(err)
 	}

@@ -47,10 +47,11 @@ const (
 
 type CritNode = graph.Node[*meta.CritMeta]
 
-// Create queues the descriptor and its stable root entry. To persist a new tree,
-// Flush and commit this descriptor first, then Open in a fresh operation before
-// inserting nodes. Local Insert/Find also work before emission. typ.New must
-// construct a fresh empty value, as required by graph.Type.
+// Create queues the descriptor at key, a complete opaque address, and its
+// stable root entry. Convert application names with keytrie.LogicalAddress.
+// Insert nodes and Flush into the caller's context to persist a new tree.
+// Local Insert/Find also work before emission. typ.New must construct a fresh
+// empty value, as required by graph.Type.
 func Create[T graph.Value](key string, typ graph.Type[T]) *Crit[T] {
 	g := graph.CreateGraph(key, Algorithm)
 	g.GetDescriptor().AddEntryPoint("root", keytrie.InternalKey(key, "root"))
@@ -58,14 +59,15 @@ func Create[T graph.Value](key string, typ graph.Type[T]) *Crit[T] {
 	return &Crit[T]{Tree: &graph.Tree{Graph: g}, typ: typ, key: key}
 }
 
-// Open reads an existing descriptor and retains ctx for lazy node loading. It
-// queues no effects and does not create a missing tree or change transaction mode.
+// Open reads an existing descriptor at key, a complete opaque address, and
+// retains ctx for lazy node loading. It queues no effects and does not create a
+// missing tree or change transaction mode.
 func Open[T graph.Value](key string, ctx *effects.Context, typ graph.Type[T]) (*Crit[T], error) {
 	if typ.New == nil {
 		return nil, errors.New("runtime Type.New factory is required")
 	}
 
-	snap, tips, err := ctx.GetSnapshot(key)
+	snap, tips, err := ctx.GetSnapshotInternal(key)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +100,7 @@ func (c *Crit[T]) getRoot(write bool) (*CritNode, error) {
 			return nil, nil
 		}
 
-		c.root = c.CreateNode("root", meta.NewCritMeta())
+		c.root = c.CreateNode(keytrie.InternalKey(c.key, "root"), meta.NewCritMeta())
 
 		return c.root, nil
 	}
@@ -483,7 +485,7 @@ func (c *Crit[T]) Insert(key string, value T) error {
 	}
 
 	if best == nil {
-		leaf := c.CreateNode("leaf/"+key, meta.NewCritMeta().SetIsLeaf(true).SetKey(key))
+		leaf := c.CreateNode(keytrie.InternalKey(c.key, "leaf/"+key), meta.NewCritMeta().SetIsLeaf(true).SetKey(key))
 		c.replaceValue(leaf, value)
 		c.Link(root, leaf, graph.Left)
 
@@ -512,7 +514,7 @@ func (c *Crit[T]) Insert(key string, value T) error {
 		return fmt.Errorf("%w: insertion path lost its child", ErrIncomplete)
 	}
 
-	leaf := c.CreateNode("leaf/"+key, meta.NewCritMeta().SetIsLeaf(true).SetKey(key))
+	leaf := c.CreateNode(keytrie.InternalKey(c.key, "leaf/"+key), meta.NewCritMeta().SetIsLeaf(true).SetKey(key))
 	c.replaceValue(leaf, value)
 
 	branch, err := c.branch(key, pos, bits)
@@ -536,7 +538,7 @@ func (c *Crit[T]) Insert(key string, value T) error {
 
 func (c *Crit[T]) replaceValue(leaf *CritNode, value T) {
 	_, count := c.NeighborAddresses(leaf, graph.Down)
-	node := c.CreateNode("value/"+rand.Text(), value)
+	node := c.CreateNode(keytrie.InternalKey(c.key, "value/"+rand.Text()), value)
 	c.Link(leaf, node, graph.Down)
 
 	for i := count - 1; i >= 0; i-- {
@@ -803,7 +805,7 @@ func (c *Crit[T]) branch(key string, pos uint32, bits uint8) (*CritNode, error) 
 			return node, nil
 		}
 
-		node := c.CreateNode(name, meta.NewCritMeta().SetIsLeaf(false).SetBytePos(pos).SetOtherBits(bits).SetKey(branchPrefix(key, pos, bits)))
+		node := c.CreateNode(keytrie.InternalKey(c.key, name), meta.NewCritMeta().SetIsLeaf(false).SetBytePos(pos).SetOtherBits(bits).SetKey(branchPrefix(key, pos, bits)))
 		if c.branches == nil {
 			c.branches = make(map[string]*CritNode)
 		}

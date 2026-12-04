@@ -28,7 +28,7 @@ func newSafetyWatcher(engine *effects.Engine) *safetyWatcher {
 }
 
 func (w *safetyWatcher) notify(key string) {
-	if key != effects.ClusterSafetyKey && key != effects.KeySafetyKey && key != effects.FlushKey {
+	if key != effects.ClusterSafetyKey && key != effects.KeySafetyKey {
 		return
 	}
 
@@ -38,7 +38,7 @@ func (w *safetyWatcher) notify(key string) {
 func (w *safetyWatcher) refresh() error {
 	// A normal read can answer a definite miss without subscribing. Policies
 	// must stay subscribed even when no node has written them yet.
-	for _, key := range []string{effects.DatabaseEpochKey, effects.ClusterSafetyKey, effects.KeySafetyKey} {
+	for _, key := range []string{effects.ClusterSafetyKey, effects.KeySafetyKey} {
 		if err := w.engine.Subscribe(key); err != nil {
 			return err
 		}

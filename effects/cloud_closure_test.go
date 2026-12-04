@@ -106,7 +106,7 @@ func TestInstallCloudTipsRetainsClosureWithoutReconstruction(t *testing.T) {
 	preSubscribe(e, "k")
 	e.broadcaster = &holedFetchBroadcaster{}
 	tip := Tip{7, 2}
-	eff := frontierEffect(2, 1)
+	eff := residentFrontierEffect(2, 1)
 
 	err := e.InstallCloudTips("k", []Tip{tip}, []CloudEffect{{Tip: tip, Eff: eff}})
 	if err != nil {
@@ -127,13 +127,13 @@ func TestInstallCloudTipsConsumesLocalAncestor(t *testing.T) {
 	preSubscribe(e, "k")
 
 	ancestor, tip := Tip{7, 1}, Tip{7, 2}
-	if err := e.effectCache.Put(ancestor, frontierEffect(1)); err != nil {
+	if err := e.effectCache.Put(ancestor, residentFrontierEffect(1)); err != nil {
 		t.Fatal(err)
 	}
 
 	e.installTips("k", []Tip{ancestor})
 
-	err := e.InstallCloudTips("k", []Tip{tip}, []CloudEffect{{Tip: tip, Eff: frontierEffect(2, 1)}})
+	err := e.InstallCloudTips("k", []Tip{tip}, []CloudEffect{{Tip: tip, Eff: residentFrontierEffect(2, 1)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestInstallCloudTipsFetchesBeyondSnapshot(t *testing.T) {
 	}
 	e.broadcaster = bc
 	tip := Tip{7, 3}
-	eff := frontierEffect(3, 2)
+	eff := residentFrontierEffect(3, 2)
 	eff.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{
 		Scalar: scalarInsertInt(pb.MergeRule_ADDITIVE_INT, 10),
 	}}}
@@ -193,7 +193,7 @@ func TestInstallCloudTipsRetriesStreamingClosure(t *testing.T) {
 		return receive(dep, wireEffect(frontierEffect(2, 1)), true)
 	}}
 
-	sidecar := []CloudEffect{{Tip: tip, Eff: frontierEffect(3, 2)}}
+	sidecar := []CloudEffect{{Tip: tip, Eff: residentFrontierEffect(3, 2)}}
 	if err := e.InstallCloudTips("k", []Tip{tip}, sidecar); !errors.Is(err, failure) || !errors.Is(err, ErrCloudUnavailable) {
 		t.Fatalf("transport failure was lost: %v", err)
 	}

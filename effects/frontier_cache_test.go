@@ -55,7 +55,7 @@ func TestClosureCacheAdoptsResidentSuffix(t *testing.T) {
 			}
 
 			for _, offset := range []Tip{middle, tip} {
-				if err := e.effectCache.PutSizedCache(offset, cutEffect(offset, Tip{7, offset[1] - 1}), 0); err != nil {
+				if err := e.effectCache.PutSizedCache(offset, residentCutEffect(offset, Tip{7, offset[1] - 1}), 0); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -215,45 +215,31 @@ func TestClosureCacheDoesNotCertifyMissingHistory(t *testing.T) {
 	}
 }
 
-func TestClosureCacheReclamationAndFlushInvalidateProof(t *testing.T) {
-	for _, flush := range []bool{false, true} {
-		t.Run(fmt.Sprint(flush), func(t *testing.T) {
-			e := newSnapshotEngine(nil)
+func TestClosureCacheReclamationInvalidatesProof(t *testing.T) {
+	e := newSnapshotEngine(nil)
 
-			enableClosureCache(e)
-			defer func() { _ = e.Close() }()
+	enableClosureCache(e)
+	defer func() { _ = e.Close() }()
 
-			base, tip := Tip{7, 1}, Tip{7, 2}
-			putCutEffects(t, e, map[Tip]*pb.Effect{base: cutEffect(base), tip: cutEffect(tip, base)})
+	base, tip := Tip{7, 1}, Tip{7, 2}
+	putCutEffects(t, e, map[Tip]*pb.Effect{base: cutEffect(base), tip: cutEffect(tip, base)})
 
-			if _, err := publishCountedClosure(t, e, tip); err != nil {
-				t.Fatal(err)
-			}
+	if _, err := publishCountedClosure(t, e, tip); err != nil {
+		t.Fatal(err)
+	}
 
-			if flush {
-				if err := e.FlushIndex(); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				e.effectCache.decref(base)
-				e.effectCache.drainReclaim()
+	e.effectCache.decref(base)
+	e.effectCache.drainReclaim()
 
-				if _, ok := e.effectCache.Get(base); ok {
-					t.Fatal("fixture did not reclaim ancestry")
-				}
-			}
+	if _, ok := e.effectCache.Get(base); ok {
+		t.Fatal("fixture did not reclaim ancestry")
+	}
 
-			e.broadcaster = &cutBroadcaster{load: func(Tip) ([]byte, error) { return nil, errors.New("offline") }}
+	e.broadcaster = &cutBroadcaster{load: func(Tip) ([]byte, error) { return nil, errors.New("offline") }}
 
-			walked, err := publishCountedClosure(t, e, tip)
-			if flush && walked > 0 {
-				return
-			}
-
-			if err == nil {
-				t.Fatal("stale proof hid unavailable history")
-			}
-		})
+	_, err := publishCountedClosure(t, e, tip)
+	if err == nil {
+		t.Fatal("stale proof hid unavailable history")
 	}
 }
 

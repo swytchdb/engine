@@ -8,22 +8,20 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
-// A proof owns no history. Reclamation and FLUSH invalidate it; cache eviction
+// A proof owns no history. Reclamation invalidates it; cache eviction
 // merely restores the ordinary closure walk. One fixed-size proof per key keeps
 // a hot key from retaining an ever-growing traversal table.
 // CloxCache hashes key representations, so use a numeric content hash and check
 // the retained address on lookup; a hash collision must behave as a cache miss.
 type closedFrontier struct {
-	admission  uint64
-	key        string
-	tip        Tip
-	generation uint64
-	reclaimed  uint64
+	admission uint64
+	key       string
+	tip       Tip
+	reclaimed uint64
 }
 
 func (op *closureOperation) cacheCurrent() bool {
 	return op.engine.effectCache != nil &&
-		op.generation == op.engine.flushGeneration.Load() &&
 		op.reclaimed == op.engine.effectCache.reclaimed.Load()
 }
 
@@ -51,7 +49,7 @@ func (op *closureOperation) rememberClosedFrontier(key string, live []Tip) {
 
 	op.engine.closedFrontiers.Put(xxhash.Sum64String(key), closedFrontier{
 		key: strings.Clone(key), admission: op.admissionEpoch,
-		tip: live[0], generation: op.generation, reclaimed: op.reclaimed,
+		tip: live[0], reclaimed: op.reclaimed,
 	})
 }
 
@@ -76,7 +74,7 @@ func (op *closureOperation) extendClosedFrontier(key string, supplied []Tip, vis
 	}
 
 	proof, ok := e.closedFrontiers.Get(xxhash.Sum64String(key), 0)
-	if !ok || proof.key != key || proof.admission != op.admissionEpoch || proof.generation != op.generation || proof.reclaimed != op.reclaimed {
+	if !ok || proof.key != key || proof.admission != op.admissionEpoch || proof.reclaimed != op.reclaimed {
 		return nil, false
 	}
 

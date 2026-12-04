@@ -185,7 +185,7 @@ func (e *Engine) protectStoredGraphs(stop <-chan struct{}) {
 					return true
 				}
 
-				batch, err := t.store.UpdateKeyIfIdle(e.storageAddress(key), e.buildProtectedGraph)
+				batch, err := t.store.UpdateKeyIfIdle(t.storageAddress(key), e.buildProtectedGraph)
 				if err != nil || batch == nil {
 					return true
 				}
@@ -205,7 +205,7 @@ func (e *Engine) protectStoredGraphs(stop <-chan struct{}) {
 // batch is waiting for a physical writer. An empty delta keeps the manifest.
 func (e *Engine) buildProtectedGraph(key string, base []Tip, full bool) (*graphstore.Update, error) {
 	address := key
-	key, _ = unpackStorageAddress(address)
+	key = unpackStorageAddress(address)
 	p := &e.tier.policy
 
 	source := p.source.Load()

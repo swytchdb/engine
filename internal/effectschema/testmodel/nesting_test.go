@@ -139,10 +139,10 @@ func TestNestedCompositeRoundTrip(t *testing.T) {
 
 				if mode == "node" {
 					prefix = "value"
-					key = keytrie.InternalKey("accounts", "root")
+					key = keytrie.InternalKey(keytrie.LogicalAddress("accounts"), "root")
 
 					c := newContext()
-					if err := graph.CreateGraph("accounts", "test").Flush(c); err != nil {
+					if err := graph.CreateGraph(keytrie.LogicalAddress("accounts"), "test").Flush(c); err != nil {
 						t.Fatal(err)
 					}
 
@@ -160,7 +160,7 @@ func TestNestedCompositeRoundTrip(t *testing.T) {
 							t.Fatal(err)
 						}
 
-						g, err := graph.GraphFromSnapshot("accounts", desc, tips)
+						g, err := graph.GraphFromSnapshot(keytrie.LogicalAddress("accounts"), desc, tips)
 						if err != nil {
 							t.Fatal(err)
 						}

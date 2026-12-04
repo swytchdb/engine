@@ -40,14 +40,15 @@ import (
 // inferred time inequality; later evidence cannot reverse that choice.
 // Nothing in this type decides whether a transaction is admissible to commit.
 type transactionSnapshot struct {
-	history   *historyOverlay
-	engine    *Engine
-	at        stn.Sample
-	expiryAt  time.Time // Redis TTLs are wall dates, separate from elapsed-clock coordinates
-	clocks    *stn.Clocks
-	views     map[string]*snapshotReadView
-	decided   map[Tip]bool
-	ambiguous int
+	history        *historyOverlay
+	engine         *Engine
+	at             stn.Sample
+	expiryAt       time.Time // Redis TTLs are wall dates, separate from elapsed-clock coordinates
+	clocks         *stn.Clocks
+	views          map[string]*snapshotReadView
+	writeFrontiers map[string][]Tip
+	decided        map[Tip]bool
+	ambiguous      int
 }
 
 func (e *Engine) newTransactionSnapshot() *transactionSnapshot {
@@ -72,6 +73,54 @@ func (s *transactionSnapshot) tips(ctx context.Context, key string) (*keytrie.Ti
 	}
 
 	return keytrie.NewTipSet(tips...), nil
+}
+
+// writeTips records the raw frontier consumed by a blind write. A subsequent
+// read prepares visibility using this same cut, including an empty selection.
+func (s *transactionSnapshot) writeTips(ctx context.Context, key string) ([]Tip, error) {
+	if view := s.views[key]; view != nil {
+		return view.frontiers[key].resolved, nil
+	}
+
+	if tips, ok := s.writeFrontiers[key]; ok {
+		return tips, nil
+	}
+	// Emit has already subscribed. Only a potential Cloud miss needs the
+	// read backstop: reconstructLocal returns empty tips if all are tentative.
+	current := s.engine.index.ContainsInternal(key).Tips()
+	if s.engine.cloudReader != nil && (s.engine.subscriptionOnlyTips(current) || len(s.engine.resolveTipDeps(current)) == 0) {
+		if _, _, _, err := s.engine.GetSnapshotInternal(key); err != nil {
+			return nil, err
+		}
+
+		current = s.engine.index.ContainsInternal(key).Tips()
+	}
+
+	s.clocks = s.engine.clockEvidence()
+
+	tips, err := s.selectFrontier(ctx, key, current)
+	if err != nil {
+		return nil, err
+	}
+
+	if s.writeFrontiers == nil {
+		s.writeFrontiers = make(map[string][]Tip)
+	}
+
+	s.writeFrontiers[key] = tips
+	s.engine.retainReadTips(s.history, key, tips, s.engine.resolveTipDeps(tips))
+
+	return tips, nil
+}
+
+func (s *transactionSnapshot) selectFrontier(ctx context.Context, key string, tips []Tip) ([]Tip, error) {
+	if s.decided == nil {
+		s.decided = make(map[Tip]bool)
+	}
+
+	return s.engine.historicalFrontier(ctx, key, tips, func(t Tip, eff *pb.Effect) (bool, error) {
+		return s.member(ctx, t, eff)
+	})
 }
 
 // member selects a frontier effect at the transaction's temporal boundary.
@@ -126,7 +175,6 @@ func (s *transactionSnapshot) prepare(ctx context.Context, requested []string) e
 
 	if s.views == nil {
 		s.views = make(map[string]*snapshotReadView)
-		s.decided = make(map[Tip]bool)
 	}
 	// Bootstrap the history without materializing a discarded live value.
 	// Cloud's read-miss backstop currently needs a reconstruction to distinguish
@@ -179,6 +227,10 @@ func (s *transactionSnapshot) prepare(ctx context.Context, requested []string) e
 			return old.frontiers[key].resolved, nil
 		}
 
+		if tips, ok := s.writeFrontiers[key]; ok {
+			return tips, nil
+		}
+
 		_, err := live.capture(key)
 		if err != nil {
 			return nil, err
@@ -189,9 +241,7 @@ func (s *transactionSnapshot) prepare(ctx context.Context, requested []string) e
 		// tips into stale ancestors before the existing commit protocol.
 		tips := live.frontiers[key].index.Tips()
 
-		return s.engine.historicalFrontier(ctx, key, tips, func(t Tip, eff *pb.Effect) (bool, error) {
-			return s.member(ctx, t, eff)
-		})
+		return s.selectFrontier(ctx, key, tips)
 	}, live)
 	if err != nil {
 		return err

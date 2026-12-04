@@ -284,8 +284,8 @@ func TestPendingTipsIndex(t *testing.T) {
 		wake:        make(chan struct{}, 1),
 	}
 
-	effA := &pb.Effect{Key: []byte("k")}
-	effB := &pb.Effect{Key: []byte("k")}
+	effA := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k")}
+	effB := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k")}
 	tipA := effects.Tip{1, 10}
 	tipB := effects.Tip{1, 11}
 
@@ -374,8 +374,8 @@ func TestOutboxPinsKeyUntilDrained(t *testing.T) {
 		t.Fatalf("flush: %v", err)
 	}
 
-	effA := &pb.Effect{Key: []byte(key)}
-	effB := &pb.Effect{Key: []byte(key)}
+	effA := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte(key)), Key: []byte(key)}
+	effB := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte(key)), Key: []byte(key)}
 	tipA := effects.Tip{1, 1000}
 	tipB := effects.Tip{1, 1001}
 
@@ -414,7 +414,7 @@ func TestOutboxPinsKeyUntilDrained(t *testing.T) {
 
 	// A key with no live leaf (the eviction path's own unsubscribe mint):
 	// enqueue takes no pin, drain releases none.
-	ghost := &pb.Effect{Key: []byte("never-indexed")}
+	ghost := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("never-indexed")), Key: []byte("never-indexed")}
 
 	ghostTip := effects.Tip{1, 1002}
 	if err := engine.EffectCache().PutSized(ghostTip, ghost, 64); err != nil {
@@ -456,7 +456,7 @@ func TestSubscriptionMintDoesNotOpenGate(t *testing.T) {
 	cs.handleFilter(&dp.KeyFilter{Filter: filterFrame(t)})
 
 	sub := &pb.Effect{
-		Key:  []byte("k"),
+		Key: []byte("k"), IKey: keytrie.LogicalAddressBytes([]byte("k")),
 		Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 1}},
 	}
 
@@ -476,7 +476,7 @@ func TestSubscriptionMintDoesNotOpenGate(t *testing.T) {
 	}
 
 	data := &pb.Effect{
-		Key: []byte("k"),
+		Key: []byte("k"), IKey: keytrie.LogicalAddressBytes([]byte("k")),
 		Kind: &pb.Effect_Data{Data: &pb.DataEffect{
 			Op:    pb.EffectOp_INSERT_OP,
 			Value: &pb.DataEffect_Raw{Raw: []byte("v")},
@@ -854,9 +854,9 @@ func ancestrySync(t *testing.T, engine *effects.Engine) (*CloudSync, effects.Tip
 
 	localNode := uint64(engine.NodeID())
 	root, mid, ours := effects.Tip{localNode, 1}, effects.Tip{localNode, 2}, effects.Tip{localNode, 3}
-	rootEff := &pb.Effect{Key: []byte("k")}
-	midEff := &pb.Effect{Key: []byte("k"), Deps: []*pb.EffectRef{{NodeId: root[0], Offset: root[1]}}}
-	oursEff := &pb.Effect{Key: []byte("k"), Deps: []*pb.EffectRef{{NodeId: mid[0], Offset: mid[1]}}}
+	rootEff := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k")}
+	midEff := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k"), Deps: []*pb.EffectRef{{NodeId: root[0], Offset: root[1]}}}
+	oursEff := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k"), Deps: []*pb.EffectRef{{NodeId: mid[0], Offset: mid[1]}}}
 
 	if err := engine.EffectCache().PutSized(root, rootEff, 64); err != nil {
 		t.Fatalf("PutSized: %v", err)
@@ -928,9 +928,9 @@ func TestForeignDependenciesRequireExplicitCloudFetch(t *testing.T) {
 	foreignNode := uint64(engine.NodeID()) ^ 1
 	foreignRoot := effects.Tip{foreignNode, 1}
 	foreignDep := effects.Tip{foreignNode, 2}
-	rootEff := &pb.Effect{Key: []byte("k")}
+	rootEff := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k")}
 
-	depEff := &pb.Effect{Key: []byte("k"), Deps: []*pb.EffectRef{{NodeId: foreignRoot[0], Offset: foreignRoot[1]}}}
+	depEff := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k"), Deps: []*pb.EffectRef{{NodeId: foreignRoot[0], Offset: foreignRoot[1]}}}
 	if err := engine.EffectCache().PutSized(foreignRoot, rootEff, 64); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}

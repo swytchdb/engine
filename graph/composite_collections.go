@@ -25,7 +25,15 @@ func NewMapField[T any](scope Composite, encode func(T) *pb.DataEffect, decode f
 
 // Get reads a locally reduced entry. Missing keys return the zero value and false.
 func (m *MapField[T]) Get(key string) (T, bool) {
-	entry, ok := m.scope.current().GetNetAdds()[key]
+	state := m.scope.current()
+	if state.GetCollection() == pb.CollectionKind_KEYED && state.GetMerge() == pb.MergeRule_LEXICAL {
+		entries := state.GetOrderedElements()
+		if i, found := pb.SearchElementID(entries, []byte(key)); found {
+			return m.decode(entries[i].GetData()), true
+		}
+	}
+
+	entry, ok := state.GetNetAdds()[key]
 	if !ok {
 		var zero T
 
@@ -52,7 +60,15 @@ func (m *MapField[T]) Remove(key string) *MapField[T] {
 // Values returns a new map of locally reduced entries.
 func (m *MapField[T]) Values() map[string]T {
 	values := make(map[string]T)
-	for key, entry := range m.scope.current().GetNetAdds() {
+
+	state := m.scope.current()
+	if state.GetCollection() == pb.CollectionKind_KEYED && state.GetMerge() == pb.MergeRule_LEXICAL {
+		for _, entry := range state.GetOrderedElements() {
+			values[string(entry.GetData().GetId())] = m.decode(entry.GetData())
+		}
+	}
+
+	for key, entry := range state.GetNetAdds() {
 		values[key] = m.decode(entry.GetData())
 	}
 
@@ -242,4 +258,36 @@ func (l *ListField[T]) Replace(values ...T) *ListField[T] {
 	l.Clear()
 
 	return l.Append(values...)
+}
+
+// LexicalListField stores one value per element ID in unsigned byte order.
+type LexicalListField[T any] struct {
+	list ListField[T]
+}
+
+func (l *LexicalListField[T]) Runtime() *Composite { return l.list.Runtime() }
+
+// Put inserts or replaces the value for id.
+func (l *LexicalListField[T]) Put(id []byte, value T) {
+	d := l.list.encode(value)
+	d.Id, d.Collection, d.Merge = slices.Clone(id), pb.CollectionKind_ORDERED, pb.MergeRule_LEXICAL
+	l.list.scope.apply([]*pb.Effect{{Kind: &pb.Effect_Data{Data: d}}})
+}
+
+// Remove deletes the entry with this ID.
+func (l *LexicalListField[T]) Remove(id []byte) {
+	d := &pb.DataEffect{Id: slices.Clone(id), Collection: pb.CollectionKind_ORDERED, Merge: pb.MergeRule_LEXICAL, Op: pb.EffectOp_REMOVE_OP}
+	l.list.scope.apply([]*pb.Effect{{Kind: &pb.Effect_Data{Data: d}}})
+}
+
+// Entries visits ID/value pairs in lexical order. The IDs are borrowed and immutable.
+func (l *LexicalListField[T]) Entries(yield func([]byte, T) bool) { l.list.Entries(yield) }
+
+// Entries visits the reduced list in order. ID bytes are borrowed and immutable.
+func (l *ListField[T]) Entries(yield func([]byte, T) bool) {
+	for _, el := range l.scope.current().GetOrderedElements() {
+		if !yield(el.GetData().GetId(), l.decode(el.GetData())) {
+			return
+		}
+	}
 }

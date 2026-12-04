@@ -5,22 +5,24 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
 )
 
-// Address is an opaque internal node key. Its bytes must remain immutable while
-// referenced by a node or pending relationship effect.
+// Address is an opaque object address, including graph descriptors and nodes.
+// Its bytes must remain immutable while referenced by a node or pending
+// relationship effect.
 type Address []byte
 
-// Node wraps a generated NodeFields value with an internal address and observed
-// graph/node tips. Value, relationships, and regions share the generated body's
+// Node wraps a generated NodeFields value with an address and observed node
+// tips. Value, relationships, and regions share the generated body's
 // effect sequence. Relationships do not imply reciprocal links or causal edges.
 //
 // Node itself is not an ordinary Value or Emits. EmitGraphNode publishes through
-// the graph-aware context API. Emission consumes the body and all sharing values,
+// ordinary Context.Emit. Emission consumes the body and all sharing values,
 // even on error. Reload before further work; do not use aliases concurrently.
 // The schema in node.effects defines the stored representation.
 type Node[T Value] struct {
-	tips    effects.GraphTip
+	tips    []effects.Tip
 	address Address
 	fields  *NodeFields[T]
 	inner   []*pb.Effect // Node deletion remains a graph-level operation, emitted last.
@@ -39,7 +41,7 @@ const (
 // the empty runtime value bound lazily by Value. Loading and binding queue no
 // effects; nil seeds an empty value while retaining the observed tips. The Graph
 // layer assigns the address. A missing type factory returns an error.
-func FromSnap[T Value](snap *pb.ReducedEffect, tips effects.GraphTip, typ Type[T]) (*Node[T], error) {
+func FromSnap[T Value](snap *pb.ReducedEffect, tips []effects.Tip, typ Type[T]) (*Node[T], error) {
 	if typ.New == nil {
 		return nil, fmt.Errorf("runtime Type.New factory is required")
 	}
@@ -54,16 +56,21 @@ func FromSnap[T Value](snap *pb.ReducedEffect, tips effects.GraphTip, typ Type[T
 
 // EmitGraphNode addresses and publishes the generated body's pending effects in
 // mutation order, then node-level operations such as Delete. It does not flush
-// the context. Stored GraphTips must observe a committed descriptor. Snapshots
-// are never emitted as data. Emission consumes the body and its aliases even
+// the context. Snapshots are never emitted as data. Emission consumes the body and its aliases even
 // when it fails; abort or restore a savepoint if rollback is required.
 func (n *Node[T]) EmitGraphNode(c *effects.Context) error {
+	tips := n.tips
+	if tips == nil {
+		// Preserve observed absence rather than adopting the live frontier.
+		tips = []effects.Tip{}
+	}
+
 	for _, batch := range [][]*pb.Effect{n.fields.Runtime().getEffects(), n.inner} {
 		for _, effect := range batch {
-			effect.Key = n.address
+			effect.Key = keytrie.WireKeyBytes(n.address)
 
 			effect.IKey = n.address
-			if err := c.EmitGraph(n.tips, effect); err != nil {
+			if err := c.Emit(effect, tips); err != nil {
 				return err
 			}
 		}
@@ -79,7 +86,7 @@ type EmitsGraph interface {
 	getInnerEffects() []*pb.Effect
 }
 
-// Address returns the borrowed internal address. Do not modify its bytes.
+// Address returns the borrowed object address. Do not modify its bytes.
 func (n *Node[T]) Address() []byte { return n.address }
 
 // Value returns the retained runtime value, binding it on first access after a
@@ -134,8 +141,11 @@ func (n *Node[T]) AttachRight(address Address) *Node[T] {
 	return n
 }
 
+// Region reads a label from the node’s region map.
+func (n *Node[T]) Region(tag string) (string, bool) { return n.fields.Regions().Get(tag) }
+
 // SetRegion assigns a label in the generated region map. Node relationships and
-// value are unaffected. Labels are also used by graph subscription routing.
+// value are unaffected. Labels are stored as ordinary node data.
 func (n *Node[T]) SetRegion(tag, region string) *Node[T] {
 	n.fields.Regions().Set(tag, region)
 

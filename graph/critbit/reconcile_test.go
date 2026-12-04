@@ -33,7 +33,7 @@ func TestReconcileLeavesSharedSubtreeUndiscovered(t *testing.T) {
 			// These are the two paths produced by concurrent insertions of a
 			// and z around a shared m/n subtree. That subtree is intentionally
 			// unavailable: reconciling the wrappers must not try to discover it.
-			shared := graph.Address(keytrie.InternalKey("test", branchName("m", 0, 0xfd)))
+			shared := graph.Address(keytrie.InternalKey(keytrie.LogicalAddress("test"), branchName("m", 0, 0xfd)))
 			pos, bits := tree.findCritBit("a", "m")
 
 			a, err := tree.branch("a", pos, bits)
@@ -49,7 +49,7 @@ func TestReconcileLeavesSharedSubtreeUndiscovered(t *testing.T) {
 			}
 
 			for _, key := range []string{"a", "z"} {
-				leaf := tree.CreateNode("leaf/"+key, meta.NewCritMeta().SetIsLeaf(true).SetKey(key))
+				leaf := tree.CreateNode(keytrie.InternalKey(tree.key, "leaf/"+key), meta.NewCritMeta().SetIsLeaf(true).SetKey(key))
 				tree.replaceValue(leaf, graph.NewString(key))
 
 				if key == "a" {
@@ -124,8 +124,8 @@ func TestReconcileDisjointSubtreesWithoutDiscoveringChildren(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				left := keytrie.InternalKey("test", "leaf/"+keys[i])
-				right := keytrie.InternalKey("test", "leaf/"+keys[i+1])
+				left := keytrie.InternalKey(keytrie.LogicalAddress("test"), "leaf/"+keys[i])
+				right := keytrie.InternalKey(keytrie.LogicalAddress("test"), "leaf/"+keys[i+1])
 				node.AttachLeft(graph.Address(left)).AttachRight(graph.Address(right))
 				undiscovered = append(undiscovered, left, right)
 
@@ -190,7 +190,7 @@ func TestReconcileDefersConflictsInsideSharedNode(t *testing.T) {
 	commit(t, aa, ca)
 	commit(t, ab, cb)
 
-	sharedAddress := keytrie.InternalKey("test", branchName("a", 1, 0))
+	sharedAddress := keytrie.InternalKey(keytrie.LogicalAddress("test"), branchName("a", 1, 0))
 	// Both competing root slots reference the same presence-test branch.
 	// Deleting its Left leaf must not rewrite its competing Right slots.
 	var changedRight atomic.Bool

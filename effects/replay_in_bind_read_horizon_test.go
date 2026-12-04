@@ -129,7 +129,7 @@ func TestReplayRun26373595271InBindReadDiverges(t *testing.T) {
 	dataN117_43Off := Tip{uint64(replay26373595271NodeN117), 43}
 
 	dataN117_43 := &pb.Effect{
-		Key:            []byte("el-0"),
+		Key: []byte("el-0"), IKey: []byte(logicalAddress("el-0")),
 		Hlc:            sTs(1_000_100),
 		NodeId:         uint64(replay26373595271NodeN117),
 		ForkChoiceHash: ComputeForkChoiceHash(replay26373595271NodeN117, sTs(1_000_100)),
@@ -174,7 +174,7 @@ func TestReplayRun26373595271InBindReadDiverges(t *testing.T) {
 	r3_24 := &pb.EffectRef{NodeId: uint64(replay26373595271NodeN3), Offset: 24}
 
 	dataR_el0 := &pb.Effect{
-		Key:            []byte("el-0"),
+		Key: []byte("el-0"), IKey: []byte(logicalAddress("el-0")),
 		Hlc:            sTs(2_000_026),
 		NodeId:         uint64(replay26373595271NodeN3),
 		ForkChoiceHash: ComputeForkChoiceHash(replay26373595271NodeN3, sTs(2_000_026)),
@@ -186,7 +186,7 @@ func TestReplayRun26373595271InBindReadDiverges(t *testing.T) {
 	}
 
 	dataR_el2 := &pb.Effect{
-		Key:            []byte("el-2"),
+		Key: []byte("el-2"), IKey: []byte(logicalAddress("el-2")),
 		Hlc:            sTs(2_000_024),
 		NodeId:         uint64(replay26373595271NodeN3),
 		ForkChoiceHash: ComputeForkChoiceHash(replay26373595271NodeN3, sTs(2_000_024)),

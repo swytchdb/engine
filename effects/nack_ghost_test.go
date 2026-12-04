@@ -120,7 +120,7 @@ func TestBuildEnrichedNack_SkipsTipsWithoutLocalBytes(t *testing.T) {
 
 	// Effect A: in both index AND cache (legitimate authority).
 	effA := &pb.Effect{
-		Key:            []byte(key),
+		Key: []byte(key), IKey: []byte(logicalAddress(key)),
 		Hlc:            sTs(10),
 		NodeId:         42,
 		ForkChoiceHash: ComputeForkChoiceHash(42, sTs(10)),

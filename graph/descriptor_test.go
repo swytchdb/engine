@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/swytchdb/engine/keytrie"
+
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"google.golang.org/protobuf/proto"
@@ -26,12 +28,12 @@ func TestDescriptorSnapshot(t *testing.T) {
 	before := proto.Clone(snap)
 	tips := []effects.Tip{{4, 10}, {7, 20}}
 
-	d, err := DescriptorFromSnap("catalog", snap, tips)
+	d, err := DescriptorFromSnap(keytrie.LogicalAddress("catalog"), snap, tips)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if d.getKey() != "catalog" || !slices.Equal(d.getTips(), tips) || d.fields.Algorithm() != "tree" {
+	if d.Address() != keytrie.LogicalAddress("catalog") || !slices.Equal(d.getTips(), tips) || d.fields.Algorithm() != "tree" {
 		t.Fatal("descriptor lost identity, algorithm, or observed tips")
 	}
 
@@ -49,14 +51,14 @@ func TestDescriptorSnapshot(t *testing.T) {
 		t.Fatal("edits changed borrowed observation")
 	}
 
-	empty, err := DescriptorFromSnap("empty", nil, nil)
+	empty, err := DescriptorFromSnap(keytrie.LogicalAddress("empty"), nil, nil)
 	if err != nil || empty.GetEntryPoint("root") != nil || len(empty.fields.getEffects()) != 0 {
 		t.Fatalf("nil snapshot should seed an empty descriptor: %v", err)
 	}
 }
 
 func TestDescriptorEntryPointsUseRawTags(t *testing.T) {
-	d := NewDescriptor("catalog", "tree")
+	d := NewDescriptor(keytrie.LogicalAddress("catalog"), "tree")
 	for _, tag := range []string{"", "root", "\x00\xff"} {
 		d.AddEntryPoint(tag, "first")
 		d.AddEntryPoint(tag, "second")
@@ -83,7 +85,7 @@ func TestDescriptorEntryPointsUseRawTags(t *testing.T) {
 }
 
 func TestDescriptorCompositionBoundary(t *testing.T) {
-	var d Descriptor = NewDescriptor("catalog", "tree")
+	var d Descriptor = NewDescriptor(keytrie.LogicalAddress("catalog"), "tree")
 	if _, ok := d.(Emits); ok {
 		t.Fatal("descriptor must not implement Emits")
 	}
@@ -118,7 +120,7 @@ func TestDescriptorRoundTrip(t *testing.T) {
 				return c
 			}
 			c := newContext()
-			d := NewDescriptor("catalog", "tree")
+			d := NewDescriptor(keytrie.LogicalAddress("catalog"), "tree")
 			d.AddEntryPoint("root", "external-address")
 
 			if err := GraphFromDescriptor(d).Flush(c); err != nil {
@@ -146,7 +148,7 @@ func TestDescriptorRoundTrip(t *testing.T) {
 				t.Fatal("Go accessor naming changed descriptor storage")
 			}
 
-			loaded, err := DescriptorFromSnap("catalog", snap, tips)
+			loaded, err := DescriptorFromSnap(keytrie.LogicalAddress("catalog"), snap, tips)
 			if err != nil {
 				t.Fatal(err)
 			}

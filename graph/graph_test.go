@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 
@@ -20,7 +19,7 @@ func seedAPIGraph(t *testing.T, e *effects.Engine, key string) (*pb.ReducedEffec
 	c := e.NewContext()
 	defer c.Abort()
 
-	if err := NewDescriptor(key, "tree").Emit(key, c, nil); err != nil {
+	if err := NewDescriptor(keytrie.LogicalAddress(key), "tree").Emit(keytrie.LogicalAddress(key), c, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -40,15 +39,15 @@ func TestGraphConstructorsAndNewNodeTips(t *testing.T) {
 	tips := []effects.Tip{{1, 10}, {2, 20}}
 	snap := descriptorSnapshot("tree")
 
-	g, err := GraphFromSnapshot("catalog", snap, tips)
+	g, err := GraphFromSnapshot(keytrie.LogicalAddress("catalog"), snap, tips)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	address := keytrie.InternalKey("catalog", "node")
 
-	n := g.CreateNode("node", ScalarInt(10).AsEffect())
-	if n.tips.Key != "catalog" || len(n.tips.Tips) != 0 || !slices.Equal(n.tips.GraphTips, tips) || string(n.Address()) != address {
+	n := g.CreateNode(keytrie.InternalKey("catalog", "node"), ScalarInt(10).AsEffect())
+	if len(n.tips) != 0 || string(n.Address()) != address {
 		t.Fatalf("new-node observation = %+v", n.tips)
 	}
 
@@ -61,17 +60,17 @@ func TestGraphConstructorsAndNewNodeTips(t *testing.T) {
 		t.Fatal("wrapping must share descriptor, not pending node cache")
 	}
 
-	created := CreateGraph("new", "tree")
-	if created.GetDescriptor().getKey() != "new" || len(created.GetDescriptor().getTips()) != 0 {
+	created := CreateGraph(keytrie.LogicalAddress("new"), "tree")
+	if created.GetDescriptor().Address() != keytrie.LogicalAddress("new") || len(created.GetDescriptor().getTips()) != 0 {
 		t.Fatal("new graph must not fabricate observed tips")
 	}
 }
 
 func TestGraphRelationshipOperations(t *testing.T) {
-	g := CreateGraph("catalog", "tree")
-	a := g.CreateNode("a", ScalarString("a").AsEffect())
+	g := CreateGraph(keytrie.LogicalAddress("catalog"), "tree")
+	a := g.CreateNode(keytrie.InternalKey("catalog", "a"), ScalarString("a").AsEffect())
 
-	b := g.CreateNode("b", NewInt64(2))
+	b := g.CreateNode(keytrie.InternalKey("catalog", "b"), NewInt64(2))
 	for _, direction := range []Direction{Left, Right, Up, Down} {
 		g.Link(a, b, direction)
 		g.Link(a, b, direction)
@@ -146,7 +145,7 @@ func TestGraphGetNodeCacheAndTypeFactory(t *testing.T) {
 	c := e.NewContext()
 	defer c.Abort()
 
-	g, err := GraphFromSnapshot("catalog", snap, tips)
+	g, err := GraphFromSnapshot(keytrie.LogicalAddress("catalog"), snap, tips)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +185,7 @@ func TestGraphGetNodeCacheAndTypeFactory(t *testing.T) {
 	}
 
 	missing, err := g.GetNode(keytrie.InternalKey("catalog", "missing"), c, typ)
-	if err != nil || missing.tips.Key != "catalog" {
+	if err != nil {
 		t.Fatalf("missing node: %v", err)
 	}
 
@@ -253,7 +252,7 @@ func TestGraphNodeTipsMatchObservedReads(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			g, err := GraphFromSnapshot("catalog", desc, graphTips)
+			g, err := GraphFromSnapshot(keytrie.LogicalAddress("catalog"), desc, graphTips)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -263,7 +262,7 @@ func TestGraphNodeTipsMatchObservedReads(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if n.tips.Key != "catalog" || !slices.Equal(n.tips.Tips, nodeTips) || !slices.Equal(n.tips.GraphTips, graphTips) || len(nodeTips) == 0 || len(graphTips) == 0 || slices.Equal(nodeTips, graphTips) {
+			if !slices.Equal(n.tips, nodeTips) || len(nodeTips) == 0 || len(graphTips) == 0 || slices.Equal(nodeTips, graphTips) {
 				t.Fatalf("node/descriptor frontiers confused: %+v", n.tips)
 			}
 
@@ -291,7 +290,7 @@ func TestGraphNodeTipsMatchObservedReads(t *testing.T) {
 			}
 
 			n.Value().Add(2).Add(3)
-			// Explicit address preparation isolates GraphTip construction; a separate
+			// Explicit address preparation isolates node frontiers; a separate
 			// public-API regression below verifies that Graph.Flush must supply it.
 			addressNodeEffects(n)
 
@@ -348,7 +347,7 @@ func TestGraphNodeTipsMatchObservedReads(t *testing.T) {
 				t.Fatal("same-node effects failed to chain")
 			}
 
-			if len(g.pending) != 0 || !slices.Equal(n.tips.Tips, oldNode) || !slices.Equal(n.tips.GraphTips, oldGraph) {
+			if len(g.pending) != 0 || !slices.Equal(n.tips, oldNode) {
 				t.Fatal("Flush changed observed frontiers or retained pending nodes")
 			}
 
@@ -388,7 +387,7 @@ func TestGraphNodeTipsMatchObservedReads(t *testing.T) {
 	}
 }
 
-func TestGraphCommitDescriptorBeforeCreatingNodes(t *testing.T) {
+func TestGraphLoadDescriptorBeforeCreatingNodes(t *testing.T) {
 	for _, transactional := range []bool{false, true} {
 		t.Run(fmt.Sprintf("transaction=%t", transactional), func(t *testing.T) {
 			e := scalarTestEngine(t)
@@ -400,7 +399,7 @@ func TestGraphCommitDescriptorBeforeCreatingNodes(t *testing.T) {
 				creation.BeginTx()
 			}
 
-			initial := CreateGraph("catalog", "tree")
+			initial := CreateGraph(keytrie.LogicalAddress("catalog"), "tree")
 			if err := initial.Flush(creation); err != nil {
 				t.Fatal(err)
 			}
@@ -426,14 +425,14 @@ func TestGraphCommitDescriptorBeforeCreatingNodes(t *testing.T) {
 				t.Fatal("descriptor commit did not establish an observable graph")
 			}
 
-			g, err := GraphFromSnapshot("catalog", descriptor, tips)
+			g, err := GraphFromSnapshot(keytrie.LogicalAddress("catalog"), descriptor, tips)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			node := g.CreateNode("node", ScalarInt(10).AsEffect()).SetRegion("zone", "west")
-			if len(node.tips.Tips) != 0 || !slices.Equal(node.tips.GraphTips, tips) {
-				t.Fatal("new node must depend on the committed descriptor observation")
+			node := g.CreateNode(keytrie.InternalKey("catalog", "node"), ScalarInt(10).AsEffect()).SetRegion("zone", "west")
+			if len(node.tips) != 0 {
+				t.Fatal("new node must have no observed node tips")
 			}
 
 			g.GetDescriptor().AddEntryPoint("root", string(node.Address()))
@@ -471,7 +470,7 @@ func TestGraphCommitDescriptorBeforeCreatingNodes(t *testing.T) {
 	}
 }
 
-func TestGraphRejectsNodesBeforeDescriptorCommit(t *testing.T) {
+func TestGraphCreationAbort(t *testing.T) {
 	for _, transactional := range []bool{false, true} {
 		t.Run(fmt.Sprintf("transaction=%t", transactional), func(t *testing.T) {
 			e := scalarTestEngine(t)
@@ -483,19 +482,17 @@ func TestGraphRejectsNodesBeforeDescriptorCommit(t *testing.T) {
 				c.BeginTx()
 			}
 
-			g := CreateGraph("catalog", "tree")
+			g := CreateGraph(keytrie.LogicalAddress("catalog"), "tree")
 
-			node := g.CreateNode("node", ScalarInt(10).AsEffect())
-			if len(node.tips.GraphTips) != 0 {
-				t.Fatal("creation fabricated descriptor tips")
+			node := g.CreateNode(keytrie.InternalKey("catalog", "node"), ScalarInt(10).AsEffect())
+			if len(node.tips) != 0 {
+				t.Fatal("creation fabricated node tips")
 			}
 
-			err := g.Flush(c)
-			if err == nil || !strings.Contains(err.Error(), "observed graph frontier") {
-				t.Fatalf("node emission without a committed descriptor should be rejected: %v", err)
+			if err := g.Flush(c); err != nil {
+				t.Fatal(err)
 			}
-			// Graph.Flush may have emitted the descriptor before the node failed.
-			// Aborting the failed operation must leave neither descriptor nor node.
+			// Aborting creation must leave neither descriptor nor node.
 			c.Abort()
 
 			reader := e.NewContext()
@@ -512,7 +509,7 @@ func TestGraphRejectsNodesBeforeDescriptorCommit(t *testing.T) {
 			}
 
 			if descriptor != nil || snap != nil {
-				t.Fatal("failed creation leaked published state")
+				t.Fatal("aborted creation leaked published state")
 			}
 		})
 	}
@@ -522,12 +519,12 @@ func TestGraphFlushAddressesLoadedNodes(t *testing.T) {
 	e := scalarTestEngine(t)
 	snap, tips := seedAPIGraph(t, e, "catalog")
 
-	g, err := GraphFromSnapshot("catalog", snap, tips)
+	g, err := GraphFromSnapshot(keytrie.LogicalAddress("catalog"), snap, tips)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	g.CreateNode("node", ScalarInt(10).AsEffect())
+	g.CreateNode(keytrie.InternalKey("catalog", "node"), ScalarInt(10).AsEffect())
 
 	c := e.NewContext()
 	defer c.Abort()
@@ -541,13 +538,13 @@ func TestGraphNewNodesKeepIndependentFrontiers(t *testing.T) {
 	e := scalarTestEngine(t)
 	snap, tips := seedAPIGraph(t, e, "catalog")
 
-	g, err := GraphFromSnapshot("catalog", snap, tips)
+	g, err := GraphFromSnapshot(keytrie.LogicalAddress("catalog"), snap, tips)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	a := g.CreateNode("a", ScalarInt(1).AsEffect())
-	b := g.CreateNode("b", ScalarString("b").AsEffect())
+	a := g.CreateNode(keytrie.InternalKey("catalog", "a"), ScalarInt(1).AsEffect())
+	b := g.CreateNode(keytrie.InternalKey("catalog", "b"), ScalarString("b").AsEffect())
 	g.Link(a, b, Down)
 	addressNodeEffects(a)
 	addressNodeEffects(b)
@@ -604,7 +601,7 @@ func TestGraphNewNodesKeepIndependentFrontiers(t *testing.T) {
 		}
 	}
 
-	if len(a.tips.Tips) != 0 || len(b.tips.Tips) != 0 {
+	if len(a.tips) != 0 || len(b.tips) != 0 {
 		t.Fatal("new-node observations acquired node tips")
 	}
 
@@ -641,7 +638,7 @@ func TestGraphGetNodePreservesObservedDeletionTips(t *testing.T) {
 		t.Fatal("test requires observed tombstone tips")
 	}
 
-	g, err := GraphFromSnapshot("catalog", desc, graphTips)
+	g, err := GraphFromSnapshot(keytrie.LogicalAddress("catalog"), desc, graphTips)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,7 +648,7 @@ func TestGraphGetNodePreservesObservedDeletionTips(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !slices.Equal(n.tips.Tips, nodeTips) || !slices.Equal(n.tips.GraphTips, graphTips) {
+	if !slices.Equal(n.tips, nodeTips) {
 		t.Fatal("missing value must not discard observed deletion ancestry")
 	}
 }

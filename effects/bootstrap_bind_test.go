@@ -133,7 +133,7 @@ func completedClosureFixture(tb testing.TB, width int) (*Engine, string, Tip) {
 	key := keys[len(keys)-1] // exercise lookup at the end of a wide bind
 
 	eff := &pb.Effect{
-		Key: []byte(key), Deps: toPbRefs(binds),
+		Key: []byte(key), IKey: []byte(logicalAddress(key)), Deps: toPbRefs(binds),
 		Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
 			TxnVerdicts: map[string]pb.Verdict{"txn-0": pb.Verdict_WON}, OutstandingSubscribers: &pb.SubscriberSet{},
 		}},
@@ -185,7 +185,7 @@ func TestBootstrapFindsCompletionAfterBind(t *testing.T) {
 
 	gap := Tip{98, 1}
 	if err := e.effectCache.Put(gap, &pb.Effect{
-		Key: []byte(wireKey(key)), Deps: toPbRefs([]Tip{owner}),
+		Key: []byte(wireKey(key)), IKey: []byte(key), Deps: toPbRefs([]Tip{owner}),
 		Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
 	}); err != nil {
 		t.Fatal(err)

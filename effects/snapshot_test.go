@@ -54,6 +54,17 @@ type snapshotLog struct {
 	nodeID      uint64
 }
 
+func decodeFixture(t testing.TB, data []byte) *pb.Effect {
+	t.Helper()
+
+	eff := new(pb.Effect)
+	if err := UnmarshalEffect(data, eff); err != nil {
+		t.Fatal(err)
+	}
+
+	return eff
+}
+
 func newSnapshotLog() *snapshotLog {
 	return &snapshotLog{
 		effectCache: newVertexPool(),
@@ -1458,70 +1469,6 @@ func TestHandleRemote_SubscriptionEffect_NoAuthority_EmptyAck(t *testing.T) {
 	}
 }
 
-// TestHandleRemote_FlushKey_BypassesAuthorityGate asserts that an
-// inbound flush-all effect propagates even though the receiver has no
-// prior subscription or index entry for FlushKey. Flush-all is a cluster
-// control message: nobody subscribes to FlushKey, so without the gate's
-// explicit exemption a cluster-wide FLUSHDB/FLUSHALL would stop at any
-// peer that hadn't independently observed a prior flush.
-func TestHandleRemote_FlushKey_BypassesAuthorityGate(t *testing.T) {
-	log := newSnapshotLog()
-	bc := &mockBroadcaster{}
-	e := &Engine{
-		effectCache:       log.effectCache,
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       bc,
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
-	}
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
-
-	e.updateIndex(logicalAddress("alpha"), nil, Tip{1, 100})
-	e.updateIndex(logicalAddress("beta"), nil, Tip{1, 101})
-
-	if e.index.Contains("alpha") == nil || e.index.Contains("beta") == nil {
-		t.Fatal("test setup: seeded keys not in index")
-	}
-
-	flushFired := false
-	e.OnFlushAll = func() { flushFired = true }
-
-	flushEff := &pb.Effect{
-		Key: []byte(FlushKey), Hlc: sTs(30), NodeId: 2,
-		ForkChoiceHash: ComputeForkChoiceHash(2, sTs(30)),
-		Kind: &pb.Effect_Data{Data: &pb.DataEffect{
-			Op:         pb.EffectOp_REMOVE_OP,
-			Merge:      pb.MergeRule_LAST_WRITE_WINS,
-			Collection: pb.CollectionKind_SCALAR,
-		}},
-	}
-	flushData, _ := proto.Marshal(flushEff)
-	notify := BuildOffsetNotify(2, Tip{2, 6000}, flushEff, flushData, nil)
-
-	nacks, err := e.HandleRemote(notify)
-	if err != nil {
-		t.Fatalf("expected nil err (gate must bypass FlushKey), got %v", err)
-	}
-
-	if len(nacks) != 0 {
-		t.Fatalf("expected 0 NACKs from flush, got %d", len(nacks))
-	}
-
-	if e.index.Contains("alpha") != nil || e.index.Contains("beta") != nil {
-		t.Fatal("FlushIndex did not run; seeded keys remain in the index")
-	}
-
-	if !flushFired {
-		t.Fatal("OnFlushAll callback did not fire")
-	}
-}
-
 // TestHandleRemote_TxnBind_AuthorityViaNonCanonicalKey asserts that a
 // remote bind passes the authority gate when the receiver has authority
 // over any touched key, not only the canonical first key. flushTx sets
@@ -2049,7 +1996,7 @@ func TestGetSnapshot_JepsenDAG14(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[off[id]] = data
-		if err := log.effectCache.Put(off[id], proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(off[id], decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 	}
@@ -2566,7 +2513,7 @@ func TestGetSnapshot_AbortedCrossKeyBind_JepsenG1aRepro(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2685,7 +2632,7 @@ func TestLosersOnKey_TwoConcurrentBindsLowerHashWins(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2771,7 +2718,7 @@ func TestLosersOnKey_XDependsOnYsAncestorsButNotNewTip(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2938,7 +2885,7 @@ func TestLosersOnKey_SharedAncestorConcurrentBinds(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3072,7 +3019,7 @@ func TestLosersOnKey_SideChannelMakesSequential(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3191,7 +3138,7 @@ func TestIsRealConflict_TransitiveReachMakesSequential(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3306,7 +3253,7 @@ func TestBindKeyClosure_ExpandsViaBindKeysField(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3374,7 +3321,7 @@ func TestReconstruct_VerdictSnapshotSurvivesCompaction(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3622,7 +3569,7 @@ func TestReconstruct_TxCutoffDoesNotHideCrossKeyForkLoser(t *testing.T) {
 		}
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, proto.Clone(eff).(*pb.Effect)); err != nil {
+		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 

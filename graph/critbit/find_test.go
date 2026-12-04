@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/swytchdb/engine/keytrie"
+
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/graph"
@@ -169,7 +171,7 @@ func TestDirectReadsAcrossCompetingRootPaths(t *testing.T) {
 }
 
 func TestDirectScanFallsBackForMissingAndDeletedLower(t *testing.T) {
-	tree := Create("test", graph.StringType)
+	tree := Create(keytrie.LogicalAddress("test"), graph.StringType)
 	for _, key := range []string{"a", "b", "c"} {
 		if err := tree.Insert(key, graph.NewString(key)); err != nil {
 			t.Fatal(err)
@@ -197,8 +199,8 @@ func TestFindRejectsMalformedDeterministicLeaf(t *testing.T) {
 		meta.NewCritMeta().SetIsLeaf(false).SetKey("key"),
 		meta.NewCritMeta().SetIsLeaf(true).SetKey("different"),
 	} {
-		tree := Create("test", graph.StringType)
-		tree.CreateNode("leaf/key", value)
+		tree := Create(keytrie.LogicalAddress("test"), graph.StringType)
+		tree.CreateNode(keytrie.InternalKey(tree.key, "leaf/key"), value)
 
 		if got, err := tree.Find("key"); !errors.Is(err, ErrIncomplete) || got != nil {
 			t.Fatalf("malformed leaf: %v, %v", got, err)

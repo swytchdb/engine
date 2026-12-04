@@ -312,31 +312,6 @@ func TestDurabilityOpenFailureAndWriteFailure(t *testing.T) {
 	}
 }
 
-func TestDurabilityFlushDoesNotResurrect(t *testing.T) {
-	dir := t.TempDir()
-	e := durableTestEngine(t, dir)
-	durableSet(t, e, "old", "value")
-
-	if err := e.FlushIndex(); err != nil {
-		t.Fatal(err)
-	}
-
-	durableSet(t, e, "new", "kept")
-
-	if err := e.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	e = durableTestEngine(t, dir)
-	if e.index.Contains("old").Len() != 0 {
-		t.Fatal("flushed key recovered")
-	}
-
-	if durableValue(t, e, "new") != "kept" {
-		t.Fatal("post-flush write lost")
-	}
-}
-
 func TestDurabilityConflictingWonHistories(t *testing.T) {
 	source, _, _ := conflictLottery(t, "alice", "bob")
 	dir := t.TempDir()
@@ -421,7 +396,7 @@ func TestDurabilityReingestionWinsConcurrentReclaim(t *testing.T) {
 	for i := range 256 {
 		tip := Tip{71, uint64(i) * 64}
 
-		eff := scalarSet("race", "value")
+		eff := residentScalarSet("race", "value")
 		if err := p.PutSizedCache(tip, eff, 10); err != nil {
 			t.Fatal(err)
 		}
@@ -509,7 +484,7 @@ func (e *Engine) openDurability(ctx context.Context, dir string, grace time.Dura
 	}
 
 	if errors.Is(err, errRecoveryMemory) {
-		// Do not use FlushIndex: this discards partial RAM only, preserving the
+		// Discard partial RAM, preserving the
 		// mirror until the grace period expires without cancellation.
 		if closeErr := e.index.Close(); closeErr != nil {
 			return closeErr

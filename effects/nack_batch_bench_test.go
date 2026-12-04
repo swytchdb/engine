@@ -16,7 +16,7 @@ func BenchmarkIngestRepeatedNacks(b *testing.B) {
 			e.broadcaster = &mockBroadcaster{}
 
 			for i := uint64(1); i <= 128; i++ {
-				eff := frontierEffect(i)
+				eff := residentFrontierEffect(i)
 				if i > 1 {
 					eff.Deps = toPbRefs([]Tip{{7, i - 1}})
 				}

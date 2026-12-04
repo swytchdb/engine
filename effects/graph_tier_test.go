@@ -719,7 +719,7 @@ func TestGraphDurabilityMigrationProofOwnership(t *testing.T) {
 	source := newVertexPool()
 
 	member, owner := Tip{1, 1}, Tip{1, 2}
-	if err := source.Put(member, scalarSet("foreign", "proof")); err != nil {
+	if err := source.Put(member, residentScalarSet("foreign", "proof")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -808,7 +808,7 @@ func TestColdCacheReaderWinsRefCounts(t *testing.T) {
 
 	a, b, c := Tip{1, 1}, Tip{1, 2}, Tip{1, 3}
 	for _, id := range []Tip{a, b, c} {
-		eff := &pb.Effect{Key: []byte("k")}
+		eff := &pb.Effect{IKey: []byte(logicalAddress("k")), Key: []byte("k")}
 		if id == b {
 			if err := p.Put(id, eff); err != nil {
 				t.Fatal(err)

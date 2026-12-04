@@ -150,7 +150,7 @@ func (e *Engine) restoreEffects(ctx context.Context, s *durability.Store, rn *re
 			return fmt.Errorf("decode effect %v: %w", id, err)
 		}
 
-		if err := e.effectCache.PutSized(id, eff, len(data)); err != nil {
+		if err := e.effectCache.Put(id, eff); err != nil {
 			return err
 		}
 

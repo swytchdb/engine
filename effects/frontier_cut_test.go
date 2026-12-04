@@ -8,6 +8,7 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/keytrie"
+	"google.golang.org/protobuf/proto"
 )
 
 type cutBroadcaster struct {
@@ -18,6 +19,13 @@ type cutBroadcaster struct {
 
 func (b *cutBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	return b.load(r(ref))
+}
+
+func residentCutEffect(tip Tip, deps ...Tip) *pb.Effect {
+	eff := cutEffect(tip, deps...)
+	eff.IKey = []byte(logicalAddress("k"))
+
+	return eff
 }
 
 func cutEffect(tip Tip, deps ...Tip) *pb.Effect {
@@ -32,7 +40,12 @@ func putCutEffects(t *testing.T, e *Engine, effects map[Tip]*pb.Effect) {
 	t.Helper()
 
 	for tip, eff := range effects {
-		if err := e.effectCache.Put(tip, eff); err != nil {
+		resident := proto.Clone(eff).(*pb.Effect)
+		if err := prepareEffectAddress(resident); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := e.effectCache.Put(tip, resident); err != nil {
 			t.Fatal(err)
 		}
 	}
