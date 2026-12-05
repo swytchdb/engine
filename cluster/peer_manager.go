@@ -515,15 +515,26 @@ func (pm *PeerManager) BroadcastVerdict(notify *pb.OffsetNotify, effectData []by
 // Blocks until at least one same-region peer ACKs or all tracked peers give up.
 // Requires a started replicator. Returns nil on success or a replication error.
 func (pm *PeerManager) Replicate(notify *pb.OffsetNotify, wireData []byte) error {
+	return pm.ReplicateAsync(notify, wireData)()
+}
+
+// ReplicateAsync starts Replicate's first-ACK replication and returns a
+// function that waits for its result. The notify is admitted to the peers'
+// send queues before ReplicateAsync returns, so successive calls keep their
+// send order while their acknowledgement waits overlap.
+func (pm *PeerManager) ReplicateAsync(notify *pb.OffsetNotify, wireData []byte) func() error {
 	remoteCtx := tracing.ExtractFromBytes(notify.GetTraceContext())
 
 	_, waitSpan := tracing.Tracer().Start(remoteCtx, "replication.wait_ack",
 		trace.WithAttributes(attribute.String("effect.key", string(notify.GetKey()))))
-	defer waitSpan.End()
 
 	future := pm.replicator.Replicate(notify, wireData)
 
-	return future.Wait()
+	return func() error {
+		defer waitSpan.End()
+
+		return future.Wait()
+	}
 }
 
 // AllRegionPeersReachable returns true if every same-region peer is alive

@@ -1021,8 +1021,22 @@ func (c *Context) flushNonTx() error {
 		slog.Debug("Flush: non-tx", "keys", len(c.keys))
 	}
 
+	// Publish and start replicating every key before waiting on any
+	// acknowledgement, so a flush pays one replication round trip rather than
+	// one per key. Each key's wait, and the callbacks that follow it, run in the
+	// second loop in the same key order.
+	type flushedKey struct {
+		key  string
+		ck   *contextKey
+		wait func() error // nil when the key needs no acknowledgement
+	}
+
+	flushed := make([]flushedKey, 0, len(c.keys))
+	async, _ := c.engine.broadcaster.(AsyncReplicator)
+
 	for key, ck := range c.keys {
 		mode := c.engine.modeForKey(key)
+		var wait func() error
 
 		if tracing.Enabled() {
 			_, idxSpan := tracing.Tracer().Start(c.TraceCtx(), "flush.update_index",
@@ -1079,16 +1093,31 @@ func (c *Context) flushNonTx() error {
 				}
 
 				last := ck.notifies[len(ck.notifies)-1]
-				if err := c.engine.broadcaster.Replicate(last, last.GetEffectData()); err != nil {
-					if len(c.engine.broadcaster.PeerIDs()) == 0 {
-						slog.Debug("SafeMode replication skipped: no peers", "key", key, "error", err)
-					} else {
-						slog.Warn("SafeMode replication failed after commit", "key", key, "error", err)
-					}
+				if async != nil {
+					wait = async.ReplicateAsync(last, last.GetEffectData())
+				} else {
+					err := c.engine.broadcaster.Replicate(last, last.GetEffectData())
+					wait = func() error { return err }
 				}
 			} else {
 				for _, n := range ck.notifies {
 					c.engine.broadcaster.BroadcastWithData(n, n.GetEffectData())
+				}
+			}
+		}
+
+		flushed = append(flushed, flushedKey{key: key, ck: ck, wait: wait})
+	}
+
+	for _, f := range flushed {
+		key, ck := f.key, f.ck
+
+		if f.wait != nil {
+			if err := f.wait(); err != nil {
+				if len(c.engine.broadcaster.PeerIDs()) == 0 {
+					slog.Debug("SafeMode replication skipped: no peers", "key", key, "error", err)
+				} else {
+					slog.Warn("SafeMode replication failed after commit", "key", key, "error", err)
 				}
 			}
 		}

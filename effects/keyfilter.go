@@ -70,6 +70,18 @@ func (pf *peerKeyFilter) maybeContains(key string) bool {
 func (e *Engine) ownFilterAdd(key string) {
 	key = wireKey(key)
 
+	// The own filter only grows, so once it reports a key it reports it for
+	// good: adding it again cannot change any answer, locally or in a peer's
+	// copy. Check under the shared lock so every flush of an already-known key
+	// does not take the exclusive one.
+	e.keyFilterMu.RLock()
+	known := e.ownKeyFilter.MaybeContains(key)
+	e.keyFilterMu.RUnlock()
+
+	if known {
+		return
+	}
+
 	e.keyFilterMu.Lock()
 	if e.ownKeyFilter.Add(key) {
 		// Only bump the version when the set actually changed, so the
