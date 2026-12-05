@@ -27,7 +27,7 @@ type historyProgressProvider interface {
 }
 
 // An overlay freezes reclamation evidence, not the live index or snapshot
-// production. The intrusive list has one entry per active context, no effect
+// production. The intrusive list has one entry per active transaction, no effect
 // references, and is protected by Engine.historyMu.
 type historyOverlay struct {
 	released   *atomic.Bool // allocated only when sampled by a reclamation attempt

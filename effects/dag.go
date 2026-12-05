@@ -524,6 +524,9 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 	if d.lastReclamation.unchanged(d, peers) {
 		return nil
 	}
+	if d.engine.effectCache.publicationInProgress(d.key) {
+		return nil
+	}
 
 	coverage := compactionPool.Get().(*compactionCoverage)
 	defer coverage.recycle()

@@ -522,6 +522,76 @@ func TestCompactionExcludesCrossKeyObservation(t *testing.T) {
 	}
 }
 
+func TestOrdinaryPendingWriteAcrossCompaction(t *testing.T) {
+	e := newTestEngine(nil)
+	defer func() { _ = e.Close() }()
+	preSubscribe(e, "k")
+	preSubscribe(e, "other")
+	increment := func() *pb.Effect {
+		return &pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Data{Data: scalarInsertInt(pb.MergeRule_ADDITIVE_INT, 1)}}
+	}
+	writeBoth := func() {
+		t.Helper()
+		c := e.NewContext()
+		defer c.Abort()
+		if err := c.Emit(increment()); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Emit(scalarSet("other", "live")); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeBoth()
+	otherBase := e.index.Contains("other").Tips()[0]
+	writer := e.NewContext()
+	defer writer.Abort()
+	_, tips, err := writer.GetSnapshot("k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Emit(increment(), tips); err != nil {
+		t.Fatal(err)
+	}
+	if writer.history.progress != nil {
+		t.Fatal("ordinary writer registered a transaction history overlay")
+	}
+	// Advance both keys through several snapshot generations while the
+	// ordinary writer's branch is still unpublished.
+	for range 3 {
+		for range 6 {
+			writeBoth()
+		}
+		reader := e.NewContext()
+		for _, key := range []string{"k", "other"} {
+			if _, _, err := reader.GetSnapshot(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := reader.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"k", "other"} {
+			if _, _, _, err := e.GetSnapshot(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.reclaimUnreferenced()
+	}
+	if _, present := e.effectCache.Get(otherBase); present {
+		t.Fatal("pending writer retained unrelated history")
+	}
+	if err := writer.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _, err := e.GetSnapshot("k")
+	if err != nil || got.GetScalar().GetIntVal() != 20 {
+		t.Fatalf("published fork: value=%v error=%v", got, err)
+	}
+}
+
 func TestHistoryOverlaysConstrainEvidenceUntilTransactionEnds(t *testing.T) {
 	b := &historyBroadcaster{progress: []HistoryProgress{{Node: 2, Minted: 22, Processed: 5, Received: 17}}}
 	b.peerIDs = []pb.NodeID{2}

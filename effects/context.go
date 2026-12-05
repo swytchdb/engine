@@ -643,8 +643,6 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 		return err
 	}
 
-	c.engine.pinHistory(&c.history)
-
 	if c.readErr != nil {
 		return c.readErr
 	}
@@ -979,8 +977,6 @@ func (c *Context) prepareNotifyFrame(eff *pb.Effect, canonicalBind bool) ([]byte
 // Flush updates the index for all touched keys and broadcasts all
 // notifications per key for durability, then resets the context for reuse.
 func (c *Context) Flush() error {
-	defer c.engine.unpinHistory(&c.history)
-
 	if c.readErr != nil {
 		err := c.readErr
 		c.Abort()
@@ -1002,6 +998,7 @@ func (c *Context) Flush() error {
 	if !c.inTx {
 		err = c.flushNonTx()
 	} else {
+		defer c.engine.unpinHistory(&c.history)
 		err = c.flushTx()
 	}
 

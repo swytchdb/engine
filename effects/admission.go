@@ -206,6 +206,16 @@ func (p *VertexPool) finishPublication(key string) {
 	p.unlockAdmission(s)
 }
 
+// An unpublished branch can still depend on history below the indexed
+// frontier. Wait for its publication hold to end before proving a cut.
+func (p *VertexPool) publicationInProgress(key string) bool {
+	s := p.lockAdmission(key)
+	defer p.unlockAdmission(s)
+
+	a := s.entries[key]
+	return a != nil && a.writers != 0
+}
+
 func (e *Engine) detachAdmission(key string) (*keyAdmission, bool) {
 	p := e.effectCache
 
