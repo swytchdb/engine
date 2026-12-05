@@ -51,9 +51,13 @@ func (pm *PeerManager) HandleNodeVersion(peerID NodeId, version string) {
 	}
 
 	pm.mu.Lock()
-	defer pm.mu.Unlock()
-
 	pm.versions[peerID] = compatversion.Normalize(version)
+	pm.mu.Unlock()
+
+	// Outside pm.mu: the engine reads MinimumVersion back.
+	if pm.keyFilter != nil {
+		pm.keyFilter.ClusterVersionsChanged()
+	}
 }
 
 func (pm *PeerManager) sendVersionTo(peerID NodeId) {

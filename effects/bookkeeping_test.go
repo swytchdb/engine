@@ -291,7 +291,7 @@ func TestPeerFiltersReleaseDepartedStorage(t *testing.T) {
 		e.NotePeerConnected(id)
 	}
 
-	if e.unfilteredPeers != 128 || len(e.peerKeyFilters) != 128 {
+	if set := e.peerFilters.Load(); set.unfiltered != 128 || len(set.peers) != 128 {
 		t.Fatal("duplicate connection added a peer twice")
 	}
 
@@ -301,18 +301,19 @@ func TestPeerFiltersReleaseDepartedStorage(t *testing.T) {
 		e.DropPeer(id)
 	}
 
-	if e.unfilteredPeers != 1 || len(e.peerKeyFilters) != 1 || cap(e.peerKeyFilters) > 8 {
-		t.Fatalf("departures retained peer storage: len=%d cap=%d unknown=%d", len(e.peerKeyFilters), cap(e.peerKeyFilters), e.unfilteredPeers)
+	set := e.peerFilters.Load()
+	if set.unfiltered != 1 || len(set.peers) != 1 || cap(set.peers) > 8 {
+		t.Fatalf("departures retained peer storage: len=%d cap=%d unknown=%d", len(set.peers), cap(set.peers), set.unfiltered)
 	}
 
-	if !e.peerKeyFilters[0].maybeContains("retained") {
+	if !set.peers[0].maybeContains(hashKey("retained"), "retained") {
 		t.Fatal("shrinking storage lost the remaining peer's filter")
 	}
 
 	e.DropPeer(129)
 	e.DropPeer(129)
 
-	if e.peerKeyFilters != nil || e.unfilteredPeers != 0 || e.keyFilterBytes() != baseline {
+	if e.peerFilters.Load() != nil || e.keyFilterBytes() != baseline {
 		t.Fatal("last departure retained filter storage or accounting")
 	}
 

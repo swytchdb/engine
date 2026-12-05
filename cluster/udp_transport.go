@@ -212,7 +212,17 @@ func MarshalKeyFilterPacket(version uint64, filter []byte) []byte {
 	return buf
 }
 
-// parseKeyFilterPacket parses the plaintext body of a key-filter packet.
+// MarshalBloomFilterPacket builds a Bloom key-filter plaintext body, laid out
+// as a key-filter packet: [1:type][8:version LE][marshaled BloomChain]
+func MarshalBloomFilterPacket(version uint64, filter []byte) []byte {
+	buf := MarshalKeyFilterPacket(version, filter)
+	buf[0] = PacketTypeBloomFilter
+
+	return buf
+}
+
+// parseKeyFilterPacket parses the plaintext body of a key-filter or Bloom
+// key-filter packet.
 func parseKeyFilterPacket(data []byte) (version uint64, filter []byte, err error) {
 	if len(data) < 9 {
 		return 0, nil, fmt.Errorf("key filter packet too short: %d", len(data))

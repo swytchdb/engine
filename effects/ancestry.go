@@ -102,13 +102,17 @@ func (e *Engine) ancestryPeers(key string, root Tip) []pb.NodeID {
 		leaf.subMu.Unlock()
 	}
 
-	e.keyFilterMu.RLock()
-
-	for _, pf := range e.peerKeyFilters {
-		if pf.counted {
-			peers = append(peers, pf.nodeID)
+	filters := e.peerFilters.Load()
+	if filters != nil {
+		for _, pf := range filters.peers {
+			if pf.counted.Load() {
+				peers = append(peers, pf.nodeID)
+			}
 		}
 	}
+
+	wk := wireKey(key)
+	h := hashKey(wk)
 
 	slices.Sort(peers)
 	peers = slices.Compact(peers)
@@ -121,12 +125,11 @@ func (e *Engine) ancestryPeers(key string, root Tip) []pb.NodeID {
 			return false
 		}
 
-		i, found := e.peerFilterIndex(peer)
+		pf := filters.find(peer)
 
-		return found && e.peerKeyFilters[i].hasBulk && !e.peerKeyFilters[i].maybeContains(wireKey(key))
+		return pf != nil && pf.hasBulk() && !pf.maybeContains(h, wk)
 	})
 
-	e.keyFilterMu.RUnlock()
 	rand.Shuffle(len(peers), func(i, j int) { peers[i], peers[j] = peers[j], peers[i] })
 	// A subscriber may hold no history yet. Keep the advertised effect origin
 	// in the bounded candidate set instead of randomly excluding its source.

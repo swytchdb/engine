@@ -584,6 +584,20 @@ func (t *QUICNotifyTransport) dispatchPacket(ctx context.Context, peerID NodeId,
 			t.handler.HandleKeyFilter(peerID, version, filter)
 		}
 
+	case PacketTypeBloomFilter:
+		version, filter, err := parseKeyFilterPacket(plaintext)
+		if err != nil {
+			slog.Debug("invalid bloom filter packet", "peer", peerID, "error", err)
+
+			return
+		}
+
+		if handler, ok := t.handler.(interface {
+			HandleBloomFilter(NodeId, uint64, []byte)
+		}); ok {
+			handler.HandleBloomFilter(peerID, version, filter)
+		}
+
 	default:
 		slog.Debug("unknown packet type on QUIC uni-stream", "type", plaintext[0], "peer", peerID)
 	}
