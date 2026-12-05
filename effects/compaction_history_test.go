@@ -402,8 +402,13 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 				f := cutEffect(foreign)
 				f.Key = []byte("other")
 				putCutEffects(t, e, map[Tip]*pb.Effect{foreign: f})
+				// A context captures a same-key witness between two reads.
+				// The next report names another key, so reclamation can wait.
+				b.progress[1].Processed = previous[1]
+				tx.BeginTx()
 				b.progress[1].Processed = foreign[1]
 				checkSkipped("processed witness on another key")
+				tx.Abort()
 			}
 			next := Tip{42, latest[1] + 1}
 			write := cutEffect(next, latest)

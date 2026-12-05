@@ -276,34 +276,17 @@ func (a *reclamationAttempt) unchanged(d *dag, peers []HistoryProgress) bool {
 				// Minted covers a prefix; any intervening effect can be ours.
 				return false
 			}
-			return p.Processed == a.peer.Processed || !d.newProcessedWitness(a.peer, p)
+			if p.Processed == a.peer.Processed {
+				return true
+			}
+			// Processed names one vertex. Defer the proof when that
+			// vertex is known to belong to another key.
+			eff, known := d.engine.effectCache.Get(Tip{uint64(d.engine.nodeID), p.Processed})
+			return known && !effectHasAddress(eff, d.key)
 		}
 		return false // the constraining subscriber left
 	}
 	return true
-}
-
-// Processed names one local vertex. A report for a different key cannot
-// improve this proof. Active overlays can also expose an intermediate exact
-// counter as their caps are lifted, so check those before deferring.
-func (d *dag) newProcessedWitness(before, after HistoryProgress) bool {
-	onKey := func(offset uint64) bool {
-		eff, ok := d.engine.effectCache.Get(Tip{uint64(d.engine.nodeID), offset})
-		return !ok || effectHasAddress(eff, d.key)
-	}
-	if onKey(after.Processed) {
-		return true
-	}
-	d.engine.historyMu.Lock()
-	defer d.engine.historyMu.Unlock()
-	for o := d.engine.historyOverlays; o != nil; o = o.next {
-		for _, p := range o.progress {
-			if p.Node == after.Node && p.Processed > before.Processed && p.Processed < after.Processed && onKey(p.Processed) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *historyBoundary, roots *[]Tip) {
