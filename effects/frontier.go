@@ -9,12 +9,15 @@ import (
 	"hash/maphash"
 	"log/slog"
 	"maps"
+	"runtime/pprof"
 	"slices"
 	"sync"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/keytrie"
 )
+
+var frontierClosureWalk = pprof.Labels("engine_walk", "frontier_closure")
 
 // installIngestedTips reconciles the incoming and existing causal regions.
 // Closure discovers graph relationships, not values: snapshots have the same
@@ -345,7 +348,9 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 
 		live, cached := worker.extendClosedFrontier(key, tips, visitBind)
 		if !cached {
-			live = worker.walk(key, tips, visitBind)
+			pprof.Do(context.Background(), frontierClosureWalk, func(context.Context) {
+				live = worker.walk(key, tips, visitBind)
+			})
 		}
 		// A verdict may be reached after its bind, through another supplied
 		// tip or fetched ancestry. Finish this key before opening other keys.
