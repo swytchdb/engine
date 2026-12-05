@@ -65,6 +65,16 @@ type Broadcaster interface {
 	ForwardTransaction(ctx context.Context, targetNodeID pb.NodeID, tx *pb.ForwardedTransaction) (*pb.ForwardedResponse, error)
 }
 
+// AsyncReplicator is implemented by broadcasters that can start a SafeMode
+// replication without waiting for its acknowledgement. ReplicateAsync admits
+// the notify for sending exactly as Replicate does and returns a wait function
+// with Replicate's result. A flush starts every key's replication before
+// waiting on any, so its keys' acknowledgements overlap instead of costing one
+// round trip each.
+type AsyncReplicator interface {
+	ReplicateAsync(notify *pb.OffsetNotify, wireData []byte) (wait func() error)
+}
+
 // VerdictBroadcaster schedules delivery of an already-published verdict
 // without waiting for the peer sends.
 type VerdictBroadcaster interface {
