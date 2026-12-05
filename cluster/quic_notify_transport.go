@@ -29,7 +29,6 @@ import (
 	"encoding/binary"
 	"io"
 	"log/slog"
-	"sync"
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
@@ -58,7 +57,7 @@ type QUICNotifyTransport struct {
 	handler PacketHandler
 
 	// Active notifications, keyed by sender and request ID. Retries are shed
-	// until the original handler finishes its ACK/NACK send attempt.
+	// until the writer finishes the original ACK/NACK send attempt.
 	// The sender NodeID is its startup incarnation, not its address: restarts
 	// get a new NodeID, while reconnects preserve it and the request ID.
 	activeNotifies *xsync.Map[[2]uint64, struct{}]
@@ -68,6 +67,7 @@ type QUICNotifyTransport struct {
 	connFunc              func(peerID NodeId) *quic.Conn
 	supportsNotifyStreams func(NodeId) bool
 	streams               *xsync.Map[*quic.Conn, *notifyStreams]
+	maxNotifyHandlers     int // per incoming framed stream
 
 	// onPeerIdentified, when non-nil, is invoked the first time we
 	// receive a uni-stream on an accepted connection — the 8-byte
@@ -77,7 +77,8 @@ type QUICNotifyTransport struct {
 	// that don't exercise the accept side).
 	onPeerIdentified func(peerID NodeId, conn *quic.Conn)
 
-	stopCh chan struct{}
+	ctx  context.Context
+	stop context.CancelFunc
 }
 
 // NewQUICNotifyTransport creates a new QUIC notification transport.
@@ -89,14 +90,17 @@ func NewQUICNotifyTransport(
 	connFunc func(peerID NodeId) *quic.Conn,
 	onPeerIdentified func(peerID NodeId, conn *quic.Conn),
 ) *QUICNotifyTransport {
+	ctx, stop := context.WithCancel(context.Background())
 	return &QUICNotifyTransport{
-		nodeID:           nodeID,
-		handler:          handler,
-		activeNotifies:   xsync.NewMap[[2]uint64, struct{}](),
-		connFunc:         connFunc,
-		streams:          xsync.NewMap[*quic.Conn, *notifyStreams](),
-		onPeerIdentified: onPeerIdentified,
-		stopCh:           make(chan struct{}),
+		nodeID:            nodeID,
+		handler:           handler,
+		activeNotifies:    xsync.NewMap[[2]uint64, struct{}](),
+		connFunc:          connFunc,
+		streams:           xsync.NewMap[*quic.Conn, *notifyStreams](),
+		maxNotifyHandlers: 512,
+		onPeerIdentified:  onPeerIdentified,
+		ctx:               ctx,
+		stop:              stop,
 	}
 }
 
@@ -105,43 +109,71 @@ func (t *QUICNotifyTransport) Start() {}
 
 // Stop shuts down the transport.
 func (t *QUICNotifyTransport) Stop() {
-	close(t.stopCh)
-	t.streams.Range(func(_ *quic.Conn, pair *notifyStreams) bool {
-		pair.requests.close()
-		pair.replies.close()
-		return true
-	})
+	t.stop()
 }
+
+// Maximum queued frames and flush batch size per outgoing stream.
+const notifyWindow = 64
 
 type notifyStreams struct {
 	requests, replies notifyStream
 }
 
 type notifyStream struct {
-	mu     sync.Mutex // holds one complete frame together on the wire
-	stream *quic.SendStream
-	writer *bufio.Writer
+	queue chan notifyFrame
+	done  chan struct{}
+	// Only the writer goroutine accesses stream and writer.
+	stream    *quic.SendStream
+	writer    *bufio.Writer
+	stopWrite func() bool
 }
 
-func (s *notifyStream) close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.stream != nil {
-		_ = s.stream.Close()
-		s.stream = nil
-	}
+type notifyFrame struct {
+	header  [5]byte
+	body    []byte
+	written func(int, error)
+}
+
+type notifyWriteResult struct {
+	size int
+	err  error
 }
 
 func isNotifyFrame(packet []byte) bool {
 	return len(packet) > 0 && (packet[0] == PacketTypeNotify || packet[0] == PacketTypeNotifyACK)
 }
 
-func (t *QUICNotifyTransport) sendNotifyFrame(conn *quic.Conn, packet []byte) (int, error) {
+// enqueueNotify takes ownership of an immutable replication packet. The writer
+// reports the write attempt exactly once, including shutdown before a flush.
+func (t *QUICNotifyTransport) enqueueNotify(peer NodeId, packet []byte, written func(int, error)) {
+	conn := t.connFunc(peer)
+	if conn == nil {
+		written(0, ErrPeerUnavailable)
+		return
+	}
+	if !t.useNotifyStream(peer, packet) {
+		n, err := t.sendLegacy(conn, packet)
+		written(n, err)
+		return
+	}
+	t.enqueueFrame(conn, packet, written)
+}
+
+func (t *QUICNotifyTransport) useNotifyStream(peer NodeId, packet []byte) bool {
+	return len(packet) <= maxFrameSize && isNotifyFrame(packet) && t.supportsNotifyStreams != nil && t.supportsNotifyStreams(peer)
+}
+
+func (t *QUICNotifyTransport) enqueueFrame(conn *quic.Conn, packet []byte, written func(int, error)) {
 	pair, loaded := t.streams.Load(conn)
 	if !loaded {
-		pair, loaded = t.streams.LoadOrStore(conn, new(notifyStreams))
+		newLane := func() notifyStream {
+			return notifyStream{queue: make(chan notifyFrame, notifyWindow), done: make(chan struct{})}
+		}
+		pair, loaded = t.streams.LoadOrStore(conn, &notifyStreams{requests: newLane(), replies: newLane()})
 		if !loaded {
 			context.AfterFunc(conn.Context(), func() { t.streams.Delete(conn) })
+			go t.writeNotifyStream(conn, &pair.requests)
+			go t.writeNotifyStream(conn, &pair.replies)
 		}
 	}
 	s := &pair.requests
@@ -149,43 +181,110 @@ func (t *QUICNotifyTransport) sendNotifyFrame(conn *quic.Conn, packet []byte) (i
 		s = &pair.replies
 	}
 	header, body := replicationFrame(packet)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	frame := notifyFrame{header, body, written}
 	select {
-	case <-t.stopCh:
-		return 0, ErrPeerUnavailable
+	case <-s.done:
+		written(0, ErrPeerUnavailable)
+		return
+	case s.queue <- frame:
+	}
+	// If admission raced writer exit, either its final drain or this drain
+	// owns the queued frame. Receiving transfers sole ownership.
+	select {
+	case <-s.done:
+		s.failQueued()
 	default:
 	}
+}
 
-	var prefix []byte
+func (s *notifyStream) failQueued() {
+	for {
+		select {
+		case frame := <-s.queue:
+			frame.written(0, ErrPeerUnavailable)
+		default:
+			return
+		}
+	}
+}
+
+func (t *QUICNotifyTransport) writeNotifyStream(conn *quic.Conn, s *notifyStream) {
+	defer s.failQueued()
+	defer close(s.done)
+	defer func() {
+		if s.stopWrite != nil {
+			s.stopWrite()
+		}
+		if s.stream != nil {
+			_ = s.stream.Close()
+		}
+	}()
+	var batch [notifyWindow]notifyFrame
+	for t.ctx.Err() == nil && conn.Context().Err() == nil {
+		select {
+		case <-t.ctx.Done():
+			return
+		case <-conn.Context().Done():
+			return
+		case batch[0] = <-s.queue:
+		}
+		// Drain only ready frames. An isolated request flushes immediately.
+		n := 1 + min(len(s.queue), len(batch)-1)
+		for i := 1; i < n; i++ {
+			batch[i] = <-s.queue
+		}
+		prefix, err := t.flushNotifyBatch(conn, s, batch[:n])
+		for _, frame := range batch[:n] {
+			size := 0
+			if err == nil {
+				size = prefix + len(frame.header) + len(frame.body)
+			}
+			frame.written(size, err)
+			prefix = 0
+		}
+		clear(batch[:n])
+	}
+}
+
+func (t *QUICNotifyTransport) flushNotifyBatch(conn *quic.Conn, s *notifyStream, batch []notifyFrame) (int, error) {
+	prefix := 0
 	deadline := time.Now().Add(30 * time.Second)
 	if s.stream == nil || s.stream.Context().Err() != nil {
-		ctx, cancel := context.WithDeadline(conn.Context(), deadline)
+		if s.stopWrite != nil {
+			s.stopWrite()
+		}
+		ctx, cancel := context.WithDeadline(t.ctx, deadline)
 		stream, err := conn.OpenUniStreamSync(ctx)
 		cancel()
 		if err != nil {
 			return 0, err
 		}
 		s.stream = stream
+		s.stopWrite = context.AfterFunc(t.ctx, func() { _ = stream.SetWriteDeadline(time.Now()) })
 		s.writer = bufio.NewWriter(stream)
 		var prologue [9]byte
 		binary.LittleEndian.PutUint64(prologue[:8], uint64(t.nodeID))
 		prologue[8] = wireNotifyStream
-		prefix = prologue[:]
+		_, _ = s.writer.Write(prologue[:])
+		prefix = len(prologue)
 		RecordQUICStreamOpened()
 	}
 	_ = s.stream.SetWriteDeadline(deadline)
+	if t.ctx.Err() != nil {
+		return 0, ErrPeerUnavailable
+	}
 	// bufio.Writer retains the first error through Flush.
-	_, _ = s.writer.Write(prefix)
-	_, _ = s.writer.Write(header[:])
-	_, _ = s.writer.Write(body)
+	for i := range batch {
+		frame := &batch[i]
+		_, _ = s.writer.Write(frame.header[:])
+		_, _ = s.writer.Write(frame.body)
+	}
 	if err := s.writer.Flush(); err != nil {
 		s.stream.CancelWrite(1)
 		s.stream = nil
 		return 0, err
 	}
-	return len(prefix) + len(header) + len(body), nil
+	return prefix, nil
 }
 
 // Send returns the number of application wire bytes written.
@@ -195,10 +294,16 @@ func (t *QUICNotifyTransport) Send(peerID NodeId, plaintext []byte) (wireSize in
 		return 0, ErrPeerUnavailable
 	}
 
-	if len(plaintext) <= maxFrameSize && isNotifyFrame(plaintext) && t.supportsNotifyStreams != nil && t.supportsNotifyStreams(peerID) {
-		return t.sendNotifyFrame(conn, plaintext)
+	if t.useNotifyStream(peerID, plaintext) {
+		result := make(chan notifyWriteResult, 1)
+		t.enqueueFrame(conn, plaintext, func(n int, err error) { result <- notifyWriteResult{n, err} })
+		r := <-result
+		return r.size, r.err
 	}
+	return t.sendLegacy(conn, plaintext)
+}
 
+func (t *QUICNotifyTransport) sendLegacy(conn *quic.Conn, plaintext []byte) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -299,6 +404,7 @@ func (t *QUICNotifyTransport) handleInboundUniStream(conn *quic.Conn, stream *qu
 	}
 	if flag[0] == wireNotifyStream {
 		reader := bufio.NewReader(stream)
+		slots := make(chan struct{}, t.maxNotifyHandlers)
 		for {
 			packet, err := readReplicationFrame(reader)
 			if err != nil || !isNotifyFrame(packet) {
@@ -307,7 +413,7 @@ func (t *QUICNotifyTransport) handleInboundUniStream(conn *quic.Conn, stream *qu
 				}
 				return
 			}
-			t.dispatchPlaintext(peerID, packet)
+			t.dispatchPacket(conn.Context(), peerID, packet, slots)
 		}
 	}
 	// Read body (compressed body limited to maxFrameSize
@@ -338,6 +444,11 @@ func (t *QUICNotifyTransport) handleInboundUniStream(conn *quic.Conn, stream *qu
 
 // dispatchPlaintext routes decrypted plaintext to the appropriate handler.
 func (t *QUICNotifyTransport) dispatchPlaintext(peerID NodeId, plaintext []byte) {
+	// A legacy packet already has its own stream goroutine.
+	t.dispatchPacket(t.ctx, peerID, plaintext, nil)
+}
+
+func (t *QUICNotifyTransport) dispatchPacket(ctx context.Context, peerID NodeId, plaintext []byte, slots chan struct{}) {
 	// Reachable remotely: a zstd frame can decompress to zero bytes.
 	if len(plaintext) == 0 {
 		slog.Debug("empty uni-stream payload", "peer", peerID)
@@ -374,23 +485,44 @@ func (t *QUICNotifyTransport) dispatchPlaintext(peerID NodeId, plaintext []byte)
 
 		if t.handler != nil {
 			// One-way notifications all use zero; they are distinct messages.
-			if requestID == 0 {
-				go t.handler.HandleNotify(peerID, requestID, notify)
-
-				return
-			}
-
 			key := [2]uint64{uint64(peerID), requestID}
-			if _, loaded := t.activeNotifies.LoadOrStore(key, struct{}{}); loaded {
+			if requestID != 0 {
+				if _, loaded := t.activeNotifies.LoadOrStore(key, struct{}{}); loaded {
+					return
+				}
+			}
+			handle := func() {
+				var done func()
+				if requestID != 0 {
+					done = func() { t.activeNotifies.Delete(key) }
+				}
+				if h, ok := t.handler.(interface {
+					handleNotify(NodeId, uint64, *pb.OffsetNotify, func())
+				}); ok {
+					h.handleNotify(peerID, requestID, notify, done)
+					return
+				}
+				t.handler.HandleNotify(peerID, requestID, notify)
+				if done != nil {
+					done()
+				}
+			}
+			if slots == nil {
+				handle()
 				return
 			}
-
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				t.activeNotifies.Delete(key)
+				return
+			case <-t.ctx.Done():
+				t.activeNotifies.Delete(key)
+				return
+			}
 			go func() {
-				// Keep no completed response cache: a retry after a lost ACK/NACK
-				// must be able to execute again.
-				defer t.activeNotifies.Delete(key)
-
-				t.handler.HandleNotify(peerID, requestID, notify)
+				defer func() { <-slots }()
+				handle()
 			}()
 		}
 
