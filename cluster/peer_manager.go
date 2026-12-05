@@ -56,10 +56,20 @@ type KeyFilterProvider interface {
 	// NotePeerConnected marks a peer as connected-but-unfiltered until its
 	// bulk filter arrives.
 	NotePeerConnected(peer pb.NodeID)
-	// CachePeerFilter applies a peer's bulk filter (replace-if-newer).
+	// CachePeerFilter applies a peer's CuckooChain bulk filter
+	// (replace-if-newer).
 	CachePeerFilter(peer pb.NodeID, data []byte, version uint64)
-	// OwnKeyFilterSnapshot returns the serialized local filter and its version.
+	// CachePeerBloomFilter applies a peer's BloomChain bulk filter
+	// (replace-if-newer, and over a CuckooChain of the same version).
+	CachePeerBloomFilter(peer pb.NodeID, data []byte, version uint64)
+	// OwnKeyFilterSnapshot returns the serialized local CuckooChain and its
+	// version, or nil and 0 once every member reads BloomChains.
 	OwnKeyFilterSnapshot() ([]byte, uint64)
+	// OwnBloomFilterSnapshot returns the serialized local BloomChain and its
+	// version.
+	OwnBloomFilterSnapshot() ([]byte, uint64)
+	// ClusterVersionsChanged reports that a member announced its version.
+	ClusterVersionsChanged()
 	// DropPeer forgets a departed peer's filter; on reconnect the peer
 	// re-enters as presumed-everything.
 	DropPeer(peer pb.NodeID)
@@ -384,16 +394,25 @@ func (pm *PeerManager) SetKeyFilterProvider(p KeyFilterProvider) {
 }
 
 // sendKeyFilterTo ships our own key filter to a peer whose connection just
-// came up. Fire-and-forget: on loss the peer keeps treating us as holding
-// everything, which is safe (needless subscribes, never wrong misses).
+// came up: the BloomChain, which older peers drop, then the CuckooChain while
+// some member is older. Fire-and-forget: on loss the peer keeps treating us
+// as holding everything, which is safe (needless subscribes, never wrong
+// misses).
 func (pm *PeerManager) sendKeyFilterTo(peerID NodeId) {
 	if pm.keyFilter == nil || pm.quicTransport == nil {
 		return
 	}
 
+	if b, ver := pm.keyFilter.OwnBloomFilterSnapshot(); b != nil {
+		if err := pm.quicTransport.SendDirect(peerID, MarshalBloomFilterPacket(ver, b)); err != nil {
+			slog.Debug("failed to send bloom key filter", "peer", peerID, "error", err)
+		}
+	}
+
 	b, ver := pm.keyFilter.OwnKeyFilterSnapshot()
 	if b == nil && ver == 0 {
-		// Marshal failure — the peer keeps the presumed-everything default.
+		// Every member reads BloomChains, or the marshal failed: an older
+		// peer keeps the presumed-everything default.
 		return
 	}
 
@@ -1048,6 +1067,14 @@ func (pm *PeerManager) HandleNackNotify(peerID NodeId, nack *pb.NackNotify) {
 func (pm *PeerManager) HandleKeyFilter(peerID NodeId, version uint64, filter []byte) {
 	if pm.keyFilter != nil {
 		pm.keyFilter.CachePeerFilter(peerID, filter, version)
+	}
+}
+
+// HandleBloomFilter is an optional PacketHandler extension routing an inbound
+// BloomChain bulk key filter to the engine's cache.
+func (pm *PeerManager) HandleBloomFilter(peerID NodeId, version uint64, filter []byte) {
+	if pm.keyFilter != nil {
+		pm.keyFilter.CachePeerBloomFilter(peerID, filter, version)
 	}
 }
 

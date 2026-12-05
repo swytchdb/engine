@@ -127,21 +127,27 @@ type Engine struct {
 	// Subscription bootstrapping: request reference → *bootstrapCollector
 	pendingBootstraps *xsync.Map[Tip, *bootstrapCollector]
 
-	// Per-node cluster key filters powering free read-misses. ownKeyFilter
-	// holds the keys this node has data for; the cluster layer ships it to
-	// each peer at connection establishment so peers can answer a read-miss
-	// without subscribing. peerKeyFilters caches each peer's keys — bulk from
-	// the connection handshake, real-time from inbound SubscriptionEffects
-	// (see cuckoo.go and keyfilter.go). unfilteredPeers counts connected
-	// peers whose bulk filter hasn't arrived: until it does, the peer is
-	// presumed to hold every key. keyFilterMu owns the filters and peer slice.
-	keyFilterMu       sync.RWMutex
-	ownKeyFilter      CuckooChain
-	ownFilterVer      uint64
-	ownFilterBytes    []byte // cached marshal of ownKeyFilter at ownFilterBytesVer
-	ownFilterBytesVer uint64
-	peerKeyFilters    []peerKeyFilter // sorted by nodeID; shrinks on departure
-	unfilteredPeers   int
+	// Per-node cluster key filters powering free read-misses (see
+	// keyfilter.go and keyfilter_bloom.go). ownKeyFilter holds the keys this
+	// node has data for; the cluster layer ships it to each peer at
+	// connection establishment so peers can answer a read-miss without
+	// subscribing. Until every member runs keyFilterBloomVersion, ownCuckoo
+	// holds the same keys in the format older members read, under
+	// keyFilterMu. peerFilters caches each peer's keys — bulk from the
+	// connection handshake, real-time from inbound SubscriptionEffects — and
+	// is read without locks; peerFiltersMu serializes replacing it.
+	// ownSnapshotMu guards the marshaled own filters and their version.
+	ownKeyFilter   BloomChain
+	ownFilterDirty atomic.Bool
+	keyFilterMu    sync.RWMutex
+	ownCuckoo      CuckooChain
+	cuckooRetired  atomic.Bool
+	ownSnapshotMu  sync.Mutex
+	ownFilterVer   uint64
+	ownBloomBytes  []byte
+	ownCuckooBytes []byte
+	peerFilters    atomic.Pointer[peerFilterSet]
+	peerFiltersMu  sync.Mutex
 
 	// Deserialized effect store — effects are immutable once written.
 	// Replaces the per-offset CloxCache; eviction is driven by the engine
@@ -406,6 +412,8 @@ func newEngine(cfg EngineConfig) *Engine {
 		e.horizon = newHorizonSet(e)
 	}
 
+	e.retireOwnCuckoo()
+
 	return e
 }
 
@@ -515,6 +523,8 @@ func (e *Engine) SetBroadcaster(b Broadcaster) {
 	if e.horizon == nil && b != nil {
 		e.horizon = newHorizonSet(e)
 	}
+
+	e.retireOwnCuckoo()
 }
 
 // SetRTTProvider sets the RTT provider for adaptive serialization leader selection.

@@ -197,13 +197,45 @@ func (e *Engine) releaseKey(key string) {
 // Cluster filters are monotonic hints, with a lifetime independent of local
 // primary-cache eviction. Report them separately, outside the governor path.
 func (e *Engine) keyFilterBytes() int64 {
-	e.keyFilterMu.RLock()
-	defer e.keyFilterMu.RUnlock()
+	n := e.ownKeyFilter.residentBytes()
 
-	n := e.ownKeyFilter.residentBytes() + memsize.Alloc(int64(cap(e.ownFilterBytes))) + memsize.Alloc(int64(cap(e.peerKeyFilters))*int64(unsafe.Sizeof(peerKeyFilter{})))
-	for i := range e.peerKeyFilters {
-		filter := &e.peerKeyFilters[i]
-		n += filter.bulk.residentBytes() + filter.realtime.residentBytes()
+	e.keyFilterMu.RLock()
+	n += e.ownCuckoo.residentBytes()
+	e.keyFilterMu.RUnlock()
+
+	e.ownSnapshotMu.Lock()
+	n += memsize.Alloc(int64(cap(e.ownBloomBytes))) + memsize.Alloc(int64(cap(e.ownCuckooBytes)))
+	e.ownSnapshotMu.Unlock()
+
+	set := e.peerFilters.Load()
+	if set == nil {
+		return n
+	}
+
+	n += memsize.Alloc(int64(unsafe.Sizeof(*set))) + memsize.Alloc(int64(cap(set.peers))*8)
+	for _, pf := range set.peers {
+		n += memsize.Alloc(int64(unsafe.Sizeof(*pf))) + pf.realtime.residentBytes()
+
+		if bulk := pf.bulk.Load(); bulk != nil {
+			n += memsize.Alloc(int64(unsafe.Sizeof(*bulk)))
+			if bulk.bloom != nil {
+				n += bulk.bloom.residentBytes()
+			} else {
+				n += bulk.cuckoo.residentBytes()
+			}
+		}
+	}
+
+	return n
+}
+
+func (c *BloomChain) residentBytes() int64 {
+	segs := c.chain()
+
+	n := memsize.Alloc(int64(cap(segs)) * 8)
+	for _, s := range segs {
+		// Each segment's lanes sit in an allocation padded to align them.
+		n += memsize.Alloc(int64(unsafe.Sizeof(*s))) + memsize.Alloc(int64(len(s.words)+bloomLanes-1)*8)
 	}
 
 	return n

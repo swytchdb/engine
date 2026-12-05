@@ -494,10 +494,16 @@ func (e *Engine) openDurability(ctx context.Context, dir string, grace time.Dura
 		e.effectCache = newVertexPool()
 		e.configureIndexKeyOwnership()
 		e.evictBudget.Store(0)
-		e.ownKeyFilter = CuckooChain{}
+		e.ownKeyFilter.segments.Store(nil)
+		e.ownFilterDirty.Store(false)
+		e.keyFilterMu.Lock()
+		e.ownCuckoo = CuckooChain{}
+		e.keyFilterMu.Unlock()
+		e.ownSnapshotMu.Lock()
 		e.ownFilterVer = 0
-		e.ownFilterBytes = nil
-		e.ownFilterBytesVer = 0
+		e.ownBloomBytes = nil
+		e.ownCuckooBytes = nil
+		e.ownSnapshotMu.Unlock()
 
 		runtime.GC()
 		slog.Error(recoveryMemoryWarning, "data_dir", dir, "memory_limit", e.memTarget)
