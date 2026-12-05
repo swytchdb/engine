@@ -991,8 +991,14 @@ func (pm *PeerManager) HandleClockTick(peerID NodeId, tick *ClockTick) {
 
 // HandleNotify routes inbound notifications to the replicator.
 func (pm *PeerManager) HandleNotify(peerID NodeId, requestID uint64, notify *pb.OffsetNotify) {
+	pm.handleNotify(peerID, requestID, notify, nil)
+}
+
+func (pm *PeerManager) handleNotify(peerID NodeId, requestID uint64, notify *pb.OffsetNotify, done func()) {
 	if pm.replicator != nil {
-		pm.replicator.HandleNotify(peerID, requestID, notify)
+		pm.replicator.handleNotify(peerID, requestID, notify, done)
+	} else if done != nil {
+		done()
 	}
 }
 

@@ -36,13 +36,14 @@ func (pm *PeerManager) ReplicateTransaction(_ *pb.OffsetNotify, body []byte, rec
 		return nil, ErrNoPeers
 	}
 
-	return pm.replicator.replicateBodyWith(body, target, func(packet []byte) error {
+	return pm.replicator.replicateBodyWith(body, target, func(packet []byte, written func(int, error)) {
 		transport, ok := pm.replicator.transport.(transactionTransport)
 		if !ok {
-			return fmt.Errorf("transaction transport unavailable")
+			written(0, fmt.Errorf("transaction transport unavailable"))
+			return
 		}
 
-		return transport.SendTransaction(target, packet, records)
+		written(0, transport.SendTransaction(target, packet, records))
 	})
 }
 
@@ -63,7 +64,7 @@ func (pm *PeerManager) HandleTransactionNotify(peer NodeId, request uint64, noti
 		return
 	}
 
-	pm.replicator.respondToNotify(peer, request, nacks)
+	pm.replicator.respondToNotify(peer, request, nacks, nil)
 }
 
 func (h *EngineEffectHandler) HandleTransaction(notify *pb.OffsetNotify, receive effects.TransactionReceiver) ([]*pb.NackNotify, error) {

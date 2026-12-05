@@ -58,6 +58,61 @@ func TestReplicationFutureFirstCompletionWins(t *testing.T) {
 
 type notificationTransportFunc func(NodeId, []byte) (int, error)
 
+type deferredNotifyTransport struct {
+	notificationTransportFunc
+	enqueue func(NodeId, []byte, func(int, error))
+}
+
+func (t deferredNotifyTransport) enqueueNotify(peer NodeId, packet []byte, written func(int, error)) {
+	t.enqueue(peer, packet, written)
+}
+
+func TestReplicateToDeferredWrite(t *testing.T) {
+	for _, outcome := range []string{"flush then ACK", "write failure", "ACK before write failure"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var written func(int, error)
+				var id uint64
+				tx := deferredNotifyTransport{enqueue: func(_ NodeId, packet []byte, callback func(int, error)) {
+					id, _, _ = parseNotifyPacket(packet)
+					written = callback
+				}}
+				r := NewReplicator(1, "local", nil, tx, nil, time.Second)
+				done := make(chan error, 1)
+				go func() {
+					_, err := r.ReplicateTo(&pb.OffsetNotify{}, nil, 2)
+					done <- err
+				}()
+				synctest.Wait()
+				if written == nil || id == 0 {
+					t.Fatal("request was not admitted")
+				}
+				var want error
+				switch outcome {
+				case "flush then ACK":
+					written(1, nil)
+					synctest.Wait()
+					select {
+					case <-done:
+						t.Fatal("local flush completed replication")
+					default:
+					}
+					r.HandleNotifyACK(2, id, 0, 0)
+				case "write failure":
+					written(0, ErrPeerUnavailable)
+					want = ErrPeerUnavailable
+				case "ACK before write failure":
+					r.HandleNotifyACK(2, id, 0, 0)
+					written(0, ErrPeerUnavailable)
+				}
+				if err := <-done; !errors.Is(err, want) || r.tracker.pending.Size() != 0 {
+					t.Fatalf("completion %v, want %v; pending %d", err, want, r.tracker.pending.Size())
+				}
+			})
+		})
+	}
+}
+
 func (send notificationTransportFunc) Send(peerID NodeId, packet []byte) (int, error) {
 	return send(peerID, packet)
 }
