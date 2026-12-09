@@ -310,7 +310,7 @@ func TestInternalAddressUnsubscribePreservesOwner(t *testing.T) {
 		t.Fatal("node eviction removed owner subscription")
 	}
 
-	e.getOrCreatePeerFilter(9).hasBulk = true
+	markPeerFiltered(e, 9)
 	e.peerFilterAdd(9, logicalAddress("animals"))
 
 	if e.clusterMaybeHasKey(address) {

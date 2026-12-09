@@ -653,7 +653,7 @@ func TestRemoveTips_KeepsReachableAncestor(t *testing.T) {
 
 // TestBroadcastUnsubscribe_EmitsUnsub covers the eviction teardown: dropping a
 // key emits a wire-level unsubscribe (so peers reduce us out of the subscriber
-// set) as a proper DAG element consuming the prior tip, and drops local
+// set) as a dependency-free DAG element, and drops local
 // subscription state.
 func TestBroadcastUnsubscribe_EmitsUnsub(t *testing.T) {
 	bc := &mockBroadcaster{}
@@ -662,10 +662,8 @@ func TestBroadcastUnsubscribe_EmitsUnsub(t *testing.T) {
 	const key = "user:k"
 	e.subscriptions.Store(logicalAddress(key), &subscriptionState{ready: make(chan struct{})})
 
-	tip := Tip{1, 42}
-
 	e.detachEvictedKey(logicalAddress(key), nil)
-	e.broadcastUnsubscribe(logicalAddress(key), []Tip{tip})
+	e.broadcastUnsubscribe(logicalAddress(key))
 
 	if _, ok := e.subscriptions.Load(logicalAddress(key)); ok {
 		t.Fatal("did not drop subscription state")
@@ -698,10 +696,9 @@ func TestBroadcastUnsubscribe_EmitsUnsub(t *testing.T) {
 	if !sub.GetUnsubscribe() {
 		t.Fatal("SubscriptionEffect.Unsubscribe = false; expected true")
 	}
-	// DAG correctness: the unsub references the prior tip as a Dep so peers
-	// reduce us out of the subscribers map.
-	if len(parsed.GetDeps()) != 1 || r(parsed.GetDeps()[0]) != tip {
-		t.Fatalf("unsub Deps = %v; want [%v] to causally consume the prior tip", parsed.GetDeps(), tip)
+
+	if len(parsed.GetDeps()) != 0 {
+		t.Fatalf("unsubscribe depends on evicted data: %v", parsed.GetDeps())
 	}
 
 	gotOff := r(got.GetOrigin())
@@ -734,7 +731,7 @@ func TestBroadcastUnsubscribe_HookSeesResidentVertex(t *testing.T) {
 		hookTip = offset
 		increfOK = e.effectCache.Incref(offset)
 	}
-	e.broadcastUnsubscribe(logicalAddress(key), []Tip{{1, 42}})
+	e.broadcastUnsubscribe(logicalAddress(key))
 
 	if !increfOK {
 		t.Fatal("OnLocalEffect could not incref the just-emitted unsub — vertex not installed before the hook fired")
@@ -763,7 +760,7 @@ func TestBroadcastUnsubscribe_ShutdownShortCircuit(t *testing.T) {
 	e.subscriptions.Store(logicalAddress(key), &subscriptionState{ready: make(chan struct{})})
 	e.closed.Store(true)
 
-	e.broadcastUnsubscribe(logicalAddress(key), []Tip{{1, 42}})
+	e.broadcastUnsubscribe(logicalAddress(key))
 
 	if _, ok := e.subscriptions.Load(logicalAddress(key)); !ok {
 		t.Fatal("shutdown short-circuit failed; subscription was dropped")

@@ -56,10 +56,20 @@ type KeyFilterProvider interface {
 	// NotePeerConnected marks a peer as connected-but-unfiltered until its
 	// bulk filter arrives.
 	NotePeerConnected(peer pb.NodeID)
-	// CachePeerFilter applies a peer's bulk filter (replace-if-newer).
+	// CachePeerFilter applies a peer's CuckooChain bulk filter
+	// (replace-if-newer).
 	CachePeerFilter(peer pb.NodeID, data []byte, version uint64)
-	// OwnKeyFilterSnapshot returns the serialized local filter and its version.
+	// CachePeerBloomFilter applies a peer's BloomChain bulk filter
+	// (replace-if-newer, and over a CuckooChain of the same version).
+	CachePeerBloomFilter(peer pb.NodeID, data []byte, version uint64)
+	// OwnKeyFilterSnapshot returns the serialized local CuckooChain and its
+	// version, or nil and 0 once every member reads BloomChains.
 	OwnKeyFilterSnapshot() ([]byte, uint64)
+	// OwnBloomFilterSnapshot returns the serialized local BloomChain and its
+	// version.
+	OwnBloomFilterSnapshot() ([]byte, uint64)
+	// ClusterVersionsChanged reports that a member announced its version.
+	ClusterVersionsChanged()
 	// DropPeer forgets a departed peer's filter; on reconnect the peer
 	// re-enters as presumed-everything.
 	DropPeer(peer pb.NodeID)
@@ -260,6 +270,8 @@ func (pm *PeerManager) Start(ctx context.Context) error {
 			},
 		)
 
+		pm.quicTransport.supportsNotifyStreams = pm.supportsNotifyStreams
+
 		// Start heartbeat manager
 		pm.heartbeat = NewHeartbeatManager(pm.config.NodeID, pm.healthTable, pm.config.Clock)
 		if handler, ok := pm.handler.(interface {
@@ -382,16 +394,25 @@ func (pm *PeerManager) SetKeyFilterProvider(p KeyFilterProvider) {
 }
 
 // sendKeyFilterTo ships our own key filter to a peer whose connection just
-// came up. Fire-and-forget: on loss the peer keeps treating us as holding
-// everything, which is safe (needless subscribes, never wrong misses).
+// came up: the BloomChain, which older peers drop, then the CuckooChain while
+// some member is older. Fire-and-forget: on loss the peer keeps treating us
+// as holding everything, which is safe (needless subscribes, never wrong
+// misses).
 func (pm *PeerManager) sendKeyFilterTo(peerID NodeId) {
 	if pm.keyFilter == nil || pm.quicTransport == nil {
 		return
 	}
 
+	if b, ver := pm.keyFilter.OwnBloomFilterSnapshot(); b != nil {
+		if err := pm.quicTransport.SendDirect(peerID, MarshalBloomFilterPacket(ver, b)); err != nil {
+			slog.Debug("failed to send bloom key filter", "peer", peerID, "error", err)
+		}
+	}
+
 	b, ver := pm.keyFilter.OwnKeyFilterSnapshot()
 	if b == nil && ver == 0 {
-		// Marshal failure — the peer keeps the presumed-everything default.
+		// Every member reads BloomChains, or the marshal failed: an older
+		// peer keeps the presumed-everything default.
 		return
 	}
 
@@ -513,15 +534,26 @@ func (pm *PeerManager) BroadcastVerdict(notify *pb.OffsetNotify, effectData []by
 // Blocks until at least one same-region peer ACKs or all tracked peers give up.
 // Requires a started replicator. Returns nil on success or a replication error.
 func (pm *PeerManager) Replicate(notify *pb.OffsetNotify, wireData []byte) error {
+	return pm.ReplicateAsync(notify, wireData)()
+}
+
+// ReplicateAsync starts Replicate's first-ACK replication and returns a
+// function that waits for its result. The notify is admitted to the peers'
+// send queues before ReplicateAsync returns, so successive calls keep their
+// send order while their acknowledgement waits overlap.
+func (pm *PeerManager) ReplicateAsync(notify *pb.OffsetNotify, wireData []byte) func() error {
 	remoteCtx := tracing.ExtractFromBytes(notify.GetTraceContext())
 
 	_, waitSpan := tracing.Tracer().Start(remoteCtx, "replication.wait_ack",
 		trace.WithAttributes(attribute.String("effect.key", string(notify.GetKey()))))
-	defer waitSpan.End()
 
 	future := pm.replicator.Replicate(notify, wireData)
 
-	return future.Wait()
+	return func() error {
+		defer waitSpan.End()
+
+		return future.Wait()
+	}
 }
 
 // AllRegionPeersReachable returns true if every same-region peer is alive
@@ -989,8 +1021,14 @@ func (pm *PeerManager) HandleClockTick(peerID NodeId, tick *ClockTick) {
 
 // HandleNotify routes inbound notifications to the replicator.
 func (pm *PeerManager) HandleNotify(peerID NodeId, requestID uint64, notify *pb.OffsetNotify) {
+	pm.handleNotify(peerID, requestID, notify, nil)
+}
+
+func (pm *PeerManager) handleNotify(peerID NodeId, requestID uint64, notify *pb.OffsetNotify, done func()) {
 	if pm.replicator != nil {
-		pm.replicator.HandleNotify(peerID, requestID, notify)
+		pm.replicator.handleNotify(peerID, requestID, notify, done)
+	} else if done != nil {
+		done()
 	}
 }
 
@@ -1029,6 +1067,14 @@ func (pm *PeerManager) HandleNackNotify(peerID NodeId, nack *pb.NackNotify) {
 func (pm *PeerManager) HandleKeyFilter(peerID NodeId, version uint64, filter []byte) {
 	if pm.keyFilter != nil {
 		pm.keyFilter.CachePeerFilter(peerID, filter, version)
+	}
+}
+
+// HandleBloomFilter is an optional PacketHandler extension routing an inbound
+// BloomChain bulk key filter to the engine's cache.
+func (pm *PeerManager) HandleBloomFilter(peerID NodeId, version uint64, filter []byte) {
+	if pm.keyFilter != nil {
+		pm.keyFilter.CachePeerBloomFilter(peerID, filter, version)
 	}
 }
 

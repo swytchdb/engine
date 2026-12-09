@@ -103,11 +103,13 @@ type leafState struct {
 // that raced reclaim silently no-op'd), accumulating gigabytes of heap-live
 // effects invisible to vertex_count and unreachable by eviction.
 type cachedDag struct {
-	foldLatches bool
-	bytes       int64
-	tips        []Tip
-	topoOrder   []Tip
-	lcaTip      Tip
+	// Carry reclamation eligibility across frontier changes.
+	lastReclamation *reclamationAttempt
+	foldLatches     bool
+	bytes           int64
+	tips            []Tip
+	topoOrder       []Tip
+	lcaTip          Tip
 }
 
 // evictedSubdag is the terminal sentinel releaseChainRefs installs on a
@@ -155,7 +157,12 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 		return d.prepare(tips)
 	}
 
-	if cs := ls.subdag.Load(); cs != nil && cs != evictedSubdag && tipsEqual(cs.tips, tips) {
+	cs := ls.subdag.Load()
+	if cs != nil {
+		d.lastReclamation = cs.lastReclamation
+	}
+
+	if cs != nil && cs != evictedSubdag && tipsEqual(cs.tips, tips) {
 		if nodes, ok := e.materializeSubdag(cs); ok {
 			d.nodes = nodes
 			d.topoOrder = cs.topoOrder
@@ -163,7 +170,21 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 			d.foldLatches = cs.foldLatches
 			d.recordHistoryProcessed()
 
-			return nil
+			err := d.reclaimIfEligible(tips)
+			if cs.lastReclamation != d.lastReclamation {
+				// Transfer the identical DAG and its existing pins to the
+				// replacement only if this is still the resident cache entry.
+				next := *cs
+				next.lastReclamation = d.lastReclamation
+				delta := next.lastReclamation.bytes() - cs.lastReclamation.bytes()
+
+				next.bytes += delta
+				if ls.subdag.CompareAndSwap(cs, &next) {
+					e.cachedDagBytes.Add(delta)
+				}
+			}
+
+			return err
 		}
 	}
 
@@ -243,7 +264,8 @@ func (e *Engine) publishSubdag(ls *leafState, d *dag, tips []Tip) {
 		lcaTip:      d.lcaTip,
 		foldLatches: d.foldLatches,
 	}
-	cs.bytes = memsize.Alloc(int64(unsafe.Sizeof(*cs))) + memsize.Alloc(int64(cap(cs.tips))*16) + memsize.Alloc(int64(cap(cs.topoOrder))*16)
+	cs.lastReclamation = d.lastReclamation
+	cs.bytes = memsize.Alloc(int64(unsafe.Sizeof(*cs))) + memsize.Alloc(int64(cap(cs.tips))*16) + memsize.Alloc(int64(cap(cs.topoOrder))*16) + cs.lastReclamation.bytes()
 	e.cachedDagBytes.Add(cs.bytes)
 
 	old := ls.subdag.Load()
@@ -646,6 +668,13 @@ func (e *Engine) subscriptionOnlyTips(tips []Tip) bool {
 // holds no committed value. Split out of GetSnapshot so the Cloud read-miss
 // backstop can retry it after installing Cloud's frontier.
 func (e *Engine) reconstructLocal(key string) (*pb.ReducedEffect, []Tip, int, error) {
+	// Keep the leaf resident from frontier selection through reconstruction.
+	// Eviction can otherwise release the last reference to a selected tip.
+	if !e.index.PinInternal(key) {
+		return nil, nil, 0, nil
+	}
+	defer e.index.UnpinInternal(key)
+
 	// Read index tips once — these are the tips the returned snapshot
 	// corresponds to.
 	indexTips := e.index.ContainsInternal(key)
@@ -983,15 +1012,8 @@ done:
 // during the bootstrap probe. This recovers subscribers compacted into
 // snapshots whose raw SubscriptionEffects are no longer in the chain.
 //
-// Snapshots' State.Subscribers provide the base — each already folds the
-// sub/unsub events below it. Raw SubscriptionEffects above the snapshot
-// frontier apply in causal (topo) order. An unsubscribe wins over a later
-// snapshot-union that still lists the peer (the "minus interim unsubscribes"
-// rule): a tombstone blocks re-adding it, and a subsequent re-subscribe clears
-// the tombstone. Erring toward exclusion is the safe direction — a missing
-// subscriber is repaired by live notifications, whereas resurrecting an
-// unsubscribed peer would re-establish it as a holder and defeat eviction.
-// Verdict snapshots (State == nil) carry no subscribers and are skipped.
+// Replay the same boundary as data reconstruction: the LCA snapshot supplies
+// one subscription per member, and effects above it carry the changes.
 func (e *Engine) seedSubscribersFromDag(key string) {
 	cs := e.index.ContainsInternal(key)
 	if cs == nil {
@@ -1010,44 +1032,43 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 		return
 	}
 
-	net := make(map[pb.NodeID]struct{})
-	tombstoned := make(map[pb.NodeID]struct{})
+	balance := make(map[pb.NodeID]int)
 
-	for _, t := range d.topoOrder {
-		eff := d.nodes[t]
-		if snap := eff.GetSnapshot(); snap != nil {
-			if snap.GetState() != nil {
-				for id, ok := range snap.GetState().GetSubscribers() {
-					if !ok {
-						continue
-					}
+	err := d.iterate(func(_ Tip, eff *pb.Effect) error {
+		if state := eff.GetSnapshot().GetState(); state != nil {
+			// The snapshot stores its author's remote peers. The author itself
+			// is also subscribed at this frontier.
+			author := eff.GetNodeId()
+			balance[pb.NodeID(author)]++
 
-					p := pb.NodeID(id)
-					if _, dead := tombstoned[p]; dead {
-						continue
-					}
-
-					net[p] = struct{}{}
+			for id, present := range state.GetSubscribers() {
+				if present && id != author {
+					balance[pb.NodeID(id)]++
 				}
 			}
-
-			continue
 		}
 
 		if sub := eff.GetSubscription(); sub != nil {
-			p := pb.NodeID(sub.GetSubscriberNodeId())
+			peer := pb.NodeID(sub.GetSubscriberNodeId())
 			if sub.GetUnsubscribe() {
-				delete(net, p)
-				tombstoned[p] = struct{}{}
+				balance[peer]--
 			} else {
-				net[p] = struct{}{}
-				delete(tombstoned, p)
+				balance[peer]++
 			}
 		}
+
+		return nil
+	})
+	if err != nil {
+		slog.Debug("seedSubscribersFromDag: replay failed", "key", key, "error", err)
+
+		return
 	}
 
-	for id := range net {
-		e.addPeerSubscriber(key, id)
+	for peer, count := range balance {
+		if count != 0 {
+			e.addPeerSubscriber(key, peer)
+		}
 	}
 }
 
@@ -1473,7 +1494,7 @@ func (e *Engine) walkBindEvidence(key string, tips []Tip, visit func(Tip, *pb.Ef
 		d.topoOrder = nil
 		d.lcaTip = Tip{}
 
-		paths, err := d.topoCollect(tips)
+		paths, err := d.profiledCollectPaths(tips, true, nil, bindEvidenceWalk)
 		if err != nil {
 			// Tolerant callers still inspect cyclic evidence. Use the collected
 			// key records without claiming a common snapshot or walking again.

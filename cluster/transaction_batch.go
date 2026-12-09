@@ -36,13 +36,15 @@ func (pm *PeerManager) ReplicateTransaction(_ *pb.OffsetNotify, body []byte, rec
 		return nil, ErrNoPeers
 	}
 
-	return pm.replicator.replicateBodyWith(body, target, func(packet []byte) error {
+	return pm.replicator.replicateBodyWith(body, target, func(packet []byte, written func(int, error)) {
 		transport, ok := pm.replicator.transport.(transactionTransport)
 		if !ok {
-			return fmt.Errorf("transaction transport unavailable")
+			written(0, fmt.Errorf("transaction transport unavailable"))
+
+			return
 		}
 
-		return transport.SendTransaction(target, packet, records)
+		written(0, transport.SendTransaction(target, packet, records))
 	})
 }
 
@@ -63,7 +65,7 @@ func (pm *PeerManager) HandleTransactionNotify(peer NodeId, request uint64, noti
 		return
 	}
 
-	pm.replicator.respondToNotify(peer, request, nacks)
+	pm.replicator.respondToNotify(peer, request, nacks, nil)
 }
 
 func (h *EngineEffectHandler) HandleTransaction(notify *pb.OffsetNotify, receive effects.TransactionReceiver) ([]*pb.NackNotify, error) {
@@ -147,6 +149,17 @@ func writeTransactionFrame(w io.Writer, data []byte) error {
 		return fmt.Errorf("transaction frame exceeds limit: %d", len(data))
 	}
 
+	header, data := replicationFrame(data)
+	if _, err := w.Write(header[:]); err != nil {
+		return err
+	}
+
+	_, err := w.Write(data)
+
+	return err
+}
+
+func replicationFrame(data []byte) ([5]byte, []byte) {
 	flag := wireRaw
 
 	if len(data) >= compressThreshold {
@@ -159,16 +172,11 @@ func writeTransactionFrame(w io.Writer, data []byte) error {
 	binary.LittleEndian.PutUint32(header[:4], uint32(len(data)))
 
 	header[4] = flag
-	if _, err := w.Write(header[:]); err != nil {
-		return err
-	}
 
-	_, err := w.Write(data)
-
-	return err
+	return header, data
 }
 
-func readTransactionFrame(r io.Reader) ([]byte, error) {
+func readReplicationFrame(r io.Reader) ([]byte, error) {
 	var header [5]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return nil, err
@@ -176,7 +184,7 @@ func readTransactionFrame(r io.Reader) ([]byte, error) {
 
 	size := binary.LittleEndian.Uint32(header[:4])
 	if size > maxFrameSize {
-		return nil, fmt.Errorf("transaction frame exceeds limit: %d", size)
+		return nil, fmt.Errorf("replication frame exceeds limit: %d", size)
 	}
 
 	data := make([]byte, size)
@@ -194,11 +202,11 @@ func readTransactionFrame(r io.Reader) ([]byte, error) {
 		}
 	case wireRaw:
 	default:
-		return nil, fmt.Errorf("invalid transaction frame compression")
+		return nil, fmt.Errorf("invalid replication frame compression")
 	}
 
 	if len(data) > maxFrameSize {
-		return nil, fmt.Errorf("decoded transaction frame exceeds limit: %d", len(data))
+		return nil, fmt.Errorf("decoded replication frame exceeds limit: %d", len(data))
 	}
 
 	return data, nil
@@ -211,7 +219,7 @@ func receiveTransactionRecords(r io.Reader, accept func(*pb.FetchResponse) error
 	}
 
 	for remaining := binary.LittleEndian.Uint64(count[:]); remaining > 0; remaining-- {
-		data, err := readTransactionFrame(r)
+		data, err := readReplicationFrame(r)
 		if err != nil {
 			return err
 		}
@@ -240,7 +248,7 @@ func (t *QUICNotifyTransport) handleTransactionStream(peer NodeId, stream *quic.
 		return
 	}
 
-	packet, err := readTransactionFrame(stream)
+	packet, err := readReplicationFrame(stream)
 	if err != nil || len(packet) == 0 || packet[0] != PacketTypeNotify {
 		return
 	}

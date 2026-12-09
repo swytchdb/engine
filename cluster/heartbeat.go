@@ -45,6 +45,9 @@ const (
 	PacketTypeClockTick   byte = 0x06
 	PacketTypeKeyFilter   byte = 0x07
 	PacketTypeNodeVersion byte = 0x08
+	// PacketTypeBloomFilter carries a node's BloomChain key filter. Nodes
+	// older than the BloomChain drop it as an unknown packet type.
+	PacketTypeBloomFilter byte = 0x09
 )
 
 // Clock tick protocol constants.

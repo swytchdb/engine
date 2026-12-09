@@ -126,7 +126,7 @@ func TestAncestryPeersUseKeyEvidenceAndMembership(t *testing.T) {
 
 	e.broadcaster = &mockBroadcaster{peerIDs: []pb.NodeID{10, 11, 12, 13, 15}}
 	for _, peer := range []pb.NodeID{10, 11, 13, 15} {
-		e.getOrCreatePeerFilter(peer).hasBulk = true
+		markPeerFiltered(e, peer)
 	}
 
 	e.peerFilterAdd(13, logicalAddress("k"))
