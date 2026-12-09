@@ -665,6 +665,13 @@ func (e *Engine) subscriptionOnlyTips(tips []Tip) bool {
 // holds no committed value. Split out of GetSnapshot so the Cloud read-miss
 // backstop can retry it after installing Cloud's frontier.
 func (e *Engine) reconstructLocal(key string) (*pb.ReducedEffect, []Tip, int, error) {
+	// Keep the leaf resident from frontier selection through reconstruction.
+	// Eviction can otherwise release the last reference to a selected tip.
+	if !e.index.PinInternal(key) {
+		return nil, nil, 0, nil
+	}
+	defer e.index.UnpinInternal(key)
+
 	// Read index tips once — these are the tips the returned snapshot
 	// corresponds to.
 	indexTips := e.index.ContainsInternal(key)
