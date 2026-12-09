@@ -1012,8 +1012,8 @@ done:
 // during the bootstrap probe. This recovers subscribers compacted into
 // snapshots whose raw SubscriptionEffects are no longer in the chain.
 //
-// A peer present in the snapshot base starts with one subscription. Each
-// distinct, unfolded subscribe and unsubscribe then cancels one opposite event.
+// Replay the same boundary as data reconstruction: the LCA snapshot supplies
+// one subscription per member, and effects above it carry the changes.
 func (e *Engine) seedSubscribersFromDag(key string) {
 	cs := e.index.ContainsInternal(key)
 	if cs == nil {
@@ -1032,30 +1032,15 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 		return
 	}
 
-	base := make(map[pb.NodeID]bool)
 	balance := make(map[pb.NodeID]int)
-	folded := make(map[Tip]bool)
 
-	// Visit children first so snapshots can exclude everything they already
-	// represent, including shared ancestors reached through another branch.
-	for _, tip := range slices.Backward(d.topoOrder) {
-		eff := d.nodes[tip]
-
-		state := eff.GetSnapshot().GetState()
-		if folded[tip] || state != nil {
-			if !folded[tip] {
-				for id, present := range state.GetSubscribers() {
-					if present {
-						base[pb.NodeID(id)] = true
-					}
+	err := d.iterate(func(_ Tip, eff *pb.Effect) error {
+		if state := eff.GetSnapshot().GetState(); state != nil {
+			for id, present := range state.GetSubscribers() {
+				if present {
+					balance[pb.NodeID(id)]++
 				}
 			}
-
-			for ref := range keyDeps(key, eff) {
-				folded[r(ref)] = true
-			}
-
-			continue
 		}
 
 		if sub := eff.GetSubscription(); sub != nil {
@@ -1066,10 +1051,13 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 				balance[peer]++
 			}
 		}
-	}
 
-	for peer := range base {
-		balance[peer]++
+		return nil
+	})
+	if err != nil {
+		slog.Debug("seedSubscribersFromDag: replay failed", "key", key, "error", err)
+
+		return
 	}
 
 	for peer, count := range balance {

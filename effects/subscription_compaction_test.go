@@ -317,28 +317,44 @@ func TestBootstrapMembershipBalance(t *testing.T) {
 	}
 }
 
-// Both fork snapshots contain the same peer and fold the same subscribe.
-// A single independent unsubscribe cancels that one snapshot membership.
+// The common snapshot records peer 8. Peer 7 joins above it, then leaves.
+// Compacting the leave into the right branch must preserve the recovered set.
 func TestBootstrapMembershipSharedSnapshotBase(t *testing.T) {
-	e := newTestEngine(nil)
-	defer func() { _ = e.Close() }()
+	base, sub, unsub := Tip{10, 1}, Tip{7, 1}, Tip{7, 2}
+	data, left, right := Tip{11, 1}, Tip{11, 2}, Tip{12, 2}
 
-	old, left, right, unsub := Tip{7, 1}, Tip{8, 1}, Tip{9, 1}, Tip{7, 2}
-	nodes := map[Tip]*pb.Effect{
-		old: cutEffect(old), left: cutEffect(left, old), right: cutEffect(right, old), unsub: cutEffect(unsub),
-	}
-	nodes[old].Kind = &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 7}}
+	for _, compacted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compacted=%t", compacted), func(t *testing.T) {
+			e := newTestEngine(nil)
+			defer func() { _ = e.Close() }()
 
-	nodes[unsub].Kind = &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 7, Unsubscribe: true}}
-	for _, tip := range []Tip{left, right} {
-		nodes[tip].Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{Subscribers: map[uint64]bool{7: true, 8: true}}}}
-	}
+			nodes := map[Tip]*pb.Effect{
+				base: cutEffect(base), sub: cutEffect(sub), unsub: cutEffect(unsub),
+				data: cutEffect(data, base, sub), left: cutEffect(left, data),
+			}
+			nodes[base].Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{Subscribers: map[uint64]bool{8: true}}}}
+			nodes[sub].Kind = &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 7}}
+			nodes[unsub].Kind = &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 7, Unsubscribe: true}}
+			nodes[left].Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{Subscribers: map[uint64]bool{7: true, 8: true}}}}
 
-	putCutEffects(t, e, nodes)
-	e.index.Insert("k", nil, keytrie.NewTipSet(left, right, unsub))
-	e.seedSubscribersFromDag(logicalAddress("k"))
+			// A data write on the right keeps left from dominating the data frontier.
+			branch := Tip{12, 1}
+			nodes[branch] = cutEffect(branch, data, unsub)
 
-	if got := e.PeerSubscribers("k"); !slices.Equal(got, []pb.NodeID{8}) {
-		t.Fatalf("got %v, want only peer 8", got)
+			tips := keytrie.NewTipSet(left, branch)
+			if compacted {
+				nodes[right] = cutEffect(right, branch)
+				nodes[right].Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{Subscribers: map[uint64]bool{8: true}}}}
+				tips = keytrie.NewTipSet(left, right)
+			}
+
+			putCutEffects(t, e, nodes)
+			e.index.Insert("k", nil, tips)
+			e.seedSubscribersFromDag(logicalAddress("k"))
+
+			if got := e.PeerSubscribers("k"); !slices.Equal(got, []pb.NodeID{8}) {
+				t.Fatalf("got %v, want only peer 8", got)
+			}
+		})
 	}
 }
