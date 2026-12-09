@@ -266,17 +266,21 @@ func TestSubscriptionBootstrapAfterCompaction(t *testing.T) {
 }
 
 func TestBootstrapMembershipBalance(t *testing.T) {
-	for _, snapshotMember := range []bool{false, true} {
+	for _, membership := range []string{"absent", "listed", "author"} {
 		for _, unsubscribeFirst := range []bool{false, true} {
 			for _, events := range []string{"", "-", "+-", "++-"} {
-				t.Run(fmt.Sprintf("snapshot=%t/unsubFirst=%t/events=%s", snapshotMember, unsubscribeFirst, events), func(t *testing.T) {
+				t.Run(fmt.Sprintf("snapshot=%s/unsubFirst=%t/events=%s", membership, unsubscribeFirst, events), func(t *testing.T) {
 					e := newTestEngine(nil)
 					defer func() { _ = e.Close() }()
 
-					old, cut := Tip{7, 1}, Tip{7, 2}
+					old, cut := Tip{7, 1}, Tip{42, 2}
+					if membership == "author" {
+						cut[0] = 7 // Membership is implicit in authorship.
+					}
+
 					nodes := map[Tip]*pb.Effect{old: cutEffect(old), cut: cutEffect(cut, old)}
 					nodes[old].Kind = &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 7}}
-					nodes[cut].Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{Subscribers: map[uint64]bool{7: snapshotMember}}}}
+					nodes[cut].Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{Subscribers: map[uint64]bool{7: membership == "listed"}}}}
 					tips := []Tip{cut}
 
 					for i, event := range events {
@@ -299,11 +303,11 @@ func TestBootstrapMembershipBalance(t *testing.T) {
 					e.index.Insert("k", nil, keytrie.NewTipSet(tips...))
 					e.seedSubscribersFromDag(logicalAddress("k"))
 
-					want := snapshotMember
+					want := membership != "absent"
 
 					switch events {
 					case "-":
-						want = !snapshotMember
+						want = !want
 					case "++-":
 						want = true
 					}
@@ -352,8 +356,11 @@ func TestBootstrapMembershipSharedSnapshotBase(t *testing.T) {
 			e.index.Insert("k", nil, tips)
 			e.seedSubscribersFromDag(logicalAddress("k"))
 
-			if got := e.PeerSubscribers("k"); !slices.Equal(got, []pb.NodeID{8}) {
-				t.Fatalf("got %v, want only peer 8", got)
+			got := e.PeerSubscribers("k")
+			slices.Sort(got)
+
+			if !slices.Equal(got, []pb.NodeID{8, 10}) {
+				t.Fatalf("got %v, want peer 8 and snapshot author 10", got)
 			}
 		})
 	}

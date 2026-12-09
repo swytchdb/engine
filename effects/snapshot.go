@@ -1036,8 +1036,13 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 
 	err := d.iterate(func(_ Tip, eff *pb.Effect) error {
 		if state := eff.GetSnapshot().GetState(); state != nil {
+			// The snapshot stores its author's remote peers. The author itself
+			// is also subscribed at this frontier.
+			author := eff.GetNodeId()
+			balance[pb.NodeID(author)]++
+
 			for id, present := range state.GetSubscribers() {
-				if present {
+				if present && id != author {
 					balance[pb.NodeID(id)]++
 				}
 			}
