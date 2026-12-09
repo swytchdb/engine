@@ -2019,7 +2019,7 @@ func (e *Engine) detachEvictedKey(key string, ls *leafState) bool {
 	return true
 }
 
-func (e *Engine) onLeafEvicted(key string, tips []Tip, _ *leafState) {
+func (e *Engine) onLeafEvicted(key string, _ []Tip, _ *leafState) {
 	if e.closed.Load() {
 		return
 	}
@@ -2030,7 +2030,7 @@ func (e *Engine) onLeafEvicted(key string, tips []Tip, _ *leafState) {
 
 	// Async: the unsubscribe broadcast is network I/O and must not run under
 	// the sweep lock. Future reads re-subscribe and bootstrap fresh.
-	go e.broadcastUnsubscribe(key, tips)
+	go e.broadcastUnsubscribe(key)
 }
 
 // releaseChainRefs releases every refcount a key held once its tips are removed
@@ -2097,10 +2097,9 @@ func (e *Engine) releaseLeafState(key string, ls *leafState) {
 }
 
 // broadcastUnsubscribe announces that this node has given up authority on key
-// by emitting an unsubscribe SubscriptionEffect as a proper DAG element (Deps
-// consume the dropped tips so peers reduce us out of the subscribers map),
-// after the old local subscription was detached.
-func (e *Engine) broadcastUnsubscribe(key string, tips []Tip) {
+// with a dependency-free membership effect. Peers can process the departure
+// even after the evicted data has been reclaimed.
+func (e *Engine) broadcastUnsubscribe(key string) {
 	if e.closed.Load() {
 		return
 	}
@@ -2108,13 +2107,11 @@ func (e *Engine) broadcastUnsubscribe(key string, tips []Tip) {
 	if e.broadcaster != nil {
 		hlc := timestamppb.New(e.clock.Now())
 		offset := e.nextOffset()
-		deps := e.resolveTipDeps(tips)
 
 		unsub := &pb.Effect{
 			Key: []byte(wireKey(key)), IKey: []byte(key),
 			Hlc:            hlc,
 			NodeId:         uint64(e.nodeID),
-			Deps:           toPbRefs(deps),
 			ForkChoiceHash: ComputeForkChoiceHash(e.nodeID, hlc),
 			Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{
 				SubscriberNodeId: uint64(e.nodeID),

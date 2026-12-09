@@ -1009,15 +1009,8 @@ done:
 // during the bootstrap probe. This recovers subscribers compacted into
 // snapshots whose raw SubscriptionEffects are no longer in the chain.
 //
-// Snapshots' State.Subscribers provide the base — each already folds the
-// sub/unsub events below it. Raw SubscriptionEffects above the snapshot
-// frontier apply in causal (topo) order. An unsubscribe wins over a later
-// snapshot-union that still lists the peer (the "minus interim unsubscribes"
-// rule): a tombstone blocks re-adding it, and a subsequent re-subscribe clears
-// the tombstone. Erring toward exclusion is the safe direction — a missing
-// subscriber is repaired by live notifications, whereas resurrecting an
-// unsubscribed peer would re-establish it as a holder and defeat eviction.
-// Verdict snapshots (State == nil) carry no subscribers and are skipped.
+// A peer present in the snapshot base starts with one subscription. Each
+// distinct, unfolded subscribe and unsubscribe then cancels one opposite event.
 func (e *Engine) seedSubscribersFromDag(key string) {
 	cs := e.index.ContainsInternal(key)
 	if cs == nil {
@@ -1036,44 +1029,47 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 		return
 	}
 
-	net := make(map[pb.NodeID]struct{})
-	tombstoned := make(map[pb.NodeID]struct{})
+	base := make(map[pb.NodeID]bool)
+	balance := make(map[pb.NodeID]int)
+	folded := make(map[Tip]bool)
 
-	for _, t := range d.topoOrder {
-		eff := d.nodes[t]
-		if snap := eff.GetSnapshot(); snap != nil {
-			if snap.GetState() != nil {
-				for id, ok := range snap.GetState().GetSubscribers() {
-					if !ok {
-						continue
+	// Visit children first so snapshots can exclude everything they already
+	// represent, including shared ancestors reached through another branch.
+	for i := len(d.topoOrder) - 1; i >= 0; i-- {
+		tip := d.topoOrder[i]
+		eff := d.nodes[tip]
+		state := eff.GetSnapshot().GetState()
+		if folded[tip] || state != nil {
+			if !folded[tip] {
+				for id, present := range state.GetSubscribers() {
+					if present {
+						base[pb.NodeID(id)] = true
 					}
-
-					p := pb.NodeID(id)
-					if _, dead := tombstoned[p]; dead {
-						continue
-					}
-
-					net[p] = struct{}{}
 				}
 			}
-
+			for ref := range keyDeps(key, eff) {
+				folded[r(ref)] = true
+			}
 			continue
 		}
 
 		if sub := eff.GetSubscription(); sub != nil {
-			p := pb.NodeID(sub.GetSubscriberNodeId())
+			peer := pb.NodeID(sub.GetSubscriberNodeId())
 			if sub.GetUnsubscribe() {
-				delete(net, p)
-				tombstoned[p] = struct{}{}
+				balance[peer]--
 			} else {
-				net[p] = struct{}{}
-				delete(tombstoned, p)
+				balance[peer]++
 			}
 		}
 	}
 
-	for id := range net {
-		e.addPeerSubscriber(key, id)
+	for peer := range base {
+		balance[peer]++
+	}
+	for peer, count := range balance {
+		if count != 0 {
+			e.addPeerSubscriber(key, peer)
+		}
 	}
 }
 

@@ -264,3 +264,69 @@ func TestSubscriptionBootstrapAfterCompaction(t *testing.T) {
 		t.Fatalf("bootstrap lost the live subscriber or resurrected the unsubscribed peer: %v", got)
 	}
 }
+
+func TestBootstrapMembershipBalance(t *testing.T) {
+	for _, snapshotMember := range []bool{false, true} {
+		for _, unsubscribeFirst := range []bool{false, true} {
+			for _, events := range []string{"", "-", "+-", "++-"} {
+				t.Run(fmt.Sprintf("snapshot=%t/unsubFirst=%t/events=%s", snapshotMember, unsubscribeFirst, events), func(t *testing.T) {
+					e := newTestEngine(nil)
+					defer func() { _ = e.Close() }()
+					old, cut := Tip{7, 1}, Tip{7, 2}
+					nodes := map[Tip]*pb.Effect{old: cutEffect(old), cut: cutEffect(cut, old)}
+					nodes[old].Kind = &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 7}}
+					nodes[cut].Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{Subscribers: map[uint64]bool{7: snapshotMember}}}}
+					tips := []Tip{cut}
+					for i, event := range events {
+						tip := Tip{7, uint64(i + 3)}
+						eff := cutEffect(tip)
+						unsub := event == '-'
+						eff.Kind = &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 7, Unsubscribe: unsub}}
+						if unsub == unsubscribeFirst {
+							eff.ForkChoiceHash = []byte{0, byte(i)}
+						} else {
+							eff.ForkChoiceHash = []byte{255, byte(i)}
+						}
+						nodes[tip] = eff
+						tips = append(tips, tip)
+					}
+					putCutEffects(t, e, nodes)
+					e.index.Insert("k", nil, keytrie.NewTipSet(tips...))
+					e.seedSubscribersFromDag(logicalAddress("k"))
+					want := snapshotMember
+					switch events {
+					case "-":
+						want = !snapshotMember
+					case "++-":
+						want = true
+					}
+					if got := slices.Contains(e.PeerSubscribers("k"), pb.NodeID(7)); got != want {
+						t.Fatalf("subscriber present=%t, want %t", got, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// Both fork snapshots contain the same peer and fold the same subscribe.
+// A single independent unsubscribe cancels that one snapshot membership.
+func TestBootstrapMembershipSharedSnapshotBase(t *testing.T) {
+	e := newTestEngine(nil)
+	defer func() { _ = e.Close() }()
+	old, left, right, unsub := Tip{7, 1}, Tip{8, 1}, Tip{9, 1}, Tip{7, 2}
+	nodes := map[Tip]*pb.Effect{
+		old: cutEffect(old), left: cutEffect(left, old), right: cutEffect(right, old), unsub: cutEffect(unsub),
+	}
+	nodes[old].Kind = &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 7}}
+	nodes[unsub].Kind = &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 7, Unsubscribe: true}}
+	for _, tip := range []Tip{left, right} {
+		nodes[tip].Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{Subscribers: map[uint64]bool{7: true, 8: true}}}}
+	}
+	putCutEffects(t, e, nodes)
+	e.index.Insert("k", nil, keytrie.NewTipSet(left, right, unsub))
+	e.seedSubscribersFromDag(logicalAddress("k"))
+	if got := e.PeerSubscribers("k"); !slices.Equal(got, []pb.NodeID{8}) {
+		t.Fatalf("got %v, want only peer 8", got)
+	}
+}
