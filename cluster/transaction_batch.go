@@ -40,6 +40,7 @@ func (pm *PeerManager) ReplicateTransaction(_ *pb.OffsetNotify, body []byte, rec
 		transport, ok := pm.replicator.transport.(transactionTransport)
 		if !ok {
 			written(0, fmt.Errorf("transaction transport unavailable"))
+
 			return
 		}
 
@@ -154,6 +155,7 @@ func writeTransactionFrame(w io.Writer, data []byte) error {
 	}
 
 	_, err := w.Write(data)
+
 	return err
 }
 
@@ -170,6 +172,7 @@ func replicationFrame(data []byte) ([5]byte, []byte) {
 	binary.LittleEndian.PutUint32(header[:4], uint32(len(data)))
 
 	header[4] = flag
+
 	return header, data
 }
 

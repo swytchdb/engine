@@ -999,6 +999,7 @@ func (c *Context) Flush() error {
 		err = c.flushNonTx()
 	} else {
 		defer c.engine.unpinHistory(&c.history)
+
 		err = c.flushTx()
 	}
 
@@ -1036,6 +1037,7 @@ func (c *Context) flushNonTx() error {
 
 	for key, ck := range c.keys {
 		mode := c.engine.modeForKey(key)
+
 		var wait func() error
 
 		if tracing.Enabled() {

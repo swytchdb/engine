@@ -505,14 +505,17 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 	if _, err := history.profiledCollectPaths([]Tip{d.lcaTip}, false, nil, reconstructionWalk); err != nil {
 		return err
 	}
+
 	for _, tip := range history.topoOrder {
 		if tip != d.lcaTip {
 			delete(d.nodes, tip)
 		}
 	}
+
 	if d.compact {
 		return d.reclaimIfEligible(tips)
 	}
+
 	return nil
 }
 
@@ -520,10 +523,12 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 	if d.lcaTip == (Tip{}) || d.nodes[d.lcaTip].GetSnapshot().GetState() == nil {
 		return nil
 	}
+
 	peers := d.engine.reclamationPeers(d.key)
 	if d.lastReclamation.unchanged(d, peers) {
 		return nil
 	}
+
 	if d.engine.effectCache.publicationInProgress(d.key) {
 		return nil
 	}
@@ -533,30 +538,39 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 
 	boundary := &coverage.boundary
 	d.engine.historyBoundary(d.key, peers, boundary, &coverage.roots)
+
 	indexed := d.engine.index.ContainsInternal(d.key).Tips()
 	if !coverage.matchesIndex(indexed, tips) {
 		return nil
 	}
+
 	if boundary.missingHeartbeat != nil {
 		d.lastReclamation = &reclamationAttempt{peerConstraint: peerHeartbeat, peer: *boundary.missingHeartbeat}
+
 		return nil
 	}
+
 	if !coverage.project(d.engine, d.key, indexed, boundary.oldest) {
 		return nil
 	}
+
 	transactionRoots := len(coverage.roots)
 	if !coverage.project(d.engine, d.key, indexed, boundary.heartbeat) {
 		return nil
 	}
+
 	projectedRoots := len(coverage.roots)
 	coverage.roots = append(coverage.roots, indexed...)
 	history := &dag{engine: d.engine, key: d.key, nodes: d.nodes}
+
 	paths, err := history.profiledCollectPaths([]Tip{d.lcaTip}, false, coverage, reclamationWalk)
 	if err != nil {
 		return err
 	}
+
 	cut := paths[history.lcaTip].parent
 	attempt := reclamationAttempt{snapshot: d.lcaTip}
+
 	if i := coverage.limitingRoot; i >= 0 && i < projectedRoots {
 		if i >= transactionRoots {
 			attempt = reclamationAttempt{peerConstraint: peerHeartbeat, peer: boundary.heartbeatPeer}
@@ -565,9 +579,11 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 			for _, p := range boundary.protections {
 				if i < p.rootsEnd {
 					owner = p.released
+
 					break
 				}
 			}
+
 			attempt = reclamationAttempt{}
 			attempt.releases[0] = owner
 		}
@@ -609,13 +625,16 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 			if witness.cut != (Tip{}) {
 				order = paths[witness.cut].order + 1
 			}
+
 			if witness.mintedOrder > order {
 				attempt.releases[0] = boundary.limitOwner(raw.Node, capped.Minted, false)
 			}
+
 			if witness.processedOrder > order {
 				attempt.releases[1] = boundary.limitOwner(raw.Node, capped.Processed, true)
 			}
 		}
+
 		cut = next
 	}
 
@@ -667,6 +686,7 @@ func (paths dagPaths) witnessOrder(cut, tip Tip) int {
 	if safe := paths.intersect(cut, paths[tip].root); safe != (Tip{}) {
 		return paths[safe].order + 1
 	}
+
 	return 0
 }
 
@@ -804,6 +824,7 @@ func (d *dag) profiledCollectPaths(tips []Tip, stopAtSnapshot bool, coverage *co
 	pprof.Do(context.Background(), label, func(context.Context) {
 		paths, err = d.collectPaths(tips, stopAtSnapshot, coverage)
 	})
+
 	return paths, err
 }
 
@@ -963,6 +984,7 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 				if next != d.lcaTip {
 					coverage.limitingRoot = i
 				}
+
 				d.lcaTip = next
 			}
 

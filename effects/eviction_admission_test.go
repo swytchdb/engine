@@ -12,6 +12,7 @@ import (
 // Run a governor sweep at the point where GetSnapshot has selected its frontier.
 type snapshotEvictionHandler struct {
 	slog.Handler
+
 	key   string
 	sweep func()
 }
@@ -23,19 +24,24 @@ func (h *snapshotEvictionHandler) Handle(_ context.Context, record slog.Record) 
 		record.Attrs(func(a slog.Attr) bool {
 			if a.Key == "key" && a.Value.String() == h.key {
 				h.sweep()
+
 				return false
 			}
+
 			return true
 		})
 	}
+
 	return nil
 }
 
 func TestEvictionWaitsForSnapshotReconstruction(t *testing.T) {
 	e := newTestEngine(&cutBroadcaster{load: func(Tip) ([]byte, error) { return nil, ErrEffectNotFound }})
 	defer func() { _ = e.Close() }()
+
 	e.index.SetEvictHooksInternal(evictableLeaf, e.onLeafEvicted, nil)
 	c := e.NewContext()
+
 	tip := pendingTestEmit(t, c, "k")
 	if err := c.Flush(); err != nil {
 		t.Fatal(err)
@@ -43,6 +49,7 @@ func TestEvictionWaitsForSnapshotReconstruction(t *testing.T) {
 
 	evicted := -1
 	previous := slog.Default()
+
 	slog.SetDefault(slog.New(&snapshotEvictionHandler{
 		Handler: slog.DiscardHandler,
 		key:     logicalAddress("k"),
@@ -57,10 +64,13 @@ func TestEvictionWaitsForSnapshotReconstruction(t *testing.T) {
 	if evicted != 0 || err != nil || string(got.GetScalar().GetRaw()) != "value" || len(tips) != 1 || tips[0] != tip {
 		t.Fatalf("read during sweep: evicted=%d value=%v tips=%v err=%v", evicted, got, tips, err)
 	}
+
 	if e.index.EvictBatch(1) != 1 {
 		t.Fatal("key remained pinned after the read")
 	}
+
 	e.reclaimUnreferenced()
+
 	if _, ok := e.effectCache.Get(tip); ok {
 		t.Fatal("evicted tip survived reclamation")
 	}

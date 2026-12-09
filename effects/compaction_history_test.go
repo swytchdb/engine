@@ -299,23 +299,30 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			preSubscribe(e, "k")
 
 			key := logicalAddress("k")
+
 			const prefix = 128
+
 			base, previous, latest := Tip{42, prefix + 1}, Tip{42, prefix + 2}, Tip{42, prefix + 4}
 			e.nextOff.Store(prefix + 10)
 
 			// A repeated retention proof would load the whole prefix, even
 			// though the current value is covered by the latest snapshot.
 			chain := make(map[Tip]*pb.Effect)
+
 			for i := uint64(1); i <= prefix; i++ {
 				tip := Tip{42, i}
+
 				eff := cutEffect(tip)
 				if i > 1 {
 					eff.Deps = toPbRefs([]Tip{{42, i - 1}})
 				}
+
 				eff.Hlc = sTs(now.Add(-4*time.Minute).UnixNano() + int64(i))
 				chain[tip] = eff
 			}
+
 			putCutEffects(t, e, chain)
+
 			data := cutEffect(base, Tip{42, prefix})
 			data.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{Scalar: scalarInsertRaw([]byte("base"))}}}
 			data.Hlc = sTs(now.Add(-3 * time.Minute).UnixNano())
@@ -333,13 +340,16 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 				}
 			} else {
 				b.peerIDs = []pb.NodeID{2, 3}
+
 				b.progress = []HistoryProgress{{Node: 2, Processed: latest[1], Heartbeat: now}, {Node: 3, Processed: latest[1], Heartbeat: now.Add(-2 * time.Minute)}}
 				if source == "witness" || source == "frozen-witness" {
 					b.progress[1].Heartbeat = now
 					b.progress[1].Processed = 1 // predates the first snapshot
 				}
+
 				if source == "frozen-witness" {
 					tx.BeginTx()
+
 					b.progress[1].Processed = latest[1]
 				}
 
@@ -352,6 +362,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 				if i == 1 {
 					parent = previous
 				}
+
 				snap := cutEffect(tip, parent)
 				snap.Hlc = sTs(now.Add(-time.Minute + time.Duration(i)*time.Second).UnixNano())
 				snap.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
@@ -360,6 +371,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 
 			e.installIngestedTips(key, latest)
 			unrelated := e.NewContext()
+
 			unrelated.BeginTx()
 			defer unrelated.Abort()
 
@@ -385,19 +397,26 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			}
 
 			unrelated.Abort()
+
 			checkSkipped := func(reason string) {
 				t.Helper()
+
 				before, _, _ := e.effectCache.Stats()
+
 				compact()
+
 				after, _, _ := e.effectCache.Stats()
 				if after-before >= prefix || e.effectCache.getVertex(previous).root() {
 					t.Fatalf("%s reconsidered the blocked cut: %d loads", reason, after-before)
 				}
 			}
 			checkSkipped("unrelated context closing")
+
 			if source == "witness" {
 				b.progress[1].Heartbeat = now.Add(time.Second)
+
 				checkSkipped("heartbeat without a new witness")
+
 				foreign := Tip{42, prefix + 3}
 				f := cutEffect(foreign)
 				f.Key = []byte("other")
@@ -405,11 +424,15 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 				// A context captures a same-key witness between two reads.
 				// The next report names another key, so reclamation can wait.
 				b.progress[1].Processed = previous[1]
+
 				tx.BeginTx()
+
 				b.progress[1].Processed = foreign[1]
+
 				checkSkipped("processed witness on another key")
 				tx.Abort()
 			}
+
 			next := Tip{42, latest[1] + 1}
 			write := cutEffect(next, latest)
 			write.Hlc = sTs(now.UnixNano())
@@ -417,20 +440,24 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			e.installIngestedTips(key, next)
 
 			before, _, _ := e.effectCache.Stats()
+
 			compact()
+
 			after, _, _ := e.effectCache.Stats()
 			if after-before >= prefix {
 				t.Fatalf("changed value traversed protected history: %d loads", after-before)
 			}
+
 			if _, ok := e.effectCache.Get(Tip{42, 1}); !ok {
 				t.Fatal("changed value released protected history")
 			}
 
-			if source == "transaction" || source == "frozen-witness" {
+			switch source {
+			case "transaction", "frozen-witness":
 				tx.Abort()
-			} else if source == "heartbeat" {
+			case "heartbeat":
 				b.progress[1].Heartbeat = now
-			} else {
+			default:
 				b.progress[1].Processed = latest[1]
 			}
 
@@ -525,36 +552,47 @@ func TestCompactionExcludesCrossKeyObservation(t *testing.T) {
 func TestOrdinaryPendingWriteAcrossCompaction(t *testing.T) {
 	e := newTestEngine(nil)
 	defer func() { _ = e.Close() }()
+
 	preSubscribe(e, "k")
 	preSubscribe(e, "other")
+
 	increment := func() *pb.Effect {
 		return &pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Data{Data: scalarInsertInt(pb.MergeRule_ADDITIVE_INT, 1)}}
 	}
 	writeBoth := func() {
 		t.Helper()
+
 		c := e.NewContext()
 		defer c.Abort()
+
 		if err := c.Emit(increment()); err != nil {
 			t.Fatal(err)
 		}
+
 		if err := c.Emit(scalarSet("other", "live")); err != nil {
 			t.Fatal(err)
 		}
+
 		if err := c.Flush(); err != nil {
 			t.Fatal(err)
 		}
 	}
 	writeBoth()
+
 	otherBase := e.index.Contains("other").Tips()[0]
+
 	writer := e.NewContext()
 	defer writer.Abort()
+
 	_, tips, err := writer.GetSnapshot("k")
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if err := writer.Emit(increment(), tips); err != nil {
 		t.Fatal(err)
 	}
+
 	if writer.history.progress != nil {
 		t.Fatal("ordinary writer registered a transaction history overlay")
 	}
@@ -564,28 +602,35 @@ func TestOrdinaryPendingWriteAcrossCompaction(t *testing.T) {
 		for range 6 {
 			writeBoth()
 		}
+
 		reader := e.NewContext()
 		for _, key := range []string{"k", "other"} {
 			if _, _, err := reader.GetSnapshot(key); err != nil {
 				t.Fatal(err)
 			}
 		}
+
 		if err := reader.Flush(); err != nil {
 			t.Fatal(err)
 		}
+
 		for _, key := range []string{"k", "other"} {
 			if _, _, _, err := e.GetSnapshot(key); err != nil {
 				t.Fatal(err)
 			}
 		}
+
 		e.reclaimUnreferenced()
 	}
+
 	if _, present := e.effectCache.Get(otherBase); present {
 		t.Fatal("pending writer retained unrelated history")
 	}
+
 	if err := writer.Flush(); err != nil {
 		t.Fatal(err)
 	}
+
 	got, _, _, err := e.GetSnapshot("k")
 	if err != nil || got.GetScalar().GetIntVal() != 20 {
 		t.Fatalf("published fork: value=%v error=%v", got, err)

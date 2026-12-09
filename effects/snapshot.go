@@ -161,6 +161,7 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 	if cs != nil {
 		d.lastReclamation = cs.lastReclamation
 	}
+
 	if cs != nil && cs != evictedSubdag && tipsEqual(cs.tips, tips) {
 		if nodes, ok := e.materializeSubdag(cs); ok {
 			d.nodes = nodes
@@ -176,11 +177,13 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 				next := *cs
 				next.lastReclamation = d.lastReclamation
 				delta := next.lastReclamation.bytes() - cs.lastReclamation.bytes()
+
 				next.bytes += delta
 				if ls.subdag.CompareAndSwap(cs, &next) {
 					e.cachedDagBytes.Add(delta)
 				}
 			}
+
 			return err
 		}
 	}
@@ -1035,9 +1038,9 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 
 	// Visit children first so snapshots can exclude everything they already
 	// represent, including shared ancestors reached through another branch.
-	for i := len(d.topoOrder) - 1; i >= 0; i-- {
-		tip := d.topoOrder[i]
+	for _, tip := range slices.Backward(d.topoOrder) {
 		eff := d.nodes[tip]
+
 		state := eff.GetSnapshot().GetState()
 		if folded[tip] || state != nil {
 			if !folded[tip] {
@@ -1047,9 +1050,11 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 					}
 				}
 			}
+
 			for ref := range keyDeps(key, eff) {
 				folded[r(ref)] = true
 			}
+
 			continue
 		}
 
@@ -1066,6 +1071,7 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 	for peer := range base {
 		balance[peer]++
 	}
+
 	for peer, count := range balance {
 		if count != 0 {
 			e.addPeerSubscriber(key, peer)

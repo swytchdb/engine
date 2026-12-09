@@ -397,6 +397,7 @@ retry:
 		if takeOwnership {
 			defer p.unlockAdmission(shard)
 		}
+
 		defer v.creationMu.Unlock()
 
 		var keys []string

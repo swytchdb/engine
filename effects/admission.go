@@ -213,6 +213,7 @@ func (p *VertexPool) publicationInProgress(key string) bool {
 	defer p.unlockAdmission(s)
 
 	a := s.entries[key]
+
 	return a != nil && a.writers != 0
 }
 

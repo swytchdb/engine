@@ -226,6 +226,7 @@ func (e *Engine) ownFilterSnapshots() (bloom, cuckoo []byte, ver uint64) {
 
 	if e.ownCuckooBytes == nil && !e.cuckooRetired.Load() {
 		e.keyFilterMu.RLock()
+
 		if !e.cuckooRetired.Load() {
 			b, err := e.ownCuckoo.MarshalBinary()
 			if err != nil {
@@ -234,6 +235,7 @@ func (e *Engine) ownFilterSnapshots() (bloom, cuckoo []byte, ver uint64) {
 				e.ownCuckooBytes = b
 			}
 		}
+
 		e.keyFilterMu.RUnlock()
 	}
 

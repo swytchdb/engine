@@ -27,6 +27,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -215,8 +216,8 @@ func (c *BloomChain) MaybeContains(key string) bool { return c.containsHash(hash
 func (c *BloomChain) containsHash(h keyHash) bool {
 	segs := c.chain()
 	// The newest segment is the largest, so the likeliest to hold the key.
-	for i := len(segs) - 1; i >= 0; i-- {
-		if segs[i].contains(h) {
+	for _, seg := range slices.Backward(segs) {
+		if seg.contains(h) {
 			return true
 		}
 	}

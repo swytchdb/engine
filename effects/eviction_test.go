@@ -696,6 +696,7 @@ func TestBroadcastUnsubscribe_EmitsUnsub(t *testing.T) {
 	if !sub.GetUnsubscribe() {
 		t.Fatal("SubscriptionEffect.Unsubscribe = false; expected true")
 	}
+
 	if len(parsed.GetDeps()) != 0 {
 		t.Fatalf("unsubscribe depends on evicted data: %v", parsed.GetDeps())
 	}

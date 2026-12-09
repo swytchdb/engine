@@ -91,6 +91,7 @@ func NewQUICNotifyTransport(
 	onPeerIdentified func(peerID NodeId, conn *quic.Conn),
 ) *QUICNotifyTransport {
 	ctx, stop := context.WithCancel(context.Background())
+
 	return &QUICNotifyTransport{
 		nodeID:            nodeID,
 		handler:           handler,
@@ -149,13 +150,17 @@ func (t *QUICNotifyTransport) enqueueNotify(peer NodeId, packet []byte, written 
 	conn := t.connFunc(peer)
 	if conn == nil {
 		written(0, ErrPeerUnavailable)
+
 		return
 	}
+
 	if !t.useNotifyStream(peer, packet) {
 		n, err := t.sendLegacy(conn, packet)
 		written(n, err)
+
 		return
 	}
+
 	t.enqueueFrame(conn, packet, written)
 }
 
@@ -169,6 +174,7 @@ func (t *QUICNotifyTransport) enqueueFrame(conn *quic.Conn, packet []byte, writt
 		newLane := func() notifyStream {
 			return notifyStream{queue: make(chan notifyFrame, notifyWindow), done: make(chan struct{})}
 		}
+
 		pair, loaded = t.streams.LoadOrStore(conn, &notifyStreams{requests: newLane(), replies: newLane()})
 		if !loaded {
 			context.AfterFunc(conn.Context(), func() { t.streams.Delete(conn) })
@@ -176,15 +182,19 @@ func (t *QUICNotifyTransport) enqueueFrame(conn *quic.Conn, packet []byte, writt
 			go t.writeNotifyStream(conn, &pair.replies)
 		}
 	}
+
 	s := &pair.requests
 	if packet[0] == PacketTypeNotifyACK {
 		s = &pair.replies
 	}
+
 	header, body := replicationFrame(packet)
+
 	frame := notifyFrame{header, body, written}
 	select {
 	case <-s.done:
 		written(0, ErrPeerUnavailable)
+
 		return
 	case s.queue <- frame:
 	}
@@ -215,11 +225,14 @@ func (t *QUICNotifyTransport) writeNotifyStream(conn *quic.Conn, s *notifyStream
 		if s.stopWrite != nil {
 			s.stopWrite()
 		}
+
 		if s.stream != nil {
 			_ = s.stream.Close()
 		}
 	}()
+
 	var batch [notifyWindow]notifyFrame
+
 	for t.ctx.Err() == nil && conn.Context().Err() == nil {
 		select {
 		case <-t.ctx.Done():
@@ -233,15 +246,19 @@ func (t *QUICNotifyTransport) writeNotifyStream(conn *quic.Conn, s *notifyStream
 		for i := 1; i < n; i++ {
 			batch[i] = <-s.queue
 		}
+
 		prefix, err := t.flushNotifyBatch(conn, s, batch[:n])
 		for _, frame := range batch[:n] {
 			size := 0
 			if err == nil {
 				size = prefix + len(frame.header) + len(frame.body)
 			}
+
 			frame.written(size, err)
+
 			prefix = 0
 		}
+
 		clear(batch[:n])
 	}
 }
@@ -249,27 +266,36 @@ func (t *QUICNotifyTransport) writeNotifyStream(conn *quic.Conn, s *notifyStream
 func (t *QUICNotifyTransport) flushNotifyBatch(conn *quic.Conn, s *notifyStream, batch []notifyFrame) (int, error) {
 	prefix := 0
 	deadline := time.Now().Add(30 * time.Second)
+
 	if s.stream == nil || s.stream.Context().Err() != nil {
 		if s.stopWrite != nil {
 			s.stopWrite()
 		}
+
 		ctx, cancel := context.WithDeadline(t.ctx, deadline)
 		stream, err := conn.OpenUniStreamSync(ctx)
+
 		cancel()
+
 		if err != nil {
 			return 0, err
 		}
+
 		s.stream = stream
 		s.stopWrite = context.AfterFunc(t.ctx, func() { _ = stream.SetWriteDeadline(time.Now()) })
 		s.writer = bufio.NewWriter(stream)
+
 		var prologue [9]byte
 		binary.LittleEndian.PutUint64(prologue[:8], uint64(t.nodeID))
 		prologue[8] = wireNotifyStream
 		_, _ = s.writer.Write(prologue[:])
 		prefix = len(prologue)
+
 		RecordQUICStreamOpened()
 	}
+
 	_ = s.stream.SetWriteDeadline(deadline)
+
 	if t.ctx.Err() != nil {
 		return 0, ErrPeerUnavailable
 	}
@@ -279,11 +305,14 @@ func (t *QUICNotifyTransport) flushNotifyBatch(conn *quic.Conn, s *notifyStream,
 		_, _ = s.writer.Write(frame.header[:])
 		_, _ = s.writer.Write(frame.body)
 	}
+
 	if err := s.writer.Flush(); err != nil {
 		s.stream.CancelWrite(1)
 		s.stream = nil
+
 		return 0, err
 	}
+
 	return prefix, nil
 }
 
@@ -296,10 +325,14 @@ func (t *QUICNotifyTransport) Send(peerID NodeId, plaintext []byte) (wireSize in
 
 	if t.useNotifyStream(peerID, plaintext) {
 		result := make(chan notifyWriteResult, 1)
+
 		t.enqueueFrame(conn, plaintext, func(n int, err error) { result <- notifyWriteResult{n, err} })
+
 		r := <-result
+
 		return r.size, r.err
 	}
+
 	return t.sendLegacy(conn, plaintext)
 }
 
@@ -402,17 +435,21 @@ func (t *QUICNotifyTransport) handleInboundUniStream(conn *quic.Conn, stream *qu
 
 		return
 	}
+
 	if flag[0] == wireNotifyStream {
 		reader := bufio.NewReader(stream)
 		slots := make(chan struct{}, t.maxNotifyHandlers)
+
 		for {
 			packet, err := readReplicationFrame(reader)
 			if err != nil || !isNotifyFrame(packet) {
 				if err != io.EOF && conn.Context().Err() == nil {
 					RecordQUICStreamError()
 				}
+
 				return
 			}
+
 			t.dispatchPacket(conn.Context(), peerID, packet, slots)
 		}
 	}
@@ -491,37 +528,48 @@ func (t *QUICNotifyTransport) dispatchPacket(ctx context.Context, peerID NodeId,
 					return
 				}
 			}
+
 			handle := func() {
 				var done func()
 				if requestID != 0 {
 					done = func() { t.activeNotifies.Delete(key) }
 				}
+
 				if h, ok := t.handler.(interface {
 					handleNotify(NodeId, uint64, *pb.OffsetNotify, func())
 				}); ok {
 					h.handleNotify(peerID, requestID, notify, done)
+
 					return
 				}
+
 				t.handler.HandleNotify(peerID, requestID, notify)
+
 				if done != nil {
 					done()
 				}
 			}
 			if slots == nil {
 				handle()
+
 				return
 			}
+
 			select {
 			case slots <- struct{}{}:
 			case <-ctx.Done():
 				t.activeNotifies.Delete(key)
+
 				return
 			case <-t.ctx.Done():
 				t.activeNotifies.Delete(key)
+
 				return
 			}
+
 			go func() {
 				defer func() { <-slots }()
+
 				handle()
 			}()
 		}

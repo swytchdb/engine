@@ -86,6 +86,7 @@ func (e *Engine) unpinHistory(overlay *historyOverlay) {
 	if overlay.released != nil {
 		overlay.released.Store(true)
 	}
+
 	*overlay = historyOverlay{}
 }
 
@@ -209,19 +210,23 @@ type historyProtection struct {
 func (h *historyBoundary) limitOwner(node, limit uint64, processed bool) *atomic.Bool {
 	for _, owner := range h.protections {
 		var value uint64
+
 		for _, p := range owner.progress {
 			if p.Node == node {
 				value = p.Minted
 				if processed {
 					value = p.Processed
 				}
+
 				break
 			}
 		}
+
 		if value == limit {
 			return owner.released
 		}
 	}
+
 	return nil
 }
 
@@ -246,12 +251,14 @@ func (a *reclamationAttempt) bytes() int64 {
 	if a == nil {
 		return 0
 	}
+
 	n := memsize.Alloc(int64(unsafe.Sizeof(*a)))
 	for _, release := range a.releases {
 		if release != nil {
 			n += memsize.Alloc(int64(unsafe.Sizeof(atomic.Bool{})))
 		}
 	}
+
 	return n
 }
 
@@ -259,33 +266,41 @@ func (a *reclamationAttempt) unchanged(d *dag, peers []HistoryProgress) bool {
 	if a == nil || (a.snapshot != (Tip{}) && a.snapshot != d.lcaTip) {
 		return false
 	}
+
 	for _, released := range a.releases {
 		if released != nil && released.Load() {
 			return false
 		}
 	}
+
 	if a.peerConstraint != noPeerConstraint {
 		for _, p := range peers {
 			if p.Node != a.peer.Node {
 				continue
 			}
+
 			if a.peerConstraint == peerHeartbeat {
 				return p.Heartbeat.Equal(a.peer.Heartbeat)
 			}
+
 			if p.Minted != a.peer.Minted {
 				// Minted covers a prefix; any intervening effect can be ours.
 				return false
 			}
+
 			if p.Processed == a.peer.Processed {
 				return true
 			}
 			// Processed names one vertex. Defer the proof when that
 			// vertex is known to belong to another key.
 			eff, known := d.engine.effectCache.Get(Tip{uint64(d.engine.nodeID), p.Processed})
+
 			return known && !effectHasAddress(eff, d.key)
 		}
+
 		return false // the constraining subscriber left
 	}
+
 	return true
 }
 
@@ -297,6 +312,7 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 		if o.released == nil {
 			o.released = new(atomic.Bool)
 		}
+
 		if h.oldest.IsZero() || o.started.Before(h.oldest) {
 			h.oldest = o.started
 			h.oldestOwner = o.released
@@ -305,6 +321,7 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 		for t := range o.reads[key] {
 			*roots = append(*roots, t)
 		}
+
 		h.protections = append(h.protections, historyProtection{o.released, o.progress, len(*roots)})
 
 		if o == e.historyOverlays {
@@ -335,18 +352,22 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 	for _, p := range peers {
 		if p.Heartbeat.IsZero() {
 			h.missingHeartbeat = &p
+
 			return
 		}
+
 		at := e.clock.Now().Add(-time.Since(p.Heartbeat))
 		if h.heartbeat.IsZero() || at.Before(h.heartbeat) {
 			h.heartbeat = at
 			h.heartbeatPeer = p
 		}
+
 		if h.overlays {
 			pinned := h.limits[p.Node]
 			p.Minted = min(p.Minted, pinned.Minted)
 			p.Processed = min(p.Processed, pinned.Processed)
 		}
+
 		h.peers = append(h.peers, p)
 	}
 }
@@ -363,6 +384,7 @@ func (e *Engine) reclamationPeers(key string) []HistoryProgress {
 	}
 
 	progress := e.historyProgress()
+
 	var peers []HistoryProgress
 
 	for _, peer := range subscribers {
@@ -382,6 +404,7 @@ func (e *Engine) reclamationPeers(key string) []HistoryProgress {
 		p.Received = 0 // outgoing evidence is irrelevant to local reclamation
 		peers = append(peers, p)
 	}
+
 	return peers
 }
 

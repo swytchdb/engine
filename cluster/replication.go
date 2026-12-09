@@ -92,12 +92,16 @@ func (r *Replicator) sendNotify(peer NodeId, packet []byte, written func(int, er
 		enqueueNotify(NodeId, []byte, func(int, error))
 	}); ok {
 		transport.enqueueNotify(peer, packet, written)
+
 		return
 	}
+
 	if packet[0] == PacketTypeNotifyACK {
 		written(0, r.transport.SendDirect(peer, packet))
+
 		return
 	}
+
 	n, err := r.transport.Send(peer, packet)
 	written(n, err)
 }
@@ -105,8 +109,10 @@ func (r *Replicator) sendNotify(peer NodeId, packet []byte, written func(int, er
 func recordTrackedSend(_ int, err error) {
 	if err != nil {
 		slog.Debug("send failed, holding for retransmit", "error", err)
+
 		return
 	}
+
 	RecordNotificationSent()
 }
 
@@ -335,8 +341,10 @@ func (r *Replicator) sendCrossRegion(body []byte, regions map[NodeId]string) {
 			if err != nil {
 				r.tracker.pending.Delete(requestID)
 				slog.Error("cross-region send failed, notification dropped", "peer", peerID, "error", err)
+
 				return
 			}
+
 			RecordNotificationSent()
 		})
 	}
@@ -386,6 +394,7 @@ func (r *Replicator) handleNotify(peerID NodeId, requestID uint64, notify *pb.Of
 			if done != nil {
 				done()
 			}
+
 			return
 		}
 	}
@@ -411,6 +420,7 @@ func (r *Replicator) respondToNotify(peerID NodeId, requestID uint64, nacks []*p
 		if done != nil {
 			done()
 		}
+
 		if err != nil {
 			slog.Debug("HandleNotify: failed to send response",
 				"peer", peerID, "requestID", requestID, "status", status, "error", err)
@@ -575,8 +585,10 @@ func (r *Replicator) replicateBodyWith(notifyBody []byte, targetPeerID NodeId, s
 			if _, claimed := r.tracker.pending.LoadAndDelete(requestID); claimed {
 				future.reject(fmt.Errorf("send to peer %d: %w", targetPeerID, err))
 			}
+
 			return
 		}
+
 		RecordNotificationSent()
 	})
 

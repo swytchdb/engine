@@ -71,6 +71,7 @@ func TestBloomChainFalsePositivesStayWithinBudget(t *testing.T) {
 	const probes = 1_000_000
 
 	positives := 0
+
 	for i := range probes {
 		if c.MaybeContains(fmt.Sprintf("absent-%d", i)) {
 			positives++
@@ -274,6 +275,7 @@ func TestOwnCuckooRetiredOnceEveryMemberIsCurrent(t *testing.T) {
 	}
 
 	bc.minimum = "1.7.9"
+
 	e.ClusterVersionsChanged()
 
 	data, ver := e.OwnKeyFilterSnapshot()
@@ -287,6 +289,7 @@ func TestOwnCuckooRetiredOnceEveryMemberIsCurrent(t *testing.T) {
 	}
 
 	bc.minimum = keyFilterBloomVersion
+
 	e.ClusterVersionsChanged()
 
 	if data, ver := e.OwnKeyFilterSnapshot(); data != nil || ver != 0 {
@@ -314,6 +317,7 @@ func TestOwnCuckooRetiredOnceEveryMemberIsCurrent(t *testing.T) {
 
 	// It stays retired: a later, older member cannot bring it back.
 	bc.minimum = "1.7.9"
+
 	e.ClusterVersionsChanged()
 
 	if data, _ := e.OwnKeyFilterSnapshot(); data != nil {
@@ -392,6 +396,7 @@ func TestPeerFilterAddWithoutLocks(t *testing.T) {
 	e := newTestEngine(nil)
 
 	var wg sync.WaitGroup
+
 	for p := range 4 {
 		peer := pb.NodeID(10 + p)
 		markPeerFiltered(e, peer)
