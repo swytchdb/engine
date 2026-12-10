@@ -1077,7 +1077,16 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 func (e *Engine) walkAndInstall(key string, tips []Tip) (installed, skipped int) {
 	for _, tipOff := range tips {
 		op := newClosureOperation(e, make(map[Tip]error))
-		// op.validateArrival = func() error { return newDag(e, key, "").prepare([]Tip{tipOff}) }
+		// Closure can finish at an absent history boundary. The advertised
+		// root itself must be available before bootstrap publishes it.
+		op.validateArrival = func() error {
+			v := e.effectCache.getVertex(tipOff)
+			if v == nil || !op.reserveForPublication(key, tipOff, v) {
+				return fmt.Errorf("bootstrap tip %v: %w", tipOff, errEffectNotResident)
+			}
+
+			return nil
+		}
 		_, _, err := op.publish(key, []Tip{tipOff}, true)
 		op.release()
 
