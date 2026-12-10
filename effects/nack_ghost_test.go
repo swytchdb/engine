@@ -63,7 +63,7 @@ func (b *selectiveBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]b
 		return data, nil
 	}
 
-	return nil, errors.New("effect not found on peer")
+	return nil, ErrEffectNotFound
 }
 
 // wireEffect produces the wire-format bytes for an effect, matching
