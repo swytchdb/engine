@@ -1,53 +1,235 @@
 # Engine
 
-The causal-effect engine underneath [Swytch](https://getswytch.com). No wire protocol, no CLI, no binary — just the
-guts.
+This is the Go library I wrote [Swytch](https://getswytch.com) on top of. If you're looking for the Redis-compatible
+server, the CLI, Docker images, etc., you're probably looking for [swytchdb/swytch](https://github.com/swytchdb/swytch).
 
-> **Join us on [Discord](https://discord.gg/ZdKsCkBbne)** to discuss the hardest parts of computer science, physics,
-> and — when those get too easy — the weather.
+> Join us on [Discord](https://discord.gg/ZdKsCkBbne) to discuss the harder problems in computer science, physics, and
+> occasionally the weather.
 
-## The short version
+## Why aren't you using CRDTs?
 
-Swytch is the Redis-compatible server. This is the library it's built on.
+Well, I am using quite a bit of the math behind them. I also have a package called `crdt` which, somewhat
+embarrassingly, contains a clock and a glob matcher.
 
-Everything Swytch does — replication without leaders, merges without coordination, transactions without a vote — happens
-in here. The server is a thin front-end that speaks RESP and hands the real work to these seven packages. Pull them into
-your own Go program, and you get the same machinery, minus the Redis compatibility.
+CRDTs are useful. In Swytch I already have to keep track of what a transaction read to figure out whether or not it
+could commit. Once I have that information, why would I implement a separate CRDT for every data type?
 
-The whole model rests on one idea. Every mutation produces an *effect* that carries pointers to the effects it observed.
-The happened-before relation is encoded directly in the data, not inferred from clocks. Order the dependency graph, and
-you've ordered history — deterministically, everywhere, with nobody in charge.
+Take a counter. Addition commutes, so I don't particularly care what order I apply a bunch of increments in. I do,
+however, care quite a bit about whether I've already applied one of them.
+
+## How to read the graph
+
+Let's start with something fairly simple. What's the value of this counter?
+
+```mermaid
+flowchart RL
+    C["+1"] --> B["+1"] --> A["+1"] --> S["Snapshot of 5"]
+```
+
+8. You probably read that from right to left, which is exactly how I intended you to read it. Now follow the arrows.
+
+Each of those `+1`s is a separate immutable struct we call an *effect*. Among other things, it contains the addresses of
+the effects it depends on. So if I give you the address of the last increment, you can work your way back to the
+snapshot, at which point you know the value was 5 and you can quit looking.
+
+That's pretty much the point of taking a snapshot. I'd prefer to avoid traversing a few million increments every time
+somebody calls `GET`.
+
+Ok, what's the value of this one?
+
+```mermaid
+flowchart RL
+    A["+1"] --> T["Snapshot of 8"]
+    T --> C["+1"]
+    B["+1"] --> D["+1"] --> C
+    C --> E["+1"] --> S["Snapshot of 6"]
+```
+
+11.
+
+Now, are we just summing up all the data in all the branches?
+
+Well, yes, with a couple of caveats. Start on the right again. We had 6, incremented it twice and took a snapshot. So
+far we have 8. Follow the top branch out to the left and we have 9. Follow the bottom branch instead and we have 10.
+
+Where'd I get 11?
+
+There are five `+1`s in that picture. Count them.
+
+The two increments on the right are the **same two increments** regardless of which branch you followed to get to them.
+And taking a snapshot of 8 didn't increment anything. It just saved us the trouble of calculating 6 + 1 + 1 again if we
+happen to be reading the top branch.
+
+The interesting bit is that the snapshot of 8 is perfectly valid. It's valid **on that branch**. If I'm walking
+backwards from the bottom left, I don't even encounter it. How would I know which of the increments I'm looking at were
+already included in that 8?
+
+That's why, for this read, we walk past the snapshot of 8. We can use the snapshot of 6 as a common starting point and
+apply each distinct increment once. `GetSnapshot` does the walk and uses the merge rules on the effects to figure out
+what to do with them. In this case we're adding integers.
+
+There's another reason I can't just throw away everything behind a snapshot. I may have all the information I need to
+tell you the value of this counter and still need to follow a dependency back through a transaction that touched an
+entirely different key.
+
+### How did I know where to start walking?
+
+I've been cheating a bit. I drew you the entire graph and then asked you to look at it.
+
+All I actually need to give you are the addresses of those two effects on the far left. We call them *tips*.
+Collectively they're the causal frontier for this key. Pick one, follow its dependencies depth first, then do the same
+thing with the other one, skipping anything you've already visited.
+
+Now suppose I read 11 and do `INCRBY counter 5`. What do I put in the dependency list for that increment?
+
+```mermaid
+flowchart RL
+    F["+5"] --> A["+1"]
+    F --> B["+1"]
+    A --> T["Snapshot of 8"] --> C["+1"]
+    B --> D["+1"] --> C
+    C --> E["+1"] --> S["Snapshot of 6"]
+```
+
+Both tips. And now there's only one tip. If you have its address you can find everything I saw when I incremented the
+counter.
+
+That's the directed acyclic graph (DAG). Incidentally, we didn't have to go back and change a single struct to join
+those two branches.
+
+### What happens if I do a SET?
+
+Replace the `+5` in that last picture with `SET counter 0`. What's the value?
+
+0. I saw both branches. You can spend all day trying to figure out which of those five increments happened first and it
+   won't make a bit of difference.
+
+Now imagine I only saw the top branch. I read 9 and reset the counter. What's the value when we have both branches?
+
+```mermaid
+flowchart RL
+    R["SET counter 0"] --> A["+1"] --> T["Snapshot of 8"]
+    T --> C["+1"]
+    B["+1"] --> D["+1"] --> C
+    C --> E["+1"] --> S["Snapshot of 6"]
+```
+
+2.
+
+If you're wondering how the hell I got 2, this is probably easier to explain with a chalkboard.
+
+### Which student finished writing first?
+
+Send two students up to the chalkboard. Have them write the following instructions at the same time, one on each side of
+the board.
+
+| Left side              | Right side           |
+|------------------------|----------------------|
+| Set the counter to 100 | Add 5 to the counter |
+
+Now have a third student walk up and write down the answer.
+
+I'd be willing to bet they'd write 105. I'd also be fairly surprised if they turned around and asked you which of the
+other two students finished writing first.
+
+Here's a slightly more interesting question. What was the value of the counter before I sent anybody up to the board?
+
+I didn't tell you. You didn't need it.
+
+Erase “Set the counter to 100” and replace it with “Add 10 to the counter”. What's the answer now?
+
+If you said 15, where'd you get the 0 you started with?
+
+All you can tell me is to **add 15**. And that's actually a perfectly good instruction to leave on the board for the
+next student.
+
+That's why the result of combining two effects has a merge rule of its own.
+
+| Concurrent instructions   | What we can leave on the board |
+|---------------------------|--------------------------------|
+| Set to 100 and add 5      | Set to 105                     |
+| Add 10 and add 5          | Add 15                         |
+| Set to 100 and set to 200 | Pick one using fork-choice     |
+
+In engine terms, combining `LAST_WRITE_WINS(100)` with `ADDITIVE_INT(5)` gives us `LAST_WRITE_WINS(105)`. If we carried
+`ADDITIVE_INT(105)` forward instead, we'd have to go find the previous value and add 105 to it. Try that with a counter
+that started at 50.
+
+Go back to the picture. The graph tells us which increments I saw when I reset the counter. That takes care of
+everything that got me to 9. The two remaining increments are concurrent with my `SET`. For a concurrent `SET` and
+`INCR`, the `SET` always applies first. Set it to 0, add 1, add 1. There's your 2.
+
+This is what I mean by *concurrency priority*. If I saw your increment and then reset the counter, the increment
+happened first. Priority only comes into play where the graph leaves the order open. And if we both wrote different
+values with `SET`, we're finally going to need a way to break the tie.
+
+## Which write happened first?
+
+I tend to think about this in terms of relativity. If you read something I wrote and then write something based on what
+you read, we can argue all day about how far off my clock is. You still couldn't have read it before I wrote it.
+
+The engine records that relationship directly. Effects are immutable and append-only. Each node assigns its own
+`(NodeID, Sequence)` addresses, so it doesn't have to ask anyone else for the next one.
+
+If there's no path from either write to the other, they're concurrent as far as the engine is concerned. When the merge
+rules and concurrency priority still leave us with a tie, every node can make the same fork-choice decision. The lowest
+`hash(NodeID || HLC)` wins the tie.
+
+Yes, there's a clock in there. No, setting yours a week ahead doesn't make your write the last write.
+
+## What does “eventually” buy me if I've already returned success?
+
+Suppose you and I both read 10 tickets remaining. You sell 8 and I sell 7. We can get every node in the cluster to agree
+there are now -5 tickets remaining. I'm sure the five people standing outside will be thrilled with our consistency.
+
+The decrements commute. The decision to sell somebody a ticket depended on a read.
+
+That's why the engine tracks reads as well as writes. If we each check availability and deduct the tickets in a
+serializable transaction, there's no serial execution in which both checks pass. Whichever transaction goes second has
+at most 3 tickets to work with. One of us is going to have to retry and **check availability again**.
+
+Convergence tells me the replicas will agree. Serializability tells me which outcomes I'm allowed to commit in the first
+place. Keeping the graph gives the engine the causal history to make that decision. Enforcing it is the job of the
+transaction machinery.
+
+## Using it from Go
+
+You'll need Go 1.27 or later.
 
 ```bash
 go get github.com/swytchdb/engine
 ```
 
-Go 1.27+. That's the only requirement.
+Here's the `+5` from above, in all its protobuf glory.
 
-## The packages
+```go
+&pb.Effect{
+Key: []byte("counter"),
+Kind: &pb.Effect_Data{Data: &pb.DataEffect{
+Op:         pb.EffectOp_INSERT_OP,
+Collection: pb.CollectionKind_SCALAR,
+Merge:      pb.MergeRule_ADDITIVE_INT,
+Value:      &pb.DataEffect_IntVal{IntVal: 5},
+}},
+}
+```
 
-Seven of them. Each does one thing.
+And here's the equivalent of `SET foo bar`.
 
-| Package   | Import                               | What it is                                                 |
-|-----------|--------------------------------------|------------------------------------------------------------|
-| `effects` | `github.com/swytchdb/engine/effects` | The causal effect log — the DAG, fork-choice, horizon wait |
-| `keytrie` | `github.com/swytchdb/engine/keytrie` | Lock-free crit-bit key index with adaptive eviction        |
-| `cache`   | `github.com/swytchdb/engine/cache`   | CloxCache — the sharded, adaptive L0 cache                 |
-| `crdt`    | `github.com/swytchdb/engine/crdt`    | HLC clock and glob matching                                |
-| `cluster` | `github.com/swytchdb/engine/cluster` | QUIC+mTLS peer transport, replication, peer health         |
-| `beacon`  | `github.com/swytchdb/engine/beacon`  | Discovery, join handshake, dynamic membership, the Runtime |
-| `tracing` | `github.com/swytchdb/engine/tracing` | OpenTelemetry setup and trace-context-in-logs              |
+```go
+&pb.Effect{
+Key: []byte("foo"),
+Kind: &pb.Effect_Data{Data: &pb.DataEffect{
+Op:         pb.EffectOp_INSERT_OP,
+Collection: pb.CollectionKind_SCALAR,
+Merge:      pb.MergeRule_LAST_WRITE_WINS,
+Value:      &pb.DataEffect_Raw{Raw: []byte("bar")},
+}},
+}
+```
 
-### effects — the causal effect log
-
-This is the heart. Everything else exists to serve it.
-
-Each mutation produces an effect: a key, dependency pointers to the prior effects it observed, a semantic tag, a node
-identifier. Effects are immutable and append-only. Each node mints addresses in its own namespace as
-`(NodeID, Sequence)`, so nothing collides without coordination. The dependency DAG *is* the ordering — none of it is
-metadata wrapping the real data; it is the data.
-
-You drive it through an `Engine` and the `Context` objects it hands out:
+Pass either of those to a function like this one. In an actual application you'd generally create the engine once and
+get a new context for each command or transaction.
 
 ```go
 package myapp
@@ -57,7 +239,7 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
-func example() error {
+func example(effect *pb.Effect) error {
 	config := effects.EngineConfig{
 		NodeID:      pb.NewNodeID(),
 		Broadcaster: nil, // nil = standalone, no cluster
@@ -66,135 +248,157 @@ func example() error {
 	eng := effects.NewEngine(config)
 
 	ctx := eng.NewContext()
-	// ... build an *pb.Effect, then:
 	if err := ctx.Emit(effect); err != nil {
-		// ErrBootstrapIncomplete: this key's causal chain isn't fully local yet
-		// because a peer is unreachable. Transient — the engine keeps retrying
-		// the fetch in the background, so a later Emit on the same key succeeds.
 		return err
 	}
 	if err := ctx.Flush(); err != nil {
-		// ErrTxnAborted:        lost fork-choice or hit a real conflict. Safe to
-		//                       rebuild the context and retry the whole thing.
-		// ErrRegionPartitioned: SafeMode refused the write to stay consistent —
-		//                       a same-region peer is unreachable. Retry once the
-		//                       partition heals, or route the key to UnsafeMode.
 		return err
 	}
 	return nil
 }
 ```
 
-#### Composing an effect
+The interesting bit is what's missing from both of those effects. Where did I specify the dependencies?
 
-So what *is* the `*pb.Effect` you hand to `Emit`? Most of it fills itself in. You set the `Key` and the payload; `Emit`
-stamps the HLC, the node id, the fork-choice hash, and — the important one — the `Deps`, the causal pointers to whatever
-this key's context has already observed. That last step is the whole model: you never write causality by hand, you just
-read-then-write and the dependency edges fall out.
+I didn't. Read the key in the same `Context` you're going to use to write it. When you call `Emit`, the engine fills in
+`Deps` from what that context has observed for the key. It also fills in the node ID, HLC and fork-choice hash. If you
+read in one context and write in another, how would the second one know what you read?
 
-The payload is a `oneof` — exactly one kind per effect. The one you'll reach for is `DataEffect`, and it describes a
-mutation along four independent axes:
+### What happens if it fails?
 
-- **`Op`** — `INSERT_OP` or `REMOVE_OP`. Add/overwrite, or tombstone.
-- **`Collection`** — `SCALAR` (one value per key), `KEYED` (named elements addressed by an `Id`), or `ORDERED`
-  (positionally placed elements).
-- **`Merge`** — how two writes to the same element combine. `ADDITIVE_INT` / `ADDITIVE_FLOAT` fold a delta into a
-  running sum; `MAX_INT` / `MAX_BYTES` keep the larger — a run of any one of these commutes, so concurrent writes need no
-  ordering among themselves. `LAST_WRITE_WINS` and `FIRST_WRITE_WINS` are order-sensitive, and "last"/"first" mean
-  last/first in *causal* order: if A happened-before B, B wins, full stop. Only when two writes are genuinely concurrent —
-  no causal edge either way — does fork-choice break the tie, and it breaks it the same deterministic way everywhere
-  (lowest `hash(NodeID ‖ HLC)`), never by whose HLC is larger.
-- **`Placement`** — for ordered collections: `PLACE_HEAD`, `PLACE_TAIL`, `PLACE_AFTER`/`PLACE_BEFORE` a `Reference`
-  element, `PLACE_SELF`, or `PLACE_NONE` for everything scalar.
+- `ErrBootstrapIncomplete` means we're missing part of the key's history and couldn't fetch it from a peer. The engine
+  keeps trying in the background. You can retry `Emit` once the history is available.
+- `ErrTxnAborted` means the transaction lost fork-choice or ran into a conflict. Get a fresh context and retry the
+  **whole transaction**, including the reads. Whatever you based your decision on may have changed.
+- `ErrRegionPartitioned` means a peer in the same region is unreachable and the key is in `SafeMode`. Retry when
+  connectivity is restored.
 
-Plus an `Id` (which element, for keyed/ordered ops) and a `Value` (`Raw` bytes, `IntVal`, `FloatVal`, `Compressed`, or a
-nested `Child`). Set the axes, and you've described a mutation. A scalar overwrite of key `foo` with the bytes `bar`:
+`Watch`, `BeginTx`, `CheckWatches`, `TakeSavepoint` and `Abort` all live on the context. When transactions compete for
+the same causal base, the engine uses the same deterministic fork-choice to arbitrate between them.
+
+You can configure partition behavior by key pattern with `KeyRangeRules`. `SafeMode` refuses writes when a same-region
+peer is unreachable. `UnsafeMode` allows both sides to keep writing and reconciles the branches on reconnect. Keep that
+in mind before enabling it for the ticket counter.
+
+### What else can I put in an effect?
+
+`Kind` is a protobuf `oneof`. For most things you'll use a `DataEffect`.
+
+| Field        | What you're telling the engine                                                                                                                                                                                                              |
+|--------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `Op`         | `INSERT_OP` adds or overwrites an element. `REMOVE_OP` tombstones it.                                                                                                                                                                       |
+| `Collection` | `SCALAR` gives you one value per key. `KEYED` gives you named elements. `ORDERED` lets you specify where an element goes.                                                                                                                   |
+| `Id`         | Which element in a keyed or ordered collection you're operating on.                                                                                                                                                                         |
+| `Value`      | `Raw` bytes, `IntVal`, `FloatVal`, `Compressed` or a nested `Child`.                                                                                                                                                                        |
+| `Merge`      | `ADDITIVE_INT` and `ADDITIVE_FLOAT` apply deltas. `MAX_INT` and `MAX_BYTES` keep the larger value. `FIRST_WRITE_WINS` and `LAST_WRITE_WINS` use causal order. For concurrent effects, check priority before breaking ties with fork-choice. |
+| `Placement`  | `PLACE_HEAD`, `PLACE_TAIL`, `PLACE_SELF`, or `PLACE_BEFORE` / `PLACE_AFTER` a `Reference` element. Use `PLACE_NONE` for scalars.                                                                                                            |
+
+### What about sets and lists?
+
+Take a set. You add an element and I remove it. If I saw your add, it's gone. If you saw my remove and added it back,
+it's there. If we did those things concurrently and the operations have equal priority, fork-choice settles the tie.
+There's no special rule that an add always wins or a remove always wins, and we don't need a separate set of per-element
+tags to work it out.
+
+Lists are a bit more interesting. Say I append `a`, `b`, `c` on one node and you append `x`, `y`, `z` on another. Each
+of us sees our own previous append and neither of us sees any of the other's appends.
+
+```mermaid
+flowchart BT
+    C["Append c"] --> B["Append b"] --> A["Append a"] --> S["Original list"]
+    Z["Append z"] --> Y["Append y"] --> X["Append x"] --> S
+```
+
+Why can't we end up with `a,x,b,y,c,z`? That preserves the order of every single thing either of us did.
+
+It does. The reason we don't get that result is how we traverse the graph. Reconciliation walks it depth first,
+finishing one chain before starting the other. For these two chains of identical append operations, fork-choice breaks
+the tie. So for those two chains you get either `a,b,c,x,y,z` or `x,y,z,a,b,c`.
+
+## Running a cluster
+
+Unless you're doing something fairly specific, I'd start with `beacon.NewRuntime`.
 
 ```go
-&pb.Effect{
-    Key: []byte("foo"),
-    Kind: &pb.Effect_Data{Data: &pb.DataEffect{
-        Op:         pb.EffectOp_INSERT_OP,
-        Collection: pb.CollectionKind_SCALAR,
-        Merge:      pb.MergeRule_LAST_WRITE_WINS,
-        Value:      &pb.DataEffect_Raw{Raw: []byte("bar")},
-    }},
+rt, err := beacon.NewRuntime(context.Background(), beacon.RuntimeConfig{
+ClusterPassphrase: passphrase, // empty → single-node, no peers, no beacon
+ClusterPort:       7000,
+JoinAddr:          "my-cache.local", // DNS name every peer resolves to
+MemoryLimit:       64 << 20,
+})
+if err != nil {
+return err
 }
+defer rt.Stop()
 ```
 
-A scalar increment of `counter` by `5` looks almost identical, but the value is a *delta* and the merge rule folds it in:
+Leave `ClusterPassphrase` empty and you get a standalone engine. Otherwise, `NewRuntime` creates the engine and peer
+manager, sets up broadcasting, starts anti-entropy, optionally connects to Swytch Cloud and joins the cluster. `Stop`
+tears it all down in reverse order.
+
+By default, joining happens before you start serving requests. Set `AsyncJoin` and you can start serving as soon as the
+local engine is up. Keep in mind you may be the only node you know about when you accept that first write.
+
+### Where do we store cluster membership?
+
+In the database. If you have Swytch running, you can actually do this.
+
+```bash
+redis-cli HGETALL __swytch:members
+```
+
+`__swytch:members` is a perfectly ordinary `KEYED` collection. The ID is the node ID, the value is its `host:port`, and
+the merge rule is `LAST_WRITE_WINS`. Joining is an `INSERT_OP`. Leaving is a `REMOVE_OP`. The connection table updates
+whenever the key changes.
+
+There's a bit of a chicken and egg problem here. How do you read the membership key if you don't know who to ask for it?
+
+That's what `beacon` handles. A joining node discovers candidates via DNS (`--join` in Swytch) or the cloud roster. It
+waits until it can reach at least one peer and that peer can reach it. It then subscribes to membership updates so it
+gets the peers' current tips **before** registering itself. The join completes once the membership key has converged
+across all the candidates.
+
+A graceful shutdown removes the node. A node that crashes is going to have a hard time telling anyone it left, so its
+entry sticks around until an operator or the cloud cleans it up.
+
+### What if I want to wire it up myself?
+
+The two adapters in `cluster/engine_glue.go` are probably what you're looking for.
 
 ```go
-&pb.Effect{
-    Key: []byte("counter"),
-    Kind: &pb.Effect_Data{Data: &pb.DataEffect{
-        Op:         pb.EffectOp_INSERT_OP,
-        Collection: pb.CollectionKind_SCALAR,
-        Merge:      pb.MergeRule_ADDITIVE_INT,
-        Value:      &pb.DataEffect_IntVal{IntVal: 5},
-    }},
+eng := effects.NewEngine(cfg)
+
+handler := cluster.NewEngineEffectHandler(eng) // inbound effects → engine
+logReader := cluster.NewEngineLogReader(eng.EffectCache()) // peer fetches → engine's cache
+
+pm, err := cluster.NewPeerManager(clusterCfg, handler, logReader)
+if err != nil {
+return err
 }
+eng.SetBroadcaster(pm) // outbound effects → peers
 ```
 
-That one line is why counters need no coordination — and it is *not* the CRDT counter it resembles. Two nodes each emit a
-`+5` delta on their own side of a partition; on reconnect every node lands on `+10`. Not by adding the two results (both
-read `+5`) — by folding the *deltas* back over the DAG from their last common ancestor. The causal graph is what supplies
-the base the deltas apply to; take it away and you double-count on every re-converge. And it stays arithmetic only while
-the element stays additive: a `LAST_WRITE_WINS` write to the same key resets the base and flips the fold non-commutative,
-so whether it lands before or after the increments is settled by causal order (fork-choice on a tie), not by addition. A
-`KEYED` collection with an element `Id` gives you named-field and set-membership writes; an `ORDERED`
-collection with `PLACE_TAIL` gives you an append. Same struct, different axes — which is exactly how membership rides on
-it (`beacon` writes `__swytch:members` as a plain `KEYED` collection).
+The engine hands outgoing effects to its `Broadcaster`. The `PeerManager` streams them to peers over QUIC. On the other
+end, the `EffectHandler` hands them to the receiving engine. The `LogReader` lets peers fetch effects they're missing.
+Give a `beacon.Beacon` the same engine and peer manager for discovery and registration.
 
-Reads run the mutation backwards: `GetSnapshot` walks a key's DAG down to the last common ancestor and folds the
-effects back together by their merge rules into one materialised value. Build the effect right, and reconciliation is
-automatic; the merge rule already said what "concurrent" means for this data.
+Each node derives the same CA from `ClusterConfig.TLSPassphrase` using HKDF and generates an ephemeral leaf certificate
+on startup. Peers authenticate each other using mTLS over TLS 1.3. Anyone with the passphrase can derive the same CA, so
+treat it accordingly.
 
-#### Where causality replaces the CRDT
+`HeartbeatManager` and `PeerHealthTable` track reachability in both directions. The `cluster` package also handles
+pub/sub routing (`PubSubRouter`), tiered storage sync (`CloudSync`) and per-peer key filters for deciding whether to
+fetch from a peer or the CDN.
 
-It's tempting to file these merge rules under "CRDTs." Resist it. The additive rules do commute — a pile of `+5`s is a
-pile of `+5`s in any order — but even the counter isn't a CRDT: it leans on the DAG for the base its deltas fold into
-(above), and one `LAST_WRITE_WINS` write to the key takes the commutativity away. The keyed and ordered collections don't
-even pretend — they're where people *expect* a CRDT and don't get one because they don't need one.
+## The other packages
 
-A CRDT set has to pick a bias. Two concurrent effects on the same element — one `INSERT_OP`, one `REMOVE_OP` — who wins?
-OR-Sets say add-wins, 2P-sets say remove-wins, and either way you're carrying per-element tags to enforce it. Swytch
-carries none of that. The insert and the remove are just two effects in the DAG: if one happened-before the other,
-that's the answer; if they're genuinely concurrent, fork-choice picks the winner the same deterministic way it always
-does.
+All of these live under `github.com/swytchdb/engine/`.
 
-Ordered collections are the sharper example. Push `a,b,c` onto one on one node and `x,y,z` onto it on another, at the
-same time. A sequence CRDT (RGA, Logoot) hands every element a position id so concurrent inserts **interleave** — you can land
-on `a,x,b,y,c,z`. Swytch doesn't, and can't. Each insert chains causally (`c` deps on `b` deps on `a`), and
-reconciliation is a depth-first walk that drains one chain completely before it touches the next. So the blocks stay
-whole: you get `a,b,c,x,y,z` or `x,y,z,a,b,c` — fork-choice decides *which* block leads, every node agrees, and nothing
-gets shuffled in between. Contiguous, never interleaved — which is almost always what you meant by an appending in the first
-place.
+### keytrie
 
-A `Context` is where a command's reads and writes accumulate. `Watch`, `BeginTx`, `CheckWatches`, `Abort`,
-`TakeSavepoint` — the transaction primitives live here. When transactions race against the same causal base,
-fork-choice picks a winner deterministically: each commit computes `H = hash(NodeID || HLC)`, lowest H wins.
+Remember the two addresses I needed to give you to walk the counter's history? This is where we keep them.
 
-The reason that's *valid* is straight relativity: events that are spacelike-separated in the causal graph have no true
-order, so any deterministic function over the DAG is as correct as any other. Hash is just the function we picked
-because it's symmetric and computable from the same inputs everywhere.
-
-Writes during a partition are governed per-key:
-
-```go
-const (
-    SafeMode   effects.SafetyMode = iota // block when region peers unreachable
-    UnsafeMode                           // keep writing, form branches, merge on reconnect
-)
-```
-
-`SafeMode` refuses to write when it can't make it safe. `UnsafeMode` never blocks — it lets both sides of a partition
-write, forms branches in the DAG, and reconciles them through the same fork-choice on reconnection. You pin the mode per
-key pattern with `KeyRangeRules`, so the counters keep counting while the money stays consistent.
-
-### keytrie — the key index
-
-A concurrent, lock-free crit-bit trie mapping keys to their current tip set. Every operation on it is a CAS:
+`keytrie` is a lock-free crit-bit trie that maps a key to its current `TipSet`. Updates use compare-and-swap.
 
 ```go
 idx := keytrie.New()
@@ -203,14 +407,13 @@ idx.Contains(key) // nil if absent
 idx.RemoveTips(key, refs) // atomic, safe under concurrency
 ```
 
-`Insert`, `Delete`, `RemoveTips` — all compare-and-swap and lock-free. The
-package also owns eviction (`evict.go`), glob matching (`MatchGlob`), and the `TipSet` type the whole engine passes
-around. Parts of it are dual-licensed under MIT.
+If somebody changed the tips out from under you, `Insert` returns the current tips and `false`. `Delete` and
+`RemoveTips` also use CAS. Eviction lives in `evict.go` and glob matching in `MatchGlob`.
 
-### cache — CloxCache
+### cache
 
-Lock-free, sharded, adaptive in-memory cache. Items above a learned access-frequency threshold are protected from
-eviction; the threshold adapts online, per-shard, with no manual tuning.
+CloxCache is a sharded, lock-free cache. Each shard learns how frequently an item needs to be accessed to protect it
+from eviction. LRU breaks ties.
 
 ```go
 c := cache.NewCloxCache[string, []byte](cache.ConfigFromMemorySize(256 << 20))
@@ -218,20 +421,20 @@ c.Put("k", v)
 got, ok := c.Get("k", 0)
 ```
 
-The policy is protected-freq eviction with LRU as the tiebreaker — and it's honest about where it wins. Measured against
-offline Belady replay, the edge over plain LRU lives at cache-size/working-set ratios of roughly 0.3–0.8. Below ~0.25
-every policy produces near-identical contents; above ~1 plain recency already retains the working set. Any hot tier
-above this one skims exactly the frequency skew the policy feeds on. So benchmark claims should state those conditions —
-which is why the package doc does.
+Use `ConfigFromCapacity` if you know how many entries you want to keep, or `ConfigFromMemorySize` if you know how much
+memory you want to give it.
 
-Build a config from an entry count (`ConfigFromCapacity`) or a byte budget (`ConfigFromMemorySize`), whichever you
-actually know.
+Before you benchmark this, how much of your working set fits in the cache? If all of it fits, you're going to have a
+hell of a time beating LRU.
 
-### crdt — clock and matching
+In offline Belady replays, most of the improvement over LRU showed up when the cache held roughly 30–80% of the working
+set. Below about 25%, the policies ended up with nearly identical contents. If you have another cache in front of this
+one, it's probably already serving the frequently accessed items CloxCache would have protected. See the package docs
+for the details.
 
-Small package, two jobs. `HLC` is a thin, injectable wrapper around the OS monotonic clock — thin on purpose, because
-the causal graph does the ordering and the clock is only there for the bounded horizon wait. `MatchGlobPattern` does
-Redis-style glob matching. That's it.
+### crdt
+
+A clock and a glob matcher, as advertised.
 
 ```go
 clk := crdt.NewHLC()
@@ -239,69 +442,12 @@ now := clk.Now()
 clk.SetClock(fakeClock) // for tests
 ```
 
-### cluster — peers, health, replication
+`HLC` wraps the OS monotonic clock and lets you substitute your own for testing. The engine uses it for the bounded
+horizon wait. `MatchGlobPattern` handles Redis-style globs.
 
-The transport layer. Nodes find each other, authenticate, and stream effects — all over QUIC.
+### tracing
 
-A `PeerManager` is the entry point. It takes a config, an `EffectHandler`, and a `LogReader`:
-
-```go
-pm, err := cluster.NewPeerManager(clusterCfg, handler, logReader)
-```
-
-The trust model is one shared passphrase and nothing else. `ClusterConfig.TLSPassphrase` derives a shared CA via HKDF;
-every node generates an ephemeral leaf certificate on startup and authenticates peers with mTLS over TLS 1.3. Nothing to
-distribute, nothing to rotate. A `HeartbeatManager` and `PeerHealthTable` track which peers are alive and reachable by a
-symmetric path; the beacon reads that health to decide who's really there. The package also carries pub/sub routing
-(`PubSubRouter`), tiered cloud storage sync (`CloudSync`), and per-peer key filters so a fetch knows whether to ask a
-peer or the CDN before it asks.
-
-### beacon — discovery, membership, and the Runtime
-
-Cluster gives you a wire between nodes. Beacon is what gets a node *onto* that wire and keeps it there.
-
-Membership isn't a separate subsystem. The roster lives at the reserved key `__swytch:members`, held as an ordinary
-`KEYED` collection — one element per node, keyed by node id, valued by its `host:port`, merged `LAST_WRITE_WINS`. A node
-joins by emitting an `INSERT_OP` for itself; it leaves by emitting a `REMOVE_OP`. The live connection table is just a
-reactive projection of that key, rebuilt whenever it changes — no polling, no write-back to "fix" a stale read. Because
-it's a normal key, once a Swytch front-end is in front of the engine you can watch the whole cluster form with a Redis
-client you already have:
-
-```bash
-redis-cli HGETALL __swytch:members
-```
-
-Joining is a phased handshake, and the ordering matters. A node discovers peers (DNS via `--join`, or the cloud roster),
-waits for at least one peer to come alive and symmetric, primes its subscription so peers' membership tips arrive first,
-*then* registers itself — and only starts serving once the membership key has converged across every candidate. That
-last step is why a fresh node doesn't answer with half a cluster's view. Graceful shutdown emits the `REMOVE_OP` so
-peers stop dialling a node that's gone; a crash leaves the entry for an operator or the cloud to reap.
-
-Most of the time you don't touch `Beacon` directly — you build a `Runtime`, which is the one call that assembles the
-whole engine:
-
-```go
-rt, err := beacon.NewRuntime(context.Background(), beacon.RuntimeConfig{
-    ClusterPassphrase: passphrase, // empty → single-node, no peers, no beacon
-    ClusterPort:       7000,
-    JoinAddr:          "my-cache.local", // DNS name every peer resolves to
-    MemoryLimit:       64 << 20,
-})
-defer rt.Stop()
-
-// rt.Engine, rt.PeerManager, rt.Beacon, rt.CloudSync are all wired and live.
-```
-
-`NewRuntime` builds the engine, stands up the `PeerManager`, wires the broadcaster, starts anti-entropy, optionally
-connects Swytch Cloud, and runs the beacon's join — in that order, with the teardown ordered in reverse so nothing races
-a close. Set `ClusterPassphrase` empty, and you get a single-node engine and nothing else. Set `AsyncJoin` and it returns
-the moment the local engine is up, converging with peers in the background — for callers that must serve immediately and
-can accept a solo writer or two before the cluster is whole.
-
-### tracing — observability plumbing
-
-OpenTelemetry over OTLP HTTP, plus a `slog.Handler` that injects the active trace context straight into your structured
-logs:
+For OpenTelemetry over OTLP HTTP and trace context in your `slog` output, use the following.
 
 ```go
 shutdown := tracing.Init(ctx, tracing.Config{ /* ... */ })
@@ -310,40 +456,12 @@ defer shutdown(ctx)
 logger := slog.New(tracing.NewTracingHandler(baseHandler))
 ```
 
-`InjectIntoBytes` / `ExtractFromBytes` carry trace context across the wire, so a request keeps its span as it hops
-between nodes.
-
-## Wiring it together
-
-If you just want a running node, `beacon.NewRuntime` above is all you need. This section is what it does under the
-hood — worth reading if you're embedding the pieces yourself or want to understand the shape.
-
-The `effects` package and the `cluster` package don't know about each other on purpose. Two adapters in
-`cluster/engine_glue.go` marry them:
-
-```go
-eng := effects.NewEngine(cfg)
-
-handler := cluster.NewEngineEffectHandler(eng) // inbound effects → engine
-logReader := cluster.NewEngineLogReader(eng.EffectCache()) // peer fetches → engine's cache
-
-pm, _ := cluster.NewPeerManager(clusterCfg, handler, logReader)
-eng.SetBroadcaster(pm) // outbound effects → peers
-```
-
-Now the loop is closed. The engine hands outbound effects to the `Broadcaster`; the `PeerManager` streams them to peers;
-inbound effects come back through the `EffectHandler` into the engine's DAG. Hang a `beacon.Beacon` off the same engine
-and PeerManager and the node can find peers and register itself; that's exactly the assembly `NewRuntime` performs. Same
-shape every front-end uses — Redis, SQL, whatever comes next — which is why the glue lives here and not in any one of
-them.
-
-## Where the front-ends live
-
-This repository is the engine only. The Redis server, the CLI, the installers, the container images — those live
-in [swytch](https://github.com/swytchdb/swytch), which imports this module. If you want a cache to run, you want that.
-If you want the machinery to build on, you're in the right place.
+`InjectIntoBytes` and `ExtractFromBytes` let you carry the trace context across the wire so you can follow a request
+from one node to another.
 
 ## License
 
-AGPL-3.0. See the `LICENSE` file and source file headers. Parts of `keytrie` (CloxCache) are additionally available
-under the MIT License. Commercial licensing available; email `hello@getswytch.com`.
+AGPL-3.0. Portions of the code are also available under MIT. See `LICENSE` and the individual source file headers for
+which license applies where.
+
+For commercial licensing, email [hello@getswytch.com](mailto:hello@getswytch.com).
