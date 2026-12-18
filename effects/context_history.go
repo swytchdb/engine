@@ -4,20 +4,23 @@ import (
 	"runtime"
 	"slices"
 	"sync/atomic"
+
+	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
 // contextChange records one pending key mutation. Previous states share slice
 // prefixes: forward emission only appends, and restoration clips capacities
 // before a saved state can be extended again.
 type contextChange struct {
+	observation   *pb.Effect // only for a transactional predicate
 	prev          *contextChange
 	depth         uint64
 	key           string
 	before, after *contextKey
 	tip           Tip // zero for metadata changes
 	pool          *VertexPool
-	readTxn       string         // transaction that observed this first-read NOOP
-	read          *contextChange // history entry sharing a transaction-owned NOOP
+	readTxn       string         // transaction that observed this first-read marker
+	read          *contextChange // history entry sharing a transaction-owned read marker
 	published     bool
 	refs          atomic.Int32 // context head, successor link, and saved positions
 }
@@ -49,7 +52,7 @@ func (c *Context) TakeSavepoint() *ContextSavepoint {
 }
 
 // RestoreSavepoint undoes/replays only the changes between the current and saved
-// positions, keeping transactional read NOOPs for commit validation.
+// positions, keeping transactional reads for commit validation.
 // Discarded, unpublished effects become eligible for reclamation
 // when neither the context nor a retained savepoint needs them.
 func (c *Context) RestoreSavepoint(sp *ContextSavepoint) {
@@ -76,10 +79,17 @@ func (c *Context) RestoreSavepoint(sp *ContextSavepoint) {
 
 	var replay []*contextChange
 
-	var removedReads []string
+	var (
+		removedReads []string
+		predicates   []*pb.Effect
+	)
 
 	for current != saved {
 		if current != nil && (saved == nil || current.depth >= saved.depth) {
+			if obs := current.observation; c.inTx && obs != nil && obs.GetTxnId() == c.txnID {
+				predicates = append(predicates, obs)
+			}
+
 			if c.inTx && current.readTxn == c.txnID && current.readTxn != "" {
 				c.retainReadMarker(current)
 			}
@@ -112,10 +122,25 @@ func (c *Context) RestoreSavepoint(sp *ContextSavepoint) {
 		}
 	}
 
+	// A later predicate on the same page can protect a different row or
+	// gap. Reattach it to the restored chain, without any rolled-back writes.
+	// Emit skips predicates already covered by the restored read markers.
+	for _, obs := range slices.Backward(predicates) {
+		if err := c.Emit(&pb.Effect{IKey: obs.GetIKey(), Key: obs.GetKey(), Kind: obs.GetKind()}); err != nil {
+			c.readErr = err
+
+			break
+		}
+	}
+
 	releaseContextHistory(previous)
 }
 
 func (c *Context) restoreKey(key string, state *contextKey) {
+	if c.txSnapshot != nil {
+		delete(c.txSnapshot.checkpoints, key)
+	}
+
 	if state == nil {
 		delete(c.keys, key)
 
@@ -167,7 +192,7 @@ func (c *Context) pushChange(change *contextChange) {
 }
 
 // Split ownership only when a rollback crosses a read. The transaction and
-// any saved positions then share the original NOOP without pinning unrelated
+// any saved positions then share the original read marker without pinning unrelated
 // writes earlier in history or allocating another effect.
 func (c *Context) retainReadMarker(change *contextChange) {
 	if c.reads[change.key] != nil {
@@ -177,7 +202,7 @@ func (c *Context) retainReadMarker(change *contextChange) {
 	state := *change.after
 	read := &contextChange{
 		key: change.key, after: &state, tip: change.tip,
-		pool: change.pool, published: change.published,
+		pool: change.pool, published: change.published, observation: change.observation,
 	}
 	state.change = read
 	read.refs.Store(2) // the original history entry and the transaction

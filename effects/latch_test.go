@@ -124,7 +124,7 @@ func TestLatchSnapshotBoundary(t *testing.T) {
 		a := put(write(pb.MergeRule_ADDITIVE_INT, 5), 1, root)
 		b := put(write(pb.MergeRule_ADDITIVE_INT, 5), 2, root)
 		read := func(tips ...Tip) *pb.ReducedEffect {
-			state, _, err := eng.reconstruct(logicalAddress("counter"), tips, "", false)
+			state, _, err := eng.reconstruct(logicalAddress("counter"), tips, "")
 			if err != nil {
 				t.Fatal(err)
 			}

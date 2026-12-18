@@ -365,7 +365,16 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 // calls into PM; beacon before cloud sync so the departure REMOVE effect can
 // still reach the upload outbox; PM before engine because broadcast close
 // paths reference the engine).
-func (r *Runtime) Stop() error {
+func (r *Runtime) Stop() error { return r.stop(false) }
+
+// Leave permanently relinquishes membership and closes this runtime. A retired
+// data directory cannot be reopened as a member. Use Stop for a restart.
+func (r *Runtime) Leave() error { return r.stop(true) }
+
+func (r *Runtime) stop(leave bool) error {
+	started := time.Now()
+
+	var departure error
 	// Drain an in-flight AsyncJoin first: b.Start touches the peer manager
 	// and engine, so it must fully return before we tear those down. No-op
 	// when AsyncJoin was false (joinCancel nil, joinWG empty).
@@ -380,7 +389,7 @@ func (r *Runtime) Stop() error {
 	}
 
 	if r.Beacon != nil {
-		r.Beacon.Stop()
+		departure = r.Beacon.stop(leave)
 		r.Beacon = nil
 	}
 
@@ -395,17 +404,26 @@ func (r *Runtime) Stop() error {
 	}
 
 	if r.Engine == nil {
-		return nil
+		return departure
+	}
+
+	durable, id := r.Engine.Durable(), r.Engine.NodeID()
+	if durable {
+		slog.Info("replication stopped", "node_id", id, "leave", leave, "elapsed", time.Since(started), "error", departure)
 	}
 
 	err := r.Engine.Close()
+	if durable {
+		slog.Info("durable shutdown finished", "node_id", id, "elapsed", time.Since(started), "ok", err == nil && departure == nil)
+	}
+
 	r.Engine = nil
 
 	if err != nil {
-		return fmt.Errorf("close engine: %w", err)
+		return errors.Join(departure, fmt.Errorf("close engine: %w", err))
 	}
 
-	return nil
+	return departure
 }
 
 // SetForwardHandler wires the transport's ForwardHandler into the

@@ -1,6 +1,7 @@
 package effects
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -19,16 +20,16 @@ type ancestryBroadcaster struct {
 	load func(string, Tip, []pb.NodeID, func(Tip) bool, func(Tip, []byte, bool) error) error
 }
 
-func (b *ancestryBroadcaster) FetchAncestry(key string, root Tip, peers []pb.NodeID, have func(Tip) bool, receive func(Tip, []byte, bool) error) error {
+func (b *ancestryBroadcaster) FetchAncestry(_ context.Context, key string, root Tip, peers []pb.NodeID, have func(Tip) bool, receive func(Tip, []byte, bool) error) error {
 	return b.load(key, root, peers, have, receive)
 }
 
-func TestAncestryConcurrentRootsJoinActiveDownload(t *testing.T) {
+func TestAncestrySameEffectAcrossKeysJoinsActiveDownload(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newSnapshotEngine(nil)
 		defer func() { _ = e.Close() }()
 
-		preSubscribe(e, "k")
+		preSubscribe(e, "k", "other")
 
 		root, dep := Tip{7, 2}, Tip{7, 1}
 		release := make(chan struct{})
@@ -53,37 +54,100 @@ func TestAncestryConcurrentRootsJoinActiveDownload(t *testing.T) {
 
 		var wg sync.WaitGroup
 
-		fetch := func(tip Tip) {
+		fetch := func(key string, tip Tip) {
 			wg.Go(func() {
-				if _, err := e.fetchFrontierAncestry(logicalAddress("k"), tip); err != nil {
+				if _, err := e.fetchFrontierAncestry(logicalAddress(key), tip); err != nil {
 					t.Error(err)
 				}
 			})
 		}
-		fetch(root)
+		fetch("k", root)
 		synctest.Wait()
 
-		for i := range 32 {
-			if i%2 == 0 {
-				fetch(root)
-			} else {
-				fetch(dep)
-			}
+		for range 32 {
+			fetch("other", root)
 		}
 
 		synctest.Wait()
+		close(release)
+		wg.Wait()
+
+		// A dependency delivered on the same stream is already resident.
+		fetch("k", dep)
+		wg.Wait()
 
 		if calls.Load() != 1 {
 			t.Fatalf("concurrent requests opened %d downloads", calls.Load())
 		}
-
-		close(release)
-		wg.Wait()
-
-		if calls.Load() != 1 {
-			t.Fatalf("joined dependency redownloaded: %d calls", calls.Load())
-		}
 	})
+}
+
+type waitingAncestry struct {
+	mockBroadcaster
+
+	calls atomic.Int32
+}
+
+func (b *waitingAncestry) FetchAncestry(ctx context.Context, _ string, _ Tip, _ []pb.NodeID, _ func(Tip) bool, _ func(Tip, []byte, bool) error) error {
+	b.calls.Add(1)
+	<-ctx.Done()
+
+	return ctx.Err()
+}
+
+func TestAncestryIncomingBindAcrossKeys(t *testing.T) {
+	_, batch := captureTransactionBatch(t, "dev", 2)
+	root := r(batch.bind.GetOrigin())
+
+	for _, first := range []string{"batch", "download"} {
+		t.Run(first, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newSnapshotEngine(nil)
+				defer func() { _ = e.Close() }()
+
+				preSubscribe(e, "batch:0", "batch:1")
+
+				b := &waitingAncestry{}
+				e.broadcaster = b
+
+				var wg sync.WaitGroup
+
+				fetch := func(key string) {
+					wg.Go(func() {
+						_, err := e.fetchFrontierAncestry(logicalAddress(key), root)
+						if err != nil || e.effectCache.getVertex(root) == nil {
+							t.Errorf("bind unavailable after acquisition: %v", err)
+						}
+					})
+					synctest.Wait()
+				}
+
+				var want int32
+
+				if first == "download" {
+					fetch("batch:0")
+
+					want = 1
+				}
+
+				_, err := e.HandleTransaction(batch.bind, func(accept func(*pb.FetchResponse) error) error {
+					fetch("batch:0")
+					fetch("batch:1")
+
+					return batchReceiver(batch.records, nil)(accept)
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				wg.Wait()
+
+				if got := b.calls.Load(); got != want {
+					t.Fatalf("downloads = %d, want %d", got, want)
+				}
+			})
+		})
+	}
 }
 
 func TestAncestryFailedDownloadCanRetry(t *testing.T) {

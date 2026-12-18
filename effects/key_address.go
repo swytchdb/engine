@@ -59,8 +59,13 @@ func prepareEffectAddress(eff *pb.Effect) error {
 func logicalAddress(key string) string { return keytrie.LogicalAddress(key) }
 func wireKey(key string) string        { return keytrie.WireKey(key) }
 
-func (e *Engine) subscription(key string) (*subscriptionState, bool) {
-	return e.subscriptions.Load(key)
+func (e *Engine) subscription(key string) (localSubscription, bool) {
+	record, ok, err := e.subscriptionStore().local(key)
+	if err != nil {
+		e.subscriptionError(err)
+	}
+
+	return record, ok
 }
 
 // nackKey resolves legacy reply names at the transport boundary. Mixed binds

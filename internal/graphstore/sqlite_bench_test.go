@@ -107,7 +107,7 @@ func BenchmarkSQLiteCommit(b *testing.B) {
 
 			for sh, items := range groups {
 				for _, it := range items {
-					m, err := sh.manifest(string(it.key))
+					m, err := readManifest(sh.db, string(it.key))
 					if err != nil || m.next != int64(b.N) {
 						b.Fatal(m, err)
 					}

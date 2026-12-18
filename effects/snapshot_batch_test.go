@@ -276,9 +276,8 @@ func (h *batchInterleaveHandler) Handle(_ context.Context, record slog.Record) e
 
 	if key == logicalAddress("a") {
 		h.reads++
-		// First a read is hydration/preflight. Second is materialization
-		// from the captured view, before b has been materialized.
-		if h.reads == 2 {
+		// Interrupt the first captured view between materializing a and b.
+		if h.reads == 1 {
 			h.afterFirstValue()
 		}
 	}
@@ -322,7 +321,7 @@ func TestGetSnapshots_RetriesEntireBatchOnConcurrentWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if handler.reads < 3 {
+	if handler.reads < 2 {
 		t.Fatal("test did not force a batch retry")
 	}
 

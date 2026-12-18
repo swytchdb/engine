@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"os"
 	"runtime/pprof"
 	"slices"
 	"sort"
@@ -38,6 +39,9 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
+
+// Opt in to release evidence without enabling debug logs on every read.
+var traceReclamation = os.Getenv("SWYTCH_TRACE_RECLAMATION") == "1"
 
 // allDeps visits ordinary dependencies followed by a bind's new tips without
 // copying or modifying the immutable effect's slices.
@@ -81,13 +85,43 @@ func keyDeps(key string, eff *pb.Effect) iter.Seq[*pb.EffectRef] {
 	}
 }
 
+// A losing bind projects its consumed frontier. Older binds may omit it;
+// their new-tip chain still leads to the predecessor.
+func (v *vertex) valueDeps(key string, lost map[string]struct{}) iter.Seq[*pb.EffectRef] {
+	return func(yield func(*pb.EffectRef) bool) {
+		eff := v.effect()
+
+		deps := eff.GetDeps()
+		if eff.GetTxnBind() != nil {
+			kb := v.bindKeys[key]
+			if kb == nil {
+				return
+			}
+
+			if _, rejected := lost[eff.GetTxnId()]; !rejected || len(kb.GetConsumedTips()) == 0 {
+				yield(kb.GetNewTip())
+
+				return
+			}
+
+			deps = kb.GetConsumedTips()
+		}
+
+		for _, ref := range deps {
+			if !yield(ref) {
+				return
+			}
+		}
+	}
+}
+
 // normalizeTipCandidates removes candidates named by the key-scoped ancestry
 // of other candidates or additional roots. Only candidates can be removed.
 // A nil effect or failed load is a gap: retain unresolved candidates rather than
 // infer edges. Continue other branches and return load errors alongside the
 // partial proof. The caller decides whether incomplete history prevents its
 // operation; it does not change the walk or discard successful ancestry proof.
-func normalizeTipCandidates(key string, candidates, roots []Tip, load func(Tip) (*pb.Effect, error)) (realTips, superseded []Tip, err error) {
+func normalizeTipCandidates(key string, candidates, roots []Tip, load func(Tip) (*vertex, error)) (realTips, superseded []Tip, err error) {
 	candidateSet := make(map[Tip]struct{}, len(candidates))
 
 	unique := make([]Tip, 0, len(candidates))
@@ -103,8 +137,8 @@ func normalizeTipCandidates(key string, candidates, roots []Tip, load func(Tip) 
 	supersededSet := make(map[Tip]struct{}, len(unique))
 
 	nodes, err := walkKeyHistory(key, slices.Concat(unique, roots), load)
-	for cur, eff := range nodes {
-		for ref := range keyDeps(key, eff) {
+	for cur, v := range nodes {
+		for ref := range v.valueDeps(key, nil) {
 			dep := r(ref)
 			if _, candidate := candidateSet[dep]; candidate && dep != cur {
 				supersededSet[dep] = struct{}{}
@@ -124,12 +158,13 @@ func normalizeTipCandidates(key string, candidates, roots []Tip, load func(Tip) 
 }
 
 type dag struct {
-	lastReclamation *reclamationAttempt
-	engine          *Engine
-	key             string
-	activeTxnID     string
-	nodes           map[Tip]*pb.Effect
-	lcaTip          Tip
+	lost        map[string]struct{} // read-specific cross-key verdicts; shared structural walks leave this nil
+	checkpoint  *pendingSnapshot
+	engine      *Engine
+	key         string
+	activeTxnID string
+	nodes       map[Tip]*vertex
+	lcaTip      Tip
 	// topoOrder is the post-order DFS sequence of every tip reached
 	// during preparation, including tx-data effects that iterate filters
 	// out of the processor stream. Callers that need to propagate
@@ -163,9 +198,16 @@ func newDag(engine *Engine, key string, activeTxnID string) *dag {
 func (d *dag) prepare(tips []Tip) error {
 	d.lcaTip = Tip{}
 	d.topoOrder = nil
-	d.nodes = make(map[Tip]*pb.Effect)
 
-	if _, err := d.topoCollect(tips); err != nil {
+	d.nodes = make(map[Tip]*vertex)
+	if d.checkpoint != nil {
+		d.nodes[d.checkpoint.tip] = &vertex{eff: d.checkpoint.effect}
+	}
+
+	paths, err := d.topoCollect(tips)
+	paths.recycle()
+
+	if err != nil {
 		return err
 	}
 
@@ -184,7 +226,9 @@ func (d *dag) prepare(tips []Tip) error {
 
 	order := d.topoOrder[:0]
 	for _, tip := range d.topoOrder {
-		eff, selected := d.nodes[tip]
+		v, selected := d.nodes[tip]
+		eff := v.effect()
+
 		if !selected {
 			continue
 		}
@@ -223,7 +267,7 @@ func (d *dag) logMissingPaths(tips []Tip, tip Tip) {
 	next := map[Tip]Tip{tip: {}}
 
 	for _, child := range d.topoOrder {
-		for ref := range keyDeps(d.key, d.nodes[child]) {
+		for ref := range d.nodes[child].valueDeps(d.key, nil) {
 			dep := r(ref)
 			if _, reaches := next[dep]; reaches {
 				next[child] = dep
@@ -286,7 +330,7 @@ func (d *dag) ingest(tips []Tip) error {
 // non-LCA snapshots. Requires prepare to have run.
 func (d *dag) iterate(processor func(Tip, *pb.Effect) error) error {
 	for _, t := range d.topoOrder {
-		eff := d.nodes[t]
+		eff := d.nodes[t].effect()
 		if d.shouldEmit(t, eff) {
 			if err := processor(t, eff); err != nil {
 				return err
@@ -324,8 +368,8 @@ func emptySubscription(eff *pb.Effect) bool {
 // without making the subscription itself a data root. A chain containing only
 // subscription observations has the same data ancestry as no dependencies.
 // Missing effects remain unresolved data dependencies, never assumed metadata.
-func visitDataDeps(key string, eff *pb.Effect, visit func(Tip) *pb.Effect, local bool) bool {
-	pending := []*pb.Effect{eff}
+func visitDataDeps(key string, v *vertex, visit func(Tip) (*vertex, bool), lost map[string]struct{}) bool {
+	pending := []*vertex{v}
 
 	var subscriptions map[Tip]bool
 
@@ -335,21 +379,21 @@ func visitDataDeps(key string, eff *pb.Effect, visit func(Tip) *pb.Effect, local
 		cur := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
 
-		for ref := range keyDeps(key, cur) {
+		for ref := range cur.valueDeps(key, lost) {
 			tip := r(ref)
 
-			dep := visit(tip)
-			if local && dep != nil && !effectHasAddress(dep, key) {
+			dep, relevant := visit(tip)
+			if !relevant {
 				continue
 			}
 
-			if dep.GetSubscription() == nil {
+			if dep.effect().GetSubscription() == nil {
 				hasDataDeps = true
 
 				continue
 			}
 
-			if emptySubscription(dep) || subscriptions[tip] {
+			if emptySubscription(dep.effect()) || subscriptions[tip] {
 				continue
 			}
 
@@ -366,25 +410,36 @@ func visitDataDeps(key string, eff *pb.Effect, visit func(Tip) *pb.Effect, local
 	return hasDataDeps
 }
 
-// walkKeyHistory loads history for cloud tip normalization.
+// walkKeyHistory loads history for tip normalization.
 // Missing nodes remain on the dependency frontier, so an exhausted queue cannot
 // disguise an unresolved branch. Non-missing load errors take precedence over
 // confirmed missing blobs: joining both would let errors.Is classify a transport
 // failure as a recoverable hole. State snapshots stop traversal only at
 // convergence; their folded history need not remain available. Callers decide
 // how to use partial nodes when errors occur.
-func walkKeyHistory(key string, tips []Tip, load func(Tip) (*pb.Effect, error)) (map[Tip]*pb.Effect, error) {
-	nodes, _, err := walkDataFrontier(key, tips, load, false)
+func walkKeyHistory(key string, tips []Tip, load func(Tip) (*vertex, error)) (map[Tip]*vertex, error) {
+	nodes, _, err := walkDataFrontier(key, tips, load, false, "", nil)
 
 	return nodes, err
+}
+
+// A transaction-scoped state includes that transaction's own writes under
+// its read view. Only that reader can adopt it as a materialized value.
+// Shared history, ingestion and reclamation require committed boundaries.
+func snapshotStateFor(eff *pb.Effect, readerTxn string) *pb.ReducedEffect {
+	if owner := eff.GetTxnId(); owner != "" && owner != readerTxn {
+		return nil
+	}
+
+	return eff.GetSnapshot().GetState()
 }
 
 // walkDataFrontier treats roots and unresolved dependencies as sets. Defer
 // snapshots until ordinary paths converge; only the common snapshot is a cut.
 // Local reconstruction excludes cross-key observations, while recovery retains
 // them to establish causal availability.
-func walkDataFrontier(key string, tips []Tip, load func(Tip) (*pb.Effect, error), local bool) (map[Tip]*pb.Effect, Tip, error) {
-	nodes := make(map[Tip]*pb.Effect, len(tips)*8)
+func walkDataFrontier(key string, tips []Tip, load func(Tip) (*vertex, error), local bool, readerTxn string, lost map[string]struct{}) (map[Tip]*vertex, Tip, error) {
+	nodes := make(map[Tip]*vertex, len(tips)*8)
 
 	var (
 		loadErrors    []error
@@ -417,47 +472,41 @@ func walkDataFrontier(key string, tips []Tip, load func(Tip) (*pb.Effect, error)
 			return
 		}
 
-		if snap := eff.GetSnapshot(); snap != nil && snap.GetState() != nil {
+		if snapshotStateFor(eff, readerTxn) != nil {
 			snapshots = append(snapshots, t)
 		} else {
 			queue = append(queue, t)
 		}
 	}
 
-	visit := func(t Tip) *pb.Effect {
-		if eff, seen := nodes[t]; seen {
-			return eff
+	visit := func(t Tip) (*vertex, bool) {
+		if v, seen := nodes[t]; seen {
+			return v, !local || v == nil || v.hasAddress(key)
 		}
 
-		eff, err := load(t)
+		v, err := load(t)
 		if err != nil {
-			nodes[t] = nil
-			frontier[t] = struct{}{}
-
 			recordError(err)
 
-			return nil
+			v = nil
 		}
 
-		nodes[t] = eff
-		if local && eff != nil && !effectHasAddress(eff, key) {
-			return eff
+		nodes[t] = v
+		if local && v != nil && !v.hasAddress(key) {
+			return v, false
 		}
 
 		frontier[t] = struct{}{}
-
-		if eff == nil {
-			return nil
+		if v != nil {
+			enqueue(t, v.eff)
 		}
 
-		enqueue(t, eff)
-
-		return eff
+		return v, true
 	}
 
 	for _, t := range tips {
-		if eff := visit(t); eff.GetSubscription() != nil {
-			visitDataDeps(key, eff, visit, local)
+		if v, _ := visit(t); v.effect().GetSubscription() != nil {
+			visitDataDeps(key, v, visit, lost)
 		}
 	}
 
@@ -478,15 +527,15 @@ func walkDataFrontier(key string, tips []Tip, load func(Tip) (*pb.Effect, error)
 			snapshots = snapshots[1:]
 		}
 
-		eff := nodes[cur]
+		v := nodes[cur]
 
-		if snap := eff.GetSnapshot(); snap != nil && snap.GetState() != nil && len(frontier) == 1 {
+		if snapshotStateFor(v.effect(), readerTxn) != nil && len(frontier) == 1 {
 			return nodes, cur, walkError()
 		}
 
 		// A data effect with only subscription observations is a data root,
 		// exactly as if those metadata references had not been attached.
-		hasDataDeps := visitDataDeps(key, eff, visit, local)
+		hasDataDeps := visitDataDeps(key, v, visit, lost)
 		if hasDataDeps {
 			delete(frontier, cur)
 		}
@@ -497,12 +546,15 @@ func walkDataFrontier(key string, tips []Tip, load func(Tip) (*pb.Effect, error)
 
 // trimAncestorsOfLCA removes folded nodes already present in the read DAG.
 func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
-	if d.lcaTip == (Tip{}) || d.nodes[d.lcaTip].GetSnapshot().GetState() == nil {
+	if d.lcaTip == (Tip{}) || d.nodes[d.lcaTip].effect().GetSnapshot().GetState() == nil {
 		return nil
 	}
 
 	history := &dag{key: d.key, nodes: d.nodes}
-	if _, err := history.profiledCollectPaths([]Tip{d.lcaTip}, false, nil, reconstructionWalk); err != nil {
+	paths, err := history.profiledCollectPaths([]Tip{d.lcaTip}, false, nil, reconstructionWalk)
+	paths.recycle()
+
+	if err != nil {
 		return err
 	}
 
@@ -520,12 +572,26 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 }
 
 func (d *dag) reclaimIfEligible(tips []Tip) error {
-	if d.lcaTip == (Tip{}) || d.nodes[d.lcaTip].GetSnapshot().GetState() == nil {
+	if d.lcaTip == (Tip{}) || snapshotStateFor(d.nodes[d.lcaTip].effect(), "") == nil {
 		return nil
 	}
 
 	peers := d.engine.reclamationPeers(d.key)
-	if d.lastReclamation.unchanged(d, peers) {
+	if err := d.engine.subscriptionErr(); err != nil {
+		return err
+	}
+
+	leaf := d.engine.index.LoadDataInternal(d.key)
+	if leaf == nil {
+		leaf, _ = d.engine.index.LoadOrStoreDataInternal(d.key, &leafState{})
+	}
+
+	if leaf == nil {
+		return nil
+	}
+
+	previous := leaf.subdag.Load()
+	if previous == evictedSubdag || previous != nil && previous.lastReclamation.unchanged(d, peers) {
 		return nil
 	}
 
@@ -538,6 +604,8 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 
 	boundary := &coverage.boundary
 	d.engine.historyBoundary(d.key, peers, boundary, &coverage.roots)
+	// Keep the raw and overlay-capped witness slices in the same order.
+	peers = slices.DeleteFunc(peers, func(p HistoryProgress) bool { return p.temporalOnly })
 
 	indexed := d.engine.index.ContainsInternal(d.key).Tips()
 	if !coverage.matchesIndex(indexed, tips) {
@@ -545,7 +613,7 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 	}
 
 	if boundary.missingHeartbeat != nil {
-		d.lastReclamation = &reclamationAttempt{peerConstraint: peerHeartbeat, peer: *boundary.missingHeartbeat}
+		d.rememberReclamation(leaf, previous, &reclamationAttempt{peerConstraint: peerHeartbeat, peer: *boundary.missingHeartbeat})
 
 		return nil
 	}
@@ -649,6 +717,11 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 			first := v.markRoot()
 
 			release := coverage.ancestors(history.topoOrder, paths[cut].order)
+			if traceReclamation && len(release) > 0 {
+				slog.Info("graph history release", "node_id", d.engine.nodeID, "key", d.key, "read_lca", d.lcaTip,
+					"common_lca", history.lcaTip, "cut", cut, "release", release)
+			}
+
 			if len(release) > 0 && slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 				slog.Debug("compaction: release proof", "key", d.key, "indexed", tips, "roots", coverage.roots,
 					"oldest_txn", coverage.boundary.oldest, "heartbeat", coverage.boundary.heartbeat,
@@ -672,7 +745,7 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 		}
 	}
 
-	d.lastReclamation = &attempt
+	d.rememberReclamation(leaf, previous, &attempt)
 
 	return nil
 }
@@ -700,7 +773,7 @@ type compactionCoverage struct {
 	covered             []bool
 	release             []Tip
 	seen                map[Tip]struct{}
-	nodes               map[Tip]*pb.Effect
+	nodes               map[Tip]*vertex
 	paths               dagPaths
 	boundary            historyBoundary
 }
@@ -708,7 +781,7 @@ type compactionCoverage struct {
 var compactionPool = sync.Pool{New: func() any {
 	return &compactionCoverage{
 		seen:     make(map[Tip]struct{}),
-		nodes:    make(map[Tip]*pb.Effect),
+		nodes:    make(map[Tip]*vertex),
 		paths:    make(dagPaths),
 		boundary: historyBoundary{limits: make(map[uint64]HistoryProgress)},
 	}
@@ -787,6 +860,19 @@ type dagPath struct {
 
 type dagPaths map[Tip]dagPath
 
+// Scratch only. The returned order and node map do not reference the paths.
+// Compaction keeps its own map for the lifetime of its coverage proof.
+var dagPathPool = sync.Pool{New: func() any { return make(dagPaths) }}
+
+func (paths dagPaths) recycle() {
+	if paths == nil || len(paths) > 4096 {
+		return
+	}
+
+	clear(paths)
+	dagPathPool.Put(paths)
+}
+
 func (paths dagPaths) intersect(a, b Tip) Tip {
 	for a != b && a != (Tip{}) && b != (Tip{}) {
 		if paths[a].order > paths[b].order {
@@ -834,32 +920,36 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 		paths = coverage.paths
 		d.topoOrder = coverage.order
 	} else {
-		paths = make(dagPaths)
+		paths = dagPathPool.Get().(dagPaths)
 	}
 
-	resident := func(tip Tip) *pb.Effect {
-		if eff, seen := d.nodes[tip]; seen {
-			return eff
+	load := func(tip Tip) *vertex {
+		if d.engine == nil || d.engine.effectCache == nil {
+			return nil
+		}
+
+		return d.engine.effectCache.getVertex(tip)
+	}
+
+	resident := func(tip Tip) *vertex {
+		if v, seen := d.nodes[tip]; seen {
+			return v
 		}
 
 		if coverage != nil {
-			if eff, ok := coverage.nodes[tip]; ok {
-				return eff
+			if v, ok := coverage.nodes[tip]; ok {
+				return v
 			}
 		}
 
-		var eff *pb.Effect
-		if d.engine != nil && d.engine.effectCache != nil {
-			eff, _ = d.engine.effectCache.Get(tip)
-		}
-
+		v := load(tip)
 		if coverage != nil {
-			coverage.nodes[tip] = eff
+			coverage.nodes[tip] = v
 		} else {
-			d.nodes[tip] = eff
+			d.nodes[tip] = v
 		}
 
-		return eff
+		return v
 	}
 
 	if coverage == nil {
@@ -869,11 +959,32 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 	var cut Tip
 
 	if stopAtSnapshot {
-		var err error
+		// The frontier walk already records every vertex it loads. Reuse
+		// that map unless the caller supplied a checkpoint or shared state.
+		fresh := len(d.nodes) == 0 && coverage == nil
 
-		_, cut, err = walkDataFrontier(d.key, tips, func(t Tip) (*pb.Effect, error) {
-			return resident(t), nil
-		}, true)
+		lookup := resident
+		if fresh {
+			lookup = load
+		}
+
+		var (
+			nodes map[Tip]*vertex
+			err   error
+		)
+
+		nodes, cut, err = walkDataFrontier(d.key, tips, func(t Tip) (*vertex, error) {
+			return lookup(t), nil
+		}, true, d.activeTxnID, d.lost)
+
+		if fresh {
+			d.nodes = nodes
+		}
+
+		if coverage == nil && cap(d.topoOrder) < len(d.nodes) {
+			d.topoOrder = make([]Tip, 0, len(d.nodes))
+		}
+
 		if err != nil {
 			return nil, err
 		}
@@ -891,7 +1002,8 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 		}
 
 		paths[tip] = dagPath{order: -1}
-		eff := resident(tip)
+		v := resident(tip)
+		eff := v.effect()
 		// Frontier convergence established this snapshot covers every data path.
 		if cut != (Tip{}) && tip == cut {
 			p := dagPath{root: tip, order: len(d.topoOrder), data: true}
@@ -905,16 +1017,16 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 
 		deps := local[:0]
 
-		for ref := range keyDeps(d.key, eff) {
+		for ref := range v.valueDeps(d.key, d.lost) {
 			dep := r(ref)
 			value := resident(dep)
 			// A cross-key observation supplies causality, not this key's value
 			// or compaction boundary. Shared binds still belong to every bound key.
-			if value != nil && !effectHasAddress(value, d.key) {
+			if value != nil && !value.hasAddress(d.key) {
 				continue
 			}
 
-			deps = append(deps, dagTip{dep, value})
+			deps = append(deps, dagTip{dep, value.effect()})
 		}
 
 		slices.SortFunc(deps, compareDagTips)
@@ -942,7 +1054,7 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 		// Metadata-only observations do not introduce a data root. Missing
 		// payloads do: they cannot be assumed to contain only metadata.
 		p.data = p.data || eff.GetSubscription() == nil
-		if eff.GetSnapshot().GetState() != nil {
+		if snapshotStateFor(eff, d.activeTxnID) != nil {
 			p.parent, p.root = p.root, tip
 		}
 
@@ -1001,7 +1113,7 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 	sorted := make([]dagTip, 0, len(tips))
 
 	for _, tip := range tips {
-		eff := resident(tip)
+		eff := resident(tip).effect()
 
 		sorted = append(sorted, dagTip{tip, eff})
 	}
@@ -1077,7 +1189,7 @@ func (d *dag) encode(tips []Tip) string {
 	b.WriteByte(';')
 
 	for _, off := range offsets {
-		eff := d.nodes[off]
+		eff := d.nodes[off].effect()
 
 		kind := byte('?')
 		val := int64(0)

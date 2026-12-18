@@ -20,7 +20,7 @@ func TestBackfillBatchDefersAllKeysAndSharesClosure(t *testing.T) {
 
 	frontiers := make(ingestedFrontiers)
 	for _, key := range keys {
-		_ = e.ingestNackKey(keyNacks{key: logicalAddress(key), wireKey: []byte(key), details: []*pb.NackTipDetail{{Ref: toPbRef(latest)}}}, frontiers, nil)
+		frontiers.add(logicalAddress(key), latest)
 	}
 
 	for _, key := range keys {
@@ -92,10 +92,10 @@ func TestNackBatchPublishesOnlyAdvertisedKeysAfterAllGroups(t *testing.T) {
 
 		return nil, ErrEffectNotFound
 	}}
-	_, _ = e.ingestNackBatch([]*pb.NackNotify{
+	_, _ = e.receiveFrontiers(advertisedFrontiers(e.groupNacks([]*pb.NackNotify{
 		{Key: []byte("a"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(latest)}}},
 		{Key: []byte("last"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(missing)}}},
-	})
+	})))
 
 	if !fetched {
 		t.Fatal("last group was not ingested")
@@ -122,7 +122,7 @@ func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
 	}
 
 	frontiers := make(ingestedFrontiers)
-	_ = e.ingestNackKey(keyNacks{key: logicalAddress("a"), wireKey: []byte("a"), details: []*pb.NackTipDetail{{Ref: toPbRef(latest)}}}, frontiers, nil)
+	frontiers.add(logicalAddress("a"), latest)
 
 	frontiers.add(logicalAddress("b"), latest) // also advertised on b
 

@@ -1,11 +1,12 @@
 // Package bplus implements a byte-ordered B+ tree over independently addressed
 // engine graph nodes. A Tree loads pages through the caller’s context.
-// Operations use the supplied context's MVCC view and compose with an outer
-// transaction. The caller owns Flush/Abort and any retry of a failed transaction.
+// The caller owns the transaction, Flush/Abort and any retry.
 package bplus
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -142,7 +143,7 @@ func (t *Tree) Initialize(c *effects.Context) (err error) {
 		op.graph.GetDescriptor().AddEntryPoint("root", t.RootAddress())
 		op.newPage(RootRegion, true, "")
 
-		if err := op.structural(t.key); err != nil {
+		if err := op.structural(t.key, op.descriptorTips); err != nil {
 			return err
 		}
 
@@ -188,13 +189,14 @@ type node struct {
 }
 
 // operation owns only the pages read during this operation. It never survives
-// the call, and every page comes from the caller's one transaction view.
+// the call. V2 certifies leaf predicates and structural edits at the tips read.
 type operation struct {
-	tree  *Tree
-	ctx   *effects.Context
-	graph *graph.Graph
-	opts  Options
-	nodes map[string]*node
+	descriptorTips []effects.Tip
+	tree           *Tree
+	ctx            *effects.Context
+	graph          *graph.Graph
+	opts           Options
+	nodes          map[string]*node
 }
 
 func (t *Tree) operation(c *effects.Context) (*operation, error) {
@@ -231,7 +233,12 @@ func (t *Tree) operation(c *effects.Context) (*operation, error) {
 func (t *Tree) descriptor(c *effects.Context) (*operation, *pb.ReducedEffect, error) {
 	c.BeginTx() // idempotent: an outer transaction supplies the same causal cut
 
-	state, tips, err := c.GetSnapshotInternal(t.key)
+	read := c.GetSnapshotInternal
+	if t.v2 {
+		read = c.ReadCausalInternal
+	}
+
+	state, tips, err := read(t.key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -370,7 +377,7 @@ func (o *operation) find(key []byte) (*node, error) {
 	}
 }
 
-// Get reads through a single MVCC view. Pure readers call Abort when finished;
+// Get looks up a key. Pure readers call Abort when finished;
 // no transaction bind needs to be published just to return the result.
 func (t *Tree) Get(c *effects.Context, key []byte) ([]byte, bool, error) {
 	o, err := t.operation(c)
@@ -384,8 +391,10 @@ func (t *Tree) Get(c *effects.Context, key []byte) ([]byte, bool, error) {
 	}
 
 	if o.graph != nil {
-		if err := o.observe(n.address, keyCmp(pb.PredicateCmpOp_CMP_EQ, key)); err != nil {
-			return nil, false, err
+		if c.TxnOpts().HasReadObservations() {
+			if err := o.observe(n.address, n.tips, keyCmp(pb.PredicateCmpOp_CMP_EQ, key)); err != nil {
+				return nil, false, err
+			}
 		}
 
 		value, found := n.builder.Value().Entries().Get(string(key))
@@ -497,7 +506,7 @@ func (t *Tree) Put(c *effects.Context, key, value []byte) (err error) {
 		entries := n.builder.Value().Entries()
 		if prior, ok := entries.Get(string(key)); ok {
 			if bytes.Equal(value, prior) {
-				return o.observe(n.address, keyCmp(pb.PredicateCmpOp_CMP_EQ, key))
+				return o.observe(n.address, n.tips, keyCmp(pb.PredicateCmpOp_CMP_EQ, key))
 			}
 
 			return o.editLeaf(n, key, value, entryUpdate)
@@ -590,7 +599,10 @@ func (o *operation) split(n *node) (*node, error) {
 	}
 
 	n.Splits++
-	lineage := n.region + "/" + strconv.FormatUint(n.Splits, 10)
+	// Derive a stable child name without embedding every ancestral split.
+	// The prefix distinguishes new pages from legacy r/... regions.
+	digest := sha256.Sum256([]byte(n.region + "/" + strconv.FormatUint(n.Splits, 10)))
+	lineage := "p" + base64.RawURLEncoding.EncodeToString(digest[:])
 	left := n
 
 	root := n.Parent == ""

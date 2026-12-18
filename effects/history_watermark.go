@@ -11,13 +11,22 @@ import (
 	"github.com/swytchdb/engine/stn"
 )
 
+// HistoryTick identifies a tick in its origin's clock ring. Wall is an
+// identity check across restarts, never compared with another node's clock.
+type HistoryTick struct {
+	Seq  uint64
+	Wall int64
+}
+
 // HistoryProgress describes a peer's own publications and one local effect
 // whose ancestry it processed. Processed is an exact witness, not a contiguous
 // acknowledgement prefix: delivery on independent keys can finish out of order.
 type HistoryProgress struct {
 	Node, Minted, Processed uint64
-	Heartbeat               time.Time // local monotonic send time of the last acknowledged tick
-	Received                uint64    // our processed witness for this origin
+	Heartbeat               time.Time   // local send time acknowledged safe for historical reads
+	Observed                HistoryTick // latest tick received from this member before pinning
+	temporalOnly            bool        // non-subscribers need no per-key graph witness
+	Received                uint64      // our processed witness for this origin
 }
 
 type historyProgressProvider interface {
@@ -121,12 +130,15 @@ func (e *Engine) retainReadTips(o *historyOverlay, key string, groups ...[]Tip) 
 
 // ConstrainHistoryProgress applies active transaction overlays to outgoing
 // evidence too: peers must not reclaim history our own transactions still need.
-func (e *Engine) ConstrainHistoryProgress(peer pb.NodeID, my, your uint64) (uint64, uint64) {
+func (e *Engine) ConstrainHistoryProgress(peer pb.NodeID, my, your uint64, echo HistoryTick) (uint64, uint64, HistoryTick) {
 	e.historyMu.Lock()
 	defer e.historyMu.Unlock()
 
 	for overlay := e.historyOverlays; overlay != nil; overlay = overlay.next {
 		var received uint64
+		// Overlays are newest first. The oldest view supplies the last
+		// tick known before it began, or zero for a then-unknown peer.
+		echo = HistoryTick{}
 
 		for _, p := range overlay.progress {
 			if p.Node == uint64(e.nodeID) {
@@ -135,13 +147,14 @@ func (e *Engine) ConstrainHistoryProgress(peer pb.NodeID, my, your uint64) (uint
 
 			if p.Node == uint64(peer) {
 				received = p.Received
+				echo = p.Observed
 			}
 		}
 
 		your = min(your, received)
 	}
 
-	return my, your
+	return my, your, echo
 }
 
 func (e *Engine) recordHistorySent(tip Tip, eff *pb.Effect) {
@@ -150,17 +163,15 @@ func (e *Engine) recordHistorySent(tip Tip, eff *pb.Effect) {
 		return
 	}
 
-	keys := [][]byte{eff.GetIKey()}
-	for _, kb := range eff.GetTxnBind().GetKeys() {
-		keys = append(keys, kb.GetKey())
+	// A bind already froze its subscribers before taking nodeMu.
+	// flushTx calls recordHistoryTargets after releasing it. Looking them
+	// up here would perform SQLite reads inside the publication lock.
+	if eff.GetTxnBind() != nil {
+		return
 	}
 
-	for _, key := range keys {
-		// Subscribers remain obligations during partitions. The provider drops
-		// departed membership entries, not temporarily unreachable peers.
-		for _, peer := range e.PeerSubscribersInternal(string(key)) {
-			provider.RecordHistorySent(peer, tip[1])
-		}
+	for _, peer := range e.PeerSubscribersInternal(string(eff.GetIKey())) {
+		provider.RecordHistorySent(peer, tip[1])
 	}
 }
 
@@ -168,7 +179,7 @@ func (d *dag) recordHistoryProcessed() {
 	if d.lcaTip != (Tip{}) {
 		// The common snapshot covers every branch of this read. An arbitrary
 		// visited effect could be on just one branch of an unresolved fork.
-		d.engine.recordHistoryProcessed(d.lcaTip, d.nodes[d.lcaTip])
+		d.engine.recordHistoryProcessed(d.lcaTip, d.nodes[d.lcaTip].effect())
 	}
 }
 
@@ -237,6 +248,28 @@ type reclamationAttempt struct {
 	peer           HistoryProgress
 	peerConstraint peerConstraint
 	releases       [2]*atomic.Bool
+}
+
+// Keep the retention constraint on the leaf even when the value read is
+// transaction-specific and its prepared DAG cannot be shared. Transferring
+// an existing entry preserves its pins; losing the CAS leaves them untouched.
+func (d *dag) rememberReclamation(leaf *leafState, previous *cachedDag, attempt *reclamationAttempt) {
+	next := cachedDag{bytes: memsize.Alloc(int64(unsafe.Sizeof(cachedDag{})))}
+
+	var oldBytes int64
+
+	if previous != nil {
+		next = *previous
+		oldBytes = previous.bytes
+		next.bytes -= previous.lastReclamation.bytes()
+	}
+
+	next.lastReclamation = attempt
+
+	next.bytes += attempt.bytes()
+	if leaf.subdag.CompareAndSwap(previous, &next) {
+		d.engine.cachedDagBytes.Add(next.bytes - oldBytes)
+	}
 }
 
 type peerConstraint uint8
@@ -362,6 +395,10 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 			h.heartbeatPeer = p
 		}
 
+		if p.temporalOnly {
+			continue
+		}
+
 		if h.overlays {
 			pinned := h.limits[p.Node]
 			p.Minted = min(p.Minted, pinned.Minted)
@@ -373,25 +410,18 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 }
 
 func (e *Engine) reclamationPeers(key string) []HistoryProgress {
-	subscribers := e.PeerSubscribersInternal(key)
-	if len(subscribers) == 0 {
+	// A member can first subscribe after its transaction has already begun.
+	// Keep every member's temporal constraint, even while disconnected.
+	if e.broadcaster == nil {
 		return nil
 	}
 
-	var members []pb.NodeID
-	if e.broadcaster != nil {
-		members = e.broadcaster.PeerIDs()
-	}
-
+	members := e.broadcaster.PeerIDs()
+	subscribers := e.PeerSubscribersInternal(key)
 	progress := e.historyProgress()
 
-	var peers []HistoryProgress
-
-	for _, peer := range subscribers {
-		if !slices.Contains(members, peer) {
-			continue
-		}
-
+	peers := make([]HistoryProgress, 0, len(members))
+	for _, peer := range members {
 		p := HistoryProgress{Node: uint64(peer)}
 		for _, known := range progress {
 			if known.Node == p.Node {
@@ -401,7 +431,7 @@ func (e *Engine) reclamationPeers(key string) []HistoryProgress {
 			}
 		}
 
-		p.Received = 0 // outgoing evidence is irrelevant to local reclamation
+		p.temporalOnly = !slices.Contains(subscribers, peer)
 		peers = append(peers, p)
 	}
 
@@ -416,7 +446,7 @@ func (c *compactionCoverage) project(e *Engine, key string, tips []Tip, when tim
 		return true
 	}
 
-	at := stn.Sample{Domain: uint64(e.nodeID), Tick: when.UnixNano()}
+	at := stn.Sample{Domain: uint64(e.nodeID), Epoch: e.clockEpoch(), Tick: when.UnixNano()}
 
 	clear(c.seen)
 
@@ -443,7 +473,7 @@ func (c *compactionCoverage) project(e *Engine, key string, tips []Tip, when tim
 			continue
 		}
 
-		lower, upper, err := clocks.Difference(at, effectSample(eff))
+		lower, upper, err := clocks.Difference(at, effectSample(t, eff))
 		if err != nil {
 			return false
 		}

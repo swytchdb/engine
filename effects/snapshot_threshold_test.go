@@ -49,3 +49,31 @@ func TestStateSnapshotsFollowHistoryCount(t *testing.T) {
 		c.Abort()
 	}
 }
+
+func TestSnapshotThresholdIgnoresOtherBindKeys(t *testing.T) {
+	e := NewEngine(EngineConfig{DefaultMode: SafeMode})
+	defer func() { _ = e.Close() }()
+
+	keys := []string{"a", "b", "c", "d", "e", "f"}
+
+	historicalTestWrite(t, e, map[string]string{"a": "1", "b": "2", "c": "3", "d": "4", "e": "5", "f": "6"}, true)
+	before := e.index.Contains("a")
+
+	c := e.NewContext()
+	defer c.Abort()
+
+	c.BeginTx()
+
+	values, err := c.GetSnapshots(keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if string(values[0].GetScalar().GetRaw()) != "1" {
+		t.Fatalf("read a: %v", values[0])
+	}
+
+	if after := e.index.Contains("a"); !after.ContainsAll(before.Tips()) {
+		t.Fatal("one write on a triggered compaction because its transaction also touched other keys")
+	}
+}

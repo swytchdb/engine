@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"hash/maphash"
 	"log/slog"
-	"maps"
 	"runtime/pprof"
 	"slices"
 	"sync"
@@ -23,8 +22,16 @@ var frontierClosureWalk = pprof.Labels("engine_walk", "frontier_closure")
 // Closure discovers graph relationships, not values: snapshots have the same
 // dependency semantics as any other vertex here.
 func (e *Engine) installIngestedTips(key string, arrivals ...Tip) {
+	e.installIngestedTipsWithOwnership(key, false, arrivals...)
+}
+
+func (e *Engine) installIngestedTipsWithOwnership(key string, subscribed bool, arrivals ...Tip) {
 	op := newClosureOperation(e, make(map[Tip]error))
 	defer op.release()
+
+	if subscribed {
+		op.subscribedKey = key
+	}
 
 	// A membership announcement is not a new transaction admission. Recover
 	// its key's causal dependencies, but do not reopen every other key of an
@@ -89,8 +96,7 @@ func (e *Engine) installBindFrontiers(frontiers ingestedFrontiers) error {
 }
 
 func (op *closureOperation) publishBatch(frontiers ingestedFrontiers, verdicts verdictMap) {
-	op.recoveryVerdicts = verdicts
-	op.verdicts = maps.Clone(verdicts)
+	op.verdicts = verdicts
 	_ = op.publishBatchChecked(frontiers, false)
 }
 
@@ -123,7 +129,7 @@ func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, fai
 		}
 
 		if len(keys) > 1 {
-			// Check every advertised projection before certifying any of them.
+			// Check every advertised projection before publishing any of them.
 			// Reuse the per-key work when reconciling against the current index.
 			tips := slices.Concat(op.engine.index.ContainsInternal(key).Tips(), arrivalsByKey[i])
 			if _, _, err := op.run(key, tips, false, true); failOnError && err != nil {
@@ -155,30 +161,31 @@ func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, fai
 // publishing. Optional observation and an explicit CAS let regressions count
 // actual graph work and force contention without timing-dependent goroutines.
 type closureOperation struct {
+	subscribedKey    string            // durable subscription confirmed for this notification
 	batchEvidence    *batchEvidence    // attribution for best-effort multi-key batches
-	evidence         *closureOperation // read-only discovery shared across this batch
+	evidence         *closureOperation // associated discovery without frontier publication
 	deferEvidence    bool              // finish advertised projections before resolving other evidence
-	pendingEvidence  map[string][]Tip
+	pendingEvidence  map[string][]closureProjection
 	admitted         ingestedFrontiers // explicit candidates in this publication batch
 	evictionEpoch    uint64
-	admissionEpoch   uint64
-	reclaimed        uint64
-	cacheUsed        bool
-	cacheDisabled    bool
 	engine           *Engine
 	validateArrival  func() error // bootstrap requires a reconstructible arrival before publication
-	readOnly         bool         // evidence fetched by reconstruction cannot establish a live successor
+	readOnly         bool         // do not reserve vertices for frontier publication
 	recordProgress   bool         // strict bind publication still records successful receipt; cloud does not
-	subscriptionOnly bool         // membership publication does not adjudicate cross-key transactions
+	subscriptionOnly bool         // membership publication only needs its own key
 	attempted        map[Tip]error
 	adoptions        map[string]map[Tip]struct{} // cache-only vertices pinned until their key is published
 	work             map[string]*closureWork
-	binds            map[Tip]map[string]*pb.EffectRef // immutable per-key projections, enumerated once per operation
-	recoveryVerdicts verdictMap                       // read-only input from the recovery response
-	verdicts         verdictMap                       // adjudicated competitions discovered on this operation's paths
-	observe          func(Tip, *pb.EffectRef)         // nil ref: vertex expansion; otherwise: dependency edge
-	observeBind      func(Tip)                        // bind-wide enumeration, independent of per-key expansion
+	binds            map[Tip]bool             // binds enumerated by this operation
+	verdicts         verdictMap               // read-only outcomes supplied by the caller
+	completed        map[string]bool          // bind projections already accounted for by received records
+	observe          func(Tip, *pb.EffectRef) // nil ref: vertex expansion; otherwise: dependency edge
+	observeBind      func(Tip)                // bind-wide enumeration, independent of per-key expansion
 	cas              func(string, *keytrie.TipSet, *keytrie.TipSet) (*keytrie.TipSet, bool)
+}
+
+func (op *closureOperation) serves(key string) bool {
+	return (op.subscribedKey != "" && key == op.subscribedKey) || op.engine.isServed([]byte(key))
 }
 
 func newClosureOperation(e *Engine, attempted map[Tip]error) *closureOperation {
@@ -188,54 +195,54 @@ func newClosureOperation(e *Engine, attempted map[Tip]error) *closureOperation {
 	}
 	if e.effectCache != nil {
 		op.evictionEpoch = e.effectCache.evictionEpoch.Load()
-		op.reclaimed = e.effectCache.reclaimed.Load()
 	}
 
 	return op
 }
 
-// A loss cannot enter another competition even if the winning transaction is
-// still waiting on subscribers. Invalid or unavailable evidence grants no shortcut.
-func (op *closureOperation) harvestVerdicts(tip Tip, eff *pb.Effect) {
-	snap := eff.GetSnapshot()
+// A recorded completion can save fetching sibling projections. Never open
+// a proof, arbitrate a bind or change visibility during graph collection.
+func (op *closureOperation) noteCompletion(snap *pb.SnapshotEffect) {
 	if len(snap.GetTxnVerdicts()) == 0 {
 		return
 	}
 
-	if snap.GetOutstandingSubscribers() == nil || len(snap.GetOutstandingSubscribers().GetNodeIds()) != 0 {
-		lost := false
-		for _, outcome := range snap.GetTxnVerdicts() {
-			lost = lost || outcome == pb.Verdict_LOST
+	closed := snap.GetOutstandingSubscribers() != nil && len(snap.GetOutstandingSubscribers().GetNodeIds()) == 0
+	for txn, outcome := range snap.GetTxnVerdicts() {
+		// A loss that requires evaluating a proof remains open here.
+		if !closed && (outcome != pb.Verdict_LOST || snap.GetEvidence() != nil) {
+			continue
 		}
 
-		if !lost {
-			return
+		if outcome != pb.Verdict_WON && outcome != pb.Verdict_LOST {
+			continue
 		}
-	}
 
-	incoming := make(verdictMap)
-	if err := op.engine.harvestProofVerdicts(tip, eff, incoming); err != nil {
-		return
-	}
-
-	for txn, entry := range incoming {
-		if incoming.adjudicated(txn) {
-			if op.verdicts == nil {
-				op.verdicts = make(verdictMap)
-			}
-
-			op.verdicts.retain(txn, entry)
+		if op.completed == nil {
+			op.completed = make(map[string]bool)
 		}
+
+		op.completed[txn] = true
 	}
+}
+
+func (op *closureOperation) resolved(txn string) bool {
+	return op.completed[txn] || op.verdicts.adjudicated(txn)
 }
 
 // A resident dependency may have arrived before we subscribed to its key.
 // Reserve it during discovery, including the interval before the frontier CAS.
 // The pool's claim-and-delete takes the same lock, so a reclaim winner is
 // reported as a miss and the ordinary ingestion fetch path can recover it.
-func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex) bool {
+// A temporary pin keeps the vertex available but does not establish
+// ownership of the key's dependencies.
+func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex) (alreadyOwned, ok bool) {
+	if v == nil {
+		return false, false
+	}
+
 	if _, held := op.adoptions[key][tip]; held {
-		return true
+		return false, true
 	}
 
 	pool := op.engine.effectCache
@@ -247,11 +254,15 @@ func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex
 	defer v.creationMu.Unlock()
 
 	if v.refs.Load() < 0 {
-		return false
+		return false, false
 	}
 
-	if shard.entries[key].owns(tip) || !effectHasAddress(v.eff, key) {
-		return true
+	if shard.entries[key].owns(tip) {
+		return true, true
+	}
+
+	if !v.hasAddress(key) {
+		return false, true
 	}
 
 	if op.adoptions == nil {
@@ -266,7 +277,7 @@ func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex
 
 	v.refs.Add(1)
 
-	return true
+	return false, true
 }
 
 func (op *closureOperation) release() {
@@ -294,7 +305,7 @@ func (op *closureOperation) release() {
 
 	clear(op.work)
 	op.binds = nil
-	op.verdicts = nil
+	op.completed = nil
 }
 
 func (op *closureOperation) publish(key string, arrivals []Tip, failOnError bool) ([]Tip, bool, error) {
@@ -313,18 +324,19 @@ func (e *Engine) closeIngestedFrontier(key string, supplied []Tip, attempted map
 // run keeps discovery alive through the CAS.
 func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError bool) ([]Tip, bool, error) {
 	e := op.engine
-	// Associated projections supply evidence for bind adjudication. Keep their
+	// Collect associated projections of unresolved binds. Keep their
 	// traversal state separate so it cannot consume or publish index tips.
-	walk := func(worker *closureOperation, key string, tips []Tip) []Tip {
+	walk := func(worker *closureOperation, key string, tips []Tip, projections []closureProjection) []Tip {
 		type discoveredBind struct {
 			tip Tip
-			eff *pb.Effect
+			v   *vertex
 		}
 
 		var discovered []discoveredBind
 
-		visitBind := func(tip Tip, eff *pb.Effect) {
-			if op.subscriptionOnly || op.verdicts.adjudicated(eff.GetTxnId()) {
+		visitBind := func(tip Tip, v *vertex) {
+			eff := v.eff
+			if op.subscriptionOnly || op.resolved(eff.GetTxnId()) {
 				return
 			}
 
@@ -337,55 +349,50 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 				k.binds[tip] = k.binds[tip] || worker == op
 			}
 
-			if _, seen := op.binds[tip]; seen {
+			if op.binds[tip] {
 				return
 			}
 
-			discovered = append(discovered, discoveredBind{tip, eff})
+			discovered = append(discovered, discoveredBind{tip, v})
 		}
+		worker.completed = op.completed
 
-		worker.admissionEpoch = e.effectCache.admissionEpoch(key)
+		var live []Tip
 
-		live, cached := worker.extendClosedFrontier(key, tips, visitBind)
-		if !cached {
-			pprof.Do(context.Background(), frontierClosureWalk, func(context.Context) {
-				live = worker.walk(key, tips, visitBind)
-			})
-		}
-		// A verdict may be reached after its bind, through another supplied
-		// tip or fetched ancestry. Finish this key before opening other keys.
-		op.verdicts = worker.verdicts
+		pprof.Do(context.Background(), frontierClosureWalk, func(context.Context) {
+			live = worker.walk(key, tips, projections, visitBind)
+		})
+
+		op.completed = worker.completed
+		// A completion on a different path may arrive after its bind.
 		for _, candidate := range discovered {
-			if op.verdicts.adjudicated(candidate.eff.GetTxnId()) {
+			tip, eff := candidate.tip, candidate.v.eff
+			if op.resolved(eff.GetTxnId()) {
 				continue
 			}
 
-			tip, bind := candidate.tip, candidate.eff.GetTxnBind()
+			bind := eff.GetTxnBind()
 
 			if op.binds == nil {
-				op.binds = make(map[Tip]map[string]*pb.EffectRef)
+				op.binds = make(map[Tip]bool)
 			}
 
-			projections := make(map[string]*pb.EffectRef, len(bind.GetKeys()))
 			if op.batchEvidence != nil {
-				op.batchEvidence.projections[tip] = &bindEvidenceKeys{txn: candidate.eff.GetTxnId()}
+				op.batchEvidence.projections[tip] = &bindEvidenceKeys{txn: eff.GetTxnId()}
 			}
 
-			op.binds[tip] = projections
+			op.binds[tip] = true
 			if op.observeBind != nil {
 				op.observeBind(tip)
 			}
 
-			// A shared bind is expanded separately on every key, but its key
-			// list and associated-key discovery belong to the whole operation.
-			for _, kb := range bind.GetKeys() {
-				other := string(kb.GetKey())
-				if _, exists := projections[other]; exists {
-					continue
-				}
+			// Associated discovery starts at the projection already in hand.
+			// Only explicitly admitted frontiers publish the bind itself.
+			noFetch := candidate.v.root()
 
-				projections[other] = kb.GetNewTip()
-				if _, served := e.subscription(other); !served {
+			for _, kb := range bind.GetKeys() {
+				other := bindKeyString(kb)
+				if !op.serves(other) {
 					continue
 				}
 
@@ -394,15 +401,24 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 					projection.keys = append(projection.keys, other)
 				}
 
-				if other != key {
-					if _, admitted := op.admitted[other][tip]; !admitted {
-						if op.pendingEvidence == nil {
-							op.pendingEvidence = make(map[string][]Tip)
-						}
-
-						op.pendingEvidence[other] = append(op.pendingEvidence[other], tip)
-					}
+				if other == key {
+					continue
 				}
+
+				if _, admitted := op.admitted[other][tip]; admitted {
+					continue
+				}
+
+				dep := r(kb.GetNewTip())
+				if dep == (Tip{}) || dep == tip {
+					continue
+				}
+
+				if op.pendingEvidence == nil {
+					op.pendingEvidence = make(map[string][]closureProjection)
+				}
+
+				op.pendingEvidence[other] = append(op.pendingEvidence[other], closureProjection{tip, dep, noFetch})
 			}
 		}
 
@@ -413,7 +429,6 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		if e.effectCache != nil && op.evictionEpoch != e.effectCache.evictionEpoch.Load() {
 			op.release()
 			clear(op.pendingEvidence)
-			op.verdicts = maps.Clone(op.recoveryVerdicts)
 			op.evictionEpoch = e.effectCache.evictionEpoch.Load()
 		}
 
@@ -427,17 +442,17 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			tips = slices.Concat(current.Tips(), supplied)
 		}
 
-		live := walk(op, key, tips)
+		live := walk(op, key, tips, nil)
 		for !op.deferEvidence && len(op.pendingEvidence) > 0 {
 			for other, roots := range op.pendingEvidence {
 				delete(op.pendingEvidence, other)
 
 				if w := op.work[other]; w != nil && op.admitted[other] != nil {
 					// The admitted frontier already established these projections.
-					roots = slices.DeleteFunc(roots, func(tip Tip) bool {
-						i := w.intern(tip)
+					roots = slices.DeleteFunc(roots, func(projection closureProjection) bool {
+						i := w.intern(projection.bind)
 
-						return w.visits[i].flags&(closureExpanded|closureEstablished) == closureExpanded
+						return w.visits[i].flags&closureExpanded != 0
 					})
 				}
 
@@ -448,12 +463,10 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 				if op.evidence == nil {
 					op.evidence = newClosureOperation(e, op.attempted)
 					op.evidence.readOnly = true
-					op.evidence.cacheDisabled = true
 					op.evidence.observe = op.observe
 				}
 
 				op.evidence.batchEvidence = op.batchEvidence
-				op.evidence.verdicts = op.verdicts
 				op.evidence.binds = op.binds
 
 				indexed := e.index.ContainsInternal(other)
@@ -461,19 +474,8 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 					op.batchEvidence.recordIndex(other, indexed)
 				}
 
-				walk(op.evidence, other, slices.Concat(indexed.Tips(), roots))
+				walk(op.evidence, other, indexed.Tips(), roots)
 			}
-		}
-
-		if op.cacheUsed && !op.cacheCurrent() {
-			op.release()
-			// A response can settle a bind on a different key from the one
-			// being retried. Its proof need not be reachable from these tips.
-			op.verdicts = maps.Clone(op.recoveryVerdicts)
-			op.cacheUsed = false
-			op.cacheDisabled = true
-
-			continue
 		}
 
 		err := op.closureFailure(key, failOnError)
@@ -535,12 +537,13 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			e.recordHistoryProcessed(tip, eff)
 		}
 
-		if complete {
-			op.rememberClosedFrontier(key, live)
-		}
-
 		return live, complete, err
 	}
+}
+
+type closureProjection struct {
+	bind, dep Tip
+	noFetch   bool
 }
 
 // closureVisit keeps the per-invocation state of an identity in one place.
@@ -555,14 +558,11 @@ type closureVisit struct {
 
 const (
 	closureScheduled uint16 = 1 << iota
-	closureExpanded
+	closureExpanded         // Dependencies visited in this operation.
 	closureNoFetch
 	closureLive
-	closureEstablished
-	closureOwnershipChecked
+	closureOwned
 	closureConsumed
-	closureSeed
-	closureReversePath
 )
 
 // Cuts express connected membership, never dominance or downward expansion.
@@ -577,14 +577,12 @@ type closureCut struct {
 // lookup separate from the dense state array makes queue processing hash-free.
 // A randomized hash avoids depending on origin/offset distributions.
 type closureWork struct {
-	seed         maphash.Seed
-	slots        []int
-	visits       []closureVisit
-	queue        []int
-	pending      map[int][]Tip
-	failures     map[int]error
-	cachedInput  []Tip
-	cachedOutput []Tip
+	seed     maphash.Seed
+	slots    []int
+	visits   []closureVisit
+	queue    []int
+	pending  map[int]Tip
+	failures map[int]error
 }
 
 var closureWorkPool = sync.Pool{New: func() any {
@@ -610,24 +608,25 @@ func (w *closureWork) intern(tip Tip) int {
 		w.grow()
 	}
 
+	slot, entry := w.lookup(tip)
+	if entry != 0 {
+		return entry - 1
+	}
+
+	i := len(w.visits)
+	w.visits = append(w.visits, closureVisit{tip: tip})
+	w.slots[slot] = i + 1
+
+	return i
+}
+
+func (w *closureWork) lookup(tip Tip) (uint64, int) {
 	mask := uint64(len(w.slots) - 1)
-
-	slot := maphash.Comparable(w.seed, tip) & mask
-	for {
+	for slot := maphash.Comparable(w.seed, tip) & mask; ; slot = (slot + 1) & mask {
 		entry := w.slots[slot]
-		if entry == 0 {
-			i := len(w.visits)
-			w.visits = append(w.visits, closureVisit{tip: tip})
-			w.slots[slot] = i + 1
-
-			return i
+		if entry == 0 || w.visits[entry-1].tip == tip {
+			return slot, entry
 		}
-
-		if w.visits[entry-1].tip == tip {
-			return entry - 1
-		}
-
-		slot = (slot + 1) & mask
 	}
 }
 
@@ -638,8 +637,6 @@ func (w *closureWork) release() {
 		return
 	}
 
-	w.cachedInput = nil
-	w.cachedOutput = nil
 	clear(w.visits)
 	clear(w.pending)
 	clear(w.failures)
@@ -652,7 +649,7 @@ func (w *closureWork) release() {
 // walk extends this operation's per-key cuts.
 // New seeds add work; established consumption and expanded ancestry survive CAS
 // retries. Cross-key branches are queued rather than taking a second shard.
-func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip, *pb.Effect)) []Tip {
+func (op *closureOperation) walk(key string, supplied []Tip, projections []closureProjection, visitBind func(Tip, *vertex)) []Tip {
 	e, attempted := op.engine, op.attempted
 
 	var scope *batchEvidenceKey
@@ -667,22 +664,11 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 	}
 
 	if w.pending == nil {
-		w.pending = make(map[int][]Tip)
+		w.pending = make(map[int]Tip)
 	}
 
 	pending := w.pending
-	stop := func(i int) {
-		// Reverse links describe graph membership. A cache-only vertex still
-		// needs its own dependencies considered for this key's ownership.
-		if _, adopting := op.adoptions[key][w.visits[i].tip]; adopting {
-			return
-		}
-
-		if w.visits[i].flags&closureExpanded == 0 {
-			w.visits[i].flags |= closureExpanded | closureEstablished
-		}
-	}
-	owns := !op.readOnly && e.isServed([]byte(key))
+	owns := !op.readOnly && op.serves(key)
 	resident := func(i int) *vertex {
 		visit := &w.visits[i]
 
@@ -692,19 +678,22 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 				return nil
 			}
 
-			visit.flags &^= closureOwnershipChecked
+			visit.flags &^= closureOwned
 			v = e.effectCache.getVertex(visit.tip)
 			visit.vertex = v
 		}
 
-		if owns && v != nil && visit.flags&(closureNoFetch|closureOwnershipChecked) == 0 {
-			if !op.reserveForPublication(key, visit.tip, v) {
+		if owns && v != nil && visit.flags&(closureNoFetch|closureOwned) == 0 {
+			alreadyOwned, ok := op.reserveForPublication(key, visit.tip, v)
+			if !ok {
 				visit.vertex = nil
 
 				return nil
 			}
 
-			visit.flags |= closureOwnershipChecked
+			if alreadyOwned {
+				visit.flags |= closureOwned
+			}
 		}
 
 		return v
@@ -807,15 +796,13 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 		}
 	}
 
-	// 1. Register every supplied tip before following existing parent links,
-	// so an established chain can join another supplied frontier directly.
+	// Register every candidate before processing downward edges.
 	seeds := keytrie.NewTipSet(supplied...).Tips()
 	slices.SortFunc(seeds, compare)
 
 	for _, tip := range seeds {
 		i := w.intern(tip)
 
-		w.visits[i].flags |= closureSeed
 		if w.visits[i].owner != nil {
 			if w.visits[i].flags&closureConsumed == 0 {
 				w.visits[i].flags |= closureLive
@@ -835,102 +822,32 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 		enqueue(i)
 	}
 
-	// 2. A preexisting reverse link identifies established history. Follow
-	// one chain to its cut BEFORE installing the newly discovered incoming
-	// edge. Record membership along the chain so another join stops there.
-	// A retained link accounts for the dependency ancestry already discovered.
-	// Follow successors to find the frontier without reopening that ancestry.
-	ascend := func(v *vertex, c *closureCut) bool {
-		established := false
-
-		for {
-			parent, ok := v.firstParent(key, op.admissionEpoch)
-			if !ok {
-				return established
-			}
-
-			established = true
-
-			i := w.intern(parent)
-			if known := w.visits[i].owner; known != nil {
-				join(c, known)
-
-				return true
-			}
-
-			claim(i, c)
-
-			v = resident(i)
-			if v == nil {
-				// The retained link proves a join to a reclaimed cut. The
-				// missing parent is neither a new tip nor a fetch obligation.
-				return true
-			}
-
-			stop(i)
-
-			if _, hasParent := v.firstParent(key, op.admissionEpoch); !hasParent {
-				if w.visits[i].flags&closureExpanded == 0 {
-					enqueue(i)
-				}
-
-				c = root(c)
-				if compare(parent, c.first) < 0 {
-					c.first = parent
-				}
-
-				return true
-			}
+	// Projected dependencies are edges of the bind, not frontier candidates.
+	// Keep them out of tip ordering and feed them directly to the same queue.
+	for _, projection := range projections {
+		if scope != nil {
+			scope.edges = append(scope.edges, [2]Tip{projection.bind, projection.dep})
 		}
-	}
 
-	// Reverse links can prove that another admitted tip supersedes a seed.
-	// An unrelated or reclaimed successor cannot choose a replacement.
-	var reversePath []int
-
-	for _, tip := range seeds {
-		i := w.intern(tip)
-		if len(seeds) == 1 || w.visits[i].flags&closureLive == 0 {
+		i := w.intern(projection.dep)
+		if w.visits[i].flags&closureExpanded != 0 {
 			continue
 		}
 
-		for v := resident(i); v != nil; {
-			parent, ok := v.firstParent(key, op.admissionEpoch)
-			if !ok {
-				break
-			}
-
-			j := w.intern(parent)
-			if j == i || w.visits[j].flags&closureReversePath != 0 {
-				break
-			}
-
-			if w.visits[j].flags&closureSeed != 0 {
-				w.visits[i].flags &^= closureLive
-				stop(i)
-				join(w.visits[i].owner, w.visits[j].owner)
-
-				break
-			}
-
-			w.visits[j].flags |= closureReversePath
-			reversePath = append(reversePath, j)
-			v = resident(j)
+		if w.visits[i].owner == nil {
+			claim(i, &closureCut{first: projection.dep, ranges: make(map[uint64][2]uint64)})
 		}
 
-		for _, j := range reversePath {
-			w.visits[j].flags &^= closureReversePath
+		if projection.noFetch {
+			w.visits[i].flags |= closureNoFetch
 		}
 
-		reversePath = reversePath[:0]
-	}
-
-	for _, tip := range seeds {
-		w.visits[w.intern(tip)].flags &^= closureSeed
+		pending[i] = projection.bind
+		enqueue(i)
 	}
 
 	for {
-		// 3. Drain resident downward work before requesting any boundary.
+		// Drain resident downward work before requesting any boundary.
 		for next := 0; next < len(w.queue); next++ {
 			i := w.queue[next]
 
@@ -949,58 +866,37 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 				}
 
 				if _, exists := pending[i]; !exists {
-					pending[i] = nil
+					pending[i] = Tip{}
 				}
 
 				continue
-			}
-
-			if parents := pending[i]; len(parents) != 0 {
-				// A fetched dependency may now connect to established local
-				// history. Its incoming edges must not mask those older links.
-				established := ascend(v, w.visits[i].owner)
-
-				for _, parent := range parents {
-					if !op.readOnly && !op.subscriptionOnly {
-						e.effectCache.addAdmissionParent(v, parent, key, op.admissionEpoch)
-					}
-				}
-
-				if established {
-					stop(i)
-
-					if w.visits[i].flags&closureExpanded != 0 {
-						delete(pending, i)
-						delete(w.failures, i)
-
-						continue
-					}
-				}
 			}
 
 			delete(pending, i)
 			delete(w.failures, i)
 
 			w.visits[i].flags |= closureExpanded
-			w.visits[i].flags &^= closureEstablished
 
-			op.harvestVerdicts(tip, v.eff)
+			op.noteCompletion(v.eff.GetSnapshot())
+			// An explored vertex may still need adoption after eviction or a
+			// new subscription. Follow this key without reopening the other keys.
+			explored := !op.subscriptionOnly && v.explored.Swap(true)
+
+			needsOwnership := owns && w.visits[i].flags&(closureOwned|closureNoFetch) == 0
+			if explored && !needsOwnership && !op.binds[tip] {
+				continue
+			}
 
 			deps := v.eff.GetDeps()
-			if bind := v.eff.GetTxnBind(); bind != nil {
-				visitBind(tip, v.eff)
-				// Settled binds need only this key's projection. Full projection
-				// tables are built only when cross-key discovery is necessary.
+
+			expandBind := v.eff.GetTxnBind() != nil
+			if expandBind {
 				deps = nil
 
-				if projections, expanded := op.binds[tip]; expanded {
-					if ref := projections[key]; ref != nil {
-						deps = []*pb.EffectRef{ref}
-					}
-				} else {
-					for ref := range keyDeps(key, v.eff) {
-						deps = append(deps, ref)
-					}
+				if ref := v.bindKeys[key].GetNewTip(); ref != nil {
+					deps = []*pb.EffectRef{ref}
+				} else if explored && !needsOwnership {
+					continue
 				}
 			}
 
@@ -1033,12 +929,6 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 
 				if w.visits[i].flags&closureNoFetch != 0 && w.visits[j].flags&closureNoFetch == 0 {
 					w.visits[j].flags |= closureNoFetch
-					// Newly discovered boundary evidence still propagates
-					// through ancestry that another path expanded earlier.
-					if w.visits[j].flags&closureExpanded != 0 {
-						w.visits[j].flags &^= closureExpanded
-						w.queue = append(w.queue, j)
-					}
 				}
 
 				dv := resident(j)
@@ -1046,68 +936,31 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 					join(w.visits[i].owner, known)
 				} else {
 					claim(j, w.visits[i].owner)
-
-					if dv != nil && ascend(dv, w.visits[j].owner) {
-						stop(j)
-					}
 				}
 
-				if dv != nil {
-					// Membership-only discovery deliberately omits bind closure;
-					// it must not mark that omitted work as already processed.
-					if !op.readOnly && !op.subscriptionOnly {
-						e.effectCache.addAdmissionParent(dv, tip, key, op.admissionEpoch)
-					}
-				} else if w.visits[j].flags&closureExpanded == 0 {
-					pending[j] = append(pending[j], tip)
+				if w.visits[j].flags&closureExpanded != 0 {
+					continue
 				}
 
-				if w.visits[j].flags&closureExpanded == 0 {
-					enqueue(j)
+				if dv == nil {
+					pending[j] = tip
 				}
+
+				enqueue(j)
+			}
+
+			if expandBind && !explored {
+				visitBind(tip, v)
 			}
 		}
 
 		w.queue = w.queue[:0]
 
-		// Parent links establish closure, but a key-scoped link may be absent
-		// on a shared vertex. If candidate regions have not joined, follow the
-		// retained boundaries only as far as needed to relate those frontiers.
-		var first *closureCut
-
-		separate := false
-
-		for i := range w.visits {
-			if w.visits[i].flags&closureLive != 0 {
-				cut := root(w.visits[i].owner)
-				if first == nil {
-					first = cut
-				} else if first != cut {
-					separate = true
-
-					break
-				}
-			}
-		}
-
-		if separate {
-			for i := range w.visits {
-				if w.visits[i].flags&closureEstablished != 0 {
-					w.visits[i].flags &^= closureExpanded
-					w.queue = append(w.queue, i)
-				}
-			}
-
-			if len(w.queue) != 0 {
-				continue
-			}
-		}
-
 		if len(pending) == 0 {
 			return result(seeds)
 		}
 
-		// 4. Resolve each boundary once. Exhaustion and failed availability
+		// Resolve each boundary once. Exhaustion and failed availability
 		// are different outcomes even though neither produces runnable work.
 		var roots []int
 
@@ -1117,6 +970,15 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 				w.queue = append(w.queue, i)
 
 				continue
+			}
+
+			// A resident parent may have joined a marked root after it
+			// scheduled this miss. Check its final flag before fetching.
+			if parent := pending[i]; parent != (Tip{}) {
+				_, slot := w.lookup(parent)
+				if slot != 0 && w.visits[slot-1].flags&closureNoFetch != 0 {
+					w.visits[i].flags |= closureNoFetch
+				}
 			}
 
 			if w.visits[i].flags&closureNoFetch != 0 {
@@ -1156,7 +1018,7 @@ func (op *closureOperation) walk(key string, supplied []Tip, visitBind func(Tip,
 			return result(seeds)
 		}
 
-		// 5. Counter ranges prioritize cuts; they never establish dominance.
+		// Counter ranges prioritize cuts; they never establish dominance.
 		// Pairwise range preferences need not be transitive, so use a stable
 		// scan rather than passing them to a sorting comparator.
 		slices.SortFunc(roots, func(a, b int) int { return compare(w.visits[a].tip, w.visits[b].tip) })

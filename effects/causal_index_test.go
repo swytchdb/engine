@@ -31,6 +31,11 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
+// Standalone index tests provide their own graph through the test engine.
+func newCausalIndex(e *Engine, key string) *causalIndex {
+	return &causalIndex{key: key, ids: make(map[Tip]int), load: func(t Tip) (*pb.Effect, error) { return e.getEffect(key, t) }}
+}
+
 func TestCausalIndex_AllSmallDAGs(t *testing.T) {
 	// Enumerate every five-vertex DAG. An independent transitive-closure
 	// oracle checks both reachability and the candidate intervals, including

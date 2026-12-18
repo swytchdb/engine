@@ -27,6 +27,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/swytchdb/engine/effects"
 )
 
 // minAdaptiveSamples is the number of inter-arrival samples required before
@@ -147,6 +149,9 @@ type peerClockStats struct {
 	lastArrival time.Time
 	lastEcho    time.Time // local send time of the latest tick this peer acknowledged
 
+	historyThrough time.Time           // our latest send acknowledged safe by this peer
+	observed       effects.HistoryTick // last arrival, even after a peer restarts its sequence
+
 	// lastSeq is the highest tick sequence seen from this peer.
 	lastSeq uint64
 }
@@ -179,6 +184,7 @@ func (s *peerClockStats) observeTick(tick *ClockTick, now time.Time) {
 	}
 
 	s.lastArrival = now
+	s.observed = effects.HistoryTick{Seq: tick.Seq, Wall: tick.WallClock}
 
 	s.offsetIn.push(now.UnixNano() - tick.WallClock)
 

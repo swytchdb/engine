@@ -104,7 +104,7 @@ func TestIngestionPreservesAssociatedFrontier(t *testing.T) {
 
 			if state == "transaction_snapshot" {
 				before := e.index.Contains("payout").Tips()
-				if _, _, err := e.reconstruct(logicalAddress("winner"), e.index.Contains("winner").Tips(), "active", true); err != nil {
+				if _, _, err := e.reconstruct(logicalAddress("winner"), e.index.Contains("winner").Tips(), "active"); err != nil {
 					t.Fatal(err)
 				}
 

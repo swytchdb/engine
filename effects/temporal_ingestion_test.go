@@ -135,7 +135,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		t.Fatal("dependency completion resampled receipts")
 	}
 
-	data, _, err := reader.reconstruct(logicalAddress(key), []Tip{newest}, "", false)
+	data, _, err := reader.reconstruct(logicalAddress(key), []Tip{newest}, "")
 	if err != nil || string(data.GetScalar().GetRaw()) != "new" {
 		t.Fatalf("fetched reconstruction: %v, %v", data, err)
 	}

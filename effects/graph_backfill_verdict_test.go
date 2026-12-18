@@ -78,7 +78,7 @@ func TestGraphBackfillDoesNotAcquireOtherKeys(t *testing.T) {
 					return nil, ErrEffectNotFound
 				}}
 
-				verdicts, err := e.ingestNackBatch([]*pb.NackNotify{{Key: []byte("animals"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(owner)}}}})
+				verdicts, err := e.receiveFrontiers(advertisedFrontiers(e.groupNacks([]*pb.NackNotify{{Key: []byte("animals"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(owner)}}}})))
 				if err != nil {
 					t.Fatal(err)
 				}

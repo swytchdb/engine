@@ -48,12 +48,12 @@ func NewEngineEffectHandler(engine *effects.Engine) *EngineEffectHandler {
 	return &EngineEffectHandler{engine: engine}
 }
 
-func (h *EngineEffectHandler) ConstrainHistoryProgress(peer NodeId, my, your uint64) (uint64, uint64) {
+func (h *EngineEffectHandler) ConstrainHistoryProgress(peer NodeId, my, your uint64, echo effects.HistoryTick) (uint64, uint64, effects.HistoryTick) {
 	if h.engine == nil {
-		return 0, 0
+		return 0, 0, effects.HistoryTick{}
 	}
 
-	return h.engine.ConstrainHistoryProgress(peer, my, your)
+	return h.engine.ConstrainHistoryProgress(peer, my, your, echo)
 }
 
 // HandleOffsetNotify delegates to the engine's HandleRemote. The
@@ -115,15 +115,24 @@ func NewEngineLogReader(pool *effects.VertexPool) *EngineLogReader {
 // ReadEffect looks the effect up in the cache and returns it in wire
 // format.
 func (r *EngineLogReader) ReadEffect(ref *pb.EffectRef) ([]byte, error) {
+	return r.ReadEffectForKey("", ref)
+}
+
+// ReadEffectForKey permits one local graph load, never another peer fetch.
+func (r *EngineLogReader) ReadEffectForKey(address string, ref *pb.EffectRef) ([]byte, error) {
 	if r.effectCache == nil {
 		return nil, fmt.Errorf("effect cache not initialized")
 	}
 
 	key := effects.Tip{ref.GetNodeId(), ref.GetOffset()}
 
-	eff, ok := r.effectCache.Get(key)
-	if !ok {
-		return nil, fmt.Errorf("effect not found at %v", ref)
+	eff, err := r.effectCache.GetStoredInternal(address, key)
+	if err != nil {
+		return nil, err
+	}
+
+	if eff == nil {
+		return nil, fmt.Errorf("%w at %v", effects.ErrEffectNotFound, ref)
 	}
 
 	return MarshalEffectWire(eff, r.effectCache)

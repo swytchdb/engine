@@ -64,17 +64,26 @@ func (g *commitGroup) run(commit func([]*commitRequest) error) {
 	}
 }
 
-func (sh *shard) publishDeltas(key string, m manifest, payloads [][]byte, frontier []byte) error {
+func (sh *mutation) publishDeltas(key string, m manifest, payloads []graphBlock, frontier []byte) error {
 	if frontier == nil {
 		frontier = []byte{}
 	}
 
+	sh.releasePreparation()
 	sh.checkpoint(key, "encoded")
 
 	err := sh.transaction(func(tx *sql.Tx) error {
 		epoch := max(m.epoch, 1)
+
 		for _, b := range payloads {
-			if _, err := tx.Exec("INSERT INTO deltas VALUES(?,?,?,?)", []byte(key), epoch, m.next, b); err != nil {
+			var err error
+			if b.load != nil {
+				err = b.link(tx, key, epoch, m.next)
+			} else {
+				_, err = tx.Exec("INSERT INTO deltas VALUES(?,?,?,?)", []byte(key), epoch, m.next, b.data)
+			}
+
+			if err != nil {
 				return err
 			}
 

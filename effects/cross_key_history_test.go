@@ -312,7 +312,7 @@ func TestCrossKeyClosureEquivalentDiscovery(t *testing.T) {
 
 // Folding a bind into another key's state does not prove that it won. The
 // shared bind beats competitor on el-0, but loses to winner on el-4; therefore
-// competitor must survive on el-0. No cached verdicts supply this evidence.
+// competitor must survive on el-0. The commit verdict survives folding.
 func TestHistoricalBindRetainsOtherKeyLoss(t *testing.T) {
 	f := newCrossKeyHistory(t, false)
 	data, bind, snapshot, latest := Tip{2, 1}, Tip{2, 2}, Tip{2, 3}, Tip{2, 4}
@@ -329,6 +329,14 @@ func TestHistoricalBindRetainsOtherKeyLoss(t *testing.T) {
 		latest:   {Key: []byte("el-4"), Deps: toPbRefs([]Tip{snapshot}), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: state}}},
 	})
 	f.engine.installIngestedTips(logicalAddress("el-4"), latest)
+
+	// As in flushTx, retain the result of the competition independently
+	// of the data dependencies folded into the state snapshot.
+	if err := f.engine.emitSnapshot(logicalAddress("el-4"), map[string]pb.Verdict{
+		"shared": pb.Verdict_LOST, "winner": pb.Verdict_WON,
+	}, nil, &pb.SubscriberSet{}); err != nil {
+		t.Fatal(err)
+	}
 
 	got, err := f.engine.GetSnapshots(context.Background(), []string{"el-0", "el-4"})
 	if err != nil {

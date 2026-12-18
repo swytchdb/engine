@@ -14,6 +14,7 @@ type predicatePriorityBroadcaster struct {
 	sent      chan *pb.OffsetNotify
 	allow     chan bool
 	responses []*pb.NackNotify
+	replied   chan struct{}
 }
 
 func (b *predicatePriorityBroadcaster) ReplicateMarshalled(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
@@ -24,16 +25,22 @@ func (b *predicatePriorityBroadcaster) ReplicateMarshalled(n *pb.OffsetNotify, _
 	}
 
 	ns, err := b.peer.HandleRemote(n)
+
 	b.responses = ns
+	if b.replied != nil {
+		b.replied <- struct{}{}
+
+		<-b.allow
+	}
 
 	return ns, err
 }
 
 // Two real Flush calls publish binds before either request is delivered.
-// The stronger transaction's request fails in transport; the weaker one's
+// In failure cases the stronger transaction's request fails in transport; the weaker one's
 // request is delivered afterwards and receives the unresolved stronger bind.
 func TestPredicateDisjointBindDoesNotRequirePriorityVerdict(t *testing.T) {
-	for _, mode := range []string{"disjoint", "overlap", "missing-evidence", "other-key-overlap"} {
+	for _, mode := range []string{"read-read", "concurrent-disjoint", "disjoint", "overlap", "missing-evidence", "other-key-overlap"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var (
@@ -43,8 +50,14 @@ func TestPredicateDisjointBindDoesNotRequirePriorityVerdict(t *testing.T) {
 					done  [2]chan error
 				)
 
+				both := mode == "read-read" || mode == "concurrent-disjoint"
+
 				for i := range es {
 					links[i] = &predicatePriorityBroadcaster{sent: make(chan *pb.OffsetNotify, 1), allow: make(chan bool, 1)}
+					if both {
+						links[i].replied = make(chan struct{}, 1)
+					}
+
 					links[i].peerIDs = []pb.NodeID{pb.NodeID(2 - i)}
 					links[i].allRegionPeersReachable = true
 					es[i] = newTxnTestEngine(links[i])
@@ -77,6 +90,14 @@ func TestPredicateDisjointBindDoesNotRequirePriorityVerdict(t *testing.T) {
 
 				for i, c := range tx {
 					for _, key := range keys {
+						if mode == "read-read" {
+							if _, _, err := c.GetSnapshot(key); err != nil {
+								t.Fatal(err)
+							}
+
+							continue
+						}
+
 						if mode == "missing-evidence" && i == 0 {
 							if err := c.Emit(scalarSet(key, "plain")); err != nil {
 								t.Fatal(err)
@@ -109,6 +130,33 @@ func TestPredicateDisjointBindDoesNotRequirePriorityVerdict(t *testing.T) {
 				}
 
 				ns := [2]*pb.OffsetNotify{<-links[0].sent, <-links[1].sent}
+
+				if both {
+					// Collect both NACKs before either Flush can publish a verdict.
+					for _, link := range links {
+						link.allow <- true
+					}
+
+					for _, link := range links {
+						<-link.replied
+
+						if len(link.responses) == 0 {
+							t.Fatal("expected competing frontier")
+						}
+					}
+
+					for _, link := range links {
+						link.allow <- true
+					}
+
+					for i := range done {
+						if err := <-done[i]; err != nil {
+							t.Errorf("transaction %d: %v", i, err)
+						}
+					}
+
+					return
+				}
 
 				var binds [2]*pb.Effect
 				for i, n := range ns {
@@ -147,7 +195,10 @@ func TestPredicateDisjointBindDoesNotRequirePriorityVerdict(t *testing.T) {
 					ours.keys = append(ours.keys, pendingTxnKey{key: string(kb.GetKey()), newTip: r(kb.GetNewTip()), consumedTips: fromPbRefs(kb.GetConsumedTips())})
 				}
 
-				conflict, known := es[weak].hasPredicateConflict(ours.txnID, binds[strong].GetTxnId(), logicalAddress("k"), collectOurBindTips(ours, logicalAddress("k")), []Tip{r(ns[strong].GetOrigin())})
+				rival := r(ns[strong].GetOrigin())
+				order := es[weak].nackOrder(ours, logicalAddress("k"), nackCandidateDetail(rival, binds[strong]))
+
+				conflict, known := order.hasPredicateConflict(ours.txnID, binds[strong].GetTxnId(), logicalAddress("k"), rival)
 				if (mode == "disjoint" || mode == "other-key-overlap") && (conflict || !known) {
 					t.Fatalf("disjoint fixture failed: conflict=%t evidence=%t", conflict, known)
 				}

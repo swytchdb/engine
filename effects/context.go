@@ -46,6 +46,61 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+type ContextOptions int
+
+// CanSeeInvisibleBinds returns true if the context allows seeing invisible binds.
+// Note: this will not be implemented.
+func (c ContextOptions) CanSeeInvisibleBinds() bool {
+	return c&ContextOptions(SeeInvisibleBinds) != 0
+}
+
+// HasMvccView returns true if transactions have an MVCC view.
+func (c ContextOptions) HasMvccView() bool {
+	return c&ContextOptions(MvccViewOff) == 0
+}
+
+// HasReadObservations returns true if the context allows emitting read observations.
+func (c ContextOptions) HasReadObservations() bool {
+	return c&ContextOptions(EmitReadObservations) != 0
+}
+
+// HasMvccViewStatementScope returns true if the context has an MVCC view with statement scope.
+func (c ContextOptions) HasMvccViewStatementScope() bool {
+	return c&ContextOptions(MvccViewStatementScope) != 0
+}
+
+// HasMvccViewTransactionalScope returns true if the context has an MVCC view with transactional scope.
+func (c ContextOptions) HasMvccViewTransactionalScope() bool {
+	return c&ContextOptions(MvccViewTransactionalScope) != 0
+}
+
+type ContextOption int
+
+const (
+	SeeInvisibleBinds          ContextOption = 1
+	EmitReadObservations       ContextOption = 2
+	MvccViewOff                ContextOption = 4
+	MvccViewStatementScope     ContextOption = 8
+	MvccViewTransactionalScope ContextOption = 16
+)
+
+var (
+	MysqlReadUncommitted = []ContextOption{SeeInvisibleBinds, MvccViewOff}
+	MysqlReadCommitted   = []ContextOption{MvccViewStatementScope}
+	MysqlRepeatableRead  = []ContextOption{MvccViewTransactionalScope}
+	MysqlSerializable    = []ContextOption{MvccViewTransactionalScope, EmitReadObservations}
+)
+
+func ContextWith(options ...ContextOption) ContextOptions {
+	opts := ContextOptions(0)
+
+	for _, o := range options {
+		opts |= ContextOptions(o)
+	}
+
+	return opts
+}
+
 // Context tracks per-key state for dep chaining (Emit) and deferred
 // index update + broadcast (Flush). One Context per command invocation.
 // A context may be reused after Flush or Abort, but is not safe for concurrent use.
@@ -56,7 +111,7 @@ type Context struct {
 	txnID       string
 	keys        map[string]*contextKey
 	pending     *contextChange            // linked pending states retained by this context and its savepoints
-	reads       map[string]*contextChange // transaction-owned first-read NOOPs
+	reads       map[string]*contextChange // transaction-owned first-read markers
 	watchedKeys map[string][]Tip          // live frontier at the first WATCH of each key
 	txSnapshot  *transactionSnapshot      // compact boundary and lazily captured causal history
 	history     historyOverlay
@@ -67,16 +122,24 @@ type Context struct {
 	// filters without subscribing (free misses), and skips chain compaction.
 	// Recording an observation or emitting an effect makes it writable.
 	readOnly bool
+	txnOpts  ContextOptions
+}
+
+type pendingSnapshot struct {
+	tip    Tip
+	effect *pb.Effect
 }
 
 type contextKey struct {
+	address     []byte             // immutable canonical address shared by pending effects
 	change      *contextChange     // latest pending change for this key
-	initialTips *keytrie.TipSet    // tips read from index on first Emit for this key
+	initialTips *keytrie.TipSet    // raw frontier before transactional visibility filtering
+	consumed    *keytrie.TipSet    // dependencies of the first pending effect
 	lastOffset  Tip                // most recently written effect (nodeID + offset)
 	notifies    []*pb.OffsetNotify // all notifies in emit order — every effect must be broadcast for durability
 
 	// Transaction metadata (only populated when inTx)
-	readOnly   bool              // only NoopEffects on this key
+	readOnly   bool              // no data or row writes on this key
 	watched    bool              // true if this key was added via WATCH (SSI fork detection in flushTx)
 	collection pb.CollectionKind // collection kind
 	elementIDs [][]byte          // element IDs touched
@@ -86,11 +149,8 @@ type contextKey struct {
 	shouldNotifyData   bool // an INSERT_OP was the last data-modifying op on this key
 	shouldNotifyDelete bool // a full-key REMOVE was the last data-modifying op
 
-	// Pending peer-subscriber mutations from SubscriptionEffects emitted on this
-	// key. Applied in Flush AFTER updateIndex creates the leaf — the subscriber
-	// set lives on the leaf (leafState.subscribers), so addPeerSubscriber is a
-	// no-op until the leaf exists. The first effect on a key is often the
-	// SubscriptionEffect itself, so applying at Emit time would drop it.
+	// Apply subscriptions after updateIndex creates the leaf required
+	// by the memory store, before broadcasting the change.
 	subOps []subOp
 }
 
@@ -103,7 +163,8 @@ type subOp struct {
 // NewContext creates a new write context bound to the engine.
 func (e *Engine) NewContext() *Context {
 	return &Context{
-		engine: e,
+		engine:  e,
+		txnOpts: ContextWith(MysqlSerializable...),
 	}
 }
 
@@ -116,7 +177,16 @@ func (e *Engine) NewReadOnlyContext() *Context {
 	return &Context{
 		engine:   e,
 		readOnly: true,
+		txnOpts:  ContextWith(MysqlSerializable...),
 	}
+}
+
+func (c *Context) SetTxnOpts(opts ContextOptions) {
+	c.txnOpts = opts
+}
+
+func (c *Context) TxnOpts() ContextOptions {
+	return c.txnOpts
 }
 
 // PendingKeys returns the names of all keys with pending effects in
@@ -181,6 +251,51 @@ func (c *Context) GetSnapshot(key string) (*pb.ReducedEffect, []Tip, error) {
 
 // GetSnapshotInternal uses a complete trie address.
 func (c *Context) GetSnapshotInternal(key string) (*pb.ReducedEffect, []Tip, error) {
+	return c.readSnapshot(key, true)
+}
+
+// ReadForPredicate returns the same transactional view as GetSnapshotInternal
+// without emitting a whole-key read. The caller must certify the result,
+// including absence, with an explicit predicate. Routing reads are covered
+// by the reached leaf's structural and value predicates.
+func (c *Context) ReadForPredicate(key string) (*pb.ReducedEffect, []Tip, error) {
+	return c.readSnapshot(key, false)
+}
+
+// ReadCausalInternal reads committed state without selecting a transaction
+// view for navigation. Preserve local edits and any already selected view.
+// A caller observing the result must pass its returned tips to Emit.
+func (c *Context) ReadCausalInternal(key string) (*pb.ReducedEffect, []Tip, error) {
+	if tracing.Enabled() {
+		_, span := tracing.Tracer().Start(c.TraceCtx(), "effects.read_causal")
+		defer span.End()
+	}
+
+	if c.readErr != nil {
+		return nil, nil, c.readErr
+	}
+
+	if _, pending := c.keys[key]; pending || (c.txSnapshot != nil && c.txSnapshot.views[key] != nil) {
+		return c.ReadForPredicate(key)
+	}
+
+	state, tips, chainLen, err := c.engine.GetSnapshotInternal(key)
+	if err != nil {
+		if c.txSnapshot != nil {
+			c.readErr = err
+		}
+
+		return nil, nil, err
+	}
+
+	if c.txSnapshot != nil {
+		c.markForCompaction(key, state, chainLen)
+	}
+
+	return filterSnapshot(state), tips, nil
+}
+
+func (c *Context) readSnapshot(key string, recordRead bool) (*pb.ReducedEffect, []Tip, error) {
 	if c != nil && c.txSnapshot != nil && slog.Default().Enabled(c.TraceCtx(), slog.LevelDebug) {
 		s := c.txSnapshot
 
@@ -194,7 +309,7 @@ func (c *Context) GetSnapshotInternal(key string) (*pb.ReducedEffect, []Tip, err
 		}()
 	}
 
-	result, tips, err := c.getSnapshot(key)
+	result, tips, err := c.getSnapshot(key, recordRead)
 	if err != nil && c != nil && c.txSnapshot != nil {
 		c.readErr = err
 	}
@@ -202,7 +317,7 @@ func (c *Context) GetSnapshotInternal(key string) (*pb.ReducedEffect, []Tip, err
 	return result, tips, err
 }
 
-func (c *Context) getSnapshot(key string) (*pb.ReducedEffect, []Tip, error) {
+func (c *Context) getSnapshot(key string, recordRead bool) (*pb.ReducedEffect, []Tip, error) {
 	if c == nil {
 		return nil, nil, nil
 	}
@@ -213,15 +328,22 @@ func (c *Context) getSnapshot(key string) (*pb.ReducedEffect, []Tip, error) {
 
 	if tracing.Enabled() {
 		_, snapSpan := tracing.Tracer().Start(c.TraceCtx(), "effects.get_snapshot",
-			trace.WithAttributes(attribute.String("effect.key", key)))
+			trace.WithAttributes(attribute.String("effect.key", tracing.Key(key))))
 		defer snapSpan.End()
 	}
 
 	ck, hasPending := c.keys[key]
+	if c.engine.tier != nil && (hasPending || c.txSnapshot != nil) && c.engine.index.PinInternal(key) {
+		defer c.engine.index.UnpinInternal(key)
+		// A saved view or pending observation can outlive residency of its
+		// committed base. Restore that base before walking the selected tips.
+		c.engine.tryHydrate(key)
+	}
+
 	if !hasPending {
 		// SSI: if we have a snapshot, read from it instead of the live index
 		if c.txSnapshot != nil {
-			return c.getSnapshotFromTx(key)
+			return c.getSnapshotFromTx(key, recordRead)
 		}
 		// No unflushed effects for this key — delegate to committed state.
 		// A definite miss (nothing local, no peer filter admits the key) is
@@ -234,7 +356,7 @@ func (c *Context) getSnapshot(key string) (*pb.ReducedEffect, []Tip, error) {
 		}
 
 		if c.shouldSnapshot(result, chainLen) {
-			if _, err := c.emitStateSnapshot(key, result, tips); err != nil {
+			if err := c.emitStateSnapshot(key, result, tips); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -242,55 +364,44 @@ func (c *Context) getSnapshot(key string) (*pb.ReducedEffect, []Tip, error) {
 		return filterSnapshot(result), tips, nil
 	}
 
-	// Reconstruct from lastOffset merged with index tips. When an SSI
-	// snapshot is active (MULTI/EXEC), use the snapshot to preserve
-	// isolation — concurrent writes must not be visible. Outside SSI,
-	// use the live index so concurrent writes (e.g. XGROUP DESTROY
-	// while a blocking XREADGROUP holds a compaction snapshot) are visible.
-	myTip := ck.lastOffset
-	reconTips := []Tip{myTip}
+	// Emit chains this key's writes to the selected base. A transactional
+	// read starts at that local frontier, even when the live index advances.
+	reconTips := []Tip{ck.lastOffset}
 
-	var baseTips []Tip
+	var view *snapshotReadView
 
 	if c.txSnapshot != nil {
-		ts, err := c.txSnapshot.tips(c.TraceCtx(), key)
-		if err != nil {
+		if err := c.txSnapshot.prepare(c.TraceCtx(), []string{key}); err != nil {
 			return nil, nil, err
 		}
 
-		if ts != nil {
-			// Match getSnapshotFromTx: resolve pending-tx tips to their
-			// pre-tx deps so a later read in the same txn walks the same
-			// committed-as-of-snapshot DAG as the first read did.
-			baseTips = c.engine.resolveTipDeps(ts.Tips())
-		}
-	} else if ts := c.engine.index.ContainsInternal(key); ts != nil {
-		baseTips = ts.Tips()
-	}
-
-	for _, t := range baseTips {
-		if t != myTip {
-			reconTips = append(reconTips, t)
-		}
-	}
-
-	slog.Debug("Context.GetSnapshot: hasPending reconstruct", "key", key,
-		"txn_id", c.txnID, "recon_tips", reconTips)
-	// waitForHorizon=true: client-facing in-txn read. If the walk reaches
-	// an in-horizon bind on the ancestry, block on its resolution before
-	// returning. Without this the read can return a list that excludes a
-	// bind which the very next read (post-promotion) will include —
-	// :incompatible-order on a single key.
-	var view *snapshotReadView
-	if c.txSnapshot != nil {
 		view = c.txSnapshot.views[key]
-		reconTips = append(reconTips, view.anchors[key]...)
 		c.engine.retainReadTips(&c.history, key, reconTips)
+	} else {
+		// Nontransactional pending reads also observe concurrent live writes.
+		for _, tip := range c.engine.index.ContainsInternal(key).Tips() {
+			if tip != ck.lastOffset {
+				reconTips = append(reconTips, tip)
+			}
+		}
 	}
 
-	result, _, err := c.engine.reconstructWithView(key, reconTips, c.txnID, true, view)
+	result, chainLen, err := c.engine.reconstructRead(key, reconTips, c.txnID, view, nil, c.txSnapshot)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if view != nil && c.shouldSnapshot(result, chainLen) {
+		// This materialization includes tentative writes. Its lifetime and
+		// visibility follow this transaction; a rollback discards the affected keys.
+		if c.txSnapshot.checkpoints == nil {
+			c.txSnapshot.checkpoints = make(map[string]*pendingSnapshot)
+		}
+
+		c.txSnapshot.checkpoints[key] = &pendingSnapshot{tip: ck.lastOffset, effect: &pb.Effect{
+			IKey: []byte(key), TxnId: c.txnID,
+			Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: cloneReduced(result)}},
+		}}
 	}
 
 	if c.txSnapshot != nil {
@@ -299,10 +410,9 @@ func (c *Context) getSnapshot(key string) (*pb.ReducedEffect, []Tip, error) {
 		result = filterSnapshot(result)
 	}
 
-	// Return initialTips — these are the committed tips from before our writes.
-	var tips []Tip
-	if ck.initialTips != nil {
-		tips = ck.initialTips.Tips()
+	tips := ck.initialTips.Tips()
+	if c.txSnapshot != nil {
+		tips = ck.consumed.Tips()
 	}
 
 	return result, tips, nil
@@ -372,6 +482,16 @@ func (c *Context) GetSnapshotsInternal(keys []string) ([]*pb.ReducedEffect, erro
 	return results, nil
 }
 
+func (c *Context) markForCompaction(key string, result *pb.ReducedEffect, chainLen int) {
+	if c.shouldSnapshot(result, chainLen) {
+		if c.txSnapshot.compact == nil {
+			c.txSnapshot.compact = make(map[string]bool)
+		}
+
+		c.txSnapshot.compact[key] = true
+	}
+}
+
 func (c *Context) shouldSnapshot(result *pb.ReducedEffect, chainLen int) bool {
 	threshold := 5 + rand.IntN(10)
 	if c.engine.broadcaster == nil {
@@ -383,11 +503,15 @@ func (c *Context) shouldSnapshot(result *pb.ReducedEffect, chainLen int) bool {
 
 // emitStateSnapshot reuses a materialized read, preserving its exact frontier.
 // The caller decides when to publish the resulting non-transactional snapshot.
-func (c *Context) emitStateSnapshot(key string, result *pb.ReducedEffect, tips []Tip) (Tip, error) {
+func (c *Context) emitStateSnapshot(key string, result *pb.ReducedEffect, tips []Tip) error {
 	// The read may alias a cached reduction. Own the emitted state before
 	// recording membership for peers bootstrapping after history reclamation.
 	state := cloneReduced(result)
+
 	state.Subscribers = c.engine.snapshotSubscribers(key)
+	if err := c.engine.subscriptionErr(); err != nil {
+		return err
+	}
 
 	snapshot := &pb.SnapshotEffect{Collection: state.GetCollection(), State: state}
 
@@ -400,33 +524,24 @@ func (c *Context) emitStateSnapshot(key string, result *pb.ReducedEffect, tips [
 		}
 	}
 
-	if err := c.Emit(&pb.Effect{
+	return c.Emit(&pb.Effect{
 		Key: []byte(wireKey(key)), IKey: []byte(key),
 		Kind: &pb.Effect_Snapshot{Snapshot: snapshot},
-	}, tips); err != nil {
-		return Tip{}, err
-	}
-
-	return c.keys[key].lastOffset, nil
+	}, tips)
 }
 
-// getSnapshotFromTx reads a key from the SSI snapshot and emits a NOOP
-// to record the read in the causal log for the Bind's read set.
-func (c *Context) getSnapshotFromTx(key string) (*pb.ReducedEffect, []Tip, error) {
+// Plain reads record a NOOP. Predicate readers emit their own evidence
+// using the same frozen frontier via transactionSnapshot.writeTips.
+func (c *Context) getSnapshotFromTx(key string, recordRead bool) (*pb.ReducedEffect, []Tip, error) {
 	slog.Debug("getSnapshotFromTx: entry", "key", key, "txn_id", c.txnID)
 
-	c.engine.tryHydrate(key)
-
-	tips, err := c.txSnapshot.tips(c.TraceCtx(), key)
-	if err != nil {
+	if err := c.txSnapshot.prepare(c.TraceCtx(), []string{key}); err != nil {
 		return nil, nil, err
 	}
 
-	snapshotTips := tips.Tips()
-
-	tipOffsets := c.engine.resolveTipDeps(snapshotTips)
-
-	tipOffsets = slices.Concat(tipOffsets, c.txSnapshot.views[key].anchors[key])
+	view := c.txSnapshot.views[key]
+	frontier := view.frontiers[key]
+	tipOffsets := slices.Concat(frontier.resolved, view.anchors[key])
 	c.engine.retainReadTips(&c.history, key, tipOffsets)
 
 	var result *pb.ReducedEffect
@@ -434,53 +549,32 @@ func (c *Context) getSnapshotFromTx(key string) (*pb.ReducedEffect, []Tip, error
 	var chainLen int
 
 	if len(tipOffsets) != 0 {
-		// waitForHorizon=true: SSI-snapshot read served back to the client.
-		result, chainLen, err = c.engine.reconstructWithView(key, tipOffsets, c.txnID, true, c.txSnapshot.views[key])
+		var err error
+
+		result, chainLen, err = c.engine.reconstructRead(key, tipOffsets, c.txnID, view, &frontier.resolved, nil)
 		if err != nil {
 			return nil, nil, err
 		}
+		// Freeze the value roots, including any visible anchors. Keep the
+		// original index identity separately for admission.
+		view.frontiers[key] = frontier
+		delete(view.anchors, key)
+		c.engine.retainReadTips(&c.history, key, frontier.resolved)
 	}
 
-	// Publish the already reconstructed committed state before recording the
-	// transaction's observation. The NOOP and subsequent writes build on this
-	// snapshot, so neither commit nor the next read needs to reconstruct it again.
-	// Preserve unfiltered state: expiry is evaluated at each reader's boundary.
-	// An older historical read cannot compact the newer live frontier.
-	if c.shouldSnapshot(result, chainLen) && tipsEqual(snapshotTips, c.engine.index.ContainsInternal(key).Tips()) {
-		maintenance := c.engine.NewContext()
+	snapshotTips := slices.Clone(frontier.resolved)
 
-		maintenance.SetTraceCtx(c.TraceCtx())
-		defer maintenance.Abort()
-
-		frontier := compactTips(slices.Concat(snapshotTips, c.txSnapshot.views[key].anchors[key]))
-
-		snapshot, err := maintenance.emitStateSnapshot(key, result, frontier)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		if err := maintenance.Flush(); err != nil {
-			return nil, nil, err
-		}
-
-		snapshotTips = []Tip{snapshot}
-		c.engine.retainReadTips(&c.history, key, snapshotTips)
-		view := c.txSnapshot.views[key]
-
-		original := view.frontiers[key].compacted
-		if original == nil {
-			original = tips
-		}
-
-		view.frontiers[key] = snapshotFrontier{resolved: snapshotTips, compacted: original}
-		// These anchors are now ancestors of the snapshot; retaining them as
-		// extra roots would force later reads to reopen the covered history.
-		view.anchors[key] = nil
-	}
+	// Keep the observation on its original frontier. A winning bind can
+	// compact this key in its verdict, including any subsequent writes.
+	c.markForCompaction(key, result, chainLen)
 
 	result = filterSnapshotAt(result, c.txSnapshot.expiryAt)
 
-	// Record every successful read, including absence. An empty historical
+	if !recordRead || !c.TxnOpts().HasReadObservations() {
+		return result, snapshotTips, nil
+	}
+
+	// Serializable reads include absence. An empty historical
 	// frontier is still a dependency: omitting it from c.keys would omit it
 	// from SSI validation and the Bind, allowing absent-key write skew.
 	// Emit retains the frozen data frontier, adding only subscription metadata.
@@ -573,6 +667,13 @@ func (c *Context) BeginTx() {
 	}
 }
 
+func (c *Context) RefreshMvccView() {
+	if c.inTx {
+		c.txSnapshot = c.engine.newTransactionSnapshot()
+		c.txSnapshot.history = &c.history // todo: this needed?
+	}
+}
+
 // CheckWatches validates every WATCH before emitting NOOPs on the saved tips.
 func (c *Context) CheckWatches() bool {
 	if len(c.watchedKeys) == 0 {
@@ -622,9 +723,10 @@ func (c *Context) Abort() {
 //
 // Emit takes ownership of eff: it fills causality fields in place and
 // caches the message itself, so the caller must not retain, reuse, or
-// mutate eff (or its submessages) after the call. Byte-slice fields may
-// alias pooled buffers (e.g. RESP parser args) — Emit copies those
-// before caching.
+// mutate eff (or its submessages) after the call. Key and IKey are immutable:
+// callers may share their backing storage and must keep it immutable for
+// every retained reference. Callers with recyclable key buffers must supply
+// stable storage. Data payloads and element IDs may borrow parser buffers.
 //
 // For read-modify-write commands, pass the tip offsets returned by
 // GetSnapshot as snapshotTips so that the first effect depends on the
@@ -647,8 +749,23 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 		return c.readErr
 	}
 
-	key := string(eff.GetIKey())
-	before, exists := c.keys[key]
+	before, exists := c.keys[string(eff.GetIKey())]
+
+	var key string
+	if exists {
+		key = before.change.key
+	} else {
+		key = string(eff.GetIKey())
+	}
+	// The pending per-key chain already follows savepoint restoration.
+	// Compare only predicates in this transaction, never other keys.
+	if obs := eff.GetObservation(); c.inTx && obs != nil {
+		for state := before; state != nil; state = state.change.before {
+			if prior := state.change.observation; prior != nil && prior.GetTxnId() == c.txnID && proto.Equal(prior.GetObservation(), obs) {
+				return nil
+			}
+		}
+	}
 	// The first pending change holds its selected ancestry through publication
 	// or rollback. A retained savepoint can replay that change after Flush.
 	retainAdmission := !exists
@@ -683,7 +800,7 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 
 	if tracing.Enabled() {
 		_, emitSpan := tracing.Tracer().Start(c.TraceCtx(), "effects.emit",
-			trace.WithAttributes(attribute.String("effect.key", key)))
+			trace.WithAttributes(attribute.String("effect.key", tracing.Key(key))))
 		defer emitSpan.End()
 	}
 
@@ -707,9 +824,23 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	}
 
 	if !exists {
-		var tips *keytrie.TipSet
-		if watched || len(snapshotTips) > 0 && snapshotTips[0] != nil {
+		var (
+			tips *keytrie.TipSet
+			view *snapshotReadView
+		)
+		if !watched && c.txSnapshot != nil {
+			view = c.txSnapshot.views[key]
+		}
+
+		explicit := len(snapshotTips) > 0 && snapshotTips[0] != nil
+		if watched || explicit {
 			tips = keytrie.NewTipSet(snapshotTips[0]...)
+			// A caller can supply a frontier from a different observation.
+			if view != nil && !tipsEqual(snapshotTips[0], view.frontiers[key].resolved) {
+				view = nil
+			}
+		} else if view != nil {
+			tips = view.frontiers[key].index
 		} else if c.txSnapshot != nil {
 			selected, err := c.txSnapshot.writeTips(c.TraceCtx(), key)
 			if err != nil {
@@ -725,33 +856,45 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 			tips = c.engine.index.ContainsInternal(key)
 		}
 
+		consumed := tips
+		if view != nil {
+			tips = view.frontiers[key].index
+			if !explicit {
+				consumed = keytrie.NewTipSet(slices.Concat(view.frontiers[key].resolved, view.anchors[key])...)
+			}
+		} else if !watched {
+			if resolved := c.engine.resolveTipDeps(tips.Tips()); !slices.Equal(resolved, tips.Tips()) {
+				consumed = keytrie.NewTipSet(resolved...)
+			}
+		}
+
 		if !watched && (c.inTx || len(snapshotTips) > 0 && snapshotTips[0] != nil) {
 			// Subscribing after an observation creates metadata outside the observed
 			// data frontier. Consume those subscription tips as well: leaving
 			// them orphaned loses the shared causal base and can make future
 			// retries abort forever on an already-spoken subscription tip.
 			// Never adopt newer data, binds, or snapshots from the live index.
-			deps := append([]Tip(nil), tips.Tips()...)
+			var subscriptions []Tip
+
 			for _, tip := range c.engine.index.ContainsInternal(key).Tips() {
 				if parent, ok := c.engine.effectCache.Get(tip); ok && parent.GetSubscription() != nil {
-					deps = append(deps, tip)
+					subscriptions = append(subscriptions, tip)
 				}
 			}
 
-			if len(deps) != 0 {
-				tips = keytrie.NewTipSet(deps...)
+			if len(subscriptions) != 0 {
+				tips = keytrie.NewTipSet(slices.Concat(tips.Tips(), subscriptions)...)
+				consumed = keytrie.NewTipSet(slices.Concat(consumed.Tips(), subscriptions)...)
 			}
 		}
 
 		ck.initialTips = tips
 		ck.readOnly = c.inTx
-
-		if watched {
-			eff.Deps = toPbRefs(tips.Tips())
-		} else if tips != nil {
-			tipOffsets := tips.Tips()
-			// Exclude tentative values, retaining observed NOOPs as dependencies.
-			eff.Deps = toPbRefs(c.engine.resolveTipDeps(tipOffsets))
+		// A read can stage a snapshot before BeginTx. Its dependencies
+		// remain the consumed frontier of any later bind on this key.
+		ck.consumed = consumed
+		if c.inTx || tips != nil {
+			eff.Deps = toPbRefs(consumed.Tips())
 		}
 	} else {
 		eff.Deps = []*pb.EffectRef{toPbRef(ck.lastOffset)}
@@ -817,14 +960,12 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 		CompressEffectValues(eff)
 	}
 
-	// Own the byte slices before caching: handler-built effects carry
-	// []byte fields that alias pooled parser buffers, which are recycled
-	// after the command returns while the cached message lives on in the
-	// vertex pool. Only those fields need copying — the message structs
-	// are built fresh per call (Emit already mutated them in place above,
-	// so sharing one across calls was never legal), so a full reflective
-	// proto.Clone here just duplicated every submessage and payload.
-	// A just-compressed raw value is already owned (fresh codec output).
+	if !exists {
+		ck.address = eff.GetIKey()
+	}
+
+	eff.IKey = ck.address
+	eff.Key = keytrie.WireKeyBytes(ck.address)
 	ownEffectBytes(eff)
 
 	offset, notify, err := c.rawEmit(eff)
@@ -841,7 +982,7 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 
 	// Defer peer-subscriber tracking to Flush: the subscriber set lives on the
 	// key's leaf, which updateIndex only creates at Flush time. Self-subscribes
-	// are filtered inside addPeerSubscriber when applied.
+	// are filtered inside changePeer when applied.
 	if sub := eff.GetSubscription(); sub != nil && !sub.GetEphemeral() {
 		ck.subOps = append(ck.subOps, subOp{
 			peer:        pb.NodeID(sub.GetSubscriberNodeId()),
@@ -850,6 +991,14 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	}
 
 	c.recordChange(key, before, ck, offset)
+
+	if c.inTx && eff.GetObservation() != nil {
+		c.pending.observation = eff
+		if !exists {
+			// The first predicate is itself the retained read marker.
+			c.pending.readTxn = c.txnID
+		}
+	}
 
 	retainAdmission = false
 
@@ -862,9 +1011,6 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 // Snapshot's ReducedEffect may share slices with cached effects, but
 // cache memory is immutable and never recycled, so aliasing it is safe.
 func ownEffectBytes(eff *pb.Effect) {
-	eff.Key = bytes.Clone(eff.GetKey())
-
-	eff.IKey = bytes.Clone(eff.GetIKey())
 	switch k := eff.GetKind().(type) {
 	case *pb.Effect_Data:
 		d := k.Data
@@ -912,14 +1058,14 @@ func ownPredicateBytes(p *pb.Predicate) {
 
 // applySubOps applies a key's deferred peer-subscriber mutations after its leaf
 // has been created by updateIndex.
-func (c *Context) applySubOps(key string, ck *contextKey) {
+func (c *Context) applySubOps(key string, ck *contextKey) error {
 	for _, op := range ck.subOps {
-		if op.unsubscribe {
-			c.engine.removePeerSubscriber(key, op.peer)
-		} else {
-			c.engine.addPeerSubscriber(key, op.peer)
+		if err := c.engine.changePeer(key, op.peer, !op.unsubscribe); err != nil {
+			return err
 		}
 	}
+
+	return nil
 }
 
 // rawEmit is the core write path: serialize, write to log, cache, and
@@ -985,9 +1131,12 @@ func (c *Context) Flush() error {
 	}
 
 	if tracing.Enabled() {
-		_, flushSpan := tracing.Tracer().Start(c.TraceCtx(), "effects.flush",
+		previous := c.traceCtx
+		ctx, flushSpan := tracing.Tracer().Start(c.TraceCtx(), "effects.flush",
 			trace.WithAttributes(attribute.Int("flush.keys", len(c.keys))))
-		defer flushSpan.End()
+
+		c.traceCtx = ctx
+		defer func() { c.traceCtx = previous; flushSpan.End() }()
 	}
 
 	// Pace only contexts that published effects. An empty/read-only flush must
@@ -1042,14 +1191,17 @@ func (c *Context) flushNonTx() error {
 
 		if tracing.Enabled() {
 			_, idxSpan := tracing.Tracer().Start(c.TraceCtx(), "flush.update_index",
-				trace.WithAttributes(attribute.String("effect.key", key)))
+				trace.WithAttributes(attribute.String("effect.key", tracing.Key(key))))
 			defer idxSpan.End()
 		}
 
 		slog.Debug("Flush: updating index", "key", key, "offset", ck.lastOffset)
 		c.publishPending(ck)
 		c.engine.updateIndex(key, ck.initialTips, ck.lastOffset)
-		c.applySubOps(key, ck)
+
+		if err := c.applySubOps(key, ck); err != nil {
+			return err
+		}
 
 		if c.engine.broadcaster != nil {
 			var bcastTrace []byte
@@ -1057,7 +1209,7 @@ func (c *Context) flushNonTx() error {
 			if tracing.Enabled() {
 				bcastCtx, bcastSpan := tracing.Tracer().Start(c.TraceCtx(), "flush.broadcast",
 					trace.WithAttributes(
-						attribute.String("effect.key", key),
+						attribute.String("effect.key", tracing.Key(key)),
 						attribute.Int("flush.mode", int(mode)),
 						attribute.Int("flush.notifies", len(ck.notifies)),
 					))
@@ -1170,7 +1322,8 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	c.inTx = false
 
 	c.releaseReadMarkers()
-	readSnapshot := c.txSnapshot
+
+	compact := c.txSnapshot.compact
 
 	c.txSnapshot = nil
 	if len(c.keys) == 0 {
@@ -1208,59 +1361,19 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		}
 	}
 
-	// A changed frontier can contain only observations or compaction. Validate
-	// writes, not tip identity; retain the promises made for consumed binds.
-	var spokenBinds []Tip
-
+	// Validate the observed frontier, including newly bound observations.
+	// An old tip retained alongside its descendant is not a new arrival.
 	admissionChecks := make(map[string]*observationCheck, len(c.keys))
 
 	for key, ck := range c.keys {
-		check := c.engine.newAdmissionCheck(key, ck.initialTips.Tips(), c.txnID, ck.lastOffset)
+		// Only dependencies of the proposed bind are already observed.
+		// A bind hidden by the horizon may have received our response and
+		// must still be checked against this transaction before publication.
+		check := c.engine.newAdmissionCheck(key, ck.consumed.Tips(), c.txnID, ck.lastOffset)
 
 		admissionChecks[key] = check
 		if check.changed() {
 			return c.rejectAdmission(key, check)
-		}
-
-		if c.engine.spokenBinds != nil {
-			var compacted *keytrie.TipSet
-
-			if readSnapshot != nil {
-				if view := readSnapshot.views[key]; view != nil {
-					compacted = view.frontiers[key].compacted
-				}
-			}
-
-			for _, frontier := range []*keytrie.TipSet{ck.initialTips, compacted} {
-				for _, t := range frontier.Tips() {
-					if binds, spoken := c.engine.spokenBinds.Get(t, 0); spoken {
-						spokenBinds = append(spokenBinds, binds.snapshot()...)
-					}
-				}
-			}
-		}
-	}
-
-	if len(spokenBinds) > 0 {
-		// Reuse the NACK conflict check's DAG walk over our actual emitted
-		// dependencies. Including P alone is not enough: every known consumer
-		// of P must be in our past, even if ingestion has not indexed it yet.
-		candidate := &pendingTxn{keys: make([]pendingTxnKey, 0, len(c.keys))}
-		for _, ck := range c.keys {
-			candidate.keys = append(candidate.keys, pendingTxnKey{newTip: ck.lastOffset})
-		}
-
-		if !c.engine.reachesFromTx(candidate, spokenBinds...) {
-			slog.Debug("flushTx: pre-flight aborting, spoken bind is not an ancestor",
-				"binds", spokenBinds)
-
-			for _, ck := range c.keys {
-				c.engine.pendingTxTips.Delete(ck.lastOffset)
-			}
-
-			c.reset()
-
-			return ErrTxnAborted
 		}
 	}
 
@@ -1272,17 +1385,15 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	// bind, instead of starting an independent ingestion for every mutation.
 	for key, ck := range c.keys {
 		c.publishPending(ck)
-		c.engine.updateIndex(key, ck.initialTips, ck.lastOffset)
-		c.applySubOps(key, ck)
+		c.engine.updateIndex(key, ck.consumed, ck.lastOffset)
 
-		// Register as pending tx tip
-		var preTxDeps []Tip
-		if ck.initialTips != nil {
-			preTxDeps = ck.initialTips.Tips()
+		if err := c.applySubOps(key, ck); err != nil {
+			return err
 		}
 
+		// Register as pending tx tip
 		if eff, _ := c.engine.effectCache.Get(ck.lastOffset); eff.GetNoop() == nil {
-			c.engine.pendingTxTips.Store(ck.lastOffset, preTxDeps)
+			c.engine.pendingTxTips.Store(ck.lastOffset, ck.consumed.Tips())
 		}
 
 		if c.engine.broadcaster != nil {
@@ -1309,13 +1420,9 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 	pendingKeys := make([]pendingTxnKey, 0, len(c.keys))
 	for key, ck := range c.keys {
-		var consumedTips []Tip
-		if ck.initialTips != nil {
-			// Match the data effect's value base, retaining causal observations
-			// while substituting tentative writes. A consumed NOOP does not
-			// imply that its transaction's future bind has been observed.
-			consumedTips = c.engine.resolveTipDeps(ck.initialTips.Tips())
-		}
+		// Use precisely the dependencies emitted before certification, even
+		// if the horizon or pending tip set has since changed.
+		consumedTips := ck.consumed.Tips()
 
 		kb := &pb.TransactionalBindEffect_KeyBind{
 			Key:          []byte(key),
@@ -1363,6 +1470,10 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	// Freeze the participant set before publishing the bind. Replication and
 	// the verdict's competition-closure accounting use this exact membership.
 	subscribers := c.collectSubscribers()
+	if err := c.engine.subscriptionErr(); err != nil {
+		return err
+	}
+
 	slices.Sort(subscribers)
 
 	bind.Subscribers = &pb.SubscriberSet{NodeIds: make([]uint64, len(subscribers))}
@@ -1389,14 +1500,34 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 	// Incoming responders must see either the prior frontier or the published
 	// bind on every key together with its pending priority record.
-	nodeLock := c.takeNodeLock()
+	// Validate without nodeMu. Only compare immutable frontier identities
+	// at publication. If a response won the race, revalidate its delta outside
+	// the lock before attempting to publish again.
+	var nodeLock *nodeLockGuard
 
-	for key, check := range admissionChecks {
-		if check.changed() {
-			nodeLock.release()
-
-			return c.rejectAdmission(key, check)
+	for {
+		for key, check := range admissionChecks {
+			if check.changed() {
+				return c.rejectAdmission(key, check)
+			}
 		}
+
+		nodeLock = c.takeNodeLock()
+		current := true
+
+		for key, check := range admissionChecks {
+			if c.engine.index.ContainsInternal(key) != check.frontier {
+				current = false
+
+				break
+			}
+		}
+
+		if current {
+			break
+		}
+
+		nodeLock.release()
 	}
 
 	bindOffset := c.engine.nextOffset()
@@ -1424,15 +1555,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	if c.engine.broadcaster != nil {
 		bindNotify = notifyWithFrame(bindOffset, bindEff, frame, c.TraceCtx())
 	}
-	defer func() {
-		// The normal path drains replies before deciding the transaction. This
-		// fallback only recovers leftover history; an ingestion failure must not
-		// turn an already-published commit into a retryable failure.
-		if _, err := c.engine.ingestNackBatch(ptxn.takeDeferredNacks()); err != nil {
-			slog.Error("flushTx: deferred NACK ingestion failed", "bind_offset", bindOffset, "error", err)
-		}
-	}()
-
 	// Step 5: Replicate to the frozen bind-time subscribers.
 	decision := txnStateCommitted
 	responded := map[uint64]bool{uint64(c.engine.nodeID): true}
@@ -1465,17 +1587,13 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 				horizonRegistered = true
 			}
-			// Replicate to all subscribers concurrently, collect responses.
-			// Per the TLA+ spec (ExactlyOnce.CommitPop): commit requires
-			// every subscriber to respond (ACK or NACK). A peer that ACK'd
-			// has committed via the "once you've spoken" invariant to NACK
-			// any subsequent competing bind on this key. A peer we couldn't
-			// reach hasn't made that commitment, so we cannot rely on it
-			// to enforce AtMostOneCommit.
+			// Dead subscribers stay on the bind and in history accounting.
+			// Only a received ACK or NACK clears their obligation.
 			type replicaResult struct {
-				subID pb.NodeID
-				nacks []*pb.NackNotify
-				err   error
+				subID   pb.NodeID
+				replied bool
+				nacks   []*pb.NackNotify
+				err     error
 			}
 
 			// Marshal the bind notify once: the proto body is identical for
@@ -1490,9 +1608,18 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 			results := make([]replicaResult, len(subscribers))
 
 			var wg sync.WaitGroup
-			wg.Add(len(subscribers))
+
+			var replication trace.Span
+			if tracing.Enabled() {
+				_, replication = tracing.Tracer().Start(c.TraceCtx(), "bind.replication")
+			}
 
 			for i, subID := range subscribers {
+				if health := c.engine.rttProvider; health != nil && health.DeclaredDead(subID) {
+					continue
+				}
+
+				wg.Add(1)
 				go func(idx int, target pb.NodeID) {
 					defer wg.Done()
 
@@ -1510,13 +1637,15 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 						nacks, err = c.engine.broadcaster.ReplicateMarshalled(bindNotify, bindBody, target)
 					}
 
-					results[idx] = replicaResult{subID: target, nacks: nacks, err: err}
+					results[idx] = replicaResult{subID: target, replied: err == nil, nacks: nacks, err: err}
 				}(i, subID)
 			}
 
 			wg.Wait()
 
-			responseCount := 0
+			if replication != nil {
+				replication.End()
+			}
 
 			for _, res := range results {
 				if res.err != nil {
@@ -1525,22 +1654,30 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 					continue
 				}
 
-				responseCount++
+				if !res.replied {
+					continue
+				}
+
 				responded[uint64(res.subID)] = true
 
 				ptxn.responses = append(ptxn.responses, res.nacks...)
 			}
-			// Ingest all responses before evaluating: the origin of a better
-			// priority bind may supply evidence absent from earlier replies.
-			ptxn.responses = append(ptxn.responses, ptxn.takeDeferredNacks()...)
-			verdicts, verdictErr := c.engine.ingestNackBatch(ptxn.responses)
+
+			// Certify against the frontier returned by this fan-out.
+			var certification trace.Span
+			if tracing.Enabled() {
+				_, certification = tracing.Tracer().Start(c.TraceCtx(), "bind.certification", trace.WithAttributes(attribute.Int("nacks", len(ptxn.responses))))
+			}
+
+			groups := c.engine.groupNacks(ptxn.responses)
+			verdicts, verdictErr := c.engine.receiveFrontiers(advertisedFrontiers(groups))
 
 			decision = txnStateAmbiguous
 
-			if responseCount == len(subscribers) {
+			if c.engine.canCertify(subscribers, responded) {
 				err := verdictErr
 				if err == nil {
-					defeatedSet, err = c.engine.evaluateNacksWithVerdicts(ptxn, c.engine.groupNacks(ptxn.responses), verdicts)
+					defeatedSet, err = c.engine.evaluateNacksWithVerdicts(ptxn, groups, verdicts)
 				}
 
 				switch {
@@ -1553,6 +1690,10 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 				}
 
 				slog.Debug("flushTx: priority evaluation", "bind_offset", bindOffset, "state", decision, "error", err)
+			}
+
+			if certification != nil {
+				certification.End()
 			}
 		}
 	}
@@ -1572,10 +1713,19 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		}
 	}
 
+	var outstanding *pb.SubscriberSet
+	if decision == txnStateCommitted {
+		outstanding = c.engine.verdictOutstanding(bindOffset, defeatedSet, ptxn.proofSources, responded)
+		// The origin is included in responded. Missing replies require
+		// an explicit record of the remaining competition.
+		if len(responded) < len(subscribers)+1 && outstanding == nil {
+			decision = txnStateAmbiguous
+		}
+	}
+
 	if decision == txnStateCommitted {
 		verdicts := make(map[string]pb.Verdict, 1+len(defeatedSet))
 		verdicts[c.txnID] = pb.Verdict_WON
-		outstanding := c.engine.verdictOutstanding(bindOffset, defeatedSet, ptxn.proofSources, responded)
 
 		// Cache the computed outcomes on our keys and the defeated
 		// binds' keys. Readers and deferred responses can reuse this
@@ -1615,8 +1765,23 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 			}
 		}
 
+		var roots []string
+
+		for key := range compact {
+			if _, emit := emitKeys[key]; emit && compact[key] {
+				roots = append(roots, key)
+			}
+		}
+
+		view := c.engine.verdictView(roots, &pb.SnapshotEffect{TxnVerdicts: verdicts, OutstandingSubscribers: outstanding}, nil)
+
 		for key := range emitKeys {
-			if err := c.engine.emitSnapshot(key, verdicts, proof, outstanding); err != nil {
+			var stateView *snapshotReadView
+			if compact[key] {
+				stateView = view
+			}
+
+			if err := c.engine.publishVerdict(key, verdicts, proof, outstanding, stateView); err != nil {
 				decision = txnStateAmbiguous
 
 				slog.Warn("flushTx: emitSnapshot for verdict failed",
@@ -1853,7 +2018,7 @@ func notifyWithFrame(offset Tip, eff *pb.Effect, wireData []byte, traceCtx conte
 	notify := &pb.OffsetNotify{
 		Origin:     toPbRef(offset),
 		Hlc:        eff.GetHlc(),
-		Key:        bytes.Clone(eff.GetKey()),
+		Key:        wireData[4 : 4+len(eff.GetKey()) : 4+len(eff.GetKey())],
 		Deps:       eff.GetDeps(),
 		EffectData: wireData,
 	}

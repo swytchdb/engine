@@ -73,8 +73,8 @@ func NewEngine(cfg EngineConfig) *Engine {
 }
 
 // OpenEngine restores local effects before returning an engine ready to serve.
-// A new incarnation ID is minted on every start; restored effects keep their
-// original IDs, so the new offset sequence never reuses a persisted identity.
+// A data directory owns one identity. Restore its subscriptions and reserve
+// effect IDs before any peer can send traffic to the new process.
 func OpenEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	e := newEngine(cfg)
 	if cfg.DataDir == "" {

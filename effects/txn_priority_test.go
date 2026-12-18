@@ -448,7 +448,7 @@ func TestPriorityReconstructionRetainsPerKeyVerdicts(t *testing.T) {
 
 	anchors, verdicts, err := e.bindKeyClosureFrom([]string{"k"}, func(string) ([]Tip, error) {
 		return []Tip{loser}, nil
-	}, true, walks)
+	}, walks)
 	if err != nil {
 		t.Fatal(err)
 	}

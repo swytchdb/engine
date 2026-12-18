@@ -224,7 +224,7 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify, wireData []byte) *Replic
 		remoteCtx := tracing.ExtractFromBytes(notify.GetTraceContext())
 
 		_, sendSpan = tracing.Tracer().Start(remoteCtx, "replication.send",
-			trace.WithAttributes(attribute.String("effect.key", string(notify.GetKey()))))
+			trace.WithAttributes(attribute.String("effect.key", tracing.Key(string(notify.GetKey())))))
 		defer sendSpan.End()
 	}
 

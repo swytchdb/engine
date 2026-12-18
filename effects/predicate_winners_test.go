@@ -335,13 +335,6 @@ func TestPredicateLocalWinners(t *testing.T) {
 						if !errors.Is(err, ErrTxnAborted) {
 							t.Errorf("overlapping remote conditional insert: %v", err)
 						}
-					} else if tc.schedule == "stale" {
-						// TODO: Revisit this expectation if spoken-bind admission becomes
-						// predicate-aware. The stale writer omits the local winners' binds
-						// from its ancestry, so it aborts even though its row is disjoint.
-						if !errors.Is(err, ErrTxnAborted) {
-							t.Errorf("stale disjoint remote insert: got %v, want ErrTxnAborted", err)
-						}
 					} else if err != nil {
 						t.Errorf("remote conditional insert: %v", err)
 					} else {

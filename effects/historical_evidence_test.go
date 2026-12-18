@@ -92,7 +92,7 @@ func TestHistoricalReadRetainsLiveCompetition(t *testing.T) {
 
 				tips := slices.Concat(v.frontiers[logicalAddress("winner")].resolved, v.anchors[logicalAddress("winner")])
 
-				result, _, err := e.reconstructWithView(logicalAddress("winner"), tips, "reader", true, v)
+				result, _, err := e.reconstructWithView(logicalAddress("winner"), tips, "reader", v)
 				if err != nil || string(result.GetScalar().GetRaw()) != wantValue {
 					t.Fatalf("value=%q error=%v, want %q", result.GetScalar().GetRaw(), err, wantValue)
 				}
@@ -160,7 +160,7 @@ func TestHistoricalMembershipPreservesEquivalentFrozenProof(t *testing.T) {
 	// Exercise ordinary reconstruction at the selected historical frontier.
 	// The state snapshot and its retained proof must not reopen reclaimed data.
 	tips := slices.Concat(view.frontiers[logicalAddress("a")].resolved, view.anchors[logicalAddress("a")])
-	if _, _, err := e.reconstructWithView(logicalAddress("a"), tips, "reader", true, view); err != nil {
+	if _, _, err := e.reconstructWithView(logicalAddress("a"), tips, "reader", view); err != nil {
 		t.Fatalf("historical reconstruction reopened reclaimed history: %v", err)
 	}
 }

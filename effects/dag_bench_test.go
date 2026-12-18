@@ -78,3 +78,22 @@ func BenchmarkDAGPrepare(b *testing.B) {
 		}
 	}
 }
+
+// Keep history depth fixed and look up the last projection of a wide bind.
+func BenchmarkDAGBindProjection(b *testing.B) {
+	for _, width := range []int{1, 16, 64, 256, 1024} {
+		b.Run(fmt.Sprint(width), func(b *testing.B) {
+			e, key, tip := completedClosureFixture(b, width)
+			b.ReportAllocs()
+
+			for b.Loop() {
+				d := newDag(e, key, "")
+
+				nodes, err := d.bindEvidence([]Tip{tip})
+				if err != nil || len(nodes) != 3 {
+					b.Fatalf("collected %d effects, err=%v", len(nodes), err)
+				}
+			}
+		})
+	}
+}

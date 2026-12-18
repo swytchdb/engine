@@ -67,10 +67,8 @@ func (b *frontierBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]by
 	return nil, ErrEffectNotFound
 }
 
-// Replay answers what state is visible; collection advertises fetchable ancestry;
-// ingestion makes that ancestry locally available. Their outputs differ, but
-// collection must cover replay, and ingestion must recover every available ref
-// collection advertises. Neither may mistake an exhausted branch for convergence.
+// NACKs advertise tips. Closure collects available history, while replay must
+// independently choose a common state and work without its folded history.
 func TestNackWalkersDependencyFrontier(t *testing.T) {
 	cases := []nackFrontierCase{
 		{
@@ -298,52 +296,33 @@ func checkNackFrontier(t *testing.T, tc nackFrontierCase, reverseTips, reverseDe
 		tips = append(tips, tips...)
 	}
 
-	chain := local.collectCausalChain(logicalAddress("k"), tips)
-	advertised := make(map[Tip]bool)
-
-	for _, entry := range chain {
-		if advertised[r(entry)] {
-			t.Errorf("duplicate advertised ref: %v", r(entry))
-		}
-
-		advertised[r(entry)] = true
-	}
-
 	nack := &pb.NackNotify{Key: []byte("k")}
 	for _, tip := range tips {
 		nack.TipDetails = append(nack.TipDetails, &pb.NackTipDetail{Ref: toPbRef(tip)})
 	}
-	// No prefetch list: require the synchronous walk to discover ancestry.
-	_ = remote.ingestNackTips(nack)
 
-	for tip := range advertised {
-		if !bc.fetched[tip] {
-			t.Errorf("ingestion never attempted advertised ref %v", tip)
-		}
-
-		if _, available := bc.fetchable[tip]; available {
-			if _, cached := remote.effectCache.Get(tip); !cached {
-				t.Errorf("ingestion omitted available advertised ref %v", tip)
-			}
-		}
+	if err := remote.HandleNack(nack); err != nil {
+		t.Fatal(err)
 	}
 
 	for _, name := range tc.required {
-		if !advertised[ref(name)] || !bc.fetched[ref(name)] {
-			t.Errorf("required ancestry %s: advertised=%t fetched=%t", name, advertised[ref(name)], bc.fetched[ref(name)])
+		if !bc.fetched[ref(name)] {
+			t.Errorf("required ancestry %s was not fetched", name)
 		}
 	}
 
 	for _, name := range tc.skipped {
-		if advertised[ref(name)] || bc.fetched[ref(name)] {
-			t.Errorf("unneeded ancestry %s: advertised=%t fetched=%t", name, advertised[ref(name)], bc.fetched[ref(name)])
+		if bc.fetched[ref(name)] {
+			t.Errorf("fetched unrelated ancestry %s", name)
 		}
 	}
 
 	for _, name := range tc.exhausted {
 		tip := ref(name)
-		if advertised[tip] || !bc.fetched[tip] {
-			t.Errorf("closure boundary %s: advertised=%t fetched=%t", name, advertised[tip], bc.fetched[tip])
+		// The peer has no explicit root marker, so closure can discover
+		// exhaustion by asking. Reconstruction must still succeed locally.
+		if !bc.fetched[tip] {
+			t.Errorf("closure treated the snapshot as a reclamation marker for %s", name)
 		}
 
 		if _, resident := remote.effectCache.Get(tip); resident {
@@ -352,8 +331,8 @@ func checkNackFrontier(t *testing.T, tc nackFrontierCase, reverseTips, reverseDe
 	}
 
 	// Disable fetching so reconstruction cannot silently repair ingestion or
-	// depend on history below the common snapshot. Closure has exhausted those
-	// boundaries; their payloads deliberately remain unavailable.
+	// depend on history below the common snapshot. The folded payloads deliberately
+	// remain unavailable throughout ingestion and replay.
 	remote.broadcaster = nil
 	for _, engine := range []*Engine{local, remote} {
 		d := newDag(engine, logicalAddress("k"), "")
@@ -376,12 +355,12 @@ func checkNackFrontier(t *testing.T, tc nackFrontierCase, reverseTips, reverseDe
 		}
 
 		for tip := range d.nodes {
-			if !advertised[tip] {
-				t.Errorf("replay requires unadvertised ref %v", tip)
+			if _, ok := remote.effectCache.Get(tip); !ok {
+				t.Errorf("closure missed a replay dependency %v", tip)
 			}
 		}
 
-		got, _, err := engine.reconstruct(logicalAddress("k"), tips, "", false)
+		got, _, err := engine.reconstruct(logicalAddress("k"), tips, "")
 		if err != nil {
 			t.Fatal(err)
 		}

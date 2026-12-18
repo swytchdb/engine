@@ -132,7 +132,7 @@ func TestMVCCReconstructsCompactedHistoricalFrontiers(t *testing.T) {
 					t.Fatalf("historical tips for %s: %v, %v", key, tips, err)
 				}
 
-				got, _, err := e.reconstructWithView(internal, tips.Tips(), "reader", true, s.views[internal])
+				got, _, err := e.reconstructWithView(internal, tips.Tips(), "reader", s.views[internal])
 				if err != nil || string(got.GetScalar().GetRaw()) != "old-"+key {
 					t.Fatalf("reconstructed %s: %v, %v", key, got, err)
 				}
@@ -165,7 +165,7 @@ func TestMVCCHistoricalFrontierIgnoresCrossKeyObservations(t *testing.T) {
 		t.Fatalf("historical tips contain another key: %v, %v", tips, err)
 	}
 
-	got, _, err := e.reconstructWithView(logicalAddress("a"), tips, "reader", false, nil)
+	got, _, err := e.reconstructWithView(logicalAddress("a"), tips, "reader", nil)
 	if err != nil || string(got.GetScalar().GetRaw()) != "old-a" {
 		t.Fatalf("reconstructed: %v, %v", got, err)
 	}
@@ -188,7 +188,7 @@ func TestMVCCReconstructionStillRequiresValueHistory(t *testing.T) {
 		t.Fatalf("frontier selection demanded value history: %v, %v", tips, err)
 	}
 
-	if _, _, err := e.reconstructWithView(logicalAddress("a"), tips, "reader", false, nil); err == nil {
+	if _, _, err := e.reconstructWithView(logicalAddress("a"), tips, "reader", nil); err == nil {
 		t.Fatalf("reconstruction hid required missing history: %v", err)
 	}
 }
@@ -246,7 +246,7 @@ func TestMVCCTemporalChoiceSurvivesEvidenceTightening(t *testing.T) {
 			if included {
 				var err error
 
-				s.clocks, err = s.clocks.Before(stn.Sample{Domain: 1, Tick: 600}, effectSample(eff))
+				s.clocks, err = s.clocks.Before(stn.Sample{Domain: 1, Tick: 600}, effectSample(tip, eff))
 				if err != nil {
 					t.Fatal(err)
 				}

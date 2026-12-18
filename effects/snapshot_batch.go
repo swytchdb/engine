@@ -25,7 +25,6 @@ package effects
 
 import (
 	"context"
-	"errors"
 	"maps"
 	"slices"
 
@@ -37,15 +36,16 @@ import (
 // pointers are immutable; validating them after reconstruction detects changes
 // during discovery or materialization without copying the entire key index.
 type snapshotReadView struct {
-	engine     *Engine
-	ctx        context.Context
-	frontiers  map[string]snapshotFrontier
-	invisible  map[string]bool
-	anchors    map[string][]Tip // every key in the closure, including keys without anchors
-	verdicts   verdictMap
-	lost       map[string]struct{}
-	walked     map[string]int
-	historical bool // report reconstruction uses recorded ancestry only
+	engine       *Engine
+	ctx          context.Context
+	frontiers    map[string]snapshotFrontier
+	invisible    map[string]bool
+	sawInvisible bool
+	anchors      map[string][]Tip // every key in the closure, including keys without anchors
+	verdicts     verdictMap
+	lost         map[string]struct{}
+	walked       map[string]int
+	historical   bool // report reconstruction uses recorded ancestry only
 }
 
 // Keep the captured index identity and its resolved tips together. Historical
@@ -53,9 +53,6 @@ type snapshotReadView struct {
 type snapshotFrontier struct {
 	index    *keytrie.TipSet
 	resolved []Tip
-	// A read-created snapshot preserves bind promises made for its original
-	// frontier, even if a savepoint rolls back the transaction's read marker.
-	compacted *keytrie.TipSet
 }
 
 func newSnapshotReadView(e *Engine, ctx context.Context) *snapshotReadView {
@@ -86,8 +83,7 @@ func (v *snapshotReadView) capture(key string) ([]Tip, error) {
 	return frontier.resolved, nil
 }
 
-// Freeze visibility decisions too: horizon completion need not change a key's
-// tips. A changed decision invalidates the entire batch at validation time.
+// A horizon transition cannot change visibility halfway through a read.
 func (v *snapshotReadView) isInvisible(txn string) bool {
 	if v.historical {
 		return false
@@ -103,6 +99,8 @@ func (v *snapshotReadView) isInvisible(txn string) bool {
 		v.invisible[txn] = invisible
 	}
 
+	v.sawInvisible = v.sawInvisible || invisible
+
 	return invisible
 }
 
@@ -114,12 +112,6 @@ func (v *snapshotReadView) valid() bool {
 	for key, frontier := range v.frontiers {
 		if v.engine.index.ContainsInternal(key) != frontier.index ||
 			!tipsEqual(frontier.resolved, v.engine.resolveTipDeps(frontier.index.Tips())) {
-			return false
-		}
-	}
-
-	for txn, invisible := range v.invisible {
-		if invisible != (v.engine.horizon != nil && v.engine.horizon.IsInvisible(txn)) {
 			return false
 		}
 	}
@@ -141,7 +133,7 @@ func (v *snapshotReadView) discoverWithEvidence(keys []string, frontier func(str
 		walks = make(map[string]*bindWalk)
 	}
 
-	v.anchors, v.verdicts, err = v.engine.bindKeyClosureFrom(keys, frontier, true, walks)
+	v.anchors, v.verdicts, err = v.engine.bindKeyClosureWithVerdicts(keys, frontier, true, walks, v.verdicts, v.isInvisible)
 	if err != nil {
 		return err
 	}
@@ -204,18 +196,21 @@ func (e *Engine) GetSnapshots(ctx context.Context, keys []string) ([]*pb.Reduced
 
 // GetSnapshotsInternal reads complete trie addresses.
 func (e *Engine) GetSnapshotsInternal(ctx context.Context, keys []string) ([]*pb.ReducedEffect, error) {
-	unique := slices.Clone(keys)
-	slices.Sort(unique)
-	unique = slices.Compact(unique)
+	var cloudKeys []string
+	if e.cloudReader != nil {
+		cloudKeys = slices.Clone(keys)
+		slices.Sort(cloudKeys)
+		cloudKeys = slices.Compact(cloudKeys)
+	}
 
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// Keep the existing subscription, free-miss, and Cloud hydration rules.
-		// These preliminary values are discarded: later keys can reveal
-		// competitors that change an earlier key's reconstruction.
-		for _, key := range unique {
+		// capture subscribes and hydrates each key. A discarded single-key
+		// reduction can compact evidence before the batch adjudicates it.
+		// Only the Cloud read-miss backstop requires a preliminary value.
+		for _, key := range cloudKeys {
 			if _, _, _, err := e.GetSnapshotInternal(key); err != nil {
 				return nil, err
 			}
@@ -239,13 +234,13 @@ func (e *Engine) GetSnapshotsInternal(ctx context.Context, keys []string) ([]*pb
 			// bind has not yet been installed in this key's live frontier.
 			tips := slices.Concat(view.frontiers[key].resolved, view.anchors[key])
 
-			results[i], _, readErr = e.reconstructWithView(key, tips, "", true, view)
+			results[i], _, readErr = e.reconstructWithView(key, tips, "", view)
 			if readErr != nil {
 				break
 			}
 		}
 
-		if errors.Is(readErr, errHorizonRetryNeeded) || !view.valid() {
+		if !view.valid() {
 			continue
 		}
 

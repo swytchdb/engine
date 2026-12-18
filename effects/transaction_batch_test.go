@@ -171,6 +171,10 @@ func TestTransactionBatchIncompleteDoesNotPublish(t *testing.T) {
 				t.Fatal("partial transfer installed bind")
 			}
 
+			if _, ok := e.ancestryLoads.Load(r(b.bind.GetOrigin())); ok {
+				t.Fatal("partial transfer left the bind in flight")
+			}
+
 			e.reclaimUnreferenced()
 
 			for _, record := range tc.records {

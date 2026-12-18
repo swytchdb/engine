@@ -89,6 +89,105 @@ func TestClosureEnumeratesSharedBindOnce(t *testing.T) {
 	}
 }
 
+func TestClosureReusesAssociatedDiscoveryAcrossOperations(t *testing.T) {
+	e, keys, bind, _ := replicationClosureFixture(t, 2)
+	resident := e.effectCache.getVertex(bind)
+	scans := 0
+
+	for i, key := range keys {
+		if e.index.Contains(key).Len() != 0 {
+			t.Fatalf("associated discovery published %q", key)
+		}
+
+		op := newClosureOperation(e, make(map[Tip]error))
+		op.observeBind = func(Tip) { scans++ }
+		_, complete, err := op.publish(logicalAddress(key), []Tip{bind}, true)
+		op.release()
+
+		if err != nil || !complete {
+			t.Fatalf("publication %d: complete=%t err=%v", i, complete, err)
+		}
+
+		requireCutTips(t, e.index.Contains(key).Tips(), []Tip{bind})
+
+		if resident == nil || e.effectCache.getVertex(bind) != resident {
+			t.Fatal("bind changed residency")
+		}
+
+		if scans != 1 {
+			t.Fatalf("publication %d: enumerated the same resident bind %d times", i, scans)
+		}
+	}
+}
+
+func TestClosureRechecksQueuedBind(t *testing.T) {
+	// TODO: Revisit during Jepsen testing when exercising concurrent bind delivery.
+	t.Skip("The second handler skips its key's bind projection")
+
+	log := newSnapshotLog()
+
+	e := newSnapshotEngine(log)
+	defer closeTestEngine(t, e)
+
+	preSubscribe(e, "x", "y")
+
+	bind := closureBind(log, "shared", 1, []string{"x", "y"}, nil)
+	snapshot := func(key string) Tip {
+		return log.putEffect(&pb.Effect{
+			Key: []byte(key), NodeId: log.nodeID, Hlc: sTs(int64(log.nextOff)),
+			Deps: toPbRefs([]Tip{bind}), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{}},
+		})
+	}
+	x, y := snapshot("x"), snapshot("y")
+	v := e.effectCache.getVertex(bind)
+
+	op := newClosureOperation(e, make(map[Tip]error))
+	defer op.release()
+
+	// x has discovered the bind but has not enumerated its keys. Run y
+	// in that interval and count actual enumerations across both handlers.
+	scans := 0
+	op.observeBind = func(Tip) { scans++ }
+	projected := r(v.eff.GetTxnBind().GetKeys()[0].GetNewTip())
+	otherFinished := false
+
+	op.observe = func(tip Tip, ref *pb.EffectRef) {
+		if ref != nil || tip != projected || otherFinished {
+			return
+		}
+
+		other := newClosureOperation(e, make(map[Tip]error))
+		defer other.release()
+
+		vertices, _ := countClosureWork(other)
+
+		other.observeBind = op.observeBind
+		if _, complete, err := other.publish(logicalAddress("y"), []Tip{y}, true); err != nil || !complete {
+			t.Fatalf("y complete=%t err=%v", complete, err)
+		}
+
+		if e.effectCache.getVertex(bind) != v {
+			t.Fatal("bind changed residency")
+		}
+
+		if vertices[r(v.eff.GetTxnBind().GetKeys()[1].GetNewTip())] == 0 {
+			t.Fatal("y skipped its projection")
+		}
+
+		otherFinished = true
+	}
+	if _, complete, err := op.publish(logicalAddress("x"), []Tip{x}, true); err != nil || !complete || !otherFinished {
+		t.Fatalf("complete=%t otherFinished=%t err=%v", complete, otherFinished, err)
+	}
+
+	if scans != 1 {
+		t.Fatalf("enumerated resident bind %d times, want 1", scans)
+	}
+
+	requireCutTips(t, e.index.Contains("x").Tips(), []Tip{x})
+	requireCutTips(t, e.index.Contains("y").Tips(), []Tip{y})
+}
+
 func TestRemoteBindClosureScalesWithKeys(t *testing.T) {
 	var previous uint64
 

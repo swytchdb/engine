@@ -404,6 +404,8 @@ message OffsetNotify {
 // FetchRequest asks the origin for effect bytes
 message FetchRequest {
   EffectRef ref = 1;
+  // Complete trie address for local hydration on a miss. Empty if unknown.
+  bytes key = 2;
 }
 
 // FetchResponse returns the serialized effect bytes

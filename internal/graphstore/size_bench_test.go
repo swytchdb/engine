@@ -34,7 +34,7 @@ func BenchmarkPhysicalReplace(b *testing.B) {
 				id := ID{42, uint64(i + 1)}
 
 				err = s.TryUpdate("large", true, func(string, []ID, bool) (*Update, error) {
-					return &Update{Tips: []ID{id}, Replace: true, WriteRecords: func(emit func(Record) error) error {
+					return &Update{Tips: []ID{id}, Replace: true, WriteRecords: func(emit func(Record) error, _ SharedEmitter) error {
 						return emit(Record{id, value})
 					}}, nil
 				})

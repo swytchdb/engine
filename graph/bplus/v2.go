@@ -76,18 +76,19 @@ func (t *Tree) descriptorV2(c *effects.Context, state *pb.ReducedEffect, tips []
 		return nil, nil, err
 	}
 
-	o := &operation{tree: t, ctx: c, opts: opts, graph: g, nodes: map[string]*node{}}
+	o := &operation{tree: t, ctx: c, opts: opts, graph: g, descriptorTips: tips, nodes: map[string]*node{}}
 
-	return o, state, o.observe(t.key, allRows())
+	return o, state, nil
 }
 
 func (o *operation) loadV2(n *node) error {
-	builder, err := o.graph.GetNode(n.address, o.ctx, pagev2.PageType)
+	builder, err := o.graph.GetNodeCausal(n.address, o.ctx, pagev2.PageType)
 	if err != nil {
 		return err
 	}
 
 	n.builder = builder
+	n.tips = builder.Tips()
 	n.region, _ = builder.Region(RegionLabel)
 	p := builder.Value()
 
@@ -100,10 +101,8 @@ func (o *operation) loadV2(n *node) error {
 		return fmt.Errorf("%w: page lineage", ErrCorrupt)
 	}
 
-	if !n.Leaf {
-		return o.observe(n.address, allRows())
-	}
-
+	// Routing alone observes no values. Leaf predicates include structural
+	// changes, and emitV2 explicitly protects pages modified by rebalancing.
 	return nil
 }
 
@@ -116,7 +115,9 @@ const (
 )
 
 func addressed(addr string) *pb.Effect {
-	return &pb.Effect{Key: []byte(keytrie.WireKey(addr)), IKey: []byte(addr)}
+	address := []byte(addr)
+
+	return &pb.Effect{Key: keytrie.WireKeyBytes(address), IKey: address}
 }
 
 func integer(v int) *pb.TypedValue { return &pb.TypedValue{Kind: pb.TypedValue_INT, IntVal: int64(v)} }
@@ -133,11 +134,11 @@ func group(kind pb.Predicate_Kind, p ...*pb.Predicate) *pb.Predicate {
 	return &pb.Predicate{Kind: kind, Children: p}
 }
 
-func (o *operation) observe(addr string, p *pb.Predicate) error {
+func (o *operation) observe(addr string, tips []effects.Tip, p *pb.Predicate) error {
 	e := addressed(addr)
 	e.Kind = &pb.Effect_Observation{Observation: &pb.ObservationEffect{Predicate: group(pb.Predicate_OR, class(structure), p)}}
 
-	return o.ctx.Emit(e)
+	return o.ctx.Emit(e, tips)
 }
 
 func (o *operation) write(addr string, key []byte, kind int) error {
@@ -157,8 +158,8 @@ func (o *operation) write(addr string, key []byte, kind int) error {
 	return o.ctx.Emit(e)
 }
 
-func (o *operation) structural(addr string) error {
-	if err := o.observe(addr, allRows()); err != nil {
+func (o *operation) structural(addr string, tips []effects.Tip) error {
+	if err := o.observe(addr, tips, allRows()); err != nil {
 		return err
 	}
 
@@ -181,15 +182,6 @@ func (o *operation) readPage(address string) (*node, error) {
 }
 
 func (o *operation) scanV2Leaf(n *node, lo, hi []byte, limit int, result []Entry) ([]Entry, bool, error) {
-	var conditions []*pb.Predicate
-	if lo != nil {
-		conditions = append(conditions, keyCmp(pb.PredicateCmpOp_CMP_GE, lo))
-	}
-
-	if hi != nil {
-		conditions = append(conditions, keyCmp(pb.PredicateCmpOp_CMP_LT, hi))
-	}
-
 	stop := false
 
 	for c := n.builder.Value().Entries().SeekGE(string(lo)); c.Valid(); c.Next() {
@@ -202,14 +194,30 @@ func (o *operation) scanV2Leaf(n *node, lo, hi []byte, limit int, result []Entry
 
 		result = append(result, Entry{[]byte(key), c.Value()})
 		if limit > 0 && len(result) == limit {
-			conditions = append(conditions, keyCmp(pb.PredicateCmpOp_CMP_LE, result[len(result)-1].Key))
 			stop = true
 
 			break
 		}
 	}
 
-	return result, stop, o.observe(n.address, group(pb.Predicate_AND, conditions...))
+	if !o.ctx.TxnOpts().HasReadObservations() {
+		return result, stop, nil
+	}
+
+	var conditions []*pb.Predicate
+	if lo != nil {
+		conditions = append(conditions, keyCmp(pb.PredicateCmpOp_CMP_GE, lo))
+	}
+
+	if hi != nil {
+		conditions = append(conditions, keyCmp(pb.PredicateCmpOp_CMP_LT, hi))
+	}
+
+	if limit > 0 && len(result) == limit {
+		conditions = append(conditions, keyCmp(pb.PredicateCmpOp_CMP_LE, result[len(result)-1].Key))
+	}
+
+	return result, stop, o.observe(n.address, n.tips, group(pb.Predicate_AND, conditions...))
 }
 
 func (o *operation) emitV2() error {
@@ -227,7 +235,7 @@ func (o *operation) emitV2() error {
 			continue
 		}
 
-		if err := o.structural(n.address); err != nil {
+		if err := o.structural(n.address, n.tips); err != nil {
 			return err
 		}
 
@@ -304,7 +312,7 @@ func (o *operation) editLeaf(n *node, key, value []byte, kind int) error {
 		p.Entries().Set(string(key), value)
 	}
 
-	if err := o.observe(n.address, pred); err != nil {
+	if err := o.observe(n.address, n.tips, pred); err != nil {
 		return err
 	}
 
