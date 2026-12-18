@@ -73,7 +73,7 @@ type conflictKey struct {
 // conflictHeads treats certifying snapshots as wrappers around their bind.
 // Application effects remain heads: depending on a bind resolves its report,
 // even if an old bind or snapshot is still a redundant index tip.
-func (e *Engine) conflictHeads(key string, tips []Tip) []Tip {
+func (nodes evidenceGraph) conflictHeads(tips []Tip) []Tip {
 	var heads []Tip
 
 	seen := make(map[Tip]bool)
@@ -89,8 +89,7 @@ func (e *Engine) conflictHeads(key string, tips []Tip) []Tip {
 
 		seen[t] = true
 
-		eff, err := e.getEffect(key, t)
-		if err == nil && eff.GetSnapshot() != nil && len(eff.GetSnapshot().GetTxnVerdicts()) > 0 {
+		if eff := nodes[t]; len(eff.GetSnapshot().GetTxnVerdicts()) > 0 {
 			stack = appendRefs(stack, eff.GetDeps())
 
 			continue
@@ -102,25 +101,57 @@ func (e *Engine) conflictHeads(key string, tips []Tip) []Tip {
 	return heads
 }
 
-func (e *Engine) unresolvedConflictTip(key string, bind Tip, tips []Tip, reaches func(Tip, Tip) bool) bool {
-	heads := e.conflictHeads(key, tips)
+func (e *Engine) unresolvedConflictTip(key string, bind Tip, tips []Tip, nodes evidenceGraph, ancestry *causalIndex, walks map[string]*bindWalk) bool {
+	heads := nodes.conflictHeads(tips)
 	if !slices.Contains(heads, bind) {
 		return false
 	}
 
-	eff, err := e.getEffect(key, bind)
-	if err != nil {
-		return false
-	}
-	// A dependency on any associated key resolves this envelope, including
-	// when another key still indexes its old WON snapshot.
-	for _, kb := range eff.GetTxnBind().GetKeys() {
-		heads = append(heads, e.conflictHeads(string(kb.GetKey()), e.index.ContainsInternal(string(kb.GetKey())).Tips())...)
-	}
-
 	for _, head := range heads {
-		if head != bind && reaches(head, bind) {
+		if head != bind && ancestry.reaches(head, bind) {
 			return false
+		}
+	}
+	// A dependency on another participant also resolves a report. Use that
+	// key's own frontier and snapshot boundary, never the candidate key's.
+	for _, kb := range nodes[bind].GetTxnBind().GetKeys() {
+		other := string(kb.GetKey())
+		if other == key {
+			continue
+		}
+
+		frontier := e.index.ContainsInternal(other).Tips()
+		if len(frontier) == 0 {
+			continue
+		}
+
+		var graph evidenceGraph
+		if w := walks[other]; w != nil && slices.Equal(w.frontier, frontier) {
+			graph = w.nodes
+		} else {
+			// Single-key callers and newly advanced heads lack a matching walk.
+			var err error
+
+			graph, err = e.walkBindEvidenceAt(other, frontier, nil)
+			if err != nil {
+				return false
+			}
+		}
+
+		var index *causalIndex
+
+		for _, head := range graph.conflictHeads(frontier) {
+			if head == bind {
+				continue
+			}
+
+			if index == nil {
+				index = graph.ancestry(other)
+			}
+
+			if index.reaches(head, bind) {
+				return false
+			}
 		}
 	}
 
@@ -353,7 +384,7 @@ func (e *Engine) conflictHistoricalState(key string, tips []Tip) (*pb.ReducedEff
 		return nil, err
 	}
 
-	state, _, err := e.reconstructWithView(key, tips, "", false, view)
+	state, _, err := e.reconstructWithView(key, tips, "", view)
 
 	return state, err
 }

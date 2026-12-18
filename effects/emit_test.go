@@ -34,7 +34,6 @@ import (
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
-	clox "github.com/swytchdb/engine/cache"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/crdt"
 	"github.com/swytchdb/engine/keytrie"
@@ -181,7 +180,6 @@ func newTestEngine(bc Broadcaster) *Engine {
 		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
 		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
 		effectCache:       newVertexPool(),
 	}
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
@@ -816,7 +814,6 @@ func newTxnTestEngine(bc Broadcaster) *Engine {
 		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
 		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
 		effectCache:       newVertexPool(),
 	}
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
@@ -2105,105 +2102,7 @@ func TestFlushTx_ConsumesTips_LinearChain(t *testing.T) {
 	}
 }
 
-// TestSpokenBinds_PopulatedOnHandleRemoteBind verifies that handleRemoteBind
-// records the bind offset under every consumed tip in spokenBinds.
-// handleRemoteBind is the canonical entry point HandleRemote
-// uses for every remote bind it processes — ACK and NACK paths both pass
-// through here, so populating once at this site covers both response shapes.
-func TestSpokenBinds_PopulatedOnHandleRemoteBind(t *testing.T) {
-	e := NewTestEngine()
-	defer func() { _ = e.Close() }()
-
-	const remoteNodeID pb.NodeID = 42
-
-	ct1 := Tip{uint64(remoteNodeID), 7}
-	ct2 := Tip{uint64(remoteNodeID), 8}
-
-	bind := &pb.TransactionalBindEffect{
-		TxnHlc:           timestamppb.New(e.clock.Now()),
-		OriginatorNodeId: uint64(remoteNodeID),
-		Keys: []*pb.TransactionalBindEffect_KeyBind{
-			{
-				Key:          []byte("k1"),
-				ConsumedTips: []*pb.EffectRef{toPbRef(ct1)},
-				NewTip:       toPbRef(Tip{uint64(remoteNodeID), 10}),
-			},
-			{
-				Key:          []byte("k2"),
-				ConsumedTips: []*pb.EffectRef{toPbRef(ct2)},
-				NewTip:       toPbRef(Tip{uint64(remoteNodeID), 11}),
-			},
-		},
-	}
-
-	e.handleRemoteBind(bind, Tip{uint64(remoteNodeID), 12}, "txn-remote")
-
-	if binds, ok := e.spokenBinds.Get(ct1, 0); !ok || len(binds.snapshot()) != 1 || binds.snapshot()[0] != (Tip{uint64(remoteNodeID), 12}) {
-		t.Fatalf("expected consuming bind for %v, got %v", ct1, binds)
-	}
-
-	if binds, ok := e.spokenBinds.Get(ct2, 0); !ok || len(binds.snapshot()) != 1 || binds.snapshot()[0] != (Tip{uint64(remoteNodeID), 12}) {
-		t.Fatalf("expected consuming bind for %v, got %v", ct2, binds)
-	}
-}
-
-// TestSpokenBinds_PreflightAbortsOnHit verifies that emitting a local bind
-// whose initialTips share a spoken tip is rejected when the consuming bind
-// cannot be proved to be an ancestor, even if it is absent from the index.
-func TestSpokenBinds_PreflightAbortsOnHit(t *testing.T) {
-	e := NewTestEngine()
-	defer func() { _ = e.Close() }()
-
-	if err := e.ensureSubscribed(logicalAddress("k")); err != nil {
-		t.Fatalf("subscribe: %v", err)
-	}
-
-	// Seed an initial tip on "k" so the local emit has a non-empty
-	// initialTips. The simplest way: emit a non-tx effect and flush.
-	ctx := e.NewContext()
-	if err := ctx.Emit(&pb.Effect{
-		Key:  []byte("k"),
-		Kind: &pb.Effect_Data{Data: orderedInsert(pb.Placement_PLACE_TAIL, "seed", []byte("seed"))},
-	}); err != nil {
-		t.Fatalf("seed emit: %v", err)
-	}
-
-	if err := ctx.Flush(); err != nil {
-		t.Fatalf("seed flush: %v", err)
-	}
-
-	// Record a consuming bind which has not yet appeared in the index.
-	tips := e.index.Contains("k")
-	if tips == nil || len(tips.Tips()) == 0 {
-		t.Fatalf("expected at least one tip on 'k' after seed")
-	}
-
-	spokenTip := tips.Tips()[0]
-	history := &spokenBindHistory{}
-	history.add(Tip{99, 1})
-	e.spokenBinds.Put(spokenTip, history)
-
-	// Start a transactional emit on "k" — pre-flight should abort.
-	ctx2 := e.NewContext()
-	ctx2.BeginTx()
-
-	if err := ctx2.Emit(&pb.Effect{
-		Key:  []byte("k"),
-		Kind: &pb.Effect_Data{Data: orderedInsert(pb.Placement_PLACE_TAIL, "newer", []byte("newer"))},
-	}); err != nil {
-		t.Fatalf("tx emit: %v", err)
-	}
-
-	err := ctx2.Flush()
-	if !errors.Is(err, ErrTxnAborted) {
-		t.Fatalf("expected ErrTxnAborted from pre-flight spokenBinds hit, got %v", err)
-	}
-}
-
-// TestSpokenBinds_PreflightAllowsOnMiss verifies the inverse: when no
-// (key, initialTip) pair is in spokenBinds, the pre-flight does not abort
-// and the local emit proceeds.
-func TestSpokenBinds_PreflightAllowsOnMiss(t *testing.T) {
+func TestAdmissionUncontendedWrite(t *testing.T) {
 	e := NewTestEngine()
 	defer func() { _ = e.Close() }()
 
@@ -2223,7 +2122,6 @@ func TestSpokenBinds_PreflightAllowsOnMiss(t *testing.T) {
 		t.Fatalf("seed flush: %v", err)
 	}
 
-	// Do NOT populate spokenBinds. Pre-flight should not abort.
 	ctx2 := e.NewContext()
 	ctx2.BeginTx()
 

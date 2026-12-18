@@ -359,7 +359,9 @@ func TestBoundaryAuditBinaryApplicationSubscription(t *testing.T) {
 		}
 	}
 
-	e.dropSubscription(internal)
+	if err := e.dropSubscription(internal); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, ok := e.subscription(internal); ok {
 		t.Fatal("internal subscription survived teardown")

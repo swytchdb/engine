@@ -200,7 +200,7 @@ func TestOrdered_StableUnderGrowth(t *testing.T) {
 	c := orderedAppend(log, 30, 1, "id-c", []byte("c"), b)
 
 	// Initial: linear [a, b, c]
-	r1, _, err := e.reconstruct(logicalAddress("k"), []Tip{c}, "", false)
+	r1, _, err := e.reconstruct(logicalAddress("k"), []Tip{c}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestOrdered_StableUnderGrowth(t *testing.T) {
 	ee := orderedAppend(log, 25, 3, "id-e", []byte("e"), d)
 
 	// Grown: same effects plus concurrent branch, tips = [c, ee]
-	r2, _, err := e.reconstruct(logicalAddress("k"), []Tip{c, ee}, "", false)
+	r2, _, err := e.reconstruct(logicalAddress("k"), []Tip{c, ee}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -977,8 +977,8 @@ func TestCompaction_SnapshotAppearsInDAG(t *testing.T) {
 	// Check that we collected a snapshot node
 	hasSnapshot := false
 
-	for _, eff := range d.nodes {
-		if eff.GetSnapshot() != nil {
+	for _, v := range d.nodes {
+		if v.effect().GetSnapshot() != nil {
 			hasSnapshot = true
 
 			break
@@ -1113,8 +1113,8 @@ func TestCompaction_BeaconPattern(t *testing.T) {
 
 	hasSnapshot := false
 
-	for _, eff := range d.nodes {
-		if eff.GetSnapshot() != nil {
+	for _, v := range d.nodes {
+		if v.effect().GetSnapshot() != nil {
 			hasSnapshot = true
 
 			break

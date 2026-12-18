@@ -131,7 +131,11 @@ func (e *Engine) wakeMemoryGovernor() {
 	}
 }
 
-func (e *Engine) dropSubscription(key string) {
+func (e *Engine) dropSubscription(key string) error {
+	return e.subscriptionStore().remove(key)
+}
+
+func (e *Engine) releaseBootstrap(key string) {
 	if state, ok := e.subscriptions.LoadAndDelete(key); ok && state.ownedKey {
 		e.releaseKey(key)
 	}

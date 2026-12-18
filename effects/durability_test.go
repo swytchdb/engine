@@ -41,6 +41,14 @@ import (
 	"github.com/swytchdb/engine/durability"
 )
 
+func closeTestEngine(t testing.TB, e *Engine) {
+	t.Helper()
+
+	if err := e.Close(); err != nil {
+		t.Errorf("close engine: %v", err)
+	}
+}
+
 func durableTestEngine(t testing.TB, dir string) *Engine {
 	t.Helper()
 
@@ -49,11 +57,7 @@ func durableTestEngine(t testing.TB, dir string) *Engine {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() {
-		if err := e.Close(); err != nil {
-			t.Error(err)
-		}
-	})
+	t.Cleanup(func() { closeTestEngine(t, e) })
 
 	return e
 }
@@ -115,8 +119,8 @@ func TestDurabilityRestoreChainAndTransaction(t *testing.T) {
 	}
 
 	e = durableTestEngine(t, dir)
-	if e.NodeID() == oldID {
-		t.Fatal("restart reused incarnation")
+	if e.NodeID() != oldID {
+		t.Fatal("restart changed durable identity")
 	}
 
 	for key, want := range map[string]string{"winner": "alice", "payout:alice": "100"} {
@@ -191,11 +195,16 @@ func TestDurabilityRecoveryOrderIndependentFrontier(t *testing.T) {
 	}
 }
 
-func TestDurabilityEvictionRemovesDiskRecord(t *testing.T) {
+func TestDurabilityExplicitDeletionSurvivesRestart(t *testing.T) {
 	dir := t.TempDir()
 	e := durableTestEngine(t, dir)
 	stopMemoryGovernorForTest(e)
 	durableSet(t, e, "evict-me", "value")
+
+	if err := e.SyncStorage(); err != nil {
+		t.Fatal(err)
+	}
+
 	tips := e.index.Contains("evict-me")
 	e.releaseChainRefs(logicalAddress("evict-me"), tips.Tips(), nil)
 	e.index.Delete("evict-me", tips)
@@ -207,7 +216,7 @@ func TestDurabilityEvictionRemovesDiskRecord(t *testing.T) {
 
 	e = durableTestEngine(t, dir)
 	if e.index.Contains("evict-me").Len() != 0 {
-		t.Fatal("evicted key recovered")
+		t.Fatal("deleted key recovered")
 	}
 }
 

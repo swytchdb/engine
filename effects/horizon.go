@@ -38,7 +38,7 @@ type horizonEntry struct {
 	group *horizonGroup
 	txnID string
 	bind  *pb.TransactionalBindEffect // immutable; owns keys and new tips
-	ready chan struct{}               // closed once, by resolve under HorizonSet.mu
+	ready chan struct{}               // closed once under HorizonSet.mu
 }
 
 // horizonGroup tracks a group of competing Binds that share at least one
@@ -252,7 +252,12 @@ func (h *HorizonSet) makeGroupVisible(group *horizonGroup, txnID string) {
 			keys = append(keys, string(kb.GetKey()))
 		}
 
-		h.resolve(member)
+		h.removeEntry(member)
+	}
+
+	// A reader waking on any member must see every competitor past horizon wait.
+	for _, member := range group.entries {
+		close(member.ready)
 	}
 
 	group.entries = nil
@@ -296,7 +301,8 @@ func (h *HorizonSet) Abort(txnID string) {
 	i := slices.Index(group.entries, entry)
 	group.entries = shrinkSlice(slices.Delete(group.entries, i, i+1))
 
-	h.resolve(entry)
+	h.removeEntry(entry)
+	close(entry.ready)
 	h.pruneGroups()
 
 	slog.Debug("HorizonSet.Abort", "txnID", txnID)
@@ -318,14 +324,13 @@ func (h *HorizonSet) Empty() bool {
 	return h.entries.Size() == 0
 }
 
-// resolve releases one bind's bookkeeping before waking readers. Caller holds h.mu.
-func (h *HorizonSet) resolve(entry *horizonEntry) {
+// removeEntry releases one bind's bookkeeping. Caller holds h.mu.
+func (h *HorizonSet) removeEntry(entry *horizonEntry) {
 	for _, kb := range entry.bind.GetKeys() {
 		h.engine.pendingTxTips.Delete(r(kb.GetNewTip()))
 	}
 
 	h.entries.Delete(entry.txnID)
-	close(entry.ready)
 }
 
 // pruneGroups releases completed/merged groups and their timer and key storage.

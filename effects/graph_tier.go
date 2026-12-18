@@ -20,6 +20,9 @@ import (
 )
 
 type diskTier struct {
+	checkpointDir   string
+	offsetLimit     uint64
+	subs            *sqliteSubscriptions
 	legacyNamespace string // immutable physical prefix for upgraded stores
 	store           *graphstore.Store
 	builder         graphstore.Builder
@@ -29,13 +32,22 @@ type diskTier struct {
 	unavailable     atomic.Uint64
 	readFailures    atomic.Uint64
 	policy          redundancyPolicy
-	noEvictionSince time.Time // accessed only by the governor
 }
 
 func (t *diskTier) close() error {
 	var err error
+
 	if t.store != nil {
+		started := time.Now()
 		err = t.store.Close()
+		slog.Info("graph store closed", "elapsed", time.Since(started), "error", err)
+	}
+
+	if t.subs != nil {
+		started := time.Now()
+		subErr := t.subs.db.Close()
+		slog.Info("subscription store closed", "elapsed", time.Since(started), "error", subErr)
+		err = errors.Join(err, subErr)
 	}
 
 	return errors.Join(err, t.lock.Close())
@@ -68,12 +80,15 @@ func (e *Engine) openGraphTier(ctx context.Context, dir string) error {
 		return err
 	}
 
+	graphs := 0
+
 	err = t.store.Inventory(ctx, func(address string, tips []Tip) error {
 		key := unpackStorageAddress(address)
 		if address != t.storageAddress(key) {
 			return nil
 		}
 
+		graphs++
 		frontier := e.index.ContainsInternal(key)
 
 		migrated := frontier != nil
@@ -93,6 +108,20 @@ func (e *Engine) openGraphTier(ctx context.Context, dir string) error {
 		return err
 	}
 
+	if err := e.restoreParticipant(path); err != nil {
+		return err
+	}
+
+	var (
+		local, peers int
+		registered   bool
+	)
+	if err := t.subs.db.QueryRowContext(ctx, "SELECT registered, (SELECT count(*) FROM local), (SELECT count(*) FROM peers) FROM member").Scan(&registered, &local, &peers); err != nil {
+		slog.Warn("subscription inventory unavailable", "node_id", e.nodeID, "graphs", graphs, "error", err)
+	} else {
+		slog.Info("durable inventory restored", "node_id", e.nodeID, "registered", registered, "graphs", graphs, "local_subscriptions", local, "peer_subscriptions", peers)
+	}
+
 	e.effectCache.loadGraph = e.loadColdGraph
 	e.index.SetFrontierObserver(e.observeStorageFrontier)
 	e.setStoragePeerSource(e.broadcaster)
@@ -110,10 +139,19 @@ func (e *Engine) observeStorageFrontier(key string, ls *leafState, deleted bool)
 	}
 
 	if deleted {
-		e.tier.policy.forget(key)
+		if e.index.ContainsInternal(key) == nil {
+			e.tier.policy.forget(key)
+		}
+		// The trie releases its lock before notifying us. A new incarnation
+		// can already have published by the time this deletion reaches storage.
+		_, _ = e.tier.store.DeleteIf(e.tier.storageAddress(key), func() bool {
+			return e.index.ContainsInternal(key) == nil
+		})
+
+		return
 	}
 
-	if deleted || e.tier.policy.requires(key) {
+	if e.tier.policy.requires(key) {
 		e.scheduleGraph(key, false)
 	}
 }
@@ -196,7 +234,7 @@ func (e *Engine) buildGraph(address string, base []Tip, full bool) (*graphstore.
 func (e *Engine) collectGraph(key string, base []Tip, full, legacy bool) (*graphstore.Update, error) {
 	frontier := e.index.ContainsInternal(key)
 	if frontier == nil {
-		return &graphstore.Update{Delete: true}, nil
+		return nil, nil
 	}
 
 	ls, _ := e.index.LoadOrStoreDataInternal(key, &leafState{})
@@ -228,19 +266,33 @@ func (e *Engine) collectGraph(key string, base []Tip, full, legacy bool) (*graph
 			}
 		}
 	}}
-	update.WriteRecords = func(emit func(graphstore.Record) error) error {
-		return e.writeGraphRecords(key, frontier.Tips(), base, full, legacy, emit)
+	update.WriteRecords = func(emit func(graphstore.Record) error, shared graphstore.SharedEmitter) error {
+		return e.writeGraphRecords(key, frontier.Tips(), base, full, legacy, emit, shared)
 	}
 
 	return update, nil
 }
 
-func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bool, emit func(graphstore.Record) error) error {
+func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bool, emit func(graphstore.Record) error, shared graphstore.SharedEmitter) error {
 	seen := make(map[Tip]struct{})
 
-	stack := slices.Clone(tips)
+	// Carry the edge that queued each dependency so a failed publication
+	// can identify the exact gap without another traversal or a peer fetch.
+	type edge struct {
+		id, successor Tip
+		source        *pb.Effect
+		root          bool
+	}
+
+	stack := make([]edge, len(tips))
+	for i, t := range tips {
+		stack[i].id = t
+	}
+
 	for len(stack) > 0 {
-		id := stack[len(stack)-1]
+		step := stack[len(stack)-1]
+		id := step.id
+		stack[len(stack)-1] = edge{}
 		stack = stack[:len(stack)-1]
 
 		if _, ok := seen[id]; ok {
@@ -256,21 +308,32 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 		if v == nil {
 			e.tier.unavailable.Add(1)
 
-			return graphstore.ErrIncomplete
+			return fmt.Errorf("%w: key=%q tips=%v base=%v replace=%t missing=%v successor=%v kind=%T state=%t root=%t visited=%d",
+				graphstore.ErrIncomplete, key, tips, base, full, id, step.successor, step.source.GetKind(),
+				step.source.GetSnapshot().GetState() != nil, step.root, len(seen))
 		}
 
-		data, err := e.effectCache.MarshalEffect(v.eff)
+		var err error
+		if len(v.eff.GetTxnBind().GetKeys()) > 1 {
+			err = shared(id, func() ([]byte, error) { return e.effectCache.MarshalEffect(v.eff) })
+		} else {
+			var data []byte
+
+			data, err = e.effectCache.MarshalEffect(v.eff)
+			if err == nil {
+				err = emit(graphstore.Record{ID: id, Data: data})
+			}
+		}
+
 		if err != nil {
-			return err
-		}
-
-		if err := emit(graphstore.Record{ID: id, Data: data}); err != nil {
 			return err
 		}
 		// A root permits a missing predecessor. Keep other retained branches
 		// when their creation reference for this key still exists. In the released
 		// format state snapshots supply the boundary after physical reclamation.
-		boundary := v.root() || legacy && v.eff.GetSnapshot().GetState() != nil
+		root := v.root()
+
+		boundary := root || legacy && snapshotStateFor(v.eff, "") != nil
 		for ref := range keyDeps(key, v.eff) {
 			child := r(ref)
 			if child == (Tip{}) {
@@ -288,7 +351,7 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 				}
 			}
 
-			stack = append(stack, child)
+			stack = append(stack, edge{id: child, successor: id, source: v.eff, root: root})
 		}
 	}
 
@@ -395,7 +458,18 @@ func (e *Engine) hydrate(key string, peers bool) error {
 }
 
 func (e *Engine) readGraph(key string, ls *leafState) error {
-	records, _, err := e.tier.store.Read(e.tier.storageAddress(key))
+	// Keep the immutable object returned by the pool until ordinary admission
+	// associates it with this key, even if its previous owner is evicted.
+	ids := make(map[Tip]*pb.Effect)
+
+	records, _, err := e.tier.store.ReadWithResident(e.tier.storageAddress(key), func(id Tip) bool {
+		eff, ok := e.effectCache.Get(id)
+		if ok {
+			ids[id] = eff
+		}
+
+		return ok
+	})
 	if err != nil {
 		return err
 	}
@@ -409,17 +483,21 @@ func (e *Engine) readGraph(key string, ls *leafState) error {
 	}
 	// The package's identities identify dependencies outside the retained
 	// bottom, even when another key still owns a shared dependency in the pool.
-	ids := make(map[Tip]struct{}, len(records))
 	for _, rec := range records {
-		ids[rec.ID] = struct{}{}
+		if _, ok := ids[rec.ID]; !ok {
+			ids[rec.ID] = nil
+		}
 	}
 
 	owns := func(k []byte) bool { return string(k) == key }
 
 	for _, rec := range records {
-		eff := new(pb.Effect)
-		if err := UnmarshalEffect(rec.Data, eff); err != nil {
-			return err
+		eff := ids[rec.ID]
+		if eff == nil {
+			eff = new(pb.Effect)
+			if err := UnmarshalEffect(rec.Data, eff); err != nil {
+				return err
+			}
 		}
 
 		if err := e.effectCache.put(rec.ID, eff, true, owns); err != nil {
@@ -518,22 +596,49 @@ func (e *Engine) SyncStorage() error {
 		return nil
 	}
 
-	if err := e.tier.store.Sync(); err != nil {
+	started := time.Now()
+	pending, bytes := e.tier.store.Outstanding()
+	slog.Info("draining graph writes", "node_id", e.nodeID, "pending", pending, "bytes", bytes)
+	err := e.tier.store.Sync()
+	slog.Info("graph drain finished", "node_id", e.nodeID, "elapsed", time.Since(started), "error", err)
+
+	if err != nil {
 		return err
 	}
 
-	var result error
+	started = time.Now()
 
-	for _, key := range e.index.KeysInternal() {
-		err := e.persistKey(context.Background(), key, true)
+	var (
+		result                             error
+		published, covered, absent, failed int
+	)
+
+	keys := e.index.KeysInternal()
+	for _, key := range keys {
+		status, err := e.persistKeyStatus(context.Background(), key, true)
 		if err != nil {
+			failed++
+
+			slog.Error("graph sync failed", "node_id", e.nodeID, "key", key, "error", err)
 			result = errors.Join(result, err)
 
 			if e.tier.store.Err() != nil {
 				break
 			}
+		} else {
+			switch status {
+			case graphCovered:
+				covered++
+			case graphAbsent:
+				absent++
+			case graphPublished:
+				published++
+			}
 		}
 	}
+
+	slog.Info("graph sync finished", "node_id", e.nodeID, "keys", len(keys), "published", published,
+		"covered", covered, "absent", absent, "failed", failed, "elapsed", time.Since(started))
 
 	return result
 }
@@ -576,24 +681,42 @@ func (e *Engine) EvictResidentBatch(limit int) int {
 }
 
 // persistKey waits only for this key's physical batch. The caller holds no protocol locks.
-func (e *Engine) persistKey(ctx context.Context, key string, full bool) error {
+func (e *Engine) persistKey(ctx context.Context, key string) error {
+	_, err := e.persistKeyStatus(ctx, key, false)
+
+	return err
+}
+
+type graphStatus uint8
+
+const (
+	graphAbsent graphStatus = iota
+	graphCovered
+	graphPublished
+)
+
+func (e *Engine) persistKeyStatus(ctx context.Context, key string, full bool) (graphStatus, error) {
 	if err := e.tier.store.Err(); err != nil {
-		return err
+		return 0, err
 	}
 
 	ls := e.index.LoadDataInternal(key)
 
 	frontier := e.index.ContainsInternal(key)
-	if frontier == nil || ls != nil && ls.covered.Load() == frontier {
-		return nil
+	if frontier == nil {
+		return graphAbsent, nil
+	}
+
+	if ls != nil && ls.covered.Load() == frontier {
+		return graphCovered, nil
 	}
 
 	address := e.tier.storageAddress(key)
 
 	batch, err := e.tier.store.UpdateKey(address, full, e.tier.builder)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	return batch.WaitContext(ctx)
+	return graphPublished, batch.WaitContext(ctx)
 }

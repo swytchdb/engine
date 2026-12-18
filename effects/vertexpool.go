@@ -49,9 +49,10 @@ var vertexOverhead = memsize.Alloc(int64(unsafe.Sizeof(vertex{}))) + 96
 // refs counts creation ownership and cached read-DAG pins. Whole-key eviction
 // releases creation ownership; displacing a read DAG releases its pins.
 type vertex struct {
-	eff  *pb.Effect
-	size int64
-	refs atomic.Int32
+	eff      *pb.Effect
+	bindKeys map[string]*pb.TransactionalBindEffect_KeyBind // immutable, indexed by complete trie address
+	size     int64
+	refs     atomic.Int32
 	// isRoot means missing ancestry beyond this vertex need not be fetched.
 	// Resident dependencies still participate in traversal and consumption.
 	// Protected by creationMu.
@@ -60,13 +61,54 @@ type vertex struct {
 	// discards the bookkeeping. Bits are set only after evidence publication.
 	temporal   atomic.Uint32
 	creationMu sync.Mutex
-	// One reverse link records prior dependency discovery, not ownership.
-	// Keep its key so a shared bind cannot lead another key's walk into unrelated history.
-	// Other keys use forward discovery from their supplied/current tips.
-	// creationMu protects the link and its memory accounting.
-	parent      Tip
-	parentKey   string
-	parentEpoch uint64
+	// Closure expands each resident vertex once. Reconstruction ignores this flag.
+	explored atomic.Bool
+}
+
+// bindKeyString borrows the immutable address bytes from a published bind.
+// The string keeps the backing storage alive even after vertex eviction.
+func bindKeyString(kb *pb.TransactionalBindEffect_KeyBind) string {
+	key := kb.GetKey()
+
+	return unsafe.String(unsafe.SliceData(key), len(key))
+}
+
+// Build before publication so readers need only the resident vertex.
+func newVertex(eff *pb.Effect) *vertex {
+	v := &vertex{eff: eff}
+
+	keys := eff.GetTxnBind().GetKeys()
+	if len(keys) == 0 {
+		return v
+	}
+
+	v.bindKeys = make(map[string]*pb.TransactionalBindEffect_KeyBind, len(keys))
+
+	v.size += memsize.Map(len(keys), int64(unsafe.Sizeof("")+unsafe.Sizeof(keys[0])))
+	for _, kb := range keys {
+		v.bindKeys[bindKeyString(kb)] = kb
+	}
+
+	return v
+}
+
+// A missing dependency remains a nil effect throughout reconstruction.
+func (v *vertex) effect() *pb.Effect {
+	if v == nil {
+		return nil
+	}
+
+	return v.eff
+}
+
+func (v *vertex) hasAddress(key string) bool {
+	if v.eff.GetTxnBind() != nil {
+		_, ok := v.bindKeys[key]
+
+		return ok
+	}
+
+	return string(v.eff.GetIKey()) == key
 }
 
 // VertexPool is the engine's deserialized effect store: a map from Tip to
@@ -175,35 +217,6 @@ func (v *vertex) markRoot() bool {
 	v.isRoot = true
 
 	return first
-}
-
-func (p *VertexPool) addParent(v *vertex, parent Tip, key string) {
-	p.addAdmissionParent(v, parent, key, p.admissionEpoch(key))
-}
-
-func (p *VertexPool) addAdmissionParent(v *vertex, parent Tip, key string, epoch uint64) {
-	v.creationMu.Lock()
-	defer v.creationMu.Unlock()
-
-	if v.refs.Load() < 0 || v.parent != (Tip{}) && (v.parentKey != key || v.parentEpoch == epoch) {
-		return
-	}
-
-	oldCost := memsize.Alloc(int64(len(v.parentKey)))
-	v.parent, v.parentKey, v.parentEpoch = parent, key, epoch
-	// The inline link is included in vertexOverhead. Charge only its key,
-	// without rescanning creation ownership on a shared bind.
-	cost := memsize.Alloc(int64(len(key))) - oldCost
-	p.vertexBytes.Add(cost)
-}
-
-// firstParent follows the retained chain only on the key that established it.
-// A reclaimed parent's identity remains valid join evidence.
-func (v *vertex) firstParent(key string, epoch uint64) (Tip, bool) {
-	v.creationMu.Lock()
-	defer v.creationMu.Unlock()
-
-	return v.parent, v.parent != (Tip{}) && v.parentKey == key && v.parentEpoch == epoch
 }
 
 // Put stores an effect whose internal address has already been normalized.
@@ -327,7 +340,8 @@ retry:
 			return err
 		}
 
-		nv := &vertex{eff: eff, size: vertexOverhead + eff.EstimatedResidentBytes()}
+		nv := newVertex(eff)
+		nv.size += vertexOverhead + eff.EstimatedResidentBytes()
 
 		var (
 			shard *admissionShard
@@ -486,7 +500,7 @@ func (p *VertexPool) delete(tip Tip) int64 {
 	// creation release updates accounting before dropping its reference, and
 	// new owners must acquire a reference before changing it. The successful
 	// CAS therefore publishes the final accounting and prevents further writes.
-	p.vertexBytes.Add(-prev.size - memsize.Alloc(int64(len(prev.parentKey))))
+	p.vertexBytes.Add(-prev.size)
 	// Each snapshot vertex owns its proof once, independently of the number
 	// of keys, read DAGs, or outbox entries holding the snapshot itself.
 	p.releaseEvidence(uniqueEvidence(prev.eff))

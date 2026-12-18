@@ -72,13 +72,13 @@ func BenchmarkNackBackfillCrossKey(b *testing.B) {
 				nacks := []*pb.NackNotify{{Key: []byte(keys[0]), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(binds[count-1])}}}}
 				// Measure repeated recovery of resident history, the case where
 				// extra closure walks cannot be attributed to network fetches.
-				_, _ = e.ingestNackBatch(nacks)
+				_, _ = e.receiveFrontiers(advertisedFrontiers(e.groupNacks(nacks)))
 
 				b.ReportAllocs()
 				b.ResetTimer()
 
 				for range b.N {
-					_, _ = e.ingestNackBatch(nacks)
+					_, _ = e.receiveFrontiers(advertisedFrontiers(e.groupNacks(nacks)))
 				}
 			})
 		}

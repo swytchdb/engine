@@ -188,3 +188,57 @@ func TestSubscriptionNackReferencesRecoverHistory(t *testing.T) {
 		t.Fatalf("reference-only history: value=%v error=%v loads=%d", value, err, loads)
 	}
 }
+
+func TestMembershipReceiptPreservesTipsWithoutFetchingHistory(t *testing.T) {
+	for _, leave := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unsubscribe=%t", leave), func(t *testing.T) {
+			e := newSnapshotEngine(nil)
+			defer func() { _ = e.Close() }()
+
+			preSubscribe(e, "k")
+
+			if leave {
+				e.addPeerSubscriber(logicalAddress("k"), 77)
+			}
+
+			data, prior, arrival := Tip{1, 2}, Tip{1, 1}, Tip{77, 1}
+			putCutEffects(t, e, map[Tip]*pb.Effect{data: cutEffect(data, prior)})
+			e.updateIndex(logicalAddress("k"), nil, data)
+
+			loads := 0
+			e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
+				loads++
+
+				return wireEffect(cutEffect(prior)), nil
+			}}
+			eff := &pb.Effect{
+				Key: []byte("k"), NodeId: 77, Hlc: sTs(77), ForkChoiceHash: ComputeForkChoiceHash(77, sTs(77)),
+				Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 77, Unsubscribe: leave}},
+			}
+
+			payload, err := MarshalEffect(eff)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			nacks, err := e.HandleRemote(BuildOffsetNotify(77, arrival, eff, payload, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if loads != 0 {
+				t.Errorf("membership fetched history %d times", loads)
+			}
+
+			requireCutTips(t, e.index.Contains("k").Tips(), []Tip{data, arrival})
+
+			if len(nacks) != 1 || len(nacks[0].GetTips()) != 1 || r(nacks[0].GetTips()[0]) != data {
+				t.Fatalf("expected pre-arrival tip, got %v", nacks)
+			}
+
+			if peers := e.PeerSubscribers("k"); (!leave && (len(peers) != 1 || peers[0] != 77)) || (leave && len(peers) != 0) {
+				t.Fatalf("unexpected peers %v", peers)
+			}
+		})
+	}
+}

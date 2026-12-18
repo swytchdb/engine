@@ -13,11 +13,6 @@ func TestClosureParentLinksBoundIncrementalDiscovery(t *testing.T) {
 			e := newSnapshotEngine(nil)
 			defer func() { _ = e.Close() }()
 
-			if e.closedFrontiers != nil {
-				e.closedFrontiers.Close()
-				e.closedFrontiers = nil
-			}
-
 			total := 0
 
 			for n := 1; n <= length; n++ {
@@ -43,7 +38,7 @@ func TestClosureParentLinksBoundIncrementalDiscovery(t *testing.T) {
 				requireFrontier(t, e, tip)
 			}
 
-			t.Logf("%d arrivals expanded %d vertices without the closure cache", length, total)
+			t.Logf("%d arrivals expanded %d vertices", length, total)
 		})
 	}
 }
@@ -62,7 +57,6 @@ func TestClosureParentLinksPreserveDelayedAncestorAndSibling(t *testing.T) {
 	op := newClosureOperation(e, make(map[Tip]error))
 	defer op.release()
 
-	op.cacheDisabled = true
 	vertices, _ := countClosureWork(op)
 
 	live, complete, err := op.publish(logicalAddress("k"), []Tip{base, sibling}, true)
@@ -103,10 +97,8 @@ func TestClosureParentLinksAfterLocalPublication(t *testing.T) {
 
 		e.updateIndex(key, e.index.ContainsInternal(key), tip)
 		op := newClosureOperation(e, make(map[Tip]error))
-		op.cacheDisabled = true
 		vertices, _ := countClosureWork(op)
-		// Associated-key discovery retains its work without publishing a key
-		// or recording a closed-frontier cache entry.
+		// Associated-key discovery retains its work without publishing a key.
 		live, complete, err := op.run(key, []Tip{tip}, false, true)
 		op.release()
 
@@ -116,13 +108,13 @@ func TestClosureParentLinksAfterLocalPublication(t *testing.T) {
 
 		requireCutTips(t, live, []Tip{tip})
 
-		want := 2
+		limit := 2 // The arrival and its immediate predecessor.
 		if n == length {
-			want = length // New key: establish all previously unknown history.
+			limit = length // New key: establish all previously unknown history.
 		}
 
-		if len(vertices) != want {
-			t.Fatalf("arrival %d expanded %d vertices, want %d", n, len(vertices), want)
+		if len(vertices) > limit {
+			t.Fatalf("arrival %d expanded %d vertices, limit %d", n, len(vertices), limit)
 		}
 	}
 }

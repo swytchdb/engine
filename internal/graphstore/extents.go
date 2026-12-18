@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 )
 
 type manifest struct {
@@ -15,12 +16,13 @@ type manifest struct {
 type extent struct {
 	seq, offset, size, capacity int64
 	inline                      []byte
+	sharedRef                   []byte
 }
 
-func (sh *shard) manifest(key string) (manifest, error) {
+func readManifest(db *sql.DB, key string) (manifest, error) {
 	var m manifest
 
-	err := sh.db.QueryRow("SELECT epoch,next,frontier FROM graphs WHERE key=?", []byte(key)).Scan(&m.epoch, &m.next, &m.frontier)
+	err := db.QueryRow("SELECT epoch,next,frontier FROM graphs WHERE key=?", []byte(key)).Scan(&m.epoch, &m.next, &m.frontier)
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, nil
 	}
@@ -28,8 +30,8 @@ func (sh *shard) manifest(key string) (manifest, error) {
 	return m, err
 }
 
-func (sh *shard) read(key string) ([]Record, []ID, error) {
-	m, err := sh.manifest(key)
+func (sh *shard) read(db *sql.DB, key string, shared map[ID]bool, resident func(ID) bool) ([]Record, []ID, error) {
+	m, err := readManifest(db, key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -39,7 +41,18 @@ func (sh *shard) read(key string) ([]Record, []ID, error) {
 		return nil, nil, err
 	}
 
-	rows, err := sh.db.Query(`SELECT seq,offset,size,capacity,NULL FROM blocks WHERE key=?1 AND epoch=?2 AND seq<?3 UNION ALL SELECT seq,0,length(data),length(data),data FROM deltas WHERE key=?1 AND epoch=?2 AND seq<?3 ORDER BY seq`, []byte(key), m.epoch, m.next)
+	// Hydration needs the ID first. Full reads and compaction consume every
+	// payload, so keep their shared effects in the same SQL query.
+	sharedQuery := `SELECT seq,0,0,0,NULL,id FROM shared_refs WHERE key=?1 AND epoch=?2 AND seq<?3`
+	if resident == nil {
+		sharedQuery = `SELECT r.seq,0,length(e.data),length(e.data),e.data,r.id
+			FROM shared_refs r JOIN shared_effects e ON e.id=r.id
+			WHERE r.key=?1 AND r.epoch=?2 AND r.seq<?3`
+	}
+
+	rows, err := db.Query(`SELECT seq,offset,size,capacity,NULL,NULL FROM blocks WHERE key=?1 AND epoch=?2 AND seq<?3
+		UNION ALL SELECT seq,0,length(data),length(data),data,NULL FROM deltas WHERE key=?1 AND epoch=?2 AND seq<?3
+		UNION ALL `+sharedQuery+` ORDER BY seq`, []byte(key), m.epoch, m.next)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -49,7 +62,7 @@ func (sh *shard) read(key string) ([]Record, []ID, error) {
 
 	for rows.Next() {
 		var x extent
-		if err = rows.Scan(&x.seq, &x.offset, &x.size, &x.capacity, &x.inline); err != nil {
+		if err = rows.Scan(&x.seq, &x.offset, &x.size, &x.capacity, &x.inline, &x.sharedRef); err != nil {
 			break
 		}
 
@@ -64,10 +77,41 @@ func (sh *shard) read(key string) ([]Record, []ID, error) {
 		return nil, nil, errors.New("missing graph block")
 	}
 
+	sh.checkpoint(key, "read-manifest")
+
 	var out []Record
 
 	for i, x := range extents {
-		if x.seq != int64(i) || x.offset < 0 || x.size <= 0 || x.size > x.capacity || x.size > maxBlockSize {
+		if x.seq != int64(i) {
+			return nil, nil, errors.New("invalid graph sequence")
+		}
+
+		var sharedID ID
+
+		if x.sharedRef != nil {
+			ids, err := decodeTips(x.sharedRef)
+			if err != nil || len(ids) != 1 {
+				return nil, nil, errors.New("invalid shared effect reference")
+			}
+
+			sharedID = ids[0]
+			if resident != nil && resident(sharedID) {
+				out = append(out, Record{ID: sharedID})
+
+				continue
+			}
+
+			if resident != nil {
+				if err := db.QueryRow("SELECT data FROM shared_effects WHERE id=?", x.sharedRef).Scan(&x.inline); err != nil {
+					return nil, nil, err
+				}
+
+				x.size = int64(len(x.inline))
+				x.capacity = x.size
+			}
+		}
+
+		if x.offset < 0 || x.size <= 0 || x.size > x.capacity || x.size > maxBlockSize {
 			return nil, nil, errors.New("invalid graph extent")
 		}
 
@@ -84,14 +128,23 @@ func (sh *shard) read(key string) ([]Record, []ID, error) {
 			return nil, nil, e
 		}
 
+		if x.sharedRef != nil {
+			if len(records) != 1 || records[0].ID != sharedID {
+				return nil, nil, errors.New("shared effect identity mismatch")
+			}
+
+			if shared != nil {
+				shared[sharedID] = true
+			}
+		}
+
 		out = append(out, records...)
 	}
 
 	return out, tips, nil
 }
 
-// transaction protects bounded metadata work only. Payload ranges are written
-// and read independently, with only the relevant key's lifetime lock held.
+// transaction groups metadata work. Arena payload I/O is outside the SQL transaction.
 func (sh *shard) transaction(fn func(*sql.Tx) error) error {
 	return sh.group.submit(false, fn, sh.commitMetadata)
 }
@@ -239,7 +292,17 @@ func (sh *shard) cleanup(key string) error {
 				return e
 			}
 
-			if len(extents) < metadataBatch && deleted < metadataBatch {
+			res, e = tx.Exec(`DELETE FROM shared_refs WHERE key=?1 AND epoch=?2 AND seq IN (SELECT seq FROM shared_refs WHERE key=?1 AND epoch=?2 AND seq>=?3 LIMIT ?4)`, []byte(key), epoch, start, metadataBatch)
+			if e != nil {
+				return e
+			}
+
+			removed, e := res.RowsAffected()
+			if e != nil {
+				return e
+			}
+
+			if len(extents) < metadataBatch && deleted < metadataBatch && removed < metadataBatch {
 				finished = true
 				_, err = tx.Exec("DELETE FROM pending WHERE key=?", []byte(key))
 			}
@@ -254,9 +317,37 @@ func (sh *shard) cleanup(key string) error {
 	}
 }
 
-func (sh *shard) mutate(key string, batch []request) error {
+// Each key has one publishing runner. Its preparation slot
+// bounds concurrent graph walks and streaming buffers, and can be returned
+// as soon as the remaining work is a bounded delta or manifest publication.
+type mutation struct {
+	*shard
+
+	slots         chan struct{}
+	extentReaders *sync.RWMutex
+	preparing     bool
+}
+
+func (m *mutation) acquirePreparation() {
+	if m.slots != nil && !m.preparing {
+		m.slots <- struct{}{}
+
+		m.preparing = true
+	}
+}
+
+func (m *mutation) releasePreparation() {
+	if m.preparing {
+		<-m.slots
+		m.preparing = false
+	}
+}
+
+func (sh *mutation) mutate(key string, batch []request) error {
 	// A builder uses the last published frontier. Adjacent builder offers are
 	// coalesced at admission; explicit append/compact operations keep their order.
+	var incomplete error
+
 	for len(batch) > 0 {
 		i := 0
 		for i < len(batch) && batch[i].build == nil {
@@ -274,17 +365,23 @@ func (sh *shard) mutate(key string, batch []request) error {
 		}
 
 		if err := sh.buildUpdate(key, batch[i]); err != nil {
-			return err
+			if !errors.Is(err, ErrIncomplete) {
+				return err
+			}
+			// An abandoned checkpoint must still allow later explicit operations.
+			incomplete = err
 		}
 
 		batch = batch[i+1:]
 	}
 
-	return nil
+	return incomplete
 }
 
-func (sh *shard) buildUpdate(key string, r request) error {
-	m, err := sh.manifest(key)
+func (sh *mutation) buildUpdate(key string, r request) error {
+	sh.acquirePreparation()
+
+	m, err := readManifest(sh.db, key)
 	if err != nil {
 		return err
 	}
@@ -301,11 +398,13 @@ func (sh *shard) buildUpdate(key string, r request) error {
 		}
 
 		if u == nil {
-			return ErrIncomplete
+			return fmt.Errorf("%w: no current graph for key=%q base=%v replace=%t", ErrIncomplete, key, base, r.full)
 		}
 
-		err = sh.writeUpdate(key, m, u, encodeTips(u.Tips))
+		err = sh.writeUpdate(key, m, u, encodeTips(u.Tips), false)
 		if errors.Is(err, ErrBaseChanged) && !u.Replace && len(base) != 0 {
+			sh.acquirePreparation()
+
 			r.full = true
 			base = nil
 
@@ -320,11 +419,15 @@ func (sh *shard) buildUpdate(key string, r request) error {
 	}
 }
 
-func (sh *shard) mutateRecords(key string, batch []request) error {
-	m, err := sh.manifest(key)
+func (sh *mutation) mutateRecords(key string, batch []request) error {
+	sh.acquirePreparation()
+
+	m, err := readManifest(sh.db, key)
 	if err != nil {
 		return err
 	}
+
+	sharedIDs := make(map[ID]bool)
 
 	var records []Record
 
@@ -345,6 +448,10 @@ func (sh *shard) mutateRecords(key string, batch []request) error {
 		case 'p':
 			frontier = encodeTips(r.tips)
 		case 'd':
+			if r.shouldDelete != nil && !r.shouldDelete() {
+				continue
+			}
+
 			changed = true
 			replace = true
 			deleted = true
@@ -352,7 +459,7 @@ func (sh *shard) mutateRecords(key string, batch []request) error {
 			frontier = nil
 		case 'c':
 			if !replace {
-				base, _, e := sh.read(key)
+				base, _, e := sh.read(sh.db, key, sharedIDs, nil)
 				if e != nil {
 					return e
 				}
@@ -389,9 +496,16 @@ func (sh *shard) mutateRecords(key string, batch []request) error {
 		return sh.publishDeltas(key, m, nil, frontier)
 	}
 
-	u := Update{Replace: replace, Delete: deleted, WriteRecords: func(emit func(Record) error) error {
+	u := Update{Replace: replace, WriteRecords: func(emit func(Record) error, shared SharedEmitter) error {
 		for _, rec := range records {
-			if err := emit(rec); err != nil {
+			var err error
+			if sharedIDs[rec.ID] {
+				err = shared(rec.ID, func() ([]byte, error) { return rec.Data, nil })
+			} else {
+				err = emit(rec)
+			}
+
+			if err != nil {
 				return err
 			}
 		}
@@ -399,17 +513,53 @@ func (sh *shard) mutateRecords(key string, batch []request) error {
 		return nil
 	}}
 
-	return sh.writeUpdate(key, m, &u, frontier)
+	return sh.writeUpdate(key, m, &u, frontier, deleted)
+}
+
+type graphBlock struct {
+	data []byte
+	id   ID
+	load func() ([]byte, error)
+}
+
+// SQL publication and last-reference cleanup use the same shard transaction.
+func (b graphBlock) link(tx *sql.Tx, key string, epoch, seq int64) error {
+	id := encodeTips([]ID{b.id})
+
+	var exists bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM shared_effects WHERE id=?)", id).Scan(&exists); err != nil {
+		return err
+	}
+
+	if !exists {
+		data, err := b.load()
+		if err != nil {
+			return err
+		}
+
+		block, err := encode([]Record{{ID: b.id, Data: data}})
+		if err != nil {
+			return err
+		}
+
+		if _, err = tx.Exec("INSERT INTO shared_effects VALUES(?,?)", id, block); err != nil {
+			return err
+		}
+	}
+
+	_, err := tx.Exec("INSERT INTO shared_refs VALUES(?,?,?,?)", []byte(key), epoch, seq, id)
+
+	return err
 }
 
 type graphWriter struct {
-	sh                          *shard
+	sh                          *mutation
 	key                         string
 	epoch, start, next          int64
 	replace, staged, largeBlock bool
 	records                     []Record
 	recordBytes                 int
-	blocks                      [][]byte
+	blocks                      []graphBlock
 	blockBytes                  int
 }
 
@@ -445,9 +595,22 @@ func (w *graphWriter) encodeBlock() error {
 	clear(w.records)
 	w.records = w.records[:0]
 	w.recordBytes = 0
+
+	return w.addBlock(graphBlock{data: block})
+}
+
+func (w *graphWriter) emitShared(id ID, load func() ([]byte, error)) error {
+	if err := w.encodeBlock(); err != nil {
+		return err
+	}
+
+	return w.addBlock(graphBlock{id: id, load: load})
+}
+
+func (w *graphWriter) addBlock(block graphBlock) error {
 	w.blocks = append(w.blocks, block)
 
-	w.blockBytes += len(block)
+	w.blockBytes += len(block.data)
 	if len(w.blocks) >= metadataBatch || w.blockBytes >= 4<<20 {
 		return w.writeBlocks()
 	}
@@ -486,7 +649,15 @@ func (w *graphWriter) writeBlocks() error {
 
 	err := w.sh.group.submit(true, func(tx *sql.Tx) error {
 		for i, block := range w.blocks {
-			x, err := allocate(tx, int64(len(block)))
+			if block.load != nil {
+				if err := block.link(tx, w.key, w.epoch, w.next+int64(i)); err != nil {
+					return err
+				}
+
+				continue
+			}
+
+			x, err := allocate(tx, int64(len(block.data)))
 			if err != nil {
 				return err
 			}
@@ -507,7 +678,11 @@ func (w *graphWriter) writeBlocks() error {
 	w.sh.checkpoint(w.key, "reserved")
 
 	for i, block := range w.blocks {
-		if _, err := w.sh.data.WriteAt(block, offsets[i]); err != nil {
+		if block.load != nil {
+			continue
+		}
+
+		if _, err := w.sh.data.WriteAt(block.data, offsets[i]); err != nil {
 			return err
 		}
 	}
@@ -521,14 +696,14 @@ func (w *graphWriter) writeBlocks() error {
 	return nil
 }
 
-func (sh *shard) writeUpdate(key string, m manifest, u *Update, frontier []byte) error {
-	w := graphWriter{sh: sh, key: key, epoch: max(m.epoch, 1), next: m.next, start: m.next, replace: u.Replace || u.Delete}
+func (sh *mutation) writeUpdate(key string, m manifest, u *Update, frontier []byte, deleted bool) error {
+	w := graphWriter{sh: sh, key: key, epoch: max(m.epoch, 1), next: m.next, start: m.next, replace: u.Replace || deleted}
 	if w.replace {
 		w.epoch, w.start, w.next = m.epoch+1, 0, 0
 	}
 
 	if u.WriteRecords != nil {
-		if err := u.WriteRecords(w.emit); err != nil {
+		if err := u.WriteRecords(w.emit, w.emitShared); err != nil {
 			// An unavailable ancestor or superseded base can be discovered after
 			// writing extents. Retire just this unpublished tail before retry.
 			if w.staged && (errors.Is(err, ErrIncomplete) || errors.Is(err, ErrBaseChanged)) {
@@ -545,8 +720,10 @@ func (sh *shard) writeUpdate(key string, m manifest, u *Update, frontier []byte)
 		return err
 	}
 
-	if !w.replace && !w.staged && !w.largeBlock && len(w.blocks) <= 8 {
-		if len(w.blocks) == 0 && (m.epoch == 0 || bytes.Equal(m.frontier, frontier)) {
+	// Even a full traversal can publish inline when there is no previous
+	// generation to retire. Eviction requests a full traversal on first spill.
+	if (!w.replace || m.epoch == 0 && !deleted) && !w.staged && !w.largeBlock && len(w.blocks) <= 8 {
+		if len(w.blocks) == 0 && bytes.Equal(m.frontier, frontier) {
 			return nil
 		}
 
@@ -556,6 +733,8 @@ func (sh *shard) writeUpdate(key string, m manifest, u *Update, frontier []byte)
 	if err := w.writeBlocks(); err != nil {
 		return err
 	}
+
+	sh.releasePreparation()
 
 	if w.next != w.start {
 		if err := sh.syncPayload(); err != nil {
@@ -570,7 +749,7 @@ func (sh *shard) writeUpdate(key string, m manifest, u *Update, frontier []byte)
 	}
 
 	if err := sh.transaction(func(tx *sql.Tx) error {
-		if u.Delete {
+		if deleted {
 			if _, e := tx.Exec("DELETE FROM graphs WHERE key=?", []byte(key)); e != nil {
 				return e
 			}
@@ -595,5 +774,23 @@ func (sh *shard) writeUpdate(key string, m manifest, u *Update, frontier []byte)
 
 	sh.checkpoint(key, "published")
 
+	if !w.replace || m.next == 0 {
+		return nil // Publication already removed the intent; no generation was retired.
+	}
+
+	sh.waitForRetiredReaders()
+
 	return sh.cleanup(key)
+}
+
+// After publication, only readers already holding the read lock can still
+// be copying retired extents. Release the barrier before cleanup so readers
+// of the new generation can proceed during reclamation.
+func (m *mutation) waitForRetiredReaders() {
+	if m.extentReaders == nil {
+		return
+	}
+
+	m.extentReaders.Lock()
+	defer m.extentReaders.Unlock()
 }

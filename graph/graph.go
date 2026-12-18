@@ -137,6 +137,21 @@ func (g *Graph) NeighborAddresses[T Value](
 // the runtime implementation; a missing snapshot seeds an empty value without
 // queuing effects. The observed absence tips are retained.
 func (g *Graph) GetNode[T Value](from string, c *effects.Context, typ Type[T]) (*Node[T], error) {
+	return g.getNode(from, c.GetSnapshotInternal, typ)
+}
+
+// GetNodeForPredicate loads a node whose caller certifies the read with
+// explicit predicate evidence. See effects.Context.ReadForPredicate.
+func (g *Graph) GetNodeForPredicate[T Value](from string, c *effects.Context, typ Type[T]) (*Node[T], error) {
+	return g.getNode(from, c.ReadForPredicate, typ)
+}
+
+// GetNodeCausal reads a navigation node without adding it to the transaction.
+func (g *Graph) GetNodeCausal[T Value](from string, c *effects.Context, typ Type[T]) (*Node[T], error) {
+	return g.getNode(from, c.ReadCausalInternal, typ)
+}
+
+func (g *Graph) getNode[T Value](from string, read func(string) (*pb.ReducedEffect, []effects.Tip, error), typ Type[T]) (*Node[T], error) {
 	if g.pending == nil {
 		g.pending = make(map[string]EmitsGraph)
 	}
@@ -153,7 +168,7 @@ func (g *Graph) GetNode[T Value](from string, c *effects.Context, typ Type[T]) (
 		return typed, nil
 	}
 
-	snap, tips, err := c.GetSnapshotInternal(from)
+	snap, tips, err := read(from)
 	if err != nil {
 		return nil, err
 	}

@@ -207,7 +207,7 @@ func runTierBench(b *testing.B, w tierWork, on bool) {
 
 						state, tips, _, err := e.GetSnapshot(key)
 						if err == nil {
-							_, err = c.emitStateSnapshot(logicalAddress(key), state, tips)
+							err = c.emitStateSnapshot(logicalAddress(key), state, tips)
 						}
 
 						if err == nil {
@@ -233,7 +233,7 @@ func runTierBench(b *testing.B, w tierWork, on bool) {
 					}
 
 					if on && (w.mode == "mixed" && worker == 0 || w.mode == "active" && !read) {
-						if err := e.persistKey(b.Context(), logicalAddress(key), false); err != nil {
+						if err := e.persistKey(b.Context(), logicalAddress(key)); err != nil {
 							b.Error(err)
 
 							return
@@ -477,7 +477,7 @@ func BenchmarkAdaptive(b *testing.B) {
 				}
 
 				if phase == "capacity" {
-					if err = e.persistKey(b.Context(), key, false); err != nil {
+					if err = e.persistKey(b.Context(), key); err != nil {
 						b.Fatal(err)
 					}
 
@@ -559,7 +559,7 @@ func BenchmarkStorageInterference(b *testing.B) {
 						}
 
 						if err == nil {
-							err = e.persistKey(b.Context(), logicalAddress("background"), false)
+							err = e.persistKey(b.Context(), logicalAddress("background"))
 						}
 
 						if err != nil {
@@ -694,7 +694,7 @@ func BenchmarkEvictionLiveHeap(b *testing.B) {
 					}
 
 					write := u.WriteRecords
-					u.WriteRecords = func(emit func(graphstore.Record) error) error {
+					u.WriteRecords = func(emit func(graphstore.Record) error, shared graphstore.SharedEmitter) error {
 						return write(func(r graphstore.Record) error {
 							if len(r.Data) >= len(data) {
 								records++
@@ -705,7 +705,7 @@ func BenchmarkEvictionLiveHeap(b *testing.B) {
 							}
 
 							return emit(r)
-						})
+						}, shared)
 					}
 
 					return u, nil

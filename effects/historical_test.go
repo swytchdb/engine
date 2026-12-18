@@ -81,7 +81,7 @@ func historicalTestRead(t *testing.T, e *Engine, at time.Time, keys ...string) [
 	for i, k := range keys {
 		tips := append(append([]Tip(nil), v.frontiers[k].resolved...), v.anchors[k]...)
 
-		results[i], _, err = e.reconstructWithView(k, tips, "", false, v)
+		results[i], _, err = e.reconstructWithView(k, tips, "", v)
 		if err != nil {
 			t.Fatal(err)
 		}

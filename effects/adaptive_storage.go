@@ -144,7 +144,7 @@ func (e *Engine) evaluateStoragePolicy(key string, ls *leafState) {
 		return
 	}
 
-	if !e.needsLocalProtection(key, ls.subscribers, sample.peers, protected) {
+	if !e.needsLocalProtection(key, e.peersLocked(key, ls), sample.peers, protected) {
 		if protected {
 			p.forget(key)
 		}
@@ -265,7 +265,7 @@ func (e *Engine) finishProtectedWrites(ctx context.Context, keys []string) error
 	var result error
 
 	for _, key := range keys {
-		if err := e.persistKey(ctx, key, false); err != nil {
+		if err := e.persistKey(ctx, key); err != nil {
 			result = errors.Join(result, fmt.Errorf("%w for %q: %w", ErrLocalDurability, wireKey(key), err))
 		}
 	}
@@ -303,7 +303,7 @@ func (e *Engine) storagePeerFrontier(key string, peer pb.NodeID, n *pb.NackNotif
 	ls.subMu.Lock()
 	defer ls.subMu.Unlock()
 
-	if !slices.Contains(ls.subscribers, peer) {
+	if !slices.Contains(e.peersLocked(key, ls), peer) {
 		return
 	}
 

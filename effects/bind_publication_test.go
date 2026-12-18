@@ -171,3 +171,122 @@ func TestBindPublicationSerializesIncomingResponse(t *testing.T) {
 		}
 	}
 }
+
+// Hold the actual ancestry transfer open. The remote node has made no
+// promise yet. A local writer may publish and must then appear in the NACK.
+func TestIncomingDiscoveryAllowsLocalPublication(t *testing.T) {
+	e := newTxnTestEngine(nil)
+	defer func() { _ = e.Close() }()
+
+	preSubscribe(e, "k", "other")
+
+	missing, remote := Tip{7, 1}, Tip{7, 2}
+	op := scalarSet("k", "remote")
+	op.TxnId = "remote"
+	incoming := remoteWriteBind(remote, missing, nil)
+	started, release := make(chan struct{}), make(chan struct{})
+
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+
+	e.broadcaster = &ancestryBroadcaster{load: func(key string, tip Tip, _ []pb.NodeID, _ func(Tip) bool, receive func(Tip, []byte, bool) error) error {
+		if key != logicalAddress("k") || tip != missing {
+			return fmt.Errorf("unexpected ancestry request %q %v", key, tip)
+		}
+
+		close(started)
+		<-release
+
+		return receive(tip, wireEffect(op), false)
+	}}
+	done := make(chan error, 1)
+
+	var responses []*pb.NackNotify
+
+	go func() {
+		var err error
+
+		responses, err = e.HandleRemote(&pb.OffsetNotify{Key: incoming.GetKey(), Origin: toPbRef(remote), EffectData: wireEffect(incoming)})
+		done <- err
+	}()
+
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("response before fetch: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing fetch")
+	}
+
+	var local Tip
+
+	e.SetOnLocalEffect(func(tip Tip, eff *pb.Effect) {
+		if eff.GetTxnBind() != nil {
+			local = tip
+		}
+	})
+
+	committed := make(chan error, 1)
+
+	go func() {
+		tx := e.NewContext()
+		tx.BeginTx()
+
+		for _, key := range []string{"k", "other"} {
+			if err := tx.Emit(scalarSet(key, "local")); err != nil {
+				committed <- err
+
+				return
+			}
+		}
+
+		committed <- tx.Flush()
+	}()
+
+	select {
+	case err := <-committed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("discovery blocked local publication")
+	}
+
+	resume()
+
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	for _, n := range responses {
+		// A committed local bind may already be wrapped in a verdict snapshot.
+		if refsContain(n.GetTips(), local) {
+			return
+		}
+
+		for _, detail := range n.GetTipDetails() {
+			if refsContain(detail.GetDeps(), local) {
+				return
+			}
+		}
+	}
+
+	t.Fatalf("reply omitted competing local bind %v: %v", local, responses)
+}
+
+func remoteWriteBind(ref, write Tip, consumed []Tip) *pb.Effect {
+	node := pb.NodeID(ref[0])
+	clock := sTs(int64(ref[1]))
+	bind := &pb.TransactionalBindEffect{
+		OriginatorNodeId: ref[0], TxnHlc: clock,
+		Keys: []*pb.TransactionalBindEffect_KeyBind{
+			{Key: []byte("k"), NewTip: toPbRef(write), ConsumedTips: toPbRefs(consumed)},
+		},
+	}
+
+	return &pb.Effect{
+		Key: []byte("k"), NodeId: ref[0], Hlc: clock, TxnId: "remote",
+		ForkChoiceHash: ComputeForkChoiceHash(node, clock), Deps: toPbRefs([]Tip{write}),
+		Kind: &pb.Effect_TxnBind{TxnBind: bind},
+	}
+}

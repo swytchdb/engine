@@ -126,7 +126,7 @@ func (pc *PeerConn) Stop() {
 
 // Fetch opens a short-lived QUIC stream to request effect data from this peer.
 func (pc *PeerConn) Fetch(ctx context.Context, offset *pb.EffectRef) ([]byte, error) {
-	return fetchOverConn(ctx, pc.GetQuicConn(), offset)
+	return fetchOverConn(ctx, pc.GetQuicConn(), &pb.FetchRequest{Ref: offset})
 }
 
 // fetchOverConn runs the fetch request/response protocol on an already-open
@@ -134,9 +134,9 @@ func (pc *PeerConn) Fetch(ctx context.Context, offset *pb.EffectRef) ([]byte, er
 // PeerManager's inbound-connection fallback, so a peer we only have an inbound
 // connection to is still a valid fetch source — symmetric with the send path,
 // which already falls back to inboundConns in the notify transport.
-func fetchOverConn(ctx context.Context, conn *quic.Conn, offset *pb.EffectRef) ([]byte, error) {
+func fetchOverConn(ctx context.Context, conn *quic.Conn, req *pb.FetchRequest) ([]byte, error) {
 	resp := &pb.FetchResponse{}
-	if err := requestOverConn(ctx, conn, streamTypeFetch, &pb.FetchRequest{Ref: offset}, resp); err != nil {
+	if err := requestOverConn(ctx, conn, streamTypeFetch, req, resp); err != nil {
 		return nil, err
 	}
 
@@ -319,9 +319,13 @@ func writeMessage(w io.Writer, msg proto.Message) error {
 	return err
 }
 
-// maxFrameSize is the upper bound on a single framed protobuf message (16 MiB).
+// maxFrameSize bounds normal replication and control frames.
 // Prevents a malicious/buggy peer from triggering unbounded allocations.
 const maxFrameSize = 16 << 20
+
+// A peer may already hold a larger individual effect. Permit recovery on
+// solicited fetch responses only, keeping all other message limits intact.
+const maxFetchResponseSize = 48 << 20
 
 // readMessage reads a [4-byte LE length][data] framed protobuf message.
 func readMessage(r io.Reader, msg proto.Message) error {
@@ -331,8 +335,14 @@ func readMessage(r io.Reader, msg proto.Message) error {
 	}
 
 	length := binary.LittleEndian.Uint32(lenBuf[:])
-	if length > maxFrameSize {
-		return fmt.Errorf("frame size %d exceeds maximum %d", length, maxFrameSize)
+
+	limit := uint32(maxFrameSize)
+	if _, fetch := msg.(*pb.FetchResponse); fetch {
+		limit = maxFetchResponseSize
+	}
+
+	if length > limit {
+		return fmt.Errorf("frame size %d exceeds maximum %d", length, limit)
 	}
 
 	data := make([]byte, length)

@@ -27,6 +27,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
@@ -36,7 +38,16 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-var enabled bool
+var enabled atomic.Bool
+
+// Key keeps opaque graph addresses valid in OTLP string attributes.
+func Key(key string) string {
+	if utf8.ValidString(key) {
+		return key
+	}
+
+	return fmt.Sprintf("%x", key)
+}
 
 // Config holds OpenTelemetry tracing configuration.
 type Config struct {
@@ -75,8 +86,7 @@ func Init(ctx context.Context, cfg Config) func(context.Context) error {
 
 	res, err := resource.Merge(
 		resource.Default(),
-		resource.NewWithAttributes(
-			semconv.SchemaURL,
+		resource.NewSchemaless(
 			semconv.ServiceName(cfg.ServiceName),
 			semconv.ServiceInstanceID(fmt.Sprintf("node-%d", cfg.NodeID)),
 		),
@@ -93,16 +103,20 @@ func Init(ctx context.Context, cfg Config) func(context.Context) error {
 	)
 	otel.SetTracerProvider(tp)
 
-	enabled = true
+	enabled.Store(true)
 
 	slog.Info("tracing: initialized", "endpoint", cfg.Endpoint, "service", cfg.ServiceName, "node", cfg.NodeID)
 
-	return tp.Shutdown
+	return func(ctx context.Context) error {
+		enabled.Store(false)
+
+		return tp.Shutdown(ctx)
+	}
 }
 
 // Enabled returns whether tracing was initialized with a real exporter.
 func Enabled() bool {
-	return enabled
+	return enabled.Load()
 }
 
 // Tracer returns the package-level tracer for swytch instrumentation.

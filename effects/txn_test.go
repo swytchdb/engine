@@ -230,7 +230,17 @@ func TestIsRealConflict_CompetingBind_OurHashLower_WeWin(t *testing.T) {
 			{Key: []byte("k"), ConsumedTips: []*pb.EffectRef{{NodeId: 1, Offset: 400}}},
 		},
 	}
-	if testIsRealConflict(t, ptxn, detail) {
+
+	e := newTxnTestEngine(nil)
+	if err := e.effectCache.Put(ptxn.keys[0].newTip, residentScalarSet("k", "ours")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.effectCache.Put(r(detail.GetRef()), &pb.Effect{IKey: []byte(logicalAddress("k")), TxnId: "rival", Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if e.isRealConflict(ptxn, logicalAddress("k"), detail) {
 		t.Fatal("our lower hash → we must win and continue")
 	}
 }
@@ -412,21 +422,21 @@ func TestDefeatedCompetitor_TheirBindReachableViaDeps_NotDefeated(t *testing.T) 
 		t.Fatalf("Put: %v", err)
 	}
 
-	// Our bind: causally-after theirs. Deps include theirBindOffset.
-	ourBindOffset := Tip{42, 200}
-	if err := e.effectCache.Put(ourBindOffset, &pb.Effect{
-		Key: []byte("k"), IKey: []byte(logicalAddress("k")),
-		Deps: []*pb.EffectRef{{NodeId: 5, Offset: 100}},
-	}); err != nil {
+	// NACK ordering follows the pending key's new tip to the earlier bind.
+	ourTip := Tip{42, 199}
+	write := residentScalarSet("k", "ours")
+	write.Deps = toPbRefs([]Tip{theirBindOffset})
+
+	if err := e.effectCache.Put(ourTip, write); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
 	ptxn := &pendingTxn{
 		txnID:          "our-tx",
 		forkChoiceHash: make([]byte, 32), // all-zeros: lower than 0xff..
-		bindOffset:     ourBindOffset,
+		bindOffset:     Tip{42, 200},
 		keys: []pendingTxnKey{
-			{key: logicalAddress("k"), newTip: Tip{42, 199}},
+			{key: logicalAddress("k"), newTip: ourTip},
 		},
 		done: make(chan struct{}),
 	}
@@ -443,7 +453,7 @@ func TestDefeatedCompetitor_TheirBindReachableViaDeps_NotDefeated(t *testing.T) 
 		},
 	}
 
-	if _, defeated := e.classifyNackTip(ptxn, logicalAddress("k"), detail); defeated != "" {
+	if defeated := e.defeatedNackTxn(t, ptxn, logicalAddress("k"), detail); defeated != "" {
 		t.Fatalf("bind reachable from our tx via deps must not be marked defeated; got %q", defeated)
 	}
 }
@@ -499,7 +509,11 @@ func TestDefeatedCompetitor_DetailDepsReferenceOurNewTip_StillCompetes(t *testin
 		},
 	}
 
-	if _, defeated := e.classifyNackTip(ptxn, logicalAddress("k"), detail); defeated != theirTxnID {
+	if err := e.effectCache.Put(ptxn.keys[0].newTip, residentScalarSet("k", "ours")); err != nil {
+		t.Fatal(err)
+	}
+
+	if defeated := e.defeatedNackTxn(t, ptxn, logicalAddress("k"), detail); defeated != theirTxnID {
 		t.Fatalf("observing our pre-bind tip must not exempt the competing bind; defeated=%q", defeated)
 	}
 }
@@ -563,7 +577,11 @@ func TestDefeatedCompetitor_ConcurrentHigherHash_Defeated(t *testing.T) {
 		},
 	}
 
-	if _, defeated := e.classifyNackTip(ptxn, logicalAddress("k"), detail); defeated != theirTxnID {
+	if err := e.effectCache.Put(ptxn.keys[0].newTip, residentScalarSet("k", "ours")); err != nil {
+		t.Fatal(err)
+	}
+
+	if defeated := e.defeatedNackTxn(t, ptxn, logicalAddress("k"), detail); defeated != theirTxnID {
 		t.Fatalf("concurrent foreign bind with higher hash should be marked defeated; got %q want %q", defeated, theirTxnID)
 	}
 }

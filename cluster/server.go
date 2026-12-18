@@ -24,6 +24,7 @@
 package cluster
 
 import (
+	"errors"
 	"io"
 	"log/slog"
 
@@ -79,7 +80,24 @@ func handleFetchStream(stream *quic.Stream, logReader LogReader) {
 		return
 	}
 
-	data, err := logReader.ReadEffect(req.GetRef())
+	var (
+		data []byte
+		err  error
+	)
+	if reader, ok := logReader.(interface {
+		ReadEffectForKey(string, *pb.EffectRef) ([]byte, error)
+	}); ok && len(req.GetKey()) != 0 {
+		data, err = reader.ReadEffectForKey(string(req.GetKey()), req.GetRef())
+		// An empty response proves absence. A failed disk read cannot.
+		if err != nil && !errors.Is(err, effects.ErrEffectNotFound) {
+			slog.Warn("could not serve keyed effect", "offset", req.GetRef(), "error", err)
+
+			return
+		}
+	} else {
+		data, err = logReader.ReadEffect(req.GetRef())
+	}
+
 	if err != nil {
 		slog.Debug("effect not found for fetch",
 			"offset", req.GetRef(),

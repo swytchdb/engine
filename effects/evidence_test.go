@@ -195,7 +195,7 @@ func TestSnapshotEvidencePackage(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
-			if err := e.putIngested(owner, decoded); err != nil {
+			if err := e.InstallCloudTips("k", []Tip{owner}, []CloudEffect{{Tip: owner, Eff: decoded}}); err != nil {
 				t.Error(err)
 			}
 		})

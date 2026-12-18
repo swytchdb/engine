@@ -65,6 +65,20 @@ type Broadcaster interface {
 	ForwardTransaction(ctx context.Context, targetNodeID pb.NodeID, tx *pb.ForwardedTransaction) (*pb.ForwardedResponse, error)
 }
 
+// A keyed fetch can recover an evicted effect on a peer. Callers with no
+// graph context and older broadcasters retain the ID-only path.
+type keyedFetcher interface {
+	FetchFromAnyForKey(key string, ref *pb.EffectRef, hint FetchHint) ([]byte, error)
+}
+
+func (e *Engine) fetchEffect(key string, ref *pb.EffectRef, hint FetchHint) ([]byte, error) {
+	if f, ok := e.broadcaster.(keyedFetcher); ok && key != "" {
+		return f.FetchFromAnyForKey(key, ref, hint)
+	}
+
+	return e.broadcaster.FetchFromAny(ref, hint)
+}
+
 // AsyncReplicator is implemented by broadcasters that can start a SafeMode
 // replication without waiting for its acknowledgement. ReplicateAsync admits
 // the notify for sending exactly as Replicate does and returns a wait function
@@ -149,4 +163,6 @@ type PeerRTTProvider interface {
 	GetRTT(nodeID pb.NodeID) time.Duration
 	// AlivePeerIDs returns the IDs of all peers that are currently alive.
 	AlivePeerIDs() []pb.NodeID
+	// DeclaredDead requires a heartbeat expiry. Unknown peers do not qualify.
+	DeclaredDead(nodeID pb.NodeID) bool
 }

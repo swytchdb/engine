@@ -366,9 +366,8 @@ func TestMemoryConcurrentPublicationAndEviction(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		view, _ := e.effectCache.Get(id)
 		ls := &leafState{}
-		d := &dag{topoOrder: []Tip{id}, nodes: map[Tip]*pb.Effect{id: view}}
+		d := &dag{topoOrder: []Tip{id}, nodes: map[Tip]*vertex{id: e.effectCache.getVertex(id)}}
 
 		var wg sync.WaitGroup
 		for range 8 {

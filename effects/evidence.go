@@ -168,7 +168,10 @@ func (e *Engine) proofVerdicts(owner Tip, eff *pb.Effect) (verdictMap, error) {
 		}
 	}
 
-	lost, _ := e.losersOnKeysAt(keys, func(string) []Tip { return nil }, nil, nil, false, nil, records)
+	lost, _, err := e.losersOnKeysAt(keys, func(string) []Tip { return nil }, nil, nil, false, nil, records)
+	if err != nil {
+		return nil, err
+	}
 
 	for _, record := range binds {
 		verdict := pb.Verdict_WON

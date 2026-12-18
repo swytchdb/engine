@@ -24,14 +24,14 @@ func TestWalkKeyHistoryTransportErrorPrecedesMissing(t *testing.T) {
 					tips = []Tip{{7, 3}}
 				}
 
-				_, err := walkKeyHistory(logicalAddress("k"), tips, func(tip Tip) (*pb.Effect, error) {
+				_, err := walkKeyHistory(logicalAddress("k"), tips, func(tip Tip) (*vertex, error) {
 					switch tip {
 					case (Tip{7, 1}):
 						return nil, fmt.Errorf("fetch %v: %w", tip, ErrCDNBlobMissing)
 					case (Tip{7, 2}):
 						return nil, fmt.Errorf("fetch %v: %w", tip, transportErr)
 					default:
-						return root, nil
+						return newVertex(root), nil
 					}
 				})
 				if !errors.Is(err, transportErr) || errors.Is(err, ErrCDNBlobMissing) {

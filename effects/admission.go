@@ -47,7 +47,6 @@ func (p *VertexPool) unlockAdmission(s *admissionShard) {
 type keyAdmission struct {
 	writers  int
 	capacity int
-	epoch    uint64
 	first    Tip
 	hasFirst bool
 	more     map[Tip]struct{}
@@ -130,7 +129,7 @@ func (p *VertexPool) admissionLocked(key string) *keyAdmission {
 
 	a := s.entries[key]
 	if a == nil {
-		a = &keyAdmission{epoch: p.evictionEpoch.Load()}
+		a = &keyAdmission{}
 
 		if s.entries == nil {
 			s.entries = make(map[string]*keyAdmission)
@@ -158,21 +157,6 @@ func (p *VertexPool) addOwnerLocked(key string, t Tip) {
 
 	a.more[t] = struct{}{}
 	p.vertexBytes.Add(resizeOwnershipMap(&a.more, &a.capacity, 16))
-}
-
-func (p *VertexPool) admissionEpoch(key string) uint64 {
-	if p == nil {
-		return 0
-	}
-
-	s := p.lockAdmission(key)
-	defer p.unlockAdmission(s)
-
-	if a := s.entries[key]; a != nil {
-		return a.epoch
-	}
-
-	return p.evictionEpoch.Load()
 }
 
 func (p *VertexPool) ownsCreation(key string, t Tip) bool {
@@ -228,7 +212,9 @@ func (e *Engine) detachAdmission(key string) (*keyAdmission, bool) {
 		return nil, false
 	}
 
-	e.dropSubscription(key)
+	if err := e.dropSubscription(key); err != nil {
+		return nil, false
+	}
 	// Detach in constant time under the trie lock. The governor can shrink
 	// the active map after this batch has left the eviction path.
 	delete(s.entries, key)

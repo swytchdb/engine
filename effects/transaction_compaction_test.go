@@ -41,11 +41,15 @@ func TestTransactionReadsCreateStateSnapshots(t *testing.T) {
 				tx := e.NewContext()
 				tx.BeginTx()
 
+				beforeRead := snapshots
+
 				if _, _, err := tx.GetSnapshot("key"); err != nil {
 					t.Fatal(err)
 				}
 
-				beforeFlush := snapshots
+				if snapshots != beforeRead {
+					t.Fatal("transactional read published a maintenance snapshot")
+				}
 
 				if err := tx.Emit(scalarSet("key", fmt.Sprint(i))); err != nil {
 					t.Fatal(err)
@@ -53,10 +57,6 @@ func TestTransactionReadsCreateStateSnapshots(t *testing.T) {
 
 				if err := tx.Flush(); err != nil {
 					t.Fatal(err)
-				}
-
-				if snapshots != beforeFlush {
-					t.Fatal("commit reconstructed another state snapshot")
 				}
 			}
 
@@ -109,27 +109,16 @@ func TestTransactionBuildsOnReadSnapshot(t *testing.T) {
 					t.Fatalf("historical read: value=%v err=%v", value, err)
 				}
 
-				if len(frontier) != 1 {
-					t.Fatalf("read frontier=%v, want one state snapshot", frontier)
+				// Reads preserve the observed frontier. Compaction is carried
+				// by a subsequent verdict, including across savepoint rollback.
+				if !tipsEqual(frontier, oldFrontier) {
+					t.Fatalf("read frontier=%v, want %v", frontier, oldFrontier)
 				}
 
-				if concurrentWrite {
-					if !tipsEqual(frontier, oldFrontier) {
-						t.Fatal("historical read published a snapshot beside newer live data")
-					}
-				} else {
-					snapshot, err := e.getEffect(logicalAddress("key"), frontier[0])
-					if err != nil || snapshot.GetTxnId() != "" || snapshot.GetSnapshot().GetState() == nil {
-						t.Fatalf("read did not publish a committed state snapshot: %v, %v", snapshot, err)
-					}
-
-					if !e.index.Contains("key").Contains(frontier[0]) {
-						t.Fatal("read snapshot was not published before the transaction")
-					}
+				if !concurrentWrite && !tipsEqual(e.index.Contains("key").Tips(), oldFrontier) {
+					t.Fatal("read changed the committed frontier")
 				}
 
-				// The read marker and its committed snapshot remain the transaction's
-				// observed frontier across rollback.
 				tx.RestoreSavepoint(savepoint)
 
 				value, again, err := tx.GetSnapshot("key")

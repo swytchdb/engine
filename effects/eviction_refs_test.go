@@ -136,7 +136,7 @@ func TestReleaseChainRefs_SharedBindPins(t *testing.T) {
 	}
 }
 
-func TestPutIngested_BindOwnsOnlySubscribedKeys(t *testing.T) {
+func TestPublishedBindOwnsOnlySubscribedKeys(t *testing.T) {
 	for _, key := range []string{"a", "b"} {
 		t.Run(key, func(t *testing.T) {
 			e := newTestEngine(&mockBroadcaster{})
@@ -145,13 +145,30 @@ func TestPutIngested_BindOwnsOnlySubscribedKeys(t *testing.T) {
 				Keys: []*pb.TransactionalBindEffect_KeyBind{{Key: []byte(logicalAddress("a"))}, {Key: []byte(logicalAddress("b"))}},
 			}}}
 
-			e.subscriptions.Store(logicalAddress(key), &subscriptionState{})
+			preSubscribe(e, key)
+			addr := logicalAddress(key)
 
-			if err := e.putIngested(tip, eff); err != nil {
-				t.Fatalf("putIngested: %v", err)
+			var pins []Tip
+			if err := e.putIngested(tip, eff, &pins); err != nil {
+				t.Fatal(err)
 			}
 
 			e.reclaimUnreferenced()
+
+			if e.effectCache.ownsCreation(addr, tip) || e.effectCache.getVertex(tip) == nil {
+				t.Fatal("receipt should only pin the bind")
+			}
+
+			if err := e.installBindFrontiers(ingestedFrontiers{addr: {tip: {}}}); err != nil {
+				t.Fatal(err)
+			}
+
+			e.effectCache.releaseEvidence(pins)
+			e.reclaimUnreferenced()
+
+			if !e.index.ContainsInternal(addr).Contains(tip) || !e.effectCache.ownsCreation(addr, tip) {
+				t.Fatal("published projection lacks ownership")
+			}
 
 			if _, ok := e.effectCache.Get(tip); !ok {
 				t.Fatal("bind on subscribed noncanonical key was reclaimed")

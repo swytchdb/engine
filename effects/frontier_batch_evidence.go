@@ -97,7 +97,7 @@ func (op *closureOperation) closureFailure(key string, strict bool) error {
 
 	enqueueBind := func(tip Tip) {
 		b := scope.projections[tip]
-		if b == nil || seenBinds[tip] || op.verdicts.adjudicated(b.txn) {
+		if b == nil || seenBinds[tip] || op.resolved(b.txn) {
 			return
 		}
 

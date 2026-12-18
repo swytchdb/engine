@@ -40,7 +40,7 @@ func TestUpgradeFreezesLegacyStorageNamespace(t *testing.T) {
 		}
 
 		batch, err := store.UpdateKey(item.prefix+key, true, func(string, []Tip, bool) (*graphstore.Update, error) {
-			return &graphstore.Update{Tips: []Tip{tip}, WriteRecords: func(emit func(graphstore.Record) error) error {
+			return &graphstore.Update{Tips: []Tip{tip}, WriteRecords: func(emit func(graphstore.Record) error, shared graphstore.SharedEmitter) error {
 				return emit(graphstore.Record{ID: tip, Data: data})
 			}}, nil
 		})

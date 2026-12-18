@@ -34,7 +34,7 @@ import (
 
 // The elapsed-clock contract permits up to 0.1% rate error. Clock origins
 // need not agree. NewHLC projects monotonic elapsed time into wire timestamps;
-// node incarnation IDs delimit restarts. This bound is not an RTT estimate.
+// durable offset ranges delimit restarts within a stable node ID. This bound is not an RTT estimate.
 const elapsedClockRatePPM = 1000
 
 type temporalEvidence struct {
@@ -78,8 +78,19 @@ func (t *temporalEvidence) merge(base *stn.Clocks, observations []temporalObserv
 	}
 }
 
-func effectSample(eff *pb.Effect) stn.Sample {
-	return stn.Sample{Domain: eff.GetNodeId(), Tick: eff.GetHlc().AsTime().UnixNano()}
+func (e *Engine) clockEpoch() uint64 {
+	if e.tier == nil || e.tier.offsetLimit == 0 {
+		return 0
+	}
+
+	return e.tier.offsetLimit/offsetRange - 1
+}
+
+func effectSample(t Tip, eff *pb.Effect) stn.Sample {
+	// Offsets start at one. Pending transaction tips can still have offset zero.
+	epoch := (max(t[1], 1) - 1) / offsetRange
+
+	return stn.Sample{Domain: eff.GetNodeId(), Epoch: epoch, Tick: eff.GetHlc().AsTime().UnixNano()}
 }
 
 func (e *Engine) clockEvidence() *stn.Clocks {
@@ -121,7 +132,7 @@ func (e *Engine) observeTemporal(tip Tip, eff *pb.Effect, receipt bool) {
 		return
 	}
 
-	child := effectSample(eff)
+	child := effectSample(tip, eff)
 
 	// Most effects have only a few dependencies. Keep that common case on
 	// the stack, while allowing transaction envelopes with larger frontiers.
@@ -143,7 +154,7 @@ func (e *Engine) observeTemporal(tip Tip, eff *pb.Effect, receipt bool) {
 			// Immutable effects with no timestamp cannot supply numerical
 			// evidence; unlike an absent parent, retrying cannot fix them.
 			if parent.GetHlc() != nil {
-				observations = append(observations, temporalObservation{effectSample(parent), child})
+				observations = append(observations, temporalObservation{effectSample(r(ref), parent), child})
 			}
 		}
 	}
@@ -152,7 +163,7 @@ func (e *Engine) observeTemporal(tip Tip, eff *pb.Effect, receipt bool) {
 		// Actual local receipt is a causal observation, not a claim of
 		// symmetric delay. DAG timestamp differences remain the primary
 		// information source; this also bounds old, sparsely written keys.
-		received := stn.Sample{Domain: uint64(e.nodeID), Tick: e.clock.Now().UnixNano()}
+		received := stn.Sample{Domain: uint64(e.nodeID), Epoch: e.clockEpoch(), Tick: e.clock.Now().UnixNano()}
 		observations = append(observations, temporalObservation{child, received})
 		completed |= temporalReceiptObserved
 	}
@@ -174,7 +185,7 @@ func (e *Engine) observeTemporalDag(d *dag) {
 	}
 
 	for _, tip := range d.topoOrder {
-		e.observeTemporal(tip, d.nodes[tip], false)
+		e.observeTemporal(tip, d.nodes[tip].effect(), false)
 	}
 }
 

@@ -25,11 +25,11 @@ package effects
 
 import (
 	"errors"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/keytrie"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -74,20 +74,17 @@ const (
 
 // pendingTxn tracks a transaction awaiting NACK resolution.
 type pendingTxn struct {
-	txnID           string // transaction ID (matches TxnId on emitted effects)
-	txnHLC          time.Time
-	originNode      pb.NodeID
-	forkChoiceHash  []byte           // precomputed ForkChoiceHash(originNode, txnHLC)
-	bindOffset      Tip              // offset of the TransactionalBindEffect
-	keys            []pendingTxnKey  // read-only after creation
-	state           atomic.Uint32    // txnState*
-	done            chan struct{}    // closed on decision
-	resolved        chan struct{}    // closed after evaluation and evidence publication
-	responses       []*pb.NackNotify // immutable once resolved closes
-	proofSources    []Tip            // predecessor snapshots actually used in resolution
-	nackMu          sync.Mutex
-	deferredNacks   []*pb.NackNotify
-	nackBatchClosed bool
+	txnID          string // transaction ID (matches TxnId on emitted effects)
+	txnHLC         time.Time
+	originNode     pb.NodeID
+	forkChoiceHash []byte           // precomputed ForkChoiceHash(originNode, txnHLC)
+	bindOffset     Tip              // offset of the TransactionalBindEffect
+	keys           []pendingTxnKey  // read-only after creation
+	state          atomic.Uint32    // txnState*
+	done           chan struct{}    // closed on decision
+	resolved       chan struct{}    // closed after evaluation and evidence publication
+	responses      []*pb.NackNotify // immutable once resolved closes
+	proofSources   []Tip            // predecessor snapshots actually used in resolution
 }
 
 type pendingTxnKey struct {
@@ -116,6 +113,7 @@ type observationCheck struct {
 	key          string
 	txnID        string
 	observed     []Tip
+	frontier     *keytrie.TipSet
 	validated    map[Tip]bool
 	load         func(Tip) (*pb.Effect, error)
 	newTip       Tip // nonzero enables bind admission in addition to write validation
@@ -141,6 +139,15 @@ func (e *Engine) newWriteObservation(key string, observed []Tip, txnID string) *
 func (e *Engine) newAdmissionCheck(key string, observed []Tip, txnID string, newTip Tip) *observationCheck {
 	w := e.newWriteObservation(key, observed, txnID)
 	w.newTip = newTip
+	// Admission may decline a stale observation, but it must never hydrate
+	// history or wait on peers to establish that a candidate is safe.
+	w.load = func(t Tip) (*pb.Effect, error) {
+		if eff, ok := e.effectCache.Get(t); ok {
+			return eff, nil
+		}
+
+		return nil, ErrEffectNotFound
+	}
 
 	return w
 }
@@ -149,15 +156,29 @@ func (w *observationCheck) changed() bool {
 	w.competingTxn = ""
 
 	e, key, txnID := w.engine, w.key, w.txnID
-	seen := make(map[Tip]bool)
-	ancestry := newAncestrySearch(key, w.observed, w.load)
+	w.frontier = e.index.ContainsInternal(key)
 
-	current := e.index.ContainsInternal(key).Tips()
+	current := w.frontier.Tips()
 	if len(current) == 0 && len(w.observed) != 0 {
 		return true
 	}
 
-	stack := append([]Tip(nil), current...)
+	// A repeated check usually sees the same tips or just our own effects.
+	var stack []Tip
+
+	for _, tip := range current {
+		if !w.validated[tip] {
+			stack = append(stack, tip)
+		}
+	}
+
+	if len(stack) == 0 {
+		return false
+	}
+
+	seen := make(map[Tip]bool)
+	ancestry := newAncestrySearch(key, w.observed, w.load)
+
 	for len(stack) > 0 {
 		tip := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -189,7 +210,7 @@ func (w *observationCheck) changed() bool {
 					continue
 				}
 
-				effects, err := e.collectBindEffects(eff, key)
+				effects, err := collectBindEffects(eff, key, w.load)
 				if err != nil {
 					return true
 				}
@@ -237,27 +258,13 @@ func (w *observationCheck) changed() bool {
 // disjointFrom checks admission against the already verified per-key bind
 // chain. Missing evidence retains the conservative shared-key conflict.
 func (w *observationCheck) disjointFrom(bound []*pb.Effect) bool {
-	var (
-		obs  []*pb.ObservationEffect
-		rows []*pb.RowWriteEffect
-	)
-
+	var theirs predicateEvidence
 	for _, eff := range bound {
-		if o := eff.GetObservation(); o != nil {
-			obs = append(obs, o)
-		}
-
-		if r := eff.GetRowWrite(); r != nil {
-			rows = append(rows, r)
-		}
-	}
-
-	if !hasPredicateEvidence(obs, rows) {
-		return false
+		theirs.add(eff)
 	}
 
 	complete := true
-	ours, writes := collectTxnEffects(w.txnID, w.key, func(t Tip) (*pb.Effect, error) {
+	ours := collectTxnEffects(w.txnID, w.key, func(t Tip) (*pb.Effect, error) {
 		eff, err := w.load(t)
 		if err != nil {
 			complete = false
@@ -265,93 +272,16 @@ func (w *observationCheck) disjointFrom(bound []*pb.Effect) bool {
 
 		return eff, err
 	}, w.newTip)
-	conflict, evidence := predicateEvidenceConflict(ours, writes, obs, rows)
+	conflict, evidence := predicateEvidenceConflict(ours, theirs)
 
 	return complete && evidence && !conflict
 }
 
-// isRealConflict determines whether a NACK Tip represents a real conflict
-// with our pending transaction on the given key.
-//
-// NACK itself only says "peer's tips diverged from your bind's
-// ConsumedTips". Whether that divergence is a real conflict is a
-// deterministic function of (our effects, their effects, predicate
-// rules) — the same predicate and ancestry rules used on every
-// node. All call sites must reach the same answer so the client's
-// abort/commit signal matches the cluster's view of the bind.
-func (e *Engine) isRealConflict(ptxn *pendingTxn, key string, detail *pb.NackTipDetail) bool {
-	conflict, _ := e.checkNackConflict(ptxn, key, detail)
-
-	return conflict
-}
-
-// checkNackConflict unwraps snapshots and other non-data markers before applying
-// fork choice. A snapshot at the peer's frontier is not a cutoff: only ancestry
-// already shared with our transaction can be skipped. Missing competing history
-// cannot authorize a commit. Keep the defeated bind anchors from the same pass
-// so flushTx publishes the same decisions for wrapped and unwrapped competitors.
-func (e *Engine) checkNackConflict(ptxn *pendingTxn, key string, detail *pb.NackTipDetail) (bool, map[string]Tip) {
-	groups := []keyNacks{{key: key, details: []*pb.NackTipDetail{detail}}}
-
-	verdicts, err := e.responseVerdicts(groups)
-	if err != nil || verdicts[ptxn.txnID].verdict == pb.Verdict_LOST {
-		return true, nil
-	}
-
-	candidates, err := e.nackCandidatesWithVerdicts(ptxn, key, groups[0].details, verdicts)
-	if err != nil || verdicts[ptxn.txnID].verdict == pb.Verdict_LOST {
-		return true, nil
-	}
-
-	var defeated map[string]Tip
-
-	for _, cur := range candidates {
-		if cur.GetIsBind() && len(verdicts) != 0 {
-			eff, err := e.getEffect(key, r(cur.GetRef()))
-			if err == nil && verdicts.adjudicated(eff.GetTxnId()) {
-				continue
-			}
-		}
-
-		conflict, txn := e.classifyNackTip(ptxn, key, cur)
-		if conflict {
-			return true, nil
-		}
-
-		if txn != "" {
-			if defeated == nil {
-				defeated = make(map[string]Tip)
-			}
-
-			defeated[txn] = r(cur.GetRef())
-		}
-	}
-
-	return false, defeated
-}
-
-// nackCandidates discovers competing envelopes and cached fork-choice evidence.
-// Discovery does not decide winners. Unrelated keys can supply evidence without
-// subscribing to them or treating their effects as conflicts with our transaction.
-func (e *Engine) nackCandidates(ptxn *pendingTxn, key string, details []*pb.NackTipDetail) ([]*pb.NackTipDetail, verdictMap, error) {
-	verdicts, err := e.responseVerdicts([]keyNacks{{key: key, details: details}})
-	if err != nil {
-		return nil, nil, err
-	}
-
-	candidates, err := e.nackCandidatesWithVerdicts(ptxn, key, details, verdicts)
-
-	return candidates, verdicts, err
-}
-
-func (e *Engine) nackCandidatesWithVerdicts(ptxn *pendingTxn, key string, details []*pb.NackTipDetail, verdicts verdictMap) ([]*pb.NackTipDetail, error) {
+func (e *Engine) nackCandidatesWithVerdicts(order *nackOrder, ptxn *pendingTxn, key string, details []*pb.NackTipDetail, verdicts verdictMap) ([]*pb.NackTipDetail, error) {
 	queue := append([]*pb.NackTipDetail(nil), details...)
 	visited := make(map[Tip]bool)
 
-	var (
-		candidates []*pb.NackTipDetail
-		snapshots  []Tip
-	)
+	var candidates []*pb.NackTipDetail
 
 	for len(queue) > 0 {
 		cur := queue[len(queue)-1]
@@ -370,37 +300,35 @@ func (e *Engine) nackCandidatesWithVerdicts(ptxn *pendingTxn, key string, detail
 			continue
 		}
 
-		deps := cur.GetDeps()
-
-		var predecessor *pb.EffectRef
-
-		if eff, err := e.getEffect(key, tip); err == nil {
-			if snap := eff.GetSnapshot(); snap != nil {
-				if err := e.harvestResponseVerdicts(tip, eff, verdicts); err != nil {
-					return nil, err
-				}
-
-				predecessor = snap.GetPrevSnapshot()
+		eff := order.nodes[tip]
+		if eff == nil {
+			// The selected graph terminates at the common snapshot.
+			if len(cur.GetDeps()) != 0 && order.err != nil && findPendingKey(ptxn, key) != nil {
+				return nil, ErrTxnAmbiguous
 			}
-		}
 
-		if tip != (Tip{}) && e.reachesFromTxOnKey(ptxn, &key, tip) {
 			continue
 		}
 
-		if predecessor != nil {
-			snapshots = append(snapshots, r(predecessor))
+		if eff.GetSnapshot() != nil {
+			if err := e.harvestResponseVerdicts(tip, eff, verdicts); err != nil {
+				return nil, err
+			}
 		}
 
-		for _, dep := range deps {
-			dt := r(dep)
-			if visited[dt] {
+		if order.contains(tip) {
+			continue
+		}
+
+		for ref := range keyDeps(key, eff) {
+			dt := r(ref)
+			if visited[dt] || order.contains(dt) {
 				continue
 			}
 
-			eff, err := e.getEffect(key, dt)
-			if err != nil {
-				if findPendingKey(ptxn, key) != nil && !e.reachesFromTxOnKey(ptxn, &key, dt) {
+			eff := order.nodes[dt]
+			if eff == nil {
+				if order.err != nil && findPendingKey(ptxn, key) != nil {
 					return nil, ErrTxnAmbiguous
 				}
 
@@ -411,52 +339,7 @@ func (e *Engine) nackCandidatesWithVerdicts(ptxn *pendingTxn, key string, detail
 		}
 	}
 
-	// PrevSnapshot is a non-owning verdict shortcut. Visit required ancestry
-	// first so a shortcut cannot hide a missing ordinary dependency. Available
-	// predecessors supply verdicts, not another requirement for folded value history.
-	for len(snapshots) > 0 {
-		tip := snapshots[len(snapshots)-1]
-		snapshots = snapshots[:len(snapshots)-1]
-
-		if visited[tip] || e.reachesFromTxOnKey(ptxn, &key, tip) {
-			continue
-		}
-
-		visited[tip] = true
-
-		eff, err := e.getEffect(key, tip)
-		if err != nil || eff.GetSnapshot() == nil {
-			continue
-		}
-
-		// A cache-only predecessor can be reclaimed between loading it and
-		// pinning its proof. Its unavailability is still optional; malformed
-		// proofs and failures on the required-ancestry path remain errors.
-		if err := e.harvestResponseVerdicts(tip, eff, verdicts); err != nil && !errors.Is(err, errEffectNotResident) {
-			return nil, err
-		}
-
-		if prev := eff.GetSnapshot().GetPrevSnapshot(); prev != nil {
-			snapshots = append(snapshots, r(prev))
-		}
-	}
-
 	return candidates, nil
-}
-
-// evaluateNacks runs only after every subscriber has responded. First collect
-// ALL evidence: a later response can resolve a bind named by an earlier NACK.
-// A better hash grants priority, not victory. Without its resolution the
-// published transaction remains ambiguous, rather than reporting a false abort.
-func (e *Engine) evaluateNacks(ptxn *pendingTxn, nacks []*pb.NackNotify) (map[string]Tip, error) {
-	groups := e.groupNacks(nacks)
-
-	verdicts, err := e.responseVerdicts(groups)
-	if err != nil {
-		return nil, err
-	}
-
-	return e.evaluateNacksWithVerdicts(ptxn, groups, verdicts)
 }
 
 func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, verdicts verdictMap) (map[string]Tip, error) {
@@ -466,6 +349,7 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 	}
 
 	type candidate struct {
+		order    *nackOrder
 		key      string
 		detail   *pb.NackTipDetail
 		txn      string
@@ -478,7 +362,9 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 	for _, group := range groups {
 		key := group.key
 
-		tips, err := e.nackCandidatesWithVerdicts(ptxn, key, group.details, verdicts)
+		order := e.nackOrder(ptxn, key, group.details...)
+
+		tips, err := e.nackCandidatesWithVerdicts(order, ptxn, key, group.details, verdicts)
 		if err != nil {
 			return nil, err
 		}
@@ -488,7 +374,7 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 		}
 
 		for _, tip := range tips {
-			candidates = append(candidates, candidate{key: key, detail: tip})
+			candidates = append(candidates, candidate{order: order, key: key, detail: tip})
 		}
 	}
 
@@ -501,20 +387,23 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 	for i := range candidates {
 		c := &candidates[i]
 		if c.detail.GetIsBind() {
-			eff, err := e.getEffect(c.key, r(c.detail.GetRef()))
-			if err != nil || eff.GetTxnBind() == nil {
+			eff := c.order.nodes[r(c.detail.GetRef())]
+			if eff.GetTxnBind() == nil {
 				return nil, ErrTxnAmbiguous
 			}
 
 			c.txn = eff.GetTxnId()
 		}
 
-		if verdicts.adjudicated(c.txn) {
-			continue
-		}
 		// Ordering and predicate checks are shared by priority gating and
 		// the final decision rather than walking the same candidate twice.
-		c.conflict, c.defeated = e.classifyNackTip(ptxn, c.key, c.detail)
+		var err error
+
+		c.conflict, c.defeated, err = e.classifyNackWithOrder(c.order, ptxn, c.key, c.detail, verdicts)
+		if err != nil {
+			return nil, err
+		}
+
 		if c.conflict && verdicts[c.txn].verdict == pb.Verdict_VERDICT_UNSPECIFIED {
 			return nil, ErrTxnAmbiguous
 		}
@@ -524,6 +413,10 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 	proofSources := make(map[Tip]bool)
 
 	for _, c := range candidates {
+		if c.conflict {
+			return nil, ErrTxnAborted
+		}
+
 		if verdicts.adjudicated(c.txn) {
 			source := verdicts[c.txn].snapshotTip
 			if !proofSources[source] {
@@ -534,10 +427,6 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 			continue
 		}
 
-		if c.conflict {
-			return nil, ErrTxnAborted
-		}
-
 		if c.defeated != "" {
 			defeated[c.defeated] = r(c.detail.GetRef())
 		}
@@ -546,33 +435,59 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 	return defeated, nil
 }
 
-// priorityPredecessors is called at the bind ingestion/publication boundary.
-// Only local origins defer responses: every origin is a subscriber of its own
-// keys, so the sender must receive their response before evaluating. Other
-// subscribers can answer immediately. All waits point toward a smaller hash.
-func (e *Engine) priorityPredecessors(ref Tip, eff *pb.Effect) []*pendingTxn {
+// Capture local contenders at the response boundary. Their keys and priority
+// are immutable. Even if one finishes immediately its evidence remains usable.
+func (e *Engine) priorityCandidates() []*pendingTxn {
 	var prior []*pendingTxn
 
-	detail := nackTipDetail(ref, eff)
-
 	e.pendingTxns.Range(func(_ Tip, txn *pendingTxn) bool {
-		if txn.resolved == nil || !ForkChoiceLess(txn.forkChoiceHash, detail.GetBindForkChoiceHash()) {
-			return true
-		}
-
-		for _, kb := range eff.GetTxnBind().GetKeys() {
-			key := string(kb.GetKey())
-			if findPendingKey(txn, key) != nil && !e.nackTipOrdered(txn, key, detail) {
-				prior = append(prior, txn)
-
-				break
-			}
+		if txn.resolved != nil {
+			prior = append(prior, txn)
 		}
 
 		return true
 	})
 
 	return prior
+}
+
+// Compare the binds outside nodeMu using the same evidence as commit.
+func (e *Engine) priorityPredecessors(prior []*pendingTxn, ref Tip, eff *pb.Effect) []*pendingTxn {
+	if len(prior) == 0 {
+		return nil
+	}
+
+	detail := nackCandidateDetail(ref, eff)
+
+	out := prior[:0]
+	for _, txn := range prior {
+		if !ForkChoiceLess(txn.forkChoiceHash, detail.GetBindForkChoiceHash()) {
+			continue
+		}
+
+		for _, kb := range eff.GetTxnBind().GetKeys() {
+			key := string(kb.GetKey())
+			if findPendingKey(txn, key) == nil {
+				continue
+			}
+
+			order := e.nackOrder(txn, key, detail)
+			if order.ordered(txn, detail) {
+				continue
+			}
+			// As in certification, only proven disjointness rules out
+			// competition. Another shared key may still require a wait.
+			if order.err == nil && order.bindPredicatesDisjoint(txn, key, eff.GetTxnId(), ref) {
+				continue
+			}
+
+			out = append(out, txn)
+
+			break
+		}
+	}
+
+	return out
 }
 
 // finishPriorityResponse waits without nodeMu, then forwards the evidence the
@@ -608,214 +523,123 @@ func (e *Engine) finishPriorityResponse(ref *pb.EffectRef, nacks []*pb.NackNotif
 	return nacks
 }
 
-// nackTipOrdered proves that a data effect or bind is causally ordered with our
-// transaction. Wrappers must be expanded first: a snapshot may merge our own
-// bind with an independent competitor, and its edge to us cannot excuse that
-// other branch.
-func (e *Engine) nackTipOrdered(ptxn *pendingTxn, key string, detail *pb.NackTipDetail) bool {
-	for _, dep := range detail.GetDeps() {
-		if r(dep) == ptxn.bindOffset {
-			return true
-		}
-	}
-
-	if detail.GetRef() != nil {
-		target := r(detail.GetRef())
-
-		var zero Tip
-		if target != zero && e.reachesFromTxOnKey(ptxn, &key, target) {
-			return true
-		}
-	}
-
-	// Descendancy can also run through data, noops, or snapshots; the direct
-	// dependency shortcut above alone misses those paths.
-	var theirs pendingTxn
-	for _, dep := range detail.GetDeps() {
-		theirs.keys = append(theirs.keys, pendingTxnKey{key: key, newTip: r(dep)})
-	}
-
-	return e.reachesFromTxOnKey(&theirs, &key, ptxn.bindOffset)
+// A NACK is evidence of divergence, not of competition. Use the same
+// key projection, common snapshot and reachability as reconstruction.
+type nackOrder struct {
+	ours     Tip
+	nodes    evidenceGraph
+	ancestry *causalIndex
+	err      error
 }
 
-// classifyNackTip decides both sides of fork choice in one pass. Ordered or
-// predicate-disjoint effects coexist; otherwise a bind's hash selects the loser.
+func (e *Engine) nackOrder(txn *pendingTxn, key string, details ...*pb.NackTipDetail) *nackOrder {
+	var ours Tip
+	if k := findPendingKey(txn, key); k != nil {
+		ours = k.newTip
+	} else if e.effectCache != nil {
+		if _, ok := e.effectCache.Get(txn.bindOffset); ok {
+			ours = txn.bindOffset
+		}
+	}
+
+	tips := make([]Tip, 0, 1+len(details))
+	if ours != (Tip{}) {
+		tips = append(tips, ours)
+	}
+
+	for _, detail := range details {
+		if tip := r(detail.GetRef()); tip != (Tip{}) {
+			tips = append(tips, tip)
+		}
+	}
+
+	nodes, err := newDag(e, key, "").bindEvidence(tips)
+
+	return &nackOrder{ours: ours, nodes: nodes, ancestry: nodes.ancestry(key), err: err}
+}
+
+func (order *nackOrder) contains(target Tip) bool {
+	return order.ours != (Tip{}) && order.ancestry.reaches(order.ours, target)
+}
+
+func (order *nackOrder) ordered(ptxn *pendingTxn, detail *pb.NackTipDetail) bool {
+	rival := r(detail.GetRef())
+
+	return order.contains(rival) || order.ancestry.reaches(rival, ptxn.bindOffset)
+}
+
+// classifyNackWithOrder decides both sides of fork choice in one pass. Ordered or
+// predicate-disjoint effects coexist; a settled winner takes precedence over hash order.
 // The returned transaction ID identifies a defeated competitor, when known.
-func (e *Engine) classifyNackTip(ptxn *pendingTxn, key string, detail *pb.NackTipDetail) (conflict bool, defeated string) {
+func (e *Engine) classifyNackWithOrder(order *nackOrder, ptxn *pendingTxn, key string, detail *pb.NackTipDetail, verdicts verdictMap) (conflict bool, defeated string, err error) {
 	// Commutative effects: never conflict
 	if !detail.GetIsData() && !detail.GetIsBind() {
 		// MetaEffect, SubscriptionEffect, SerializationEffect, NoopEffect
-		return false, ""
+		return false, "", nil
 	}
 
-	if e.nackTipOrdered(ptxn, key, detail) {
-		return false, ""
+	if order.ordered(ptxn, detail) {
+		return false, "", nil
 	}
 
-	// Competing bind: NACK tells us there's a competitor; fork-choice
-	// hash decides who's first. ForkChoiceHash is the cluster-wide
-	// arbiter — every observer's reconstruct uses the same rule, so
-	// origin's abort decision MUST match it. Local "they NACK'd me, so
-	// I lose" is wrong: space-like concurrency means there's no observer-
-	// independent "first"; the hash provides the deterministic order
-	// every observer agrees on. Predicate refinement is the only out:
-	// disjoint writes coexist regardless of hash.
 	if detail.GetIsBind() {
 		theirBindOffset := r(detail.GetRef())
 
-		var theirTxnID string
-		if theirEff, err := e.getEffect(key, theirBindOffset); err == nil {
-			theirTxnID = theirEff.GetTxnId()
-		}
-
+		theirTxnID := order.nodes[theirBindOffset].GetTxnId()
 		if theirTxnID != "" && theirTxnID == ptxn.txnID {
-			return false, "" // our own bind
+			return false, "", nil // our own bind
 		}
 
-		if e.bindPredicatesDisjoint(ptxn, key, theirTxnID, theirBindOffset) {
-			return false, "" // disjoint predicates — can coexist
+		if verdicts[theirTxnID].verdict == pb.Verdict_LOST {
+			return false, "", nil
+		}
+
+		if order.err != nil {
+			return false, "", ErrTxnAmbiguous
+		}
+
+		if order.bindPredicatesDisjoint(ptxn, key, theirTxnID, theirBindOffset) {
+			return false, "", nil // disjoint predicates — can coexist
+		}
+
+		// A settled winner defeats a conflicting newcomer regardless of hash.
+		if verdicts[theirTxnID].settledWin() {
+			return true, "", nil
 		}
 
 		if ForkChoiceLess(detail.GetBindForkChoiceHash(), ptxn.forkChoiceHash) {
 			// Their hash is lower → they win, we lose, abort.
-			return true, ""
+			return true, "", nil
 		}
 
 		if detail.GetRef() != nil && ForkChoiceLess(ptxn.forkChoiceHash, detail.GetBindForkChoiceHash()) {
-			return false, theirTxnID
+			return false, theirTxnID, nil
 		}
 
-		return false, ""
+		return false, "", nil
 	}
 
 	// Transactional effect without a bind: in-progress, not yet competing
 	if detail.GetIsTransactional() {
-		return false, ""
+		return false, "", nil
 	}
 
 	// Mixing transactional and non-transactional operations has no isolation
 	// guarantee. An unordered ordinary write does not defeat a published bind:
 	// reconstruction cannot derive that transaction loss from competing binds.
 	// Writes observed before publication are still checked by hasWritesSince.
-	return false, ""
+	return false, "", nil
 }
 
-// bindPredicatesDisjoint shares the per-key exemption between priority gating
-// and classification. Missing predicate evidence keeps the conservative fallback.
-func (e *Engine) bindPredicatesDisjoint(ptxn *pendingTxn, key, theirTxnID string, theirBindOffset Tip) bool {
+// Evaluate predicates on the same selected projections as fork choice.
+func (order *nackOrder) bindPredicatesDisjoint(ptxn *pendingTxn, key, theirTxnID string, theirBindOffset Tip) bool {
 	if ptxn.txnID == "" || theirTxnID == "" {
 		return false
 	}
 
-	conflict, bothHadEvidence := e.hasPredicateConflict(
-		ptxn.txnID, theirTxnID, key,
-		collectOurBindTips(ptxn, key), []Tip{theirBindOffset})
+	conflict, known := order.hasPredicateConflict(ptxn.txnID, theirTxnID, key, theirBindOffset)
 
-	return bothHadEvidence && !conflict
-}
-
-// reachesFromTx returns true if target is in the DAG ancestry of our
-// pending tx (its bind offset or any per-key NewTip), following dependencies
-// and bind NewTips via getEffect. Unavailable effects stop that branch, so false
-// means "we cannot prove ancestry", not "definitely concurrent".
-// reachesFromTx requires every target to be in the transaction's ancestry.
-// Missing intermediate effects cannot prove a path. Targets share one walk.
-func (e *Engine) reachesFromTx(ptxn *pendingTxn, targets ...Tip) bool {
-	return e.reachesFromTxOnKey(ptxn, nil, targets...)
-}
-
-// A key-scoped proof follows only that key's bind NewTip. Global reachability
-// can order transactions through another key while their branches on this key
-// remain concurrent. A nil key retains the cross-key proof used by admission;
-// an empty string is still a real key.
-func (e *Engine) reachesFromTxOnKey(ptxn *pendingTxn, key *string, targets ...Tip) bool {
-	var zero Tip
-
-	remaining := make(map[Tip]struct{}, len(targets))
-	for _, target := range targets {
-		if target == zero {
-			return false
-		}
-
-		remaining[target] = struct{}{}
-	}
-
-	if len(remaining) == 0 {
-		return true
-	}
-
-	visited := make(map[Tip]struct{})
-	stack := make([]Tip, 0, 1+len(ptxn.keys))
-	push := func(t Tip) {
-		if t == zero {
-			return
-		}
-
-		if _, seen := visited[t]; seen {
-			return
-		}
-
-		visited[t] = struct{}{}
-		stack = append(stack, t)
-	}
-	push(ptxn.bindOffset)
-
-	for _, pk := range ptxn.keys {
-		if key == nil || pk.key == *key {
-			push(pk.newTip)
-		}
-	}
-
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-
-		delete(remaining, cur)
-
-		if len(remaining) == 0 {
-			return true
-		}
-
-		var fetchKey string
-		if key != nil {
-			fetchKey = *key
-		}
-
-		eff, err := e.getEffect(fetchKey, cur)
-		if err != nil {
-			continue
-		}
-
-		refs := allDeps(eff)
-		if key != nil {
-			if eff.GetTxnBind() == nil && string(eff.GetIKey()) != *key {
-				continue
-			}
-
-			refs = keyDeps(*key, eff)
-		}
-
-		for dep := range refs {
-			push(r(dep))
-		}
-	}
-
-	return false
-}
-
-// collectOurBindTips returns the local tx's start tips for the walk
-// on a specific key — our bind offset plus our NewTip on that key.
-func collectOurBindTips(ptxn *pendingTxn, key string) []Tip {
-	tips := []Tip{ptxn.bindOffset}
-	for i := range ptxn.keys {
-		if ptxn.keys[i].key == key {
-			tips = append(tips, ptxn.keys[i].newTip)
-
-			break
-		}
-	}
-
-	return tips
+	return known && !conflict
 }
 
 // findPendingKey finds the pendingTxnKey for a given key name.

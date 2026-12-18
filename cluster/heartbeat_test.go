@@ -28,6 +28,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/swytchdb/engine/effects"
 )
 
 func TestHeartbeatObservationsSurviveBufferReuse(t *testing.T) {
@@ -295,7 +297,37 @@ func TestTickExchangeMeasuresRTT(t *testing.T) {
 
 	sent, ok := hmA.ownTicks.get(1)
 	if !ok || !healthA.Get(2).clock.lastEcho.Equal(sent) || !healthB.Get(1).clock.lastEcho.IsZero() {
-		t.Fatal("only the echoed tick should advance the retention timestamp to its local send time")
+		t.Fatal("ordinary echo did not match its local send time")
+	}
+
+	if !healthA.Get(2).clock.historyThrough.Equal(sent) {
+		t.Fatal("history echo did not establish the initial boundary")
+	}
+
+	// B has only seen A's tick (one inbound offset) and no echo yet.
+	if rtt := healthB.GetRTT(1); rtt != 0 {
+		t.Fatalf("B should not have RTT for A before an echo, got %v", rtt)
+	}
+
+	// A later liveness echo must not release history needed by B's open read.
+	pinned := healthB.Get(1).clock.observed
+	hmB.constrainProgress = func(_ NodeId, my, your uint64, _ effects.HistoryTick) (uint64, uint64, effects.HistoryTick) {
+		return my, your, pinned
+	}
+
+	hmA.sendTick()
+	hmB.sendTick()
+
+	a := healthA.Get(2).clock
+	if !a.lastEcho.After(sent) || !a.historyThrough.Equal(sent) {
+		t.Fatal("transaction did not hold reclamation back independently of liveness")
+	}
+
+	hmB.constrainProgress = nil
+	hmB.SendTickTo(1)
+
+	if !a.historyThrough.Equal(a.lastEcho) {
+		t.Fatal("history did not advance after the read ended")
 	}
 
 	if rtt := healthA.GetRTT(2); rtt <= 0 {
@@ -305,11 +337,6 @@ func TestTickExchangeMeasuresRTT(t *testing.T) {
 	st, ok := healthA.ClockStats(2)
 	if !ok || !st.Primed {
 		t.Fatalf("A's clock stats for B should be primed, got %+v", st)
-	}
-
-	// B has only seen A's tick (one inbound offset) and no echo yet.
-	if rtt := healthB.GetRTT(1); rtt != 0 {
-		t.Fatalf("B should not have RTT for A before an echo, got %v", rtt)
 	}
 
 	// One more round closes B's loop too.

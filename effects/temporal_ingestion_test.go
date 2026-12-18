@@ -135,7 +135,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		t.Fatal("dependency completion resampled receipts")
 	}
 
-	data, _, err := reader.reconstruct(logicalAddress(key), []Tip{newest}, "", false)
+	data, _, err := reader.reconstruct(logicalAddress(key), []Tip{newest}, "")
 	if err != nil || string(data.GetScalar().GetRaw()) != "new" {
 		t.Fatalf("fetched reconstruction: %v, %v", data, err)
 	}
@@ -157,7 +157,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 				// also skip dependency lookup and solver work.
 				reader.observeTemporal(newest, eff, false)
 
-				if err := reader.storeWireData(newest, wire); err != nil {
+				if err := reader.storeWireData(newest, wire, nil); err != nil {
 					t.Error(err)
 
 					return

@@ -24,8 +24,8 @@ func TestFetchExhaustionPreservesUnreachableHolder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	ref := &pb.EffectRef{NodeId: 42, Offset: 99}
-	if _, err := pms[0].fetchFromConns(ctx, ref, conns); !errors.Is(err, effects.ErrEffectNotFound) {
+	req := &pb.FetchRequest{Ref: &pb.EffectRef{NodeId: 42, Offset: 99}}
+	if _, err := pms[0].fetchFromConns(ctx, req, conns); !errors.Is(err, effects.ErrEffectNotFound) {
 		t.Fatalf("reachable holders with no effect: %v", err)
 	}
 
@@ -34,7 +34,7 @@ func TestFetchExhaustionPreservesUnreachableHolder(t *testing.T) {
 	}
 	// The closed connection fails immediately; the surviving peers reply
 	// missing afterward. Arrival order must not turn that into exhaustion.
-	if _, err := pms[0].fetchFromConns(ctx, ref, conns); err == nil || errors.Is(err, effects.ErrEffectNotFound) {
+	if _, err := pms[0].fetchFromConns(ctx, req, conns); err == nil || errors.Is(err, effects.ErrEffectNotFound) {
 		t.Fatalf("unreachable holder classified as missing: %v", err)
 	}
 }

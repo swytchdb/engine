@@ -61,7 +61,7 @@ func TestHeartbeatMixedVersionRollout(t *testing.T) {
 
 	hm.ProcessInboundTick(2, tick)
 
-	v2, err := ParseClockTick(MarshalClockTick(&ClockTick{NodeID: 3, Seq: 9, WallClock: time.Now().UnixNano(), MyCount: 30, YourCount: 10}))
+	v2, err := ParseClockTick(MarshalClockTick(&ClockTick{version: 2, NodeID: 3, Seq: 9, WallClock: time.Now().UnixNano(), MyCount: 30, YourCount: 10}))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -26,7 +26,6 @@ package effects
 import (
 	"errors"
 	"fmt"
-	"sync"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -56,9 +55,7 @@ func commitAncestryFixture(t *testing.T) (*Engine, Tip, Tip) {
 		t.Fatal("missing fixture bind")
 	}
 
-	// Record the same observation as remote bind ingestion, and retain P
-	// alongside its descendant, as additional-key indexing can do.
-	e.handleRemoteBind(bind.GetTxnBind(), bindTip, bind.GetTxnId())
+	// Retain P alongside its descendant, as additional-key indexing can do.
 	e.updateIndex(logicalAddress("k"), nil, p)
 
 	return e, p, bindTip
@@ -73,17 +70,19 @@ func TestFlushTxRedundantConsumedAncestor(t *testing.T) {
 
 		t.Run(name, func(t *testing.T) {
 			e, p, _ := commitAncestryFixture(t)
+			defer func() { _ = e.Close() }()
+
 			for range 3 {
+				if !e.index.Contains("k").Contains(p) || e.index.Contains("k").Len() < 2 {
+					t.Fatal("expected redundant ancestor at read")
+				}
+
 				tx := e.NewContext()
 				tx.BeginTx()
 
 				result, _, err := tx.GetSnapshot("k")
 				if err != nil || string(result.GetScalar().GetRaw()) != "B" {
 					t.Fatalf("read: result=%v err=%v", result, err)
-				}
-
-				if ck := tx.keys[logicalAddress("k")]; !ck.initialTips.Contains(p) && !tx.txSnapshot.views[logicalAddress("k")].frontiers[logicalAddress("k")].compacted.Contains(p) {
-					t.Fatal("fixture lost the redundant ancestor before commit")
 				}
 
 				if write {
@@ -126,28 +125,25 @@ func TestAdmissionChecksBindAncestry(t *testing.T) {
 	}
 }
 
-func TestFlushTxRequiresEverySpokenBind(t *testing.T) {
+// A response now requires successful installation. Deliver a second real
+// consumer after the read, including the savepoint path, then require that
+// the stale writer cannot contradict the response.
+func TestAdmissionAfterRemoteResponse(t *testing.T) {
 	for _, rollback := range []bool{false, true} {
 		t.Run(fmt.Sprint(rollback), func(t *testing.T) {
 			e, p, _ := commitAncestryFixture(t)
-			// Another bind also consumed P, but is not an ancestor of our snapshot.
-			// It may have been recorded before its index transition completed.
-			other := Tip{99, 1}
-			e.handleRemoteBind(&pb.TransactionalBindEffect{Keys: []*pb.TransactionalBindEffect_KeyBind{
-				{Key: []byte("k"), ConsumedTips: []*pb.EffectRef{toPbRef(p)}, NewTip: toPbRef(Tip{99, 2})},
-			}}, other, "other")
+			defer func() { _ = e.Close() }()
 
 			tx := e.NewContext()
 			tx.BeginTx()
 
-			savepoint := tx.TakeSavepoint()
-
+			sp := tx.TakeSavepoint()
 			if _, _, err := tx.GetSnapshot("k"); err != nil {
 				t.Fatal(err)
 			}
 
 			if rollback {
-				tx.RestoreSavepoint(savepoint)
+				tx.RestoreSavepoint(sp)
 
 				if _, _, err := tx.GetSnapshot("k"); err != nil {
 					t.Fatal(err)
@@ -158,43 +154,28 @@ func TestFlushTxRequiresEverySpokenBind(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			other, write := Tip{99, 2}, Tip{99, 1}
+			incoming := scalarSet("k", "other")
+			incoming.TxnId = "remote"
+			incoming.Deps = toPbRefs([]Tip{p})
+			putCutEffects(t, e, map[Tip]*pb.Effect{write: incoming})
+
+			bind := remoteWriteBind(other, write, []Tip{p})
+			if _, err := e.HandleRemote(&pb.OffsetNotify{Key: bind.GetKey(), Origin: toPbRef(other), EffectData: wireEffect(bind)}); err != nil {
+				t.Fatal(err)
+			}
+
+			if !e.index.Contains("k").Contains(other) {
+				t.Fatal("response before installation")
+			}
+
 			if err := tx.Flush(); !errors.Is(err, ErrTxnAborted) {
-				t.Fatalf("unproven consuming bind should abort, got %v", err)
+				t.Fatalf("stale writer: %v", err)
 			}
 
 			if result, _, _, err := e.GetSnapshot("unrelated"); err != nil || result != nil {
-				t.Fatalf("aborted transaction leaked writes: result=%v err=%v", result, err)
+				t.Fatalf("leaked write: %v %v", result, err)
 			}
 		})
-	}
-}
-
-func TestSpokenBindsRetainsConcurrentConsumers(t *testing.T) {
-	e := newTxnTestEngine(nil)
-	p := Tip{99, 1}
-	bind := &pb.TransactionalBindEffect{Keys: []*pb.TransactionalBindEffect_KeyBind{
-		{Key: []byte("k"), ConsumedTips: []*pb.EffectRef{toPbRef(p)}},
-	}}
-	e.handleRemoteBind(bind, Tip{99, 2}, "first")
-	history, _ := e.spokenBinds.Get(p, 0)
-	before := history.snapshot()
-
-	var writers sync.WaitGroup
-	for i := range 16 {
-		writers.Go(func() {
-			for range 2 { // Re-delivery must not grow the list.
-				e.handleRemoteBind(bind, Tip{99, uint64(i + 3)}, "later")
-			}
-		})
-	}
-
-	writers.Wait()
-
-	if got, _ := e.spokenBinds.Get(p, 0); len(got.snapshot()) != 17 {
-		t.Fatalf("lost or duplicated a consuming bind: %v", got)
-	}
-
-	if len(before) != 1 || before[0] != (Tip{99, 2}) {
-		t.Fatalf("mutated an already-published list: %v", before)
 	}
 }

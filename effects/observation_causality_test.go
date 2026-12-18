@@ -232,7 +232,11 @@ func TestObservingNoopDoesNotOrderBinds(t *testing.T) {
 		t.Error("writer observed our NOOP, not our bind; its winning bind must conflict")
 	}
 
-	losers, _ := e.losersOnKeyAt(logicalAddress("k"), []Tip{readerBind, writerBind}, nil, nil, nil, false)
+	losers, _, choiceErr := e.losersOnKeyAt(logicalAddress("k"), []Tip{readerBind, writerBind}, nil, nil, nil, false)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	if _, lost := losers["reader"]; !lost {
 		t.Errorf("reconstruction treated observation as committed ordering: losers=%v", losers)
 	}

@@ -30,7 +30,6 @@ import (
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
-	clox "github.com/swytchdb/engine/cache"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/crdt"
 	"github.com/swytchdb/engine/keytrie"
@@ -197,7 +196,7 @@ func TestReconstructIncludesDescendantBindWithInvisibleAncestor(t *testing.T) {
 	// Read K with tip=bindB — corresponds to row 12.502999Z reconstruct on
 	// 10.0.0.85 reading el-4 at the moment writer-69 is visible but
 	// writer-66 still isn't.
-	result, _, err := e.reconstruct(logicalAddress(key), []Tip{bindB}, "", false)
+	result, _, err := e.reconstruct(logicalAddress(key), []Tip{bindB}, "")
 	if err != nil {
 		t.Fatalf("reconstruct error: %v", err)
 	}
@@ -278,7 +277,6 @@ func newSnapshotEngineWithHorizon(log *snapshotLog) *Engine {
 		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
 		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
 	}
 	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
 	e.horizon = newHorizonSet(e)

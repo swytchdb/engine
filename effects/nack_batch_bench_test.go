@@ -35,7 +35,7 @@ func BenchmarkIngestRepeatedNacks(b *testing.B) {
 			b.ResetTimer()
 
 			for range b.N {
-				_, _ = e.ingestNackBatch(nacks)
+				_, _ = e.receiveFrontiers(advertisedFrontiers(e.groupNacks(nacks)))
 			}
 		})
 	}
