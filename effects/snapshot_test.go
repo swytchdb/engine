@@ -2568,6 +2568,7 @@ func TestGetSnapshot_AbortedCrossKeyBind_JepsenG1aRepro(t *testing.T) {
 	// Bind Y: concurrent with X on el-2 (no DAG dep either direction),
 	// lower hash so wins fork-choice on el-2.
 	txnY := "txn-Y"
+	yBindData := putAt(Tip{nodeCompetitor, 19}, &pb.Effect{Key: []byte("el-2"), NodeId: nodeCompetitor, Hlc: sTs(100), TxnId: txnY, Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("value"))}})
 	yBind := putAt(Tip{nodeCompetitor, 20}, &pb.Effect{
 		Key:            []byte("el-2"),
 		Hlc:            sTs(150),
@@ -2578,7 +2579,7 @@ func TestGetSnapshot_AbortedCrossKeyBind_JepsenG1aRepro(t *testing.T) {
 			TxnHlc:           sTs(150),
 			OriginatorNodeId: nodeCompetitor,
 			Keys: []*pb.TransactionalBindEffect_KeyBind{
-				{Key: []byte("el-2"), NewTip: &pb.EffectRef{NodeId: nodeCompetitor, Offset: 20}},
+				{Key: []byte("el-2"), NewTip: toPbRef(yBindData)},
 			},
 		}},
 	})
@@ -2635,6 +2636,7 @@ func TestLosersOnKey_TwoConcurrentBindsLowerHashWins(t *testing.T) {
 	hashHigh := []byte{0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 	hashLow := []byte{0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
 
+	bindHiData := putAt(Tip{nodeA, 27}, &pb.Effect{Key: []byte("el-2"), NodeId: nodeA, Hlc: sTs(100), TxnId: "txn-hi", Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("value"))}})
 	bindHi := putAt(Tip{nodeA, 28}, &pb.Effect{
 		Key:            []byte("el-2"),
 		Hlc:            sTs(220),
@@ -2645,10 +2647,11 @@ func TestLosersOnKey_TwoConcurrentBindsLowerHashWins(t *testing.T) {
 			TxnHlc:           sTs(220),
 			OriginatorNodeId: nodeA,
 			Keys: []*pb.TransactionalBindEffect_KeyBind{
-				{Key: []byte("el-2"), NewTip: &pb.EffectRef{NodeId: nodeA, Offset: 28}},
+				{Key: []byte("el-2"), NewTip: toPbRef(bindHiData)},
 			},
 		}},
 	})
+	bindLoData := putAt(Tip{nodeB, 19}, &pb.Effect{Key: []byte("el-2"), NodeId: nodeB, Hlc: sTs(100), TxnId: "txn-lo", Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("value"))}})
 	bindLo := putAt(Tip{nodeB, 20}, &pb.Effect{
 		Key:            []byte("el-2"),
 		Hlc:            sTs(150),
@@ -2659,14 +2662,18 @@ func TestLosersOnKey_TwoConcurrentBindsLowerHashWins(t *testing.T) {
 			TxnHlc:           sTs(150),
 			OriginatorNodeId: nodeB,
 			Keys: []*pb.TransactionalBindEffect_KeyBind{
-				{Key: []byte("el-2"), NewTip: &pb.EffectRef{NodeId: nodeB, Offset: 20}},
+				{Key: []byte("el-2"), NewTip: toPbRef(bindLoData)},
 			},
 		}},
 	})
 
 	e.index.Insert("el-2", nil, keytrie.NewTipSet(bindHi, bindLo))
 
-	losers, _ := e.losersOnKey(logicalAddress("el-2"), nil, nil)
+	losers, _, choiceErr := e.losersOnKey(logicalAddress("el-2"), nil, nil)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	if _, ok := losers["txn-hi"]; !ok {
 		t.Fatalf("expected higher-hash bind 'txn-hi' to be in losers, got %v", losers)
 	}
@@ -2824,7 +2831,11 @@ func TestLosersOnKey_XDependsOnYsAncestorsButNotNewTip(t *testing.T) {
 	// consume it because X.ConsumedTips on el-2 didn't include it), nodeA:28=xBind}.
 	e.index.Insert("el-2", nil, keytrie.NewTipSet(Tip{nodeB, 10}, yBind, x26, xBind))
 
-	losers, _ := e.losersOnKey(logicalAddress("el-2"), nil, nil)
+	losers, _, choiceErr := e.losersOnKey(logicalAddress("el-2"), nil, nil)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	t.Logf("losersOnKey(el-2) returned: %v", losers)
 
 	if _, ok := losers["txn-X"]; !ok {
@@ -2957,7 +2968,11 @@ func TestLosersOnKey_SharedAncestorConcurrentBinds(t *testing.T) {
 
 	e.index.Insert("el-1", nil, keytrie.NewTipSet(xBind, yBind))
 
-	losers, _ := e.losersOnKey(logicalAddress("el-1"), nil, nil)
+	losers, _, choiceErr := e.losersOnKey(logicalAddress("el-1"), nil, nil)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	t.Logf("losersOnKey(el-1) returned: %v", losers)
 
 	if _, ok := losers["txn-X"]; !ok {
@@ -3096,7 +3111,11 @@ func TestLosersOnKey_SideChannelMakesSequential(t *testing.T) {
 
 	e.index.Insert("el-1", nil, keytrie.NewTipSet(xBind, yBind))
 
-	losers, _ := e.losersOnKey(logicalAddress("el-1"), nil, nil)
+	losers, _, choiceErr := e.losersOnKey(logicalAddress("el-1"), nil, nil)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	t.Logf("losersOnKey(el-1) returned: %v", losers)
 
 	if len(losers) != 0 {
@@ -3253,6 +3272,9 @@ func TestBindKeyClosure_ExpandsViaBindKeysField(t *testing.T) {
 		return tip
 	}
 
+	for key, offset := range map[string]uint64{"el-2": 26, "el-3": 27, "el-4": 23} {
+		putAt(Tip{nodeA, offset}, &pb.Effect{Key: []byte(key), NodeId: nodeA, Hlc: sTs(210), TxnId: "txn-X", Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("value"))}})
+	}
 	// Bind X touches el-2, el-3, el-4 (the actual Jepsen txn shape).
 	bind := putAt(Tip{nodeA, 28}, &pb.Effect{
 		Key:    []byte("el-3"),
@@ -3271,7 +3293,7 @@ func TestBindKeyClosure_ExpandsViaBindKeysField(t *testing.T) {
 	})
 	e.index.Insert("el-3", nil, keytrie.NewTipSet(bind))
 
-	closure, _, err := e.bindKeyClosure(logicalAddress("el-3"), nil, nil)
+	closure, _, err := e.bindKeyClosure(logicalAddress("el-3"), e.index.ContainsInternal(logicalAddress("el-3")).Tips(), nil, nil)
 	if err != nil {
 		t.Fatalf("bindKeyClosure: %v", err)
 	}

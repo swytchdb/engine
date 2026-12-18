@@ -360,6 +360,15 @@ func checkNackFrontier(t *testing.T, tc nackFrontierCase, reverseTips, reverseDe
 			}
 		}
 
+		// NACK ingestion for k must skip the other projection (checked
+		// above). Cross-key adjudication needs that participant's history.
+		if tc.name == "per-key-bind" {
+			other := &pb.Effect{Key: []byte("other"), IKey: []byte(logicalAddress("other")), NodeId: 7, Hlc: sTs(1), TxnId: "txn", Kind: &pb.Effect_Data{Data: scalarInsertInt(pb.MergeRule_ADDITIVE_INT, 1)}}
+			if err := engine.effectCache.Put(ref("other-key"), other); err != nil {
+				t.Fatal(err)
+			}
+		}
+
 		got, _, err := engine.reconstruct(logicalAddress("k"), tips, "")
 		if err != nil {
 			t.Fatal(err)

@@ -218,7 +218,11 @@ func TestLosersOnKey_SequentialHistoryPreservesLostVerdicts(t *testing.T) {
 		"0": {verdict: pb.Verdict_LOST},
 		"1": {verdict: pb.Verdict_WON},
 	}} {
-		losers, walked := e.losersOnKeyAt(logicalAddress("winner"), []Tip{tip}, nil, verdicts, nil, true)
+		losers, walked, choiceErr := e.losersOnKeyAt(logicalAddress("winner"), []Tip{tip}, nil, verdicts, nil, true)
+		if choiceErr != nil {
+			t.Fatal(choiceErr)
+		}
+
 		if walked != 256 {
 			t.Fatalf("walked %d effects, want 256", walked)
 		}
@@ -254,7 +258,11 @@ func BenchmarkLosersOnKeySequentialHistory(b *testing.B) {
 			b.ResetTimer()
 
 			for b.Loop() {
-				losers, _ := e.losersOnKeyAt(logicalAddress("winner"), []Tip{tip}, nil, nil, nil, false)
+				losers, _, choiceErr := e.losersOnKeyAt(logicalAddress("winner"), []Tip{tip}, nil, nil, nil, false)
+				if choiceErr != nil {
+					b.Fatal(choiceErr)
+				}
+
 				if len(losers) != 0 {
 					b.Fatal(losers)
 				}

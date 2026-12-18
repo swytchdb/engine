@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -785,5 +786,15 @@ func OpenSubscriptions(dir string, existing bool) (*sql.DB, error) {
 		mode = "rw"
 	}
 
-	return sql.Open("sqlite", sqliteFileURI(path)+"?mode="+mode+"&_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=cache_size(-128)")
+	db, err := sql.Open("sqlite", sqliteFileURI(path)+"?mode="+mode+"&_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=cache_size(-128)")
+	if err != nil {
+		return nil, err
+	}
+	// Subscription reads arrive in bursts. Reuse connections instead of
+	// reopening SQLite and applying the pragmas for each burst. Bound idle
+	// retention independently of the number of concurrent readers.
+	db.SetMaxIdleConns(128)
+	db.SetConnMaxIdleTime(time.Minute)
+
+	return db, nil
 }

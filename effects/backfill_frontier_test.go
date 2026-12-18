@@ -40,7 +40,7 @@ func (e *Engine) handleBackfill(notify *pb.OffsetNotify) error {
 		return err
 	}
 
-	if err := e.putIngested(tip, eff); err != nil {
+	if err := e.putIngested(tip, eff, nil); err != nil {
 		return err
 	}
 

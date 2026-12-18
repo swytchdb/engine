@@ -91,9 +91,7 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 
 	for _, tip := range order {
 		eff := records[tip]
-		if err := e.putIngested(tip, eff); err != nil {
-			return nil, err
-		}
+		e.observeTemporal(tip, eff, true)
 
 		if eff.GetNoop() == nil && e.isServed(eff.GetIKey()) {
 			e.pendingTxTips.Store(tip, fromPbRefs(eff.GetDeps()))

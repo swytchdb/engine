@@ -189,10 +189,10 @@ func (e *Engine) receivedEffect(tip Tip) {
 	}
 }
 
-func (e *Engine) fetchFrontierAncestry(key string, root Tip) ([]Tip, error) {
+func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip) ([]Tip, error) {
 	fetcher, ok := e.broadcaster.(AncestryFetcher)
 	if !ok || key == "" || e.effectCache == nil {
-		_, err := e.getEffect(key, root)
+		_, err := e.getEffectWithPins(key, root, pins)
 
 		return nil, err
 	}
@@ -214,7 +214,7 @@ func (e *Engine) fetchFrontierAncestry(key string, root Tip) ([]Tip, error) {
 			continue
 		}
 
-		missing, err := e.downloadAncestry(fetcher, load, key, root)
+		missing, err := e.downloadAncestry(fetcher, load, key, root, pins)
 		e.endAncestry(root, load, err)
 
 		return missing, err
@@ -223,7 +223,7 @@ func (e *Engine) fetchFrontierAncestry(key string, root Tip) ([]Tip, error) {
 	return nil, nil
 }
 
-func (e *Engine) downloadAncestry(fetcher AncestryFetcher, load *ancestryLoad, key string, root Tip) ([]Tip, error) {
+func (e *Engine) downloadAncestry(fetcher AncestryFetcher, load *ancestryLoad, key string, root Tip, pins *[]Tip) ([]Tip, error) {
 	peers := e.ancestryPeers(key, root)
 	// Receipt may have won the race with registration or peer selection.
 	if e.effectCache.getVertex(root) != nil {
@@ -234,27 +234,21 @@ func (e *Engine) downloadAncestry(fetcher AncestryFetcher, load *ancestryLoad, k
 
 	err := fetcher.FetchAncestry(load.ctx, key, root, peers,
 		func(tip Tip) bool { return e.effectCache.getVertex(tip) != nil }, func(tip Tip, data []byte, isRoot bool) error {
-			if isRoot {
-				if len(data) != 0 {
-					if err := e.storeWireData(tip, data); err != nil {
-						return err
-					}
+			if len(data) > 0 {
+				if err := e.storeWireData(tip, data, pins); err != nil {
+					return err
 				}
+			} else if !isRoot {
+				missing = append(missing, tip)
+			}
 
+			if isRoot {
 				if v := e.effectCache.getVertex(tip); v != nil {
 					v.markRoot()
 				}
-
-				return nil
 			}
 
-			if len(data) == 0 {
-				missing = append(missing, tip)
-
-				return nil
-			}
-
-			return e.storeWireData(tip, data)
+			return nil
 		})
 
 	// Ordinary replication can satisfy the root before the stream replies.

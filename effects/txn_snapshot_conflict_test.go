@@ -155,7 +155,11 @@ func testSnapshotConflict(t *testing.T, relation string, ourWins bool, depth int
 	want := !ourWins && relation != "ancestor" && relation != "descendant"
 	// Replay's fork choice over the underlying binds is the reference answer;
 	// advertising those same binds through wrappers must preserve the decision.
-	losers, _ := e.losersOnKeyAt(logicalAddress("k"), []Tip{ours, rival}, nil, nil, nil, false)
+	losers, _, choiceErr := e.losersOnKeyAt(logicalAddress("k"), []Tip{ours, rival}, nil, nil, nil, false)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	_, replayLoses := losers["ours"]
 
 	if replayLoses != want {

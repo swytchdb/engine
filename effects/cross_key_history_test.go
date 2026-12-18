@@ -85,6 +85,17 @@ func (f crossKeyHistory) compact(t *testing.T) {
 	f.engine.reclaimUnreferenced()
 }
 
+// A private key can stop depending on the shared competition once its
+// own frontier carries the settled outcome.
+func (f crossKeyHistory) settle(t *testing.T) {
+	t.Helper()
+
+	outcomes := map[string]pb.Verdict{"shared": pb.Verdict_WON, "competitor": pb.Verdict_LOST}
+	if err := f.engine.emitSnapshot(logicalAddress("el-0"), outcomes, nil, &pb.SubscriberSet{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 	f := newCrossKeyHistory(t, false)
 	p := f.engine.effectCache
@@ -94,6 +105,18 @@ func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 		t.Fatalf("shared bind has %d refs before compaction, want one per key", got)
 	}
 
+	f.compact(t)
+
+	if p.getVertex(f.shared) != shared || shared.refs.Load() != 2 || !p.ownsCreation(logicalAddress("el-4"), f.data4) {
+		t.Fatal("unresolved el-0 bind lost its el-4 projection")
+	}
+
+	got, _, _, err := f.engine.GetSnapshot("el-0")
+	if err != nil || string(got.GetScalar().GetRaw()) != "100" {
+		t.Fatalf("unresolved read = %v, %v", got, err)
+	}
+
+	f.settle(t)
 	f.compact(t)
 
 	if p.getVertex(f.shared) != shared || shared.refs.Load() != 1 {
@@ -123,7 +146,11 @@ func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 		t.Fatal("el-0 no longer reaches its bind and data")
 	}
 
-	losers, _ := f.engine.losersOnKey(logicalAddress("el-0"), nil, nil)
+	losers, _, choiceErr := f.engine.losersOnKey(logicalAddress("el-0"), nil, nil)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	if _, lost := losers["competitor"]; !lost || len(losers) != 1 {
 		t.Fatalf("retained el-0 evidence gives losers %v, want only competitor", losers)
 	}
@@ -273,7 +300,7 @@ func TestCrossKeyClosureEquivalentDiscovery(t *testing.T) {
 					}
 
 					eff, _ := pool.Get(incoming)
-					if err := e.putIngested(incoming, eff); err != nil {
+					if err := e.putIngested(incoming, eff, nil); err != nil {
 						t.Fatal(err)
 					}
 

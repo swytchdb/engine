@@ -56,7 +56,7 @@ func TestAncestrySameEffectAcrossKeysJoinsActiveDownload(t *testing.T) {
 
 		fetch := func(key string, tip Tip) {
 			wg.Go(func() {
-				if _, err := e.fetchFrontierAncestry(logicalAddress(key), tip); err != nil {
+				if _, err := e.fetchFrontierAncestry(logicalAddress(key), tip, nil); err != nil {
 					t.Error(err)
 				}
 			})
@@ -114,7 +114,7 @@ func TestAncestryIncomingBindAcrossKeys(t *testing.T) {
 
 				fetch := func(key string) {
 					wg.Go(func() {
-						_, err := e.fetchFrontierAncestry(logicalAddress(key), root)
+						_, err := e.fetchFrontierAncestry(logicalAddress(key), root, nil)
 						if err != nil || e.effectCache.getVertex(root) == nil {
 							t.Errorf("bind unavailable after acquisition: %v", err)
 						}
@@ -168,11 +168,11 @@ func TestAncestryFailedDownloadCanRetry(t *testing.T) {
 
 		return receive(root, wireEffect(cutEffect(root)), false)
 	}}
-	if _, err := e.fetchFrontierAncestry(logicalAddress("k"), root); !errors.Is(err, failure) {
+	if _, err := e.fetchFrontierAncestry(logicalAddress("k"), root, nil); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
 
-	if _, err := e.fetchFrontierAncestry(logicalAddress("k"), root); err != nil {
+	if _, err := e.fetchFrontierAncestry(logicalAddress("k"), root, nil); err != nil {
 		t.Fatal(err)
 	}
 

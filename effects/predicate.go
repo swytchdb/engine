@@ -39,6 +39,7 @@ type predicateEvidence struct {
 	obs              []*pb.ObservationEffect
 	rw               []*pb.RowWriteEffect
 	wholeRead, write bool
+	member           *pb.DataEffect // only a single explicitly scoped keyed write
 }
 
 func (p *predicateEvidence) add(eff *pb.Effect) {
@@ -51,6 +52,13 @@ func (p *predicateEvidence) add(eff *pb.Effect) {
 		p.rw = append(p.rw, eff.GetRowWrite())
 		p.write = true
 	case eff.GetData() != nil || eff.GetMeta() != nil:
+		d := eff.GetData()
+		if !p.write && eff.GetMemberScoped() && d.GetCollection() == pb.CollectionKind_KEYED {
+			p.member = d
+		} else {
+			p.member = nil
+		}
+
 		p.write = true
 	}
 }
@@ -63,6 +71,8 @@ func (p predicateEvidence) reader() bool {
 // selected history. A different transaction ID ends that branch.
 func collectTxnEffects(txnID, key string, load func(Tip) (*pb.Effect, error), startTips ...Tip) (result predicateEvidence) {
 	var zero Tip
+
+	complete := true
 
 	visited := make(map[Tip]bool, 16)
 
@@ -85,6 +95,8 @@ func collectTxnEffects(txnID, key string, load func(Tip) (*pb.Effect, error), st
 
 		eff, err := load(off)
 		if err != nil {
+			complete = false
+
 			continue
 		}
 		// A different TxnId terminates this branch — we've crossed
@@ -106,6 +118,11 @@ func collectTxnEffects(txnID, key string, load func(Tip) (*pb.Effect, error), st
 		}
 	}
 
+	if !complete {
+		// Missing effects could include a whole-key observation.
+		result.member = nil
+	}
+
 	return
 }
 
@@ -121,6 +138,12 @@ func predicateEvidenceConflict(ours, theirs predicateEvidence) (conflict bool, k
 	// same key, so classify the complete projection, not just its tip.
 	if ours.reader() && theirs.reader() {
 		return false, true
+	}
+	// Only point operations can use the keyed ID as their full predicate.
+	// Never narrow a whole-key observation or a mixed projection.
+	if ours.member != nil && theirs.member != nil && !ours.wholeRead && !theirs.wholeRead &&
+		len(ours.obs)+len(theirs.obs)+len(ours.rw)+len(theirs.rw) == 0 {
+		return bytes.Equal(ours.member.GetId(), theirs.member.GetId()), true
 	}
 	// Keep predicate refinement for explicit row observations and writes.
 	// An unqualified reader facing a writer falls back to key conflict.

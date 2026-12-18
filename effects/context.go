@@ -1097,7 +1097,8 @@ func (c *Context) rawEmit(eff *pb.Effect) (Tip, *pb.OffsetNotify, error) {
 
 	c.engine.fireLocalEffect(offset, eff)
 
-	if c.engine.broadcaster == nil {
+	// The local effect hook can change the broadcaster after frame preparation.
+	if frame == nil {
 		return offset, nil, nil
 	}
 
@@ -1481,6 +1482,8 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		bind.Subscribers.NodeIds[i] = uint64(subscriber)
 	}
 
+	broadcaster := c.engine.broadcaster
+
 	frame, err := c.prepareNotifyFrame(bindEff, batchBroadcaster != nil)
 	if err != nil {
 		return err
@@ -1552,7 +1555,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	nodeLock.release()
 
 	var bindNotify *pb.OffsetNotify
-	if c.engine.broadcaster != nil {
+	if frame != nil {
 		bindNotify = notifyWithFrame(bindOffset, bindEff, frame, c.TraceCtx())
 	}
 	// Step 5: Replicate to the frozen bind-time subscribers.
@@ -1563,7 +1566,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 	horizonRegistered := false
 
-	if c.engine.broadcaster != nil {
+	if broadcaster != nil {
 		c.engine.recordHistoryTargets(bindOffset, subscribers)
 
 		slog.Debug("flushTx: replicating bind",
@@ -1634,7 +1637,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 					if batchBroadcaster != nil {
 						nacks, err = batchBroadcaster.ReplicateTransaction(bindNotify, bindBody, batchRecords, target)
 					} else {
-						nacks, err = c.engine.broadcaster.ReplicateMarshalled(bindNotify, bindBody, target)
+						nacks, err = broadcaster.ReplicateMarshalled(bindNotify, bindBody, target)
 					}
 
 					results[idx] = replicaResult{subID: target, replied: err == nil, nacks: nacks, err: err}

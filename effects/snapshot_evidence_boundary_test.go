@@ -13,7 +13,7 @@ import (
 
 // bindKeyClosureFrom runs strict batch discovery with a captured frontier.
 func (e *Engine) bindKeyClosureFrom(startKeys []string, tipsFor func(string) ([]Tip, error), walks map[string]*bindWalk) (map[string][]Tip, verdictMap, error) {
-	return e.bindKeyClosureWithVerdicts(startKeys, tipsFor, true, walks, nil, nil)
+	return e.bindKeyClosureWithVerdicts(startKeys, tipsFor, walks, nil, nil)
 }
 
 // Both branches are present on the winner key. Its common state snapshot
@@ -94,9 +94,13 @@ func TestBindEvidence_ConcurrentBranchAboveCommonSnapshot(t *testing.T) {
 				t.Fatalf("fixture unexpectedly supplies cached verdicts: %v", verdicts)
 			}
 
-			lost, _ := e.losersOnKeysAt(anchors, func(key string) []Tip {
+			lost, _, choiceErr := e.losersOnKeysAt(anchors, func(key string) []Tip {
 				return frontiers[wireKey(key)]
 			}, verdicts, nil, false, walks, nil)
+			if choiceErr != nil {
+				t.Fatal(choiceErr)
+			}
+
 			if _, ok := lost["bob"]; !ok || len(lost) != 1 {
 				t.Errorf("fork choice = %v, want only Bob to lose", lost)
 			}
@@ -161,7 +165,11 @@ func TestBindEvidence_ConcurrentSnapshots(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			lost, _ := e.losersOnKeysAt(anchors, func(string) []Tip { return tips }, verdicts, nil, false, nil, nil)
+			lost, _, choiceErr := e.losersOnKeysAt(anchors, func(string) []Tip { return tips }, verdicts, nil, false, nil, nil)
+			if choiceErr != nil {
+				t.Fatal(choiceErr)
+			}
+
 			if _, ok := lost["bob"]; !ok || len(lost) != 1 {
 				t.Fatalf("losers=%v, want only Bob", lost)
 			}
@@ -433,7 +441,11 @@ func TestBindEvidenceSettledBeforeExpandingAnchors(t *testing.T) {
 					t.Fatalf("folded history added to value frontier: %v", anchors[key])
 				}
 
-				lost, _ := e.losersOnKeysAt(anchors, func(k string) []Tip { return frontiers[wireKey(k)] }, verdicts, nil, false, walks, nil)
+				lost, _, choiceErr := e.losersOnKeysAt(anchors, func(k string) []Tip { return frontiers[wireKey(k)] }, verdicts, nil, false, walks, nil)
+				if choiceErr != nil {
+					t.Fatal(choiceErr)
+				}
+
 				if _, ok := lost["txn"]; ok != (tc.verdict == pb.Verdict_LOST) {
 					t.Fatalf("lost: %v", lost)
 				}
@@ -452,6 +464,7 @@ func TestBindEvidenceSettledBeforeExpandingAnchors(t *testing.T) {
 func TestBindEvidenceRetiredProjection(t *testing.T) {
 	for _, gap := range []bool{false, true} {
 		f := newCrossKeyHistory(t, gap)
+		f.settle(t)
 		f.compact(t)
 
 		e := f.engine
@@ -471,19 +484,18 @@ func TestBindEvidenceRetiredProjection(t *testing.T) {
 
 		for _, redeliver := range []bool{false, true} {
 			if redeliver {
-				// Ingesting a shared envelope again restores creation ownership
-				// for both subscriptions without changing either frontier.
+				// Acquiring the shared envelope again must leave the retired projection unowned.
 				bind, ok := e.effectCache.Get(f.shared)
 				if !ok {
 					t.Fatal("shared bind missing")
 				}
 
-				if err := e.storeWireData(f.shared, wireEffect(bind)); err != nil {
+				if err := e.storeWireData(f.shared, wireEffect(bind), nil); err != nil {
 					t.Fatal(err)
 				}
 
-				if !e.effectCache.ownsCreation(logicalAddress("el-4"), f.shared) {
-					t.Fatal("redelivery did not restore ownership")
+				if e.effectCache.ownsCreation(logicalAddress("el-4"), f.shared) {
+					t.Fatal("redelivery restored a retired projection")
 				}
 			}
 
@@ -570,7 +582,11 @@ func TestBindEvidence_ConflictHeadsRespectParticipantCuts(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			lost, _ := e.losersOnKeysAt(anchors, frontier, verdicts, nil, true, walks, nil)
+			lost, _, choiceErr := e.losersOnKeysAt(anchors, frontier, verdicts, nil, true, walks, nil)
+			if choiceErr != nil {
+				t.Fatal(choiceErr)
+			}
+
 			if _, ok := lost["bob"]; !ok || len(lost) != 1 {
 				t.Fatalf("losers: %v", lost)
 			}

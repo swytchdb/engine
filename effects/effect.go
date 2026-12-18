@@ -47,33 +47,26 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// isServed reports whether this node subscribes to key. Effects on served keys are
-// pooled "owned" (PutSized seeds a creation ref so a never-read key's chain survives reclaim until eviction);
-// effects on un-served keys are pooled as reclaimable cache (PutSizedCache, no
-// creation ref) because we fetch them only to read through (cross-key bind
-// adjudication) and can refetch from a peer. Routing ingest/fetch through this
-// keeps the invariant "an owned, creation-ref'd vertex is reachable from a tip we
-// serve", so reclaim never strands an un-served fetch as a permanent leak.
+// isServed reports local subscription membership.
 func (e *Engine) isServed(key []byte) bool {
 	_, sub := e.subscription(string(key))
 
 	return sub
 }
 
-// putIngested pools a fetched/ingested effect, taking ownership for each served
-// key in a bind, or its single key otherwise. The routing point for every ingest path
-// (HandleRemote, frontier recovery, getEffect's storeWireData).
-func (e *Engine) putIngested(tip Tip, eff *pb.Effect) error {
-	return e.putIngestedWith(tip, eff, e.isServed)
-}
-
-func (e *Engine) putIngestedWith(tip Tip, eff *pb.Effect, owns func([]byte) bool) error {
+// Receipt makes an effect available to readers. A publisher holds a temporary
+// pin until closure can adopt the projections it actually reaches.
+func (e *Engine) putIngested(tip Tip, eff *pb.Effect, pins *[]Tip) error {
 	if e.effectCache == nil {
 		return nil
 	}
 
-	if err := e.effectCache.put(tip, eff, true, owns); err != nil {
+	if err := e.effectCache.putWithPin(tip, eff, false, nil, pins != nil); err != nil {
 		return err
+	}
+
+	if pins != nil {
+		*pins = append(*pins, tip)
 	}
 	// Preserve the actual receipt observation even when the application has
 	// not read this key yet. A later prepared DAG fills any missing parents.
@@ -683,13 +676,15 @@ func (e *Engine) InstallCloudTips(key string, tips []Tip, sidecar []CloudEffect)
 
 // InstallCloudTipsInternal uses a complete trie address.
 func (e *Engine) InstallCloudTipsInternal(key string, tips []Tip, sidecar []CloudEffect) error {
+	op := newClosureOperation(e, make(map[Tip]error))
+	defer op.release()
+
 	for _, ce := range sidecar {
-		if err := e.putIngested(ce.Tip, ce.Eff); err != nil {
+		if err := e.putIngested(ce.Tip, ce.Eff, &op.pins); err != nil {
 			return err
 		}
 	}
 
-	op := newClosureOperation(e, make(map[Tip]error))
 	// Order the actual index change with local publication. A stale
 	// closure loses the CAS and retries discovery without holding nodeMu.
 	op.cas = func(k string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
@@ -698,8 +693,6 @@ func (e *Engine) InstallCloudTipsInternal(key string, tips []Tip, sidecar []Clou
 
 		return e.index.InsertInternal(k, old, next)
 	}
-	defer op.release()
-
 	if _, _, err := op.publish(key, tips, true); err != nil {
 		return fmt.Errorf("%w: close cloud frontier for %q: %w", ErrCloudUnavailable, key, err)
 	}
@@ -1288,26 +1281,18 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 		}
 	}
 
-	// Direct membership publication has no closure retry to recover a
-	// vertex evicted between putIngested and the index update.
+	// Membership announcements publish directly, without a closure walk.
 	membership := emptySubscription(eff)
 	if membership {
 		e.effectCache.holdAdmission(key)
 		defer e.effectCache.finishPublication(key)
 	}
 
-	// Durable eviction releases resident data but keeps the subscription.
-	// A snapshot has exactly one key, so a positive gate result covers it.
-	ownedSnapshot := subscribed && eff.GetSnapshot() != nil && e.tier != nil && e.tier.subs != nil
-
-	owns := e.isServed
-	if ownedSnapshot {
-		owns = nil // take ownership of the snapshot's single projection
-	}
-
-	if err := e.putIngestedWith(r(notify.GetOrigin()), eff, owns); err != nil {
+	pins := make([]Tip, 0, 1)
+	if err := e.putIngested(r(notify.GetOrigin()), eff, &pins); err != nil {
 		return nil, err
 	}
+	defer e.effectCache.releaseEvidence(pins)
 
 	// Verdict-snapshot arrival ends horizon wait for every txn it adjudicates.
 	e.applySnapshotVerdicts(eff)
@@ -1336,7 +1321,9 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 
 	initialTips := e.index.ContainsInternal(key)
 
-	canonicalIndexable := ownedSnapshot || e.isServed(eff.GetIKey())
+	// Durable eviction keeps a confirmed subscription valid through publication.
+	subscribedSnapshot := subscribed && eff.GetSnapshot() != nil && e.tier != nil && e.tier.subs != nil
+	canonicalIndexable := subscribedSnapshot || e.isServed(eff.GetIKey())
 
 	indexed := canonicalIndexable
 	if bind := eff.GetTxnBind(); bind != nil {
@@ -1362,9 +1349,10 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 	} else if canonicalIndexable && membership {
 		// Subscribe and unsubscribe consume no data tips. Publish exactly as
 		// for a local subscription, without trying to join unrelated history.
+		e.effectCache.acquireCreation(key, r(notify.GetOrigin()))
 		e.updateIndex(key, nil, r(notify.GetOrigin()))
 	} else if canonicalIndexable {
-		e.installIngestedTipsWithOwnership(key, ownedSnapshot, r(notify.GetOrigin()))
+		e.installIngestedTipsWithOwnership(key, subscribedSnapshot, r(notify.GetOrigin()))
 	}
 
 	if indexed {
@@ -1538,12 +1526,16 @@ func (e *Engine) receiveFrontiers(frontiers ingestedFrontiers) (verdictMap, erro
 
 	verdicts := make(verdictMap)
 
-	var err error
+	var (
+		err  error
+		pins []Tip
+	)
+	defer func() { e.effectCache.releaseEvidence(pins) }()
 
 	for key, tips := range frontiers {
 		_, subscribed := e.subscription(key)
 		for tip := range tips {
-			eff, loadErr := e.frontierRoot(key, tip)
+			eff, loadErr := e.frontierRoot(key, tip, &pins)
 			if loadErr != nil {
 				slog.Debug("frontier tip unavailable", "key", key, "ref", tip, "error", loadErr)
 				delete(tips, tip)
@@ -1582,8 +1574,11 @@ func (e *Engine) receiveFrontiers(frontiers ingestedFrontiers) (verdictMap, erro
 	return verdicts, err
 }
 
-func (e *Engine) frontierRoot(key string, tip Tip) (*pb.Effect, error) {
-	if eff, ok := e.effectCache.Get(tip); ok {
+func (e *Engine) frontierRoot(key string, tip Tip, pins *[]Tip) (*pb.Effect, error) {
+	if e.effectCache.incref(tip) {
+		*pins = append(*pins, tip)
+		eff, _ := e.effectCache.Get(tip)
+
 		return eff, nil
 	}
 
@@ -1606,7 +1601,7 @@ func (e *Engine) frontierRoot(key string, tip Tip) (*pb.Effect, error) {
 		return nil, fmt.Errorf("fork_choice_hash missing or mismatch for offset %v", tip)
 	}
 
-	return eff, e.putIngested(tip, eff)
+	return eff, e.putIngested(tip, eff, pins)
 }
 
 // handleRemoteBind processes a TransactionalBindEffect received remotely.
@@ -2209,7 +2204,7 @@ func (e *Engine) probeAndFetchKey(key string) {
 
 // storeWireData parses wire-format bytes and caches the deserialized effect.
 // Wire format: [4-byte LE keyLen][key][protoData].
-func (e *Engine) storeWireData(offset Tip, wireData []byte) error {
+func (e *Engine) storeWireData(offset Tip, wireData []byte, pins *[]Tip) error {
 	if len(wireData) <= 4 {
 		return fmt.Errorf("wire data too short: %d bytes", len(wireData))
 	}
@@ -2226,7 +2221,7 @@ func (e *Engine) storeWireData(offset Tip, wireData []byte) error {
 		return err
 	}
 
-	return e.putIngested(offset, eff)
+	return e.putIngested(offset, eff, pins)
 }
 
 // incrementAbortCount increments the abort counter for a key and returns

@@ -133,7 +133,7 @@ func (v *snapshotReadView) discoverWithEvidence(keys []string, frontier func(str
 		walks = make(map[string]*bindWalk)
 	}
 
-	v.anchors, v.verdicts, err = v.engine.bindKeyClosureWithVerdicts(keys, frontier, true, walks, v.verdicts, v.isInvisible)
+	v.anchors, v.verdicts, err = v.engine.bindKeyClosureWithVerdicts(keys, frontier, walks, v.verdicts, v.isInvisible)
 	if err != nil {
 		return err
 	}
@@ -176,9 +176,9 @@ func (v *snapshotReadView) discoverWithEvidence(keys []string, frontier func(str
 		v.verdicts = verdicts
 	}
 
-	v.lost, v.walked = v.engine.losersOnKeysAt(anchors, tipsFor, verdicts, v.isInvisible, !v.historical, walks, nil)
+	v.lost, v.walked, err = v.engine.losersOnKeysAt(anchors, tipsFor, verdicts, v.isInvisible, !v.historical, walks, nil)
 
-	return nil
+	return err
 }
 
 // GetSnapshots reconstructs a read-only batch using one closure and one set of

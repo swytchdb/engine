@@ -85,7 +85,11 @@ func TestCompletedVerdictsSkipCompetitors(t *testing.T) {
 			"competitor": {verdict: pb.Verdict_WON, proven: true, settled: settled},
 		}
 
-		losers, _ := f.engine.losersOnKey(logicalAddress("el-0"), nil, verdicts)
+		losers, _, choiceErr := f.engine.losersOnKey(logicalAddress("el-0"), nil, verdicts)
+		if choiceErr != nil {
+			t.Fatal(choiceErr)
+		}
+
 		if settled && len(losers) != 0 {
 			t.Fatalf("completed outcomes reopened competition: %v", losers)
 		}

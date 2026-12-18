@@ -629,6 +629,7 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 
 	projectedRoots := len(coverage.roots)
 	coverage.roots = append(coverage.roots, indexed...)
+	bindRootsStart := len(coverage.roots)
 	history := &dag{engine: d.engine, key: d.key, nodes: d.nodes}
 
 	paths, err := history.profiledCollectPaths([]Tip{d.lcaTip}, false, coverage, reclamationWalk)
@@ -745,7 +746,11 @@ func (d *dag) reclaimIfEligible(tips []Tip) error {
 		}
 	}
 
-	d.rememberReclamation(leaf, previous, &attempt)
+	// A verdict on another key can discharge this constraint without
+	// changing our own frontier or peer witnesses.
+	if coverage.limitingRoot < bindRootsStart {
+		d.rememberReclamation(leaf, previous, &attempt)
+	}
 
 	return nil
 }
@@ -848,6 +853,83 @@ func (c *compactionCoverage) ancestors(order []Tip, cut int) []Tip {
 	c.release = release
 
 	return release
+}
+
+// A sibling read can project a shared bind back onto this key. Include
+// that bind as a starting vertex before intersecting the retention roots.
+// The key-scoped walk follows its NewTip, not any sibling's payload.
+func (c *compactionCoverage) addBindRoots(d *dag, paths dagPaths) {
+	cut := paths[d.lcaTip].parent
+	if cut == (Tip{}) {
+		return
+	}
+
+	// Only inspect projections whose history would otherwise be released.
+	// Reuse each sibling's resident suffix for this reclamation attempt.
+	var siblings map[string]evidenceGraph
+
+	for _, tip := range c.ancestors(d.topoOrder, paths[cut].order) {
+		v := c.nodes[tip]
+		if v == nil || len(v.bindKeys) < 2 {
+			continue
+		}
+
+		for _, kb := range v.eff.GetTxnBind().GetKeys() {
+			other := bindKeyString(kb)
+			if other == d.key || !d.engine.effectCache.ownsCreation(other, tip) {
+				continue
+			}
+
+			pending, seen := siblings[other]
+			if !seen {
+				if siblings == nil {
+					siblings = make(map[string]evidenceGraph)
+				}
+
+				pending = d.engine.unresolvedProjections(other)
+				siblings[other] = pending
+			}
+
+			if pending == nil || pending[tip] != nil {
+				c.roots = append(c.roots, tip)
+
+				break
+			}
+		}
+	}
+}
+
+// A complete sibling frontier discharges binds folded into its state or
+// settled by its own verdicts. If that cannot be established locally, keep
+// the projection. Reclamation never fetches history or performs fork choice.
+func (e *Engine) unresolvedProjections(key string) evidenceGraph {
+	tips := e.index.ContainsInternal(key).Tips()
+	if len(tips) == 0 {
+		return nil
+	}
+
+	view := newDag(e, key, "")
+
+	nodes, err := view.bindEvidence(tips)
+	if err != nil {
+		return nil
+	}
+
+	settled := make(map[string]bool)
+
+	for owner := range nodes {
+		for txn := range settledSnapshotVerdicts(owner, view.nodes[owner].effect().GetSnapshot()) {
+			settled[txn] = true
+		}
+	}
+
+	for tip, eff := range nodes {
+		if eff.GetTxnBind() == nil || settled[eff.GetTxnId()] {
+			delete(nodes, tip)
+		}
+	}
+
+	return nodes
 }
 
 // dagPaths is temporary traversal state shared by reconstruction and
@@ -1083,6 +1165,8 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 		}
 
 		d.lcaTip = p.root
+
+		coverage.addBindRoots(d, paths)
 
 		coverage.limitingRoot = -1
 		for i, tip := range coverage.roots {

@@ -74,7 +74,7 @@ func TestStateBearingVerdictPublication(t *testing.T) {
 		t.Fatalf("value=%v walked=%d err=%v", got, walked, err)
 	}
 
-	_, verdicts, err := e.bindKeyClosure(key, nil, nil)
+	_, verdicts, err := e.bindKeyClosure(key, e.index.ContainsInternal(key).Tips(), nil, nil)
 	if err != nil || verdicts[id].verdict != pb.Verdict_WON {
 		t.Fatalf("boundary lost verdict: %v %v", verdicts, err)
 	}

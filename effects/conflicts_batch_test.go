@@ -40,7 +40,12 @@ func TestConflictEffects_ManyWonTipsPreserveAdjudication(t *testing.T) {
 
 	e, _, _ := conflictLottery(t, names...)
 	tips := e.index.Contains("winner").Tips()
-	want, _ := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, false)
+
+	want, _, choiceErr := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, false)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	documents := make(map[string]int)
 	indexes := make(map[string]int)
 
@@ -63,7 +68,11 @@ func TestConflictEffects_ManyWonTipsPreserveAdjudication(t *testing.T) {
 		}
 	})
 
-	got, _ := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
+	got, _, choiceErr := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	if len(want) != len(names)-1 || !maps.Equal(got, want) {
 		t.Fatalf("reporting changed adjudication: got %v, want %v", got, want)
 	}
@@ -76,7 +85,9 @@ func TestConflictEffects_ManyWonTipsPreserveAdjudication(t *testing.T) {
 
 	before := maps.Clone(indexes)
 
-	e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
+	if _, _, err := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true); err != nil {
+		t.Fatal(err)
+	}
 
 	if !maps.Equal(before, indexes) {
 		t.Fatal("existing documents did not suppress repeat notifications")
@@ -92,14 +103,12 @@ func TestConflictEffects_BatchRetriesMissingHistory(t *testing.T) {
 	addConflictLottery(e, log, "charlie", 3, nil)
 	tips := e.index.Contains("winner").Tips()
 
-	e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
+	if _, _, err := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true); err == nil {
+		t.Fatal("expected incomplete competition to fail")
+	}
 
 	if e.index.Contains(conflictDocumentPrefix+"alice") != nil {
 		t.Fatal("incomplete evidence created a document gate")
-	}
-
-	for _, txn := range []string{"bob", "charlie"} {
-		conflictDocument(t, e, txn)
 	}
 
 	if err := log.effectCache.Put(missing, &pb.Effect{
@@ -109,8 +118,13 @@ func TestConflictEffects_BatchRetriesMissingHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
-	conflictDocument(t, e, "alice")
+	if _, _, err := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, txn := range []string{"alice", "bob", "charlie"} {
+		conflictDocument(t, e, txn)
+	}
 }
 
 func BenchmarkConflictEffectsReportedWonTips(b *testing.B) {
@@ -124,12 +138,17 @@ func BenchmarkConflictEffectsReportedWonTips(b *testing.B) {
 			}
 
 			tips := e.index.Contains("winner").Tips()
-			e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
+			if _, _, err := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true); err != nil {
+				b.Fatal(err)
+			}
+
 			b.ReportAllocs()
 			b.ResetTimer()
 
 			for range b.N {
-				e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
+				if _, _, err := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

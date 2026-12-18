@@ -174,6 +174,7 @@ type closureOperation struct {
 	recordProgress   bool         // strict bind publication still records successful receipt; cloud does not
 	subscriptionOnly bool         // membership publication only needs its own key
 	attempted        map[Tip]error
+	pins             []Tip                       // downloaded ancestry held through publication
 	adoptions        map[string]map[Tip]struct{} // cache-only vertices pinned until their key is published
 	work             map[string]*closureWork
 	binds            map[Tip]bool             // binds enumerated by this operation
@@ -281,6 +282,12 @@ func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex
 }
 
 func (op *closureOperation) release() {
+	op.engine.effectCache.releaseEvidence(op.pins)
+	op.pins = nil
+	op.resetDiscovery()
+}
+
+func (op *closureOperation) resetDiscovery() {
 	if op.batchEvidence != nil {
 		clear(op.batchEvidence.keys)
 		clear(op.batchEvidence.projections)
@@ -427,7 +434,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 
 	for {
 		if e.effectCache != nil && op.evictionEpoch != e.effectCache.evictionEpoch.Load() {
-			op.release()
+			op.resetDiscovery()
 			clear(op.pendingEvidence)
 			op.evictionEpoch = e.effectCache.evictionEpoch.Load()
 		}
@@ -1040,7 +1047,7 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 			}
 		}
 
-		missing, err := e.fetchFrontierAncestry(key, w.visits[best].tip)
+		missing, err := e.fetchFrontierAncestry(key, w.visits[best].tip, &op.pins)
 		for _, tip := range missing {
 			attempted[tip] = ErrEffectNotFound
 		}

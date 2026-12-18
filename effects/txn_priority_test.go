@@ -453,7 +453,11 @@ func TestPriorityReconstructionRetainsPerKeyVerdicts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	lost, _ := e.losersOnKeysAt(anchors, func(string) []Tip { return []Tip{snap} }, verdicts, nil, false, walks, nil)
+	lost, _, choiceErr := e.losersOnKeysAt(anchors, func(string) []Tip { return []Tip{snap} }, verdicts, nil, false, walks, nil)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	if _, ok := lost["loser"]; !ok {
 		t.Fatal("per-key cached loss disappeared from the combined result")
 	}

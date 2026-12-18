@@ -151,7 +151,11 @@ func TestLosersOnKeyAt_SharedRootFork(t *testing.T) {
 					}
 				}
 
-				losers, _ := e.losersOnKeyAt(logicalAddress("k"), tips, nil, nil, nil, false)
+				losers, _, choiceErr := e.losersOnKeyAt(logicalAddress("k"), tips, nil, nil, nil, false)
+				if choiceErr != nil {
+					t.Fatal(choiceErr)
+				}
+
 				if _, found := losers["loser"]; !found {
 					t.Fatalf("concurrent sibling escaped fork choice: %v", losers)
 				}

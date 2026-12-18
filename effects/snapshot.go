@@ -1360,14 +1360,21 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 	} else {
 		walks := make(map[string]*bindWalk)
 
-		bindsByKey, snapshotVerdicts, err = e.bindKeyClosure(key, walks, visibility.isInvisible)
+		bindsByKey, snapshotVerdicts, err = e.bindKeyClosure(key, tips, walks, visibility.isInvisible)
 		if err != nil {
 			return nil, 0, err
 		}
 
-		atomicallyLost, walkedByKey = e.losersOnKeysAt(bindsByKey, func(k string) []Tip {
+		atomicallyLost, walkedByKey, err = e.losersOnKeysAt(bindsByKey, func(k string) []Tip {
+			if k == key {
+				return tips
+			}
+
 			return e.index.ContainsInternal(k).Tips()
 		}, snapshotVerdicts, visibility.isInvisible, true, walks, nil)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 
 	// Only diagnostics need a total across the other keys.
@@ -1584,10 +1591,10 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 }
 
 // walkBindEvidence follows the same common-snapshot boundary as reconstruction.
-// Only frontiers without a common state snapshot can gain cross-key anchors.
+// Cross-key projections participate in boundary selection alongside indexed tips.
 // A nil visitor requests just the graph for conflict heads.
 func (e *Engine) walkBindEvidence(key string, tips []Tip, visit func(Tip, *pb.Effect)) error {
-	_, _, err := e.walkBindEvidenceAt(key, tips, visit)
+	_, err := e.walkBindEvidenceAt(key, tips, visit)
 
 	return err
 }
@@ -1625,7 +1632,7 @@ func (d *dag) bindEvidence(tips []Tip) (evidenceGraph, error) {
 	return nodes, err
 }
 
-func (e *Engine) walkBindEvidenceAt(key string, tips []Tip, visit func(Tip, *pb.Effect)) (Tip, evidenceGraph, error) {
+func (e *Engine) walkBindEvidenceAt(key string, tips []Tip, visit func(Tip, *pb.Effect)) (evidenceGraph, error) {
 	d := newDag(e, key, "")
 	failed := make(map[Tip]error)
 
@@ -1657,18 +1664,7 @@ func (e *Engine) walkBindEvidenceAt(key string, tips []Tip, visit func(Tip, *pb.
 		}
 
 		if !errors.Is(err, errEffectNotResident) {
-			// Tolerant readers can inspect cyclic evidence without claiming a cut.
-			nodes = make(evidenceGraph)
-
-			d.topoOrder = nil
-			for tip, v := range d.nodes {
-				if v == nil || v.hasAddress(key) {
-					nodes[tip] = load(tip)
-					d.topoOrder = append(d.topoOrder, tip)
-				}
-			}
-
-			break
+			return nil, err
 		}
 
 		loaded := false
@@ -1698,18 +1694,17 @@ func (e *Engine) walkBindEvidenceAt(key string, tips []Tip, visit func(Tip, *pb.
 
 	for t, err := range failed {
 		if _, seen := nodes[t]; seen {
-			failures = append(failures, err)
+			failures = append(failures, fmt.Errorf("required history %v: %w: %w", t, errEffectNotResident, err))
 		}
 	}
 
-	return d.lcaTip, nodes, errors.Join(failures...)
+	return nodes, errors.Join(failures...)
 }
 
 // bindKeyClosure widens outward from startKey along bind cross-key links
 // until a fixed point. A bind is atomic across every key it touches, so
-// determining whether a bind we encounter on startKey was a winner
-// requires per-key verdicts on every key it touches — and transitively
-// on every key reachable from those binds.
+// determining its outcome may require discovering competitors on other
+// keys unless a proof already supplies the outcome.
 //
 // As each new key K' enters the closure, ensureSubscribed(K') is called
 // synchronously. Without it, the local index has no tipset for K' and
@@ -1717,16 +1712,21 @@ func (e *Engine) walkBindEvidenceAt(key string, tips []Tip, visit func(Tip, *pb.
 // surface as a winner. Failing the read on bootstrap error is correct:
 // we can't reconstruct K without authoritative state on K'.
 //
-// The returned map contains every closure key. Extra bind tips are only
-// admitted when the key's own frontier has no common state snapshot.
-func (e *Engine) bindKeyClosure(startKey string, walks map[string]*bindWalk, isInvisible func(string) bool) (map[string][]Tip, verdictMap, error) {
+// The returned map contains every closure key and its unresolved bind anchors.
+func (e *Engine) bindKeyClosure(startKey string, startTips []Tip, walks map[string]*bindWalk, isInvisible func(string) bool) (map[string][]Tip, verdictMap, error) {
 	return e.bindKeyClosureWithVerdicts([]string{startKey}, func(key string) ([]Tip, error) {
+		// Reconstruct the captured frontier. A later index update may introduce
+		// unrelated history or hide a competitor from this read.
+		if key == startKey {
+			return startTips, nil
+		}
+
 		if err := e.ensureSubscribed(key); err != nil {
 			return nil, err
 		}
 
 		return e.index.ContainsInternal(key).Tips(), nil
-	}, false, walks, nil, isInvisible)
+	}, walks, nil, isInvisible)
 }
 
 // bindWalk belongs to one discovery pass. Fork choice can reuse its bind
@@ -1740,7 +1740,7 @@ type bindWalk struct {
 
 // Seed discovery with decisions already made by the publishing transaction.
 // Its own bind need not reopen every participant for each compacted key.
-func (e *Engine) bindKeyClosureWithVerdicts(startKeys []string, tipsFor func(string) ([]Tip, error), strict bool, walks map[string]*bindWalk, verdicts verdictMap, isInvisible func(string) bool) (map[string][]Tip, verdictMap, error) {
+func (e *Engine) bindKeyClosureWithVerdicts(startKeys []string, tipsFor func(string) ([]Tip, error), walks map[string]*bindWalk, verdicts verdictMap, isInvisible func(string) bool) (map[string][]Tip, verdictMap, error) {
 	if verdicts == nil {
 		verdicts = make(verdictMap)
 	}
@@ -1767,7 +1767,6 @@ func (e *Engine) bindKeyClosureWithVerdicts(startKeys []string, tipsFor func(str
 	}
 
 	anchored := make(map[location]string)
-	covered := make(map[string]bool)
 
 	var (
 		pending  []location
@@ -1803,12 +1802,8 @@ func (e *Engine) bindKeyClosureWithVerdicts(startKeys []string, tipsFor func(str
 				if verdicts[anchored[a]].proven {
 					continue
 				}
-				// The actual frontier established a common state snapshot.
-				// A bind discovered on another key cannot move that boundary.
-				if covered[a.key] {
-					continue
-				}
-
+				// A snapshot common to the indexed tips may not cover this bind.
+				// Select the boundary again with the projection included.
 				bindsByKey[a.key] = append(bindsByKey[a.key], a.tip)
 				enqueue(a.key)
 			}
@@ -1833,7 +1828,7 @@ func (e *Engine) bindKeyClosureWithVerdicts(startKeys []string, tipsFor func(str
 
 		var proofErr error
 
-		cut, nodes, err := e.walkBindEvidenceAt(k, slices.Concat(frontier, walk.anchors), func(t Tip, eff *pb.Effect) {
+		nodes, err := e.walkBindEvidenceAt(k, slices.Concat(frontier, walk.anchors), func(t Tip, eff *pb.Effect) {
 			walk.visited++
 			// Follow local ancestry to the visible base, but only visible
 			// binds can introduce competition on other keys.
@@ -1848,10 +1843,6 @@ func (e *Engine) bindKeyClosureWithVerdicts(startKeys []string, tipsFor func(str
 
 		if proofErr != nil {
 			return nil, nil, proofErr
-		}
-
-		if len(walk.anchors) == 0 {
-			covered[k] = cut != (Tip{})
 		}
 
 		if walks != nil {
@@ -1888,7 +1879,7 @@ func (e *Engine) bindKeyClosureWithVerdicts(startKeys []string, tipsFor func(str
 			}
 		}
 
-		if strict && err != nil {
+		if err != nil {
 			if len(walk.anchors) == 0 {
 				return nil, nil, err
 			}
@@ -1917,7 +1908,7 @@ func (e *Engine) bindKeyClosureWithVerdicts(startKeys []string, tipsFor func(str
 // known to that snapshot, so those binds still run pairwise hash + predicate
 // refinement against concurrent binds. extraTips augments the starting set with bind envelopes
 // the caller harvested on other closure keys.
-func (e *Engine) losersOnKey(key string, extraTips []Tip, snapshotVerdicts verdictMap) (map[string]struct{}, int) {
+func (e *Engine) losersOnKey(key string, extraTips []Tip, snapshotVerdicts verdictMap) (map[string]struct{}, int, error) {
 	var isInvisible func(string) bool
 	if e.horizon != nil && !e.horizon.Empty() {
 		isInvisible = e.horizon.IsInvisible
@@ -1926,25 +1917,29 @@ func (e *Engine) losersOnKey(key string, extraTips []Tip, snapshotVerdicts verdi
 	return e.losersOnKeyAt(key, e.index.ContainsInternal(key).Tips(), extraTips, snapshotVerdicts, isInvisible, true)
 }
 
-func (e *Engine) losersOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdicts verdictMap, isInvisible func(string) bool, reportConflicts bool) (map[string]struct{}, int) {
-	losers, walked, _ := e.forkChoicesOnKeyAt(key, tips, extraTips, snapshotVerdicts, isInvisible, reportConflicts, nil, nil, nil)
+func (e *Engine) losersOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdicts verdictMap, isInvisible func(string) bool, reportConflicts bool) (map[string]struct{}, int, error) {
+	losers, walked, _, err := e.forkChoicesOnKeyAt(key, tips, extraTips, snapshotVerdicts, isInvisible, reportConflicts, nil, nil, nil)
 
-	return losers, walked
+	return losers, walked, err
 }
 
 // losersOnKeysAt uses the existing per-key walks to discover conflict edges,
 // then resolves them in hash priority across the whole transaction closure.
 // A bind that loses on one key cannot eliminate another bind on a different
 // key. Cached verdicts skip work; they do not change this ordering.
-func (e *Engine) losersOnKeysAt(anchors map[string][]Tip, tipsFor func(string) []Tip, verdicts verdictMap, isInvisible func(string) bool, report bool, walks map[string]*bindWalk, packaged map[Tip]*pb.Effect) (map[string]struct{}, map[string]int) {
+func (e *Engine) losersOnKeysAt(anchors map[string][]Tip, tipsFor func(string) []Tip, verdicts verdictMap, isInvisible func(string) bool, report bool, walks map[string]*bindWalk, packaged map[Tip]*pb.Effect) (map[string]struct{}, map[string]int, error) {
 	competitors := make(map[string][]string)
 	walked := make(map[string]int, len(anchors))
 	losses := make(map[string]bool)
 
 	for key, extra := range anchors {
-		_, count, observed := e.forkChoicesOnKeyAt(key, tipsFor(key), extra, verdicts, isInvisible, report, func(winner, loser string) {
+		_, count, observed, err := e.forkChoicesOnKeyAt(key, tipsFor(key), extra, verdicts, isInvisible, report, func(winner, loser string) {
 			competitors[loser] = append(competitors[loser], winner)
 		}, walks, packaged)
+		if err != nil {
+			return nil, nil, err
+		}
+
 		walked[key] = count
 		// A reused walk returns nil here. Shared losses are folded once below.
 		// Indexes may advance after closure discovery. Preserve cached losses
@@ -1997,10 +1992,10 @@ func (e *Engine) losersOnKeysAt(anchors map[string][]Tip, tipsFor func(string) [
 		}
 	}
 
-	return losers, walked
+	return losers, walked, nil
 }
 
-func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdicts verdictMap, isInvisible func(string) bool, reportConflicts bool, compete func(winner, loser string), walks map[string]*bindWalk, packaged map[Tip]*pb.Effect) (map[string]struct{}, int, verdictMap) {
+func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdicts verdictMap, isInvisible func(string) bool, reportConflicts bool, compete func(winner, loser string), walks map[string]*bindWalk, packaged map[Tip]*pb.Effect) (map[string]struct{}, int, verdictMap, error) {
 	losers := make(map[string]struct{})
 
 	startTips := append([]Tip(nil), tips...)
@@ -2022,7 +2017,7 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 	}
 
 	if len(startTips) == 0 {
-		return losers, 0, nil
+		return losers, 0, nil, nil
 	}
 
 	// Reused walks visit only binds. Share their verdicts until a fresh
@@ -2041,7 +2036,9 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 	var binds []seenBind
 
 	walked := 0
-	// Preserve this caller's tolerant handling of unavailable evidence.
+
+	var proofErr error
+
 	visit := func(t Tip, eff *pb.Effect) {
 		walked++
 
@@ -2052,7 +2049,9 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 				verdicts = local
 			}
 
-			_ = e.harvestProofVerdicts(t, eff, local)
+			if proofErr == nil {
+				proofErr = e.harvestProofVerdicts(t, eff, local)
+			}
 		}
 
 		if bind := eff.GetTxnBind(); bind != nil && (isInvisible == nil || !isInvisible(eff.GetTxnId())) {
@@ -2088,7 +2087,12 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 
 		walked = walk.visited
 	} else {
-		_, nodes, _ = e.walkBindEvidenceAt(key, startTips, visit)
+		var err error
+
+		nodes, err = e.walkBindEvidenceAt(key, startTips, visit)
+		if err != nil || proofErr != nil {
+			return nil, walked, nil, errors.Join(err, proofErr)
+		}
 	}
 
 	type bindWithSource struct {
@@ -2117,7 +2121,7 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 	}
 
 	if len(candidates) < 2 {
-		return losers, walked, local
+		return losers, walked, local, nil
 	}
 
 	// Discover higher-priority competitors first. A single-key evaluation
@@ -2280,7 +2284,7 @@ candidateLoop:
 			"pairwise_candidates", len(candidates))
 	}
 
-	return losers, walked, local
+	return losers, walked, local, nil
 }
 
 // boundValueEffects assigns the admitted suffix to its bind in reverse
@@ -2423,9 +2427,16 @@ func collectBindEffects(bindEff *pb.Effect, key string, load func(Tip) (*pb.Effe
 // be "" when the caller has no single-key context (cross-key bind
 // adjudication), which defaults to peers-first.
 func (e *Engine) getEffect(key string, offset Tip) (*pb.Effect, error) {
-	// Check deserialized effect cache
+	return e.getEffectWithPins(key, offset, nil)
+}
+
+func (e *Engine) getEffectWithPins(key string, offset Tip, pins *[]Tip) (*pb.Effect, error) {
 	if e.effectCache != nil {
-		if cached, ok := e.effectCache.Get(offset); ok {
+		if cached, ok := e.effectCache.Get(offset); ok && (pins == nil || e.effectCache.incref(offset)) {
+			if pins != nil {
+				*pins = append(*pins, offset)
+			}
+
 			return cached, nil
 		}
 	}
@@ -2440,7 +2451,7 @@ func (e *Engine) getEffect(key string, offset Tip) (*pb.Effect, error) {
 		return nil, fmt.Errorf("getEffect: offset %d fetch failed: %w", offset, fetchErr)
 	}
 
-	if storeErr := e.storeWireData(offset, fetchedData); storeErr != nil {
+	if storeErr := e.storeWireData(offset, fetchedData, pins); storeErr != nil {
 		return nil, fmt.Errorf("getEffect: failed to store fetched offset %d: %w", offset, storeErr)
 	}
 	// storeWireData puts it in effectCache; try again

@@ -157,7 +157,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 				// also skip dependency lookup and solver work.
 				reader.observeTemporal(newest, eff, false)
 
-				if err := reader.storeWireData(newest, wire); err != nil {
+				if err := reader.storeWireData(newest, wire, nil); err != nil {
 					t.Error(err)
 
 					return

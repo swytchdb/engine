@@ -371,6 +371,10 @@ message Effect {
   // Receivers install these before the owner and strip this field in the pool.
   repeated EvidenceRecord evidence_package = 8;
 
+  // For a KEYED data write, its id covers the entire member-level decision.
+  // Range reads, skipped members and metadata changes require broader coverage.
+  bool member_scoped = 23;
+
   bytes i_key = 22; // complete trie address; absent = legacy logical key in key
 
   // The effect payload — exactly one of these is set.

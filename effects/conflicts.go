@@ -130,7 +130,12 @@ func (e *Engine) unresolvedConflictTip(key string, bind Tip, tips []Tip, nodes e
 			graph = w.nodes
 		} else {
 			// Single-key callers and newly advanced heads lack a matching walk.
-			_, graph, _ = e.walkBindEvidenceAt(other, frontier, nil)
+			var err error
+
+			graph, err = e.walkBindEvidenceAt(other, frontier, nil)
+			if err != nil {
+				return false
+			}
 		}
 
 		var index *causalIndex
