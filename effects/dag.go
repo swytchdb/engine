@@ -876,7 +876,17 @@ func (c *compactionCoverage) addBindRoots(d *dag, paths dagPaths) {
 
 		for _, kb := range v.eff.GetTxnBind().GetKeys() {
 			other := bindKeyString(kb)
-			if other == d.key || !d.engine.effectCache.ownsCreation(other, tip) {
+			if other == d.key {
+				continue
+			}
+
+			// A durable sibling keeps its frontier across eviction even
+			// though it relinquishes all resident creation references.
+			if d.engine.Durable() {
+				if d.engine.index.ContainsInternal(other) == nil {
+					continue
+				}
+			} else if !d.engine.effectCache.ownsCreation(other, tip) {
 				continue
 			}
 
@@ -903,6 +913,11 @@ func (c *compactionCoverage) addBindRoots(d *dag, paths dagPaths) {
 // settled by its own verdicts. If that cannot be established locally, keep
 // the projection. Reclamation never fetches history or performs fork choice.
 func (e *Engine) unresolvedProjections(key string) evidenceGraph {
+	// Keep the projection until a resident sibling can discharge it.
+	if ls := e.index.LoadDataInternal(key); ls != nil && ls.cold.Load() {
+		return nil
+	}
+
 	tips := e.index.ContainsInternal(key).Tips()
 	if len(tips) == 0 {
 		return nil

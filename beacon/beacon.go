@@ -246,7 +246,7 @@ func (b *Beacon) stop(leave bool) error {
 		if err != nil {
 			b.stopErr = err
 		} else if leave || !b.engine.Durable() || !registered {
-			b.stopErr = b.unregisterSelf()
+			b.stopErr = b.unregisterSelf(leave && !b.engine.Durable())
 			if leave && b.stopErr == nil {
 				b.stopErr = b.engine.Retire()
 			}
@@ -322,7 +322,7 @@ func (b *Beacon) registerSelf() error {
 // unregisterSelf removes this node's membership entry after a successful
 // registration. Stop's sync.Once makes this shared normal-shutdown and
 // failed-start rollback path one-shot.
-func (b *Beacon) unregisterSelf() error {
+func (b *Beacon) unregisterSelf(wait bool) error {
 	if !b.selfRegistered {
 		return nil
 	}
@@ -334,7 +334,11 @@ func (b *Beacon) unregisterSelf() error {
 		return err
 	}
 
-	if err := ctx.Flush(); err != nil {
+	flush := ctx.Flush
+	if wait {
+		flush = ctx.FlushBeforeLeave
+	}
+	if err := flush(); err != nil {
 		return err
 	}
 

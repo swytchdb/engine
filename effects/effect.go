@@ -1890,8 +1890,27 @@ func (e *Engine) releaseLeafState(key string, ls *leafState) {
 // with a dependency-free membership effect. Peers can process the departure
 // even after the evicted data has been reclaimed.
 func (e *Engine) broadcastUnsubscribe(key string) {
+	if err := e.announceUnsubscribe(key, false); err != nil {
+		slog.Error("broadcast unsubscribe", "error", err)
+	}
+}
+
+// UnsubscribeBeforeLeave relinquishes a key on a departing ephemeral node.
+// The caller must stop using the key and leave the cluster immediately after.
+// The resident graph is discarded with the runtime.
+func (e *Engine) UnsubscribeBeforeLeave(key string) error {
+	if e.Durable() {
+		return fmt.Errorf("cannot discard a durable subscription")
+	}
+	if err := e.dropSubscription(key); err != nil {
+		return err
+	}
+	return e.announceUnsubscribe(key, true)
+}
+
+func (e *Engine) announceUnsubscribe(key string, leaving bool) error {
 	if e.closed.Load() {
-		return
+		return nil
 	}
 
 	if e.broadcaster != nil {
@@ -1917,9 +1936,7 @@ func (e *Engine) broadcastUnsubscribe(key string) {
 			// increfed there (or nobody) owns the vertex from here.
 			if e.effectCache != nil {
 				if err := e.effectCache.putWithPin(offset, unsub, true, nil, true); err != nil {
-					slog.Error("durability: failed to store unsubscribe", "error", err)
-
-					return
+					return fmt.Errorf("store unsubscribe: %w", err)
 				}
 			}
 
@@ -1931,13 +1948,29 @@ func (e *Engine) broadcastUnsubscribe(key string) {
 			}
 
 			notify := BuildOffsetNotify(e.nodeID, offset, unsub, data, nil)
+			if leaving {
+				return e.sendBeforeLeave(notify)
+			}
 			e.broadcaster.BroadcastWithData(notify, notify.GetEffectData())
 		} else {
-			slog.Error("broadcastUnsubscribe: marshal failed", "key", key, "error", err)
+			return fmt.Errorf("marshal unsubscribe: %w", err)
 		}
 	}
 
-	slog.Debug("onLeafEvicted: evicted cold key", "key", key)
+	return nil
+}
+
+func (e *Engine) sendBeforeLeave(notify *pb.OffsetNotify) error {
+	// The transport stops immediately after this call. Wait for replies
+	// instead of abandoning unacknowledged departure notifications.
+	peers := e.broadcaster.PeerIDs()
+	errs := make([]error, len(peers))
+	var wg sync.WaitGroup
+	for i, peer := range peers {
+		wg.Go(func() { _, errs[i] = e.broadcaster.ReplicateTo(notify, notify.GetEffectData(), peer) })
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 // Close performs graceful shutdown of the engine and its background components.

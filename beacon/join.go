@@ -145,18 +145,37 @@ func (b *Beacon) exchangeMembership(ctx context.Context, peers []cluster.NodeId)
 
 	notifies := make([]*pb.OffsetNotify, 0, len(tips))
 
+	// registerSelf writes the member entry followed by a type tag. The
+	// seed may not yet have a return connection for ancestry fetches.
+	// Include our entry in the exchange before its dependent tag so a
+	// short-lived member cannot leave the seed with a dangling dependency.
+	appendNotify := func(tip effects.Tip, eff *pb.Effect) error {
+		wire, err := b.engine.EffectCache().MarshalEffect(eff)
+		if err != nil {
+			return err
+		}
+		notifies = append(notifies, effects.BuildOffsetNotify(pb.NodeID(tip[0]), tip, eff, wire, ctx))
+		return nil
+	}
 	for _, tip := range tips {
 		eff, ok := b.engine.EffectCache().Get(tip)
 		if !ok {
 			return fmt.Errorf("membership tip %v unavailable", tip)
 		}
-
-		wire, err := b.engine.EffectCache().MarshalEffect(eff)
-		if err != nil {
+		if tip[0] == uint64(b.cfg.NodeID) && eff.GetMeta() != nil {
+			for _, ref := range eff.GetDeps() {
+				parent := effects.Tip{ref.GetNodeId(), ref.GetOffset()}
+				entry, found := b.engine.EffectCache().Get(parent)
+				if found && parent[0] == tip[0] && entry.GetData().GetOp() == pb.EffectOp_INSERT_OP {
+					if err := appendNotify(parent, entry); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if err := appendNotify(tip, eff); err != nil {
 			return err
 		}
-
-		notifies = append(notifies, effects.BuildOffsetNotify(pb.NodeID(tip[0]), tip, eff, wire, ctx))
 	}
 
 	type response struct {

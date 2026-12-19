@@ -499,3 +499,41 @@ func TestBindIngestionClosesAllSubscribedKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactionPreservesColdSiblingProjection(t *testing.T) {
+	f := newCrossKeyHistory(t, false)
+	source := f.engine
+	f.engine = durableTestEngine(t, t.TempDir())
+	e := f.engine
+	vertices := make(map[Tip]*pb.Effect)
+	for _, key := range []string{"el-0", "el-4"} {
+		for _, tip := range source.index.Contains(key).Tips() {
+			source.effectCache.VisitAncestry(key, tip, func(id Tip, v *pb.Effect, _ bool) bool {
+				vertices[id] = v
+				return true
+			})
+		}
+	}
+	putCutEffects(t, e, vertices)
+	for _, key := range []string{"el-0", "el-4"} {
+		e.installIngestedTips(logicalAddress(key), source.index.Contains(key).Tips()...)
+	}
+	if err := e.SyncStorage(); err != nil {
+		t.Fatal(err)
+	}
+	if !e.EvictResident("el-0") || e.effectCache.ownsCreation(logicalAddress("el-0"), f.shared) {
+		t.Fatal("expected el-0 to relinquish resident ownership")
+	}
+
+	f.compact(t)
+	if !e.index.LoadDataInternal(logicalAddress("el-0")).cold.Load() {
+		t.Fatal("reclamation hydrated the sibling")
+	}
+	if !e.effectCache.ownsCreation(logicalAddress("el-4"), f.data4) {
+		t.Fatal("reclaimed the table projection needed by a cold sibling")
+	}
+	got, _, _, err := e.GetSnapshot("el-0")
+	if err != nil || string(got.GetScalar().GetRaw()) != "100" {
+		t.Fatalf("read after eviction and compaction = %v, %v", got, err)
+	}
+}

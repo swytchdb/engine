@@ -1011,20 +1011,19 @@ func (e *Engine) bootstrapSubscription(ownedKey string, state *subscriptionState
 	}
 
 	var allTipOffsets []Tip
+	var missing []pb.NodeID
 
 	bootstrapDeadline := time.After(30 * time.Second)
 
 	for attempt := 0; ; attempt++ {
-		var expected int
-
-		allTipOffsets, expected = e.collectPeerTips(ownedKey, notify, peerIDs, allTipOffsets)
+		allTipOffsets, missing = e.collectPeerTips(ownedKey, notify, peerIDs, allTipOffsets)
 		if err := e.subscriptionErr(); err != nil {
 			e.failBootstrap(ownedKey, state)
 
 			return err
 		}
 
-		if expected == 0 {
+		if len(missing) == len(peerIDs) {
 			// UnsafeMode: unreachable peers never block. Proceed with local
 			// state; the subscription announce reaches recovering peers via
 			// the peer-recovery re-announce, and branches merge later.
@@ -1073,7 +1072,24 @@ done:
 	// A second probe collects those updated tips so all nodes converge on
 	// the same tip set — critical for fork-choice conflict detection
 	// (bindsShareBase requires shared consumed tips).
-	allTipOffsets, _ = e.collectPeerTips(ownedKey, notify, peerIDs, allTipOffsets)
+	allTipOffsets, missedAgain := e.collectPeerTips(ownedKey, notify, peerIDs, allTipOffsets)
+
+	// A regional majority cannot vouch for a missing holder's frontier.
+	// As in ancestryPeers, only a known negative filter can rule out a
+	// non-subscriber. A missing filter leaves ownership unknown.
+	if !isUnsafe && (len(missing) != 0 || len(missedAgain) != 0) {
+		subscribers := e.PeerSubscribersInternal(ownedKey)
+		filters := e.peerFilters.Load()
+		key := wireKey(ownedKey)
+		h := hashKey(key)
+		for _, peer := range append(missing, missedAgain...) {
+			pf := filters.find(peer)
+			if slices.Contains(subscribers, peer) || pf == nil || !pf.hasBulk() || pf.maybeContains(h, key) {
+				e.failBootstrap(ownedKey, state)
+				return ErrBootstrapIncomplete
+			}
+		}
+	}
 
 	if len(allTipOffsets) == 0 {
 		succeeded = true
@@ -1085,7 +1101,7 @@ done:
 
 	installed, skipped := e.walkAndInstall(ownedKey, unique)
 
-	if installed > 0 {
+	if skipped == 0 || (isUnsafe && installed > 0) {
 		if skipped > 0 {
 			slog.Debug("ensureSubscribed: bootstrap completed with partial reachability",
 				"key", ownedKey, "installed", installed, "skipped", skipped)
@@ -1101,17 +1117,13 @@ done:
 		return nil
 	}
 
-	// No tips reachable but peers did NACK with state. Could be a
-	// real partition or peers all stuck on the same unfetchable
-	// chain; retry in the background. The NACK filter in
-	// buildEnrichedNack prevents propagating the broken state
-	// outward while incomplete. Leaves state in place (incomplete=true)
-	// so retryBootstrap can install tips and markReady when reachable.
+	// Keep the subscription incomplete until every advertised tip is
+	// reachable in SafeMode. UnsafeMode can proceed with a partial view.
 	slog.Debug("ensureSubscribed: incomplete bootstrap, retrying in background",
 		"key", ownedKey, "unreachable_tips", skipped)
 
 	state.incomplete.Store(true)
-	go e.retryBootstrap(ownedKey, state, unique)
+	go e.retryBootstrap(ownedKey, state, unique, isUnsafe)
 
 	if isUnsafe {
 		return nil
@@ -1218,12 +1230,12 @@ func (e *Engine) walkAndInstall(key string, tips []Tip) (installed, skipped int)
 }
 
 // retryBootstrap re-attempts an incomplete bootstrap on a fixed
-// cadence until at least one of the original NACK'd tips becomes
+// cadence until the required advertised tips become
 // reachable or the engine closes. On engine shutdown, fails the
 // subscription state so any caller parked on <-state.ready unblocks
 // and re-checks incomplete (returning ErrBootstrapIncomplete) rather
 // than waiting until process exit.
-func (e *Engine) retryBootstrap(key string, state *subscriptionState, nackTips []Tip) {
+func (e *Engine) retryBootstrap(key string, state *subscriptionState, nackTips []Tip, isUnsafe bool) {
 	const maxRetries = 10
 	for attempt := range maxRetries {
 		if e.closed.Load() {
@@ -1236,11 +1248,12 @@ func (e *Engine) retryBootstrap(key string, state *subscriptionState, nackTips [
 			break
 		}
 
-		installed, _ := e.walkAndInstall(key, nackTips)
-		if installed > 0 {
+		installed, skipped := e.walkAndInstall(key, nackTips)
+		if skipped == 0 || (isUnsafe && installed > 0) {
 			slog.Debug("retryBootstrap: complete",
 				"key", key, "installed", installed, "of", len(nackTips))
 
+			e.seedSubscribersFromDag(key)
 			if err := e.completeBootstrap(key, state); err != nil {
 				slog.Error("finish subscription retry", "error", err)
 			}
@@ -1257,25 +1270,16 @@ func (e *Engine) retryBootstrap(key string, state *subscriptionState, nackTips [
 	e.failBootstrap(key, state)
 }
 
-// effectiveReadTips projects the captured frontier using the same final
-// visibility and adjudication as the reduction.
-func (d *dag) effectiveReadTips(tips []Tip, lost map[string]struct{}, invisible map[Tip]struct{}) ([]Tip, error) {
+// effectiveReadTips preserves the visible history observed by the read.
+// A losing bind contributes no value, but dropping it from the frontier
+// makes admission mistake it for a new competitor on every subsequent write.
+func (d *dag) effectiveReadTips(tips []Tip, invisible map[Tip]struct{}) ([]Tip, error) {
 	hidden := func(t Tip, eff *pb.Effect) bool {
 		if _, blocked := invisible[t]; blocked {
 			return true
 		}
 
-		if eff.GetTxnId() == "" || eff.GetNoop() != nil {
-			return false
-		}
-
-		if eff.GetTxnBind() == nil {
-			return true
-		}
-
-		_, loses := lost[eff.GetTxnId()]
-
-		return loses
+		return eff.GetTxnId() != "" && eff.GetNoop() == nil && eff.GetTxnBind() == nil
 	}
 	for _, t := range tips {
 		if !hidden(t, d.nodes[t].effect()) {
@@ -1288,7 +1292,7 @@ func (d *dag) effectiveReadTips(tips []Tip, lost map[string]struct{}, invisible 
 		if err != nil || len(visible) <= 1 {
 			return visible, err
 		}
-		// If sibling binds shared a base, the winner already covers it.
+		// A visible sibling can already cover the base of a hidden bind.
 		frontier, _, err := normalizeTipCandidates(d.key, visible, nil, func(t Tip) (*vertex, error) {
 			return d.nodes[t], nil
 		})
@@ -1554,7 +1558,7 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 	}
 
 	if effective != nil {
-		*effective, err = d.effectiveReadTips(tips, atomicallyLost, dependsOnInvisible)
+		*effective, err = d.effectiveReadTips(tips, dependsOnInvisible)
 		if err != nil {
 			return nil, 0, err
 		}

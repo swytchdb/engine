@@ -1123,7 +1123,18 @@ func (c *Context) prepareNotifyFrame(eff *pb.Effect, canonicalBind bool) ([]byte
 
 // Flush updates the index for all touched keys and broadcasts all
 // notifications per key for durability, then resets the context for reuse.
-func (c *Context) Flush() error {
+func (c *Context) Flush() error { return c.flush(false) }
+
+// FlushBeforeLeave sends a departing member's final notifications directly
+// and waits for peer replies before the caller closes the transport.
+func (c *Context) FlushBeforeLeave() error {
+	if c.inTx {
+		return errors.New("cannot depart during a transaction")
+	}
+	return c.flush(true)
+}
+
+func (c *Context) flush(leaving bool) error {
 	if c.readErr != nil {
 		err := c.readErr
 		c.Abort()
@@ -1146,7 +1157,7 @@ func (c *Context) Flush() error {
 
 	var err error
 	if !c.inTx {
-		err = c.flushNonTx()
+		err = c.flushNonTx(leaving)
 	} else {
 		defer c.engine.unpinHistory(&c.history)
 
@@ -1165,7 +1176,8 @@ func (c *Context) Flush() error {
 }
 
 // flushNonTx is the original Flush body for non-transactional writes.
-func (c *Context) flushNonTx() error {
+func (c *Context) flushNonTx(leaving bool) error {
+	var departureErr error
 	var protect []string
 
 	if slog.Default().Enabled(c.TraceCtx(), slog.LevelDebug) {
@@ -1237,7 +1249,11 @@ func (c *Context) flushNonTx() error {
 				mode = UnsafeMode
 			}
 
-			if mode == SafeMode {
+			if leaving {
+				for _, n := range ck.notifies {
+					departureErr = errors.Join(departureErr, c.engine.sendBeforeLeave(n))
+				}
+			} else if mode == SafeMode {
 				// Pre-check already verified all peers are reachable.
 				// Index is updated, so the write is committed — replicate
 				// but don't fail the client if replication errors out.
@@ -1300,10 +1316,10 @@ func (c *Context) flushNonTx() error {
 	c.releasePending()
 
 	if len(protect) > 0 {
-		return c.engine.finishProtectedWrites(c.TraceCtx(), protect)
+		return errors.Join(departureErr, c.engine.finishProtectedWrites(c.TraceCtx(), protect))
 	}
 
-	return nil
+	return departureErr
 }
 
 // flushTx implements the transactional commit protocol.

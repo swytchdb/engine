@@ -25,6 +25,7 @@ package effects
 
 import (
 	"encoding/binary"
+	"slices"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -702,6 +703,37 @@ func TestCompetingBinds_FirstWins(t *testing.T) {
 		t.Fatalf("expected %d (only winner visible), got %d (both txns applied = %d)",
 			expectedVal, r.GetScalar().GetIntVal(), 10+1+2)
 	}
+	// The wp_options sequence stalled here. A fresh transaction observed
+	// the winner, but admission kept rejecting it against the same loser.
+	// Both binds are still present and reclamation may never run.
+	t.Run("advance without reclamation", func(t *testing.T) {
+		c := e.NewContext()
+		c.BeginTx()
+		value, tips, err := c.GetSnapshot("k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := value.GetScalar().GetIntVal(); got != expectedVal {
+			t.Fatalf("read %d, want %d", got, expectedVal)
+		}
+		increment := &pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Data{Data: scalarInsertInt(pb.MergeRule_ADDITIVE_INT, 1)}}
+		if err := c.Emit(increment, tips); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("advancing from observed tips %v: %v", tips, err)
+		}
+		if !slices.Contains(tips, bindA) || !slices.Contains(tips, bindB) {
+			t.Fatalf("observed %v, want both %v and %v", tips, bindA, bindB)
+		}
+		after, _, _, err := e.GetSnapshot("k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := after.GetScalar().GetIntVal(); got != expectedVal+1 {
+			t.Fatalf("after commit got %d, want %d", got, expectedVal+1)
+		}
+	})
 }
 
 // TestCompetingBinds_LoserDependentsInvisible verifies that non-txn effects

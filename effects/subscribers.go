@@ -51,7 +51,7 @@ func (e *Engine) setSubscribers(key string, ls *leafState, ids []pb.NodeID) {
 // collectPeerTips announces a subscription concurrently, then folds the replies
 // on the caller. Each worker owns one slot; Wait publishes those slots without
 // a result mutex or atomic counter. Both bootstrap rounds use this same path.
-func (e *Engine) collectPeerTips(key string, notify *pb.OffsetNotify, peers []pb.NodeID, tips []Tip) ([]Tip, int) {
+func (e *Engine) collectPeerTips(key string, notify *pb.OffsetNotify, peers []pb.NodeID, tips []Tip) ([]Tip, []pb.NodeID) {
 	replies := make([]struct {
 		nacks []*pb.NackNotify
 		err   error
@@ -66,14 +66,14 @@ func (e *Engine) collectPeerTips(key string, notify *pb.OffsetNotify, peers []pb
 
 	wg.Wait()
 
-	acknowledged := 0
+	var missing []pb.NodeID
 
 	for i, reply := range replies {
 		if reply.err != nil {
+			missing = append(missing, peers[i])
 			continue
 		}
 
-		acknowledged++
 		// A NACK means this peer holds authoritative state for the key.
 		if len(reply.nacks) > 0 {
 			e.addPeerSubscriber(key, peers[i])
@@ -88,7 +88,7 @@ func (e *Engine) collectPeerTips(key string, notify *pb.OffsetNotify, peers []pb
 		}
 	}
 
-	return tips, acknowledged
+	return tips, missing
 }
 
 func (e *Engine) addPeerSubscriber(key string, peer pb.NodeID) {
