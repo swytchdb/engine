@@ -49,7 +49,9 @@ type EngineConfig struct {
 	// broadcaster's MinimumVersion, including its local node.
 	BuildVersion string
 	// DataDir enables a disk tier for retained per-key history. Empty keeps memory-only behavior.
-	DataDir       string
+	DataDir string
+	// ForceStart skips only the clean shutdown check for an existing participant.
+	ForceStart    bool
 	NodeID        pb.NodeID
 	Broadcaster   Broadcaster     // nil for standalone
 	RTTProvider   PeerRTTProvider // nil disables RTT-based leader selection

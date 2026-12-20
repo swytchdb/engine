@@ -36,6 +36,7 @@ import (
 // one full ancestor set per transaction with O(vertices * chains) integers;
 // chains can be reused after branches merge, even across different writers.
 type causalIndex struct {
+	losses recordedLosses
 	key    string
 	load   func(Tip) (*pb.Effect, error)
 	ids    map[Tip]int
@@ -66,6 +67,9 @@ func (g evidenceGraph) ancestry(key string) *causalIndex {
 func (c *causalIndex) deps(eff *pb.Effect) []*pb.EffectRef {
 	for _, kb := range eff.GetTxnBind().GetKeys() {
 		if string(kb.GetKey()) == c.key {
+			if c.losses.rejected(eff) && len(kb.GetConsumedTips()) > 0 {
+				return kb.GetConsumedTips()
+			}
 			return []*pb.EffectRef{kb.GetNewTip()}
 		}
 	}

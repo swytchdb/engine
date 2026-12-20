@@ -524,8 +524,9 @@ func (c *Context) emitStateSnapshot(key string, result *pb.ReducedEffect, tips [
 		}
 	}
 
+	address := []byte(key)
 	return c.Emit(&pb.Effect{
-		Key: []byte(wireKey(key)), IKey: []byte(key),
+		Key: keytrie.WireKeyBytes(address), IKey: address,
 		Kind: &pb.Effect_Snapshot{Snapshot: snapshot},
 	}, tips)
 }
@@ -578,8 +579,9 @@ func (c *Context) getSnapshotFromTx(key string, recordRead bool) (*pb.ReducedEff
 	// frontier is still a dependency: omitting it from c.keys would omit it
 	// from SSI validation and the Bind, allowing absent-key write skew.
 	// Emit retains the frozen data frontier, adding only subscription metadata.
+	address := []byte(key)
 	if err := c.Emit(&pb.Effect{
-		Key: []byte(wireKey(key)), IKey: []byte(key),
+		Key: keytrie.WireKeyBytes(address), IKey: address,
 		Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
 	}, snapshotTips); err != nil {
 		slog.Error("getSnapshotFromTx: NOOP emit failed", "key", key, "error", err)
@@ -693,8 +695,9 @@ func (c *Context) CheckWatches() bool {
 	}
 
 	for key, observed := range c.watchedKeys {
+		address := []byte(key)
 		if err := c.emit(&pb.Effect{
-			Key: []byte(wireKey(key)), IKey: []byte(key),
+			Key: keytrie.WireKeyBytes(address), IKey: address,
 			Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
 		}, true, observed); err != nil {
 			slog.Error("CheckWatches: transactional NOOP emit failed", "key", key, "error", err)
@@ -755,7 +758,7 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	if exists {
 		key = before.change.key
 	} else {
-		key = string(eff.GetIKey())
+		key = immutableKeyString(eff.GetIKey())
 	}
 	// The pending per-key chain already follows savepoint restoration.
 	// Compare only predicates in this transaction, never other keys.
@@ -1315,6 +1318,10 @@ func (c *Context) flushNonTx(leaving bool) error {
 
 	c.releasePending()
 
+	for _, f := range flushed {
+		c.engine.reclaimPublished(f.key)
+	}
+
 	if len(protect) > 0 {
 		return errors.Join(departureErr, c.engine.finishProtectedWrites(c.TraceCtx(), protect))
 	}
@@ -1390,7 +1397,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 		admissionChecks[key] = check
 		if check.changed() {
-			return c.rejectAdmission(key, check)
+			return c.rejectAdmission(key, check, "preflight")
 		}
 	}
 
@@ -1442,7 +1449,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		consumedTips := ck.consumed.Tips()
 
 		kb := &pb.TransactionalBindEffect_KeyBind{
-			Key:          []byte(key),
+			Key:          ck.address,
 			ConsumedTips: toPbRefs(consumedTips),
 			NewTip:       toPbRef(ck.lastOffset),
 		}
@@ -1475,7 +1482,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	canonicalKey := bind.GetKeys()[0].GetKey()
 
 	bindEff := &pb.Effect{
-		Key: bytes.Clone(keytrie.WireKeyBytes(canonicalKey)), IKey: canonicalKey,
+		Key: keytrie.WireKeyBytes(canonicalKey), IKey: canonicalKey,
 		Hlc:            hlcTs,
 		NodeId:         uint64(c.engine.nodeID),
 		ForkChoiceHash: bindHash,
@@ -1515,7 +1522,15 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		done:           make(chan struct{}),
 		resolved:       make(chan struct{}),
 	}
-	defer close(ptxn.resolved)
+	// Release priority waiters before doing maintenance on the published batch.
+	defer func() {
+		close(ptxn.resolved)
+		if ptxn.bindOffset != (Tip{}) {
+			for _, pk := range ptxn.keys {
+				c.engine.reclaimPublished(pk.key)
+			}
+		}
+	}()
 
 	// Incoming responders must see either the prior frontier or the published
 	// bind on every key together with its pending priority record.
@@ -1527,7 +1542,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	for {
 		for key, check := range admissionChecks {
 			if check.changed() {
-				return c.rejectAdmission(key, check)
+				return c.rejectAdmission(key, check, "publication")
 			}
 		}
 
@@ -1562,7 +1577,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	c.engine.fireLocalEffect(bindOffset, bindEff)
 
 	for _, kb := range bind.GetKeys() {
-		key := string(kb.GetKey())
+		key := bindKeyString(kb)
 		c.engine.updateIndex(key, keytrie.NewTipSet(c.keys[key].lastOffset), bindOffset)
 	}
 
@@ -1576,6 +1591,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	}
 	// Step 5: Replicate to the frozen bind-time subscribers.
 	decision := txnStateCommitted
+	var abortErr error
 	responded := map[uint64]bool{uint64(c.engine.nodeID): true}
 
 	var defeatedSet map[string]Tip
@@ -1701,6 +1717,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 				switch {
 				case errors.Is(err, ErrTxnAborted):
+					abortErr = err
 					decision = txnStateAborted
 				case err != nil:
 					decision = txnStateAmbiguous
@@ -1750,9 +1767,12 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		// binds' keys. Readers and deferred responses can reuse this
 		// evidence without rediscovering cross-key competitors.
 
-		emitKeys := make(map[string]struct{}, len(bind.GetKeys()))
+		// Keep the bind for each key in case we have no local frontier.
+		// A defeated transaction may touch keys we never subscribed to.
+		emitKeys := make(map[string][]Tip, len(bind.GetKeys()))
+		winner := []Tip{bindOffset}
 		for _, kb := range bind.GetKeys() {
-			emitKeys[string(kb.GetKey())] = struct{}{}
+			emitKeys[bindKeyString(kb)] = winner
 		}
 
 		for beatenTxn, beatenOffset := range defeatedSet {
@@ -1780,7 +1800,10 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 			}
 
 			for _, kb := range loserBind.GetKeys() {
-				emitKeys[string(kb.GetKey())] = struct{}{}
+				key := bindKeyString(kb)
+				if _, ours := c.keys[key]; !ours {
+					emitKeys[key] = append(emitKeys[key], beatenOffset)
+				}
 			}
 		}
 
@@ -1794,13 +1817,13 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 		view := c.engine.verdictView(roots, &pb.SnapshotEffect{TxnVerdicts: verdicts, OutstandingSubscribers: outstanding}, nil)
 
-		for key := range emitKeys {
+		for key, binds := range emitKeys {
 			var stateView *snapshotReadView
 			if compact[key] {
 				stateView = view
 			}
 
-			if err := c.engine.publishVerdict(key, verdicts, proof, outstanding, stateView); err != nil {
+			if err := c.engine.publishVerdict(key, verdicts, proof, outstanding, stateView, binds); err != nil {
 				decision = txnStateAmbiguous
 
 				slog.Warn("flushTx: emitSnapshot for verdict failed",
@@ -1856,6 +1879,9 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 		c.reset()
 
+		if abortErr != nil {
+			return abortErr
+		}
 		return ErrTxnAborted
 	}
 
@@ -1892,7 +1918,8 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 }
 
 // rejectAdmission shares cleanup for preflight and the locked publication check.
-func (c *Context) rejectAdmission(key string, check *observationCheck) error {
+func (c *Context) rejectAdmission(key string, check *observationCheck, stage string) error {
+	check.abort.Stage, check.abort.TxnID = stage, c.txnID
 	slog.Debug("flushTx: observation invalidated, aborting", "key", key, "txn", c.txnID,
 		"competing_txn", check.competingTxn)
 
@@ -1907,7 +1934,7 @@ func (c *Context) rejectAdmission(key string, check *observationCheck) error {
 
 	c.reset()
 
-	return ErrTxnAborted
+	return check.abort
 }
 
 // emitSerializationEffect emits a serialization request for a key without
@@ -1926,8 +1953,9 @@ func (c *Context) emitSerializationEffect(key string) {
 		"key", key, "leader", leader, "self", c.engine.nodeID)
 
 	ctx := c.engine.NewContext()
+	address := []byte(key)
 	if err := ctx.Emit(&pb.Effect{
-		Key: []byte(wireKey(key)), IKey: []byte(key),
+		Key: keytrie.WireKeyBytes(address), IKey: address,
 		Kind: &pb.Effect_Serialization{Serialization: &pb.SerializationEffect{
 			LeaderNodeId: uint64(leader),
 		}},

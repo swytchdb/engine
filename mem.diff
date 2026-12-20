@@ -1,0 +1,35 @@
+diff --git i/effects/nack_ghost_test.go w/effects/nack_ghost_test.go
+index ca83ab4..dcbfd16 100644
+--- i/effects/nack_ghost_test.go
++++ w/effects/nack_ghost_test.go
+@@ -63,7 +63,7 @@ func (b *selectiveBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]b
+ 		return data, nil
+ 	}
+ 
+-	return nil, errors.New("effect not found on peer")
++	return nil, ErrEffectNotFound
+ }
+ 
+ // wireEffect produces the wire-format bytes for an effect, matching
+diff --git i/effects/snapshot.go w/effects/snapshot.go
+index 2894ba6..e6b63a6 100644
+--- i/effects/snapshot.go
++++ w/effects/snapshot.go
+@@ -1077,7 +1077,16 @@ func (e *Engine) seedSubscribersFromDag(key string) {
+ func (e *Engine) walkAndInstall(key string, tips []Tip) (installed, skipped int) {
+ 	for _, tipOff := range tips {
+ 		op := newClosureOperation(e, make(map[Tip]error))
+-		// op.validateArrival = func() error { return newDag(e, key, "").prepare([]Tip{tipOff}) }
++		// Closure can finish at an absent history boundary. The advertised
++		// root itself must be available before bootstrap publishes it.
++		op.validateArrival = func() error {
++			v := e.effectCache.getVertex(tipOff)
++			if v == nil || !op.reserveForPublication(key, tipOff, v) {
++				return fmt.Errorf("bootstrap tip %v: %w", tipOff, errEffectNotResident)
++			}
++
++			return nil
++		}
+ 		_, _, err := op.publish(key, []Tip{tipOff}, true)
+ 		op.release()
+ 

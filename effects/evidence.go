@@ -163,7 +163,7 @@ func (e *Engine) proofVerdicts(owner Tip, eff *pb.Effect) (verdictMap, error) {
 
 	for tip, record := range binds {
 		for _, kb := range record.GetTxnBind().GetKeys() {
-			key := string(kb.GetKey())
+			key := bindKeyString(kb)
 			keys[key] = append(keys[key], tip)
 		}
 	}
@@ -289,7 +289,7 @@ func (e *Engine) bindProof(bind Tip, defeated map[string]Tip, sources []Tip) (pr
 
 				visited[next] = true
 
-				data, loadErr := e.getEffect(string(kb.GetKey()), next)
+				data, loadErr := e.getEffect(bindKeyString(kb), next)
 				if loadErr != nil {
 					return nil, loadErr
 				}
@@ -322,7 +322,7 @@ func (e *Engine) bindProof(bind Tip, defeated map[string]Tip, sources []Tip) (pr
 			}
 
 			for _, kb := range first.GetTxnBind().GetKeys() {
-				key := string(kb.GetKey())
+				key := bindKeyString(kb)
 
 				if !slices.ContainsFunc(second.GetTxnBind().GetKeys(), func(k *pb.TransactionalBindEffect_KeyBind) bool { return string(k.GetKey()) == key }) {
 					continue

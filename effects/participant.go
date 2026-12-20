@@ -18,11 +18,13 @@ import (
 // graph containing them has already been reclaimed or was never checkpointed.
 const offsetRange uint64 = 1 << 46
 
+var errIncompleteParticipant = errors.New("incomplete durable participant recovery")
+
 type participant struct {
 	ID         pb.NodeID
 	Reserved   uint64
-	SQLite     bool
-	Registered bool // legacy checkpoint
+	SQLite     bool // legacy inventory stored outside the participant file
+	Registered bool
 	Keys       []subscriptionRecord
 }
 
@@ -38,46 +40,23 @@ func (p *participant) write(dir string) error {
 	if err := gob.NewEncoder(&buf).Encode(p); err != nil {
 		return err
 	}
-
 	return writeTierFile(dir, "participant", buf.Bytes())
 }
 
-func (e *Engine) restoreParticipant(dir string) error {
+func (e *Engine) restoreParticipant(dir string, fresh bool) error {
 	if _, err := os.Stat(filepath.Join(dir, "retired")); err == nil {
 		return errors.New("durable member explicitly removed")
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-
 	var p participant
-
 	data, err := os.ReadFile(filepath.Join(dir, "participant"))
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		// Legacy stores have no trustworthy identity or subscription inventory.
-		if _, statErr := os.Stat(filepath.Join(dir, "subscriptions.sqlite")); statErr == nil {
-			return errors.New("missing participant for existing subscription store")
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return statErr
+		if !fresh {
+			return fmt.Errorf("%w: missing participant checkpoint", errIncompleteParticipant)
 		}
-
 		p.ID = e.nodeID
-		// The graph tier can be opened on an already populated engine.
-		// Transfer ownership at the same boundary as the resident graphs.
-		keys, _ := memorySubscriptions{e}.keys()
-		for _, key := range keys {
-			st, _ := e.subscriptions.Load(key)
-
-			r := subscriptionRecord{Key: key, Local: true, Peers: e.PeerSubscribersInternal(key)}
-			if st.announcement != nil {
-				r.Announcement, err = proto.Marshal(st.announcement)
-				if err != nil {
-					return err
-				}
-			}
-
-			p.Keys = append(p.Keys, r)
-		}
 	case err != nil:
 		return err
 	default:
@@ -85,84 +64,96 @@ func (e *Engine) restoreParticipant(dir string) error {
 			return fmt.Errorf("restore participant: %w", err)
 		}
 	}
-
+	if p.SQLite {
+		return errors.New("participant uses an external SQLite subscription inventory")
+	}
 	if p.ID == 0 || p.Reserved > ^uint64(0)-offsetRange {
 		return errors.New("invalid or exhausted durable participant")
 	}
-	// Reserve the offset range before opening the store. A first boot that
-	// crashes during migration must retry with the same identity.
+	// Validate the inventory before reserving offsets or installing authority.
+	for _, r := range p.Keys {
+		if e.index.ContainsInternal(r.Key).Len() == 0 {
+			return fmt.Errorf("%w: member %d missing graph for %q", errIncompleteParticipant, p.ID, r.Key)
+		}
+	}
 	e.nodeID = p.ID
 	e.nextOff.Store(p.Reserved)
-
 	p.Reserved += offsetRange
 	if err := p.write(dir); err != nil {
 		return err
 	}
-
-	subs, err := openSubscriptions(dir, p)
-	if err != nil {
-		return fmt.Errorf("open subscriptions: %w", err)
+	e.tier.offsetLimit = p.Reserved
+	e.tier.registered.Store(p.Registered)
+	for _, r := range p.Keys {
+		for _, id := range r.Peers {
+			e.addPeerSubscriber(r.Key, id)
+		}
+		if !r.Local {
+			continue
+		}
+		state := &subscriptionState{ready: make(chan struct{}), ownedKey: true}
+		if len(r.Announcement) != 0 {
+			state.announcement = new(pb.OffsetNotify)
+			if err := proto.Unmarshal(r.Announcement, state.announcement); err != nil {
+				return err
+			}
+		} else {
+			state.markReady()
+		}
+		e.subscriptions.Store(e.retainKey(r.Key), state)
 	}
+	if err := writeTierFile(filepath.Dir(dir), "participant.running", nil); err != nil {
+		return err
+	}
+	e.tier.checkpointDir = dir
+	return nil
+}
 
-	e.tier.subs = subs
-
-	if !p.SQLite {
-		for _, r := range p.Keys {
-			e.releaseBootstrap(r.Key)
-
-			if ls := e.index.LoadDataInternal(r.Key); ls != nil && len(ls.subscribers) > 0 {
-				e.setSubscribers(r.Key, ls, nil)
+func (e *Engine) saveParticipant() error {
+	t := e.tier
+	p := participant{ID: e.nodeID, Reserved: t.offsetLimit, Registered: t.registered.Load()}
+	if !t.retired.Load() {
+		for _, key := range e.index.KeysInternal() {
+			r := subscriptionRecord{Key: key, Peers: e.PeerSubscribersInternal(key)}
+			if state, ok := e.subscriptions.Load(key); ok {
+				state.bootstrapMu.Lock()
+				if state.announcement != nil {
+					data, err := proto.Marshal(state.announcement)
+					state.bootstrapMu.Unlock()
+					if err != nil {
+						return err
+					}
+					r.Local, r.Announcement = true, data
+				} else {
+					state.bootstrapMu.Unlock()
+					select {
+					case <-state.ready:
+						r.Local = !state.incomplete.Load()
+					default:
+					}
+				}
+			}
+			if r.Local || len(r.Peers) > 0 {
+				p.Keys = append(p.Keys, r)
 			}
 		}
-
-		p.SQLite = true
-		p.Keys = nil
-
-		p.Registered = false
-		if err := p.write(dir); err != nil {
-			return err
-		}
 	}
-
-	e.tier.offsetLimit = p.Reserved
-	e.tier.checkpointDir = dir
-
-	return nil
+	return p.write(t.checkpointDir)
 }
 
 // Durable reports whether the node retains authority across process lifetimes.
 func (e *Engine) Durable() bool { return e.tier != nil }
 
-// Registration reports whether this participant already joined the roster.
-func (e *Engine) Registration() (bool, error) {
-	if !e.Durable() {
-		return false, nil
-	}
+// Registered reports whether this participant already joined the roster.
+func (e *Engine) Registered() bool { return e.Durable() && e.tier.registered.Load() }
 
-	var registered bool
-
-	err := e.tier.subs.db.QueryRow("SELECT registered FROM member").Scan(&registered)
-
-	return registered, err
-}
-
-func (e *Engine) Registered() bool {
-	v, err := e.Registration()
-	if err != nil {
-		e.subscriptionError(err)
-	}
-
-	return v
-}
+func (e *Engine) Registration() (bool, error) { return e.Registered(), nil }
 
 func (e *Engine) MarkRegistered() error {
-	if !e.Durable() {
-		return nil
+	if e.Durable() {
+		e.tier.registered.Store(true)
 	}
-
-	_, err := e.tier.subs.db.Exec("UPDATE member SET registered=1 WHERE registered=0")
-
-	return err
+	return nil
 }
 
 // Retire prevents reuse of an explicitly relinquished identity and its graphs.
@@ -171,5 +162,9 @@ func (e *Engine) Retire() error {
 		return nil
 	}
 
-	return writeTierFile(e.tier.checkpointDir, "retired", nil)
+	if err := writeTierFile(e.tier.checkpointDir, "retired", nil); err != nil {
+		return err
+	}
+	e.tier.retired.Store(true)
+	return nil
 }

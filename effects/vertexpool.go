@@ -65,12 +65,14 @@ type vertex struct {
 	explored atomic.Bool
 }
 
-// bindKeyString borrows the immutable address bytes from a published bind.
-// The string keeps the backing storage alive even after vertex eviction.
-func bindKeyString(kb *pb.TransactionalBindEffect_KeyBind) string {
-	key := kb.GetKey()
-
+// immutableKeyString borrows an engine-owned address. The string keeps
+// the bytes alive after eviction. Never use on mutable or pooled input.
+func immutableKeyString(key []byte) string {
 	return unsafe.String(unsafe.SliceData(key), len(key))
+}
+
+func bindKeyString(kb *pb.TransactionalBindEffect_KeyBind) string {
+	return immutableKeyString(kb.GetKey())
 }
 
 // Build before publication so readers need only the resident vertex.
@@ -155,8 +157,8 @@ type VertexPool struct {
 	reclaimQueue   *xsync.UMPSCQueue[Tip]
 	reclaimPending atomic.Int64
 
-	hits   atomic.Uint64
-	misses atomic.Uint64
+	hits   lookupCounter
+	misses lookupCounter
 	// reclaimed counts vertices freed by reclaimUnreferenced (refs-0 below-LCA
 	// history and orphans) — pure storage churn, not cache eviction. delete()
 	// is its only increment site. coldEvictions counts keys the index's bounded
@@ -262,8 +264,9 @@ func missingCreationKeys(eff *pb.Effect, existing func(string) bool, owns func([
 			return
 		}
 
-		if existing == nil || !existing(string(key)) {
-			keys = append(keys, string(key))
+		address := immutableKeyString(key)
+		if existing == nil || !existing(address) {
+			keys = append(keys, address)
 		}
 	}
 
@@ -366,7 +369,7 @@ retry:
 		v, loaded = p.m.LoadOrStore(tip, nv)
 		if !loaded {
 			for _, key := range keys {
-				p.addOwnerLocked(key, tip)
+				p.addOwnerLocked(key, tip, nv)
 			}
 		}
 
@@ -419,7 +422,7 @@ retry:
 		if takeOwnership {
 			keys = missingCreationKeys(eff, func(key string) bool { return p.shard(key).entries[key].owns(tip) }, owns)
 			for _, key := range keys {
-				p.addOwnerLocked(key, tip)
+				p.addOwnerLocked(key, tip, v)
 			}
 		}
 
@@ -525,6 +528,9 @@ func (p *VertexPool) decrefChainNode(key string, tip Tip) (*pb.Effect, bool) {
 
 	owner := s.entries[key]
 	if owner.owns(tip) {
+		if snapshotStateFor(v.eff, "") != nil {
+			owner.snapshots--
+		}
 		p.removeOwnerLocked(key, owner, tip)
 		p.decref(tip)
 	}
@@ -549,7 +555,7 @@ func (p *VertexPool) acquireCreation(key string, tip Tip) {
 	defer v.creationMu.Unlock()
 
 	if !s.entries[key].owns(tip) {
-		p.addOwnerLocked(key, tip)
+		p.addOwnerLocked(key, tip, v)
 
 		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 			slog.Debug("vertex pool: restored creation reference", "offset", tip, "owner_key", key)
@@ -719,6 +725,7 @@ func (p *VertexPool) EntryCount() int { return p.m.Size() }
 // Stats returns cumulative hit, miss, and reclaim counts. The third value is
 // reclaimUnreferenced churn (vertices freed), not cache eviction — use
 // ColdEvictions for keys dropped under memory pressure.
+// Hit and miss totals are approximate during concurrent lookups.
 func (p *VertexPool) Stats() (hits, misses, reclaimed uint64) {
 	return p.hits.Load(), p.misses.Load(), p.reclaimed.Load()
 }

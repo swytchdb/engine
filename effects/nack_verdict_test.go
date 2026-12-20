@@ -144,6 +144,11 @@ func TestNackVerdictForCurrentTransaction(t *testing.T) {
 				want := ErrTxnAborted
 				if contradict {
 					want = ErrTxnAmbiguous
+				} else {
+					var detail *TxnAbortError
+					if !errors.As(err, &detail) || detail.Reason != "recorded_loss" || detail.TxnID != "ours" || detail.CompetingTxn != "" {
+						t.Fatalf("missing recorded loss details: %v", err)
+					}
 				}
 
 				if !errors.Is(err, want) {

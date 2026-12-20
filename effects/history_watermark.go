@@ -2,12 +2,9 @@ package effects
 
 import (
 	"slices"
-	"sync/atomic"
 	"time"
-	"unsafe"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/memsize"
 	"github.com/swytchdb/engine/stn"
 )
 
@@ -39,7 +36,6 @@ type historyProgressProvider interface {
 // production. The intrusive list has one entry per active transaction, no effect
 // references, and is protected by Engine.historyMu.
 type historyOverlay struct {
-	released   *atomic.Bool // allocated only when sampled by a reclamation attempt
 	started    time.Time
 	reads      map[string]map[Tip]struct{}
 	progress   []HistoryProgress
@@ -90,10 +86,6 @@ func (e *Engine) unpinHistory(overlay *historyOverlay) {
 
 	if overlay.next != nil {
 		overlay.next.prev = overlay.prev
-	}
-
-	if overlay.released != nil {
-		overlay.released.Store(true)
 	}
 
 	*overlay = historyOverlay{}
@@ -195,146 +187,16 @@ func (e *Engine) recordHistoryProcessed(tip Tip, eff *pb.Effect) {
 	}
 }
 
-// historyBoundary is scratch state for the existing LCA trimming traversal.
+// historyBoundary holds the temporal constraints for one reclamation proof.
 // Snapshot the transaction obligations before sampling the index. Commit may
 // publish between the two observations, in which case both protect the branch.
 type historyBoundary struct {
-	protections      []historyProtection
-	oldestOwner      *atomic.Bool
-	heartbeatPeer    HistoryProgress
 	peers            []HistoryProgress
 	oldest           time.Time
 	heartbeat        time.Time
 	overlays         bool
 	limits           map[uint64]HistoryProgress
-	missingHeartbeat *HistoryProgress
-}
-
-// Progress is immutable after pinHistory; the read roots themselves are
-// copied under historyMu into consecutive ranges in the proof's root list.
-type historyProtection struct {
-	released *atomic.Bool
-	progress []HistoryProgress
-	rootsEnd int
-}
-
-func (h *historyBoundary) limitOwner(node, limit uint64, processed bool) *atomic.Bool {
-	for _, owner := range h.protections {
-		var value uint64
-
-		for _, p := range owner.progress {
-			if p.Node == node {
-				value = p.Minted
-				if processed {
-					value = p.Processed
-				}
-
-				break
-			}
-		}
-
-		if value == limit {
-			return owner.released
-		}
-	}
-
-	return nil
-}
-
-// Remember the constraint that last narrowed the cut. This can only
-// postpone a proof; it never authorizes releasing a vertex.
-type reclamationAttempt struct {
-	snapshot       Tip
-	peer           HistoryProgress
-	peerConstraint peerConstraint
-	releases       [2]*atomic.Bool
-}
-
-// Keep the retention constraint on the leaf even when the value read is
-// transaction-specific and its prepared DAG cannot be shared. Transferring
-// an existing entry preserves its pins; losing the CAS leaves them untouched.
-func (d *dag) rememberReclamation(leaf *leafState, previous *cachedDag, attempt *reclamationAttempt) {
-	next := cachedDag{bytes: memsize.Alloc(int64(unsafe.Sizeof(cachedDag{})))}
-
-	var oldBytes int64
-
-	if previous != nil {
-		next = *previous
-		oldBytes = previous.bytes
-		next.bytes -= previous.lastReclamation.bytes()
-	}
-
-	next.lastReclamation = attempt
-
-	next.bytes += attempt.bytes()
-	if leaf.subdag.CompareAndSwap(previous, &next) {
-		d.engine.cachedDagBytes.Add(next.bytes - oldBytes)
-	}
-}
-
-type peerConstraint uint8
-
-const (
-	noPeerConstraint peerConstraint = iota
-	peerHeartbeat
-	peerWitnessProgress
-)
-
-func (a *reclamationAttempt) bytes() int64 {
-	if a == nil {
-		return 0
-	}
-
-	n := memsize.Alloc(int64(unsafe.Sizeof(*a)))
-	for _, release := range a.releases {
-		if release != nil {
-			n += memsize.Alloc(int64(unsafe.Sizeof(atomic.Bool{})))
-		}
-	}
-
-	return n
-}
-
-func (a *reclamationAttempt) unchanged(d *dag, peers []HistoryProgress) bool {
-	if a == nil || (a.snapshot != (Tip{}) && a.snapshot != d.lcaTip) {
-		return false
-	}
-
-	for _, released := range a.releases {
-		if released != nil && released.Load() {
-			return false
-		}
-	}
-
-	if a.peerConstraint != noPeerConstraint {
-		for _, p := range peers {
-			if p.Node != a.peer.Node {
-				continue
-			}
-
-			if a.peerConstraint == peerHeartbeat {
-				return p.Heartbeat.Equal(a.peer.Heartbeat)
-			}
-
-			if p.Minted != a.peer.Minted {
-				// Minted covers a prefix; any intervening effect can be ours.
-				return false
-			}
-
-			if p.Processed == a.peer.Processed {
-				return true
-			}
-			// Processed names one vertex. Defer the proof when that
-			// vertex is known to belong to another key.
-			eff, known := d.engine.effectCache.Get(Tip{uint64(d.engine.nodeID), p.Processed})
-
-			return known && !effectHasAddress(eff, d.key)
-		}
-
-		return false // the constraining subscriber left
-	}
-
-	return true
+	missingHeartbeat bool
 }
 
 func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *historyBoundary, roots *[]Tip) {
@@ -342,20 +204,13 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 
 	h.overlays = e.historyOverlays != nil
 	for o := e.historyOverlays; o != nil; o = o.next {
-		if o.released == nil {
-			o.released = new(atomic.Bool)
-		}
-
 		if h.oldest.IsZero() || o.started.Before(h.oldest) {
 			h.oldest = o.started
-			h.oldestOwner = o.released
 		}
 
 		for t := range o.reads[key] {
 			*roots = append(*roots, t)
 		}
-
-		h.protections = append(h.protections, historyProtection{o.released, o.progress, len(*roots)})
 
 		if o == e.historyOverlays {
 			for _, p := range o.progress {
@@ -384,7 +239,7 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 
 	for _, p := range peers {
 		if p.Heartbeat.IsZero() {
-			h.missingHeartbeat = &p
+			h.missingHeartbeat = true
 
 			return
 		}
@@ -392,7 +247,6 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 		at := e.clock.Now().Add(-time.Since(p.Heartbeat))
 		if h.heartbeat.IsZero() || at.Before(h.heartbeat) {
 			h.heartbeat = at
-			h.heartbeatPeer = p
 		}
 
 		if p.temporalOnly {

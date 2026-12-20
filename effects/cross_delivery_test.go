@@ -250,6 +250,8 @@ func checkCrossKeyDelivery(t *testing.T, delay bool) {
 		time.Sleep(time.Millisecond)
 
 		reclaim := func() {
+			historicalTestWrite(t, receiver, map[string]string{"x": "new"}, false)
+			synctest.Wait()
 			for _, e := range es {
 				if _, _, _, err := e.GetSnapshot("x"); err != nil {
 					t.Fatal(err)

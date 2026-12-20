@@ -45,11 +45,12 @@ func (p *VertexPool) unlockAdmission(s *admissionShard) {
 // admission transfers its references to the governor without visiting history.
 // The usual single-vertex key needs no separate map.
 type keyAdmission struct {
-	writers  int
-	capacity int
-	first    Tip
-	hasFirst bool
-	more     map[Tip]struct{}
+	writers   int
+	snapshots int // owned state snapshots, counted with their creation references
+	capacity  int
+	first     Tip
+	hasFirst  bool
+	more      map[Tip]struct{}
 }
 
 func (a *keyAdmission) owns(t Tip) bool {
@@ -142,8 +143,11 @@ func (p *VertexPool) admissionLocked(key string) *keyAdmission {
 	return a
 }
 
-func (p *VertexPool) addOwnerLocked(key string, t Tip) {
+func (p *VertexPool) addOwnerLocked(key string, t Tip, v *vertex) {
 	a := p.admissionLocked(key)
+	if snapshotStateFor(v.eff, "") != nil {
+		a.snapshots++
+	}
 	if !a.hasFirst {
 		a.first = t
 		a.hasFirst = true
@@ -190,15 +194,15 @@ func (p *VertexPool) finishPublication(key string) {
 	p.unlockAdmission(s)
 }
 
-// An unpublished branch can still depend on history below the indexed
-// frontier. Wait for its publication hold to end before proving a cut.
-func (p *VertexPool) publicationInProgress(key string) bool {
+// A cut requires a common state snapshot and its predecessor. Skip the
+// proof while a publisher may still need unindexed history.
+func (p *VertexPool) canReclaim(key string) bool {
 	s := p.lockAdmission(key)
 	defer p.unlockAdmission(s)
 
 	a := s.entries[key]
 
-	return a != nil && a.writers != 0
+	return a != nil && a.writers == 0 && a.snapshots >= 2
 }
 
 func (e *Engine) detachAdmission(key string) (*keyAdmission, bool) {

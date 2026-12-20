@@ -5,11 +5,54 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"google.golang.org/protobuf/proto"
 )
+
+type discoveryReplyPeer struct {
+	*mockBroadcaster
+	engine  *Engine
+	origins []Tip
+}
+
+func (p *discoveryReplyPeer) ReplicateTo(n *pb.OffsetNotify, _ []byte, peer pb.NodeID) ([]*pb.NackNotify, error) {
+	p.origins = append(p.origins, r(n.GetOrigin()))
+	return nil, p.engine.HandlePeerNack(peer, &pb.NackNotify{Conflicting: n.GetOrigin(), Key: n.GetKey()})
+}
+
+func TestDiscoveryDistinctProbeOrigins(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &discoveryReplyPeer{mockBroadcaster: &mockBroadcaster{peerIDs: []pb.NodeID{7}}}
+		e := newTestEngine(p)
+		p.engine = e
+		e.probeAndFetchKey(logicalAddress("leaf-a"))
+		e.probeAndFetchKey(logicalAddress("leaf-b"))
+		if len(p.origins) != 2 || p.origins[0] == p.origins[1] {
+			t.Fatalf("consecutive discovery probes at the same instant: %v", p.origins)
+		}
+	})
+}
+
+func TestDiscoveryNackCannotCrossKeys(t *testing.T) {
+	e := newTestEngine(nil)
+	preSubscribe(e, "leaf-a", "leaf-b")
+	origin, tip := e.nextOffset(), Tip{7, 1}
+	if err := e.effectCache.Put(tip, residentScalarSet("leaf-a", "a")); err != nil {
+		t.Fatal(err)
+	}
+	bc := &bootstrapCollector{key: logicalAddress("leaf-b"), nacks: make(chan *pb.NackNotify, 1)}
+	e.pendingBootstraps.Store(origin, bc)
+	reply := e.buildSubscriptionNack(logicalAddress("leaf-a"), toPbRef(origin), []Tip{tip})
+	if err := e.HandlePeerNack(7, reply); err == nil {
+		t.Fatal("accepted another leaf's discovery response")
+	}
+	if len(bc.nacks) != 0 || e.index.ContainsInternal(bc.key).Contains(tip) {
+		t.Fatal("another leaf's tip reached the collector or frontier")
+	}
+}
 
 func TestNackBatchKeepsKeysAndRicherDetails(t *testing.T) {
 	e := newTestEngine(nil)

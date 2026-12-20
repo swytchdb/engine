@@ -249,7 +249,7 @@ func (h *HorizonSet) makeGroupVisible(group *horizonGroup, txnID string) {
 
 	for _, member := range group.entries {
 		for _, kb := range member.bind.GetKeys() {
-			keys = append(keys, string(kb.GetKey()))
+			keys = append(keys, bindKeyString(kb))
 		}
 
 		h.removeEntry(member)

@@ -92,6 +92,15 @@ func TestAdmissionHonorsReadBind(t *testing.T) {
 				})
 
 				err := writer.Flush()
+				var detail *TxnAbortError
+				stage := "preflight"
+				if late {
+					stage = "publication"
+				}
+				if !errors.As(err, &detail) || detail.Stage != stage || detail.CompetingTxn != "reader" ||
+					detail.TxnID == "" || detail.Evidence != (Tip{7, 101}) || detail.Reason != "shared_key_fallback" {
+					t.Fatalf("missing admission details: %+v", detail)
+				}
 				if !arrived || !errors.Is(err, ErrTxnAborted) || published {
 					t.Fatalf("arrival=%t flush=%v published=%t", arrived, err, published)
 				}

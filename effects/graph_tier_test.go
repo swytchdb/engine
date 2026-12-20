@@ -140,6 +140,66 @@ func coldTestKey(t *testing.T, e *Engine, key string) {
 	e.reclaimUnreferenced()
 }
 
+func TestGraphPublicationDiskOnlyAncestor(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+			dir := t.TempDir()
+			e := durableTestEngine(t, dir)
+			stopMemoryGovernorForTest(e)
+			key := logicalAddress("k")
+			durableSet(t, e, "k", "before")
+			old := e.index.ContainsInternal(key).Tips()[0]
+			durableSet(t, e, "k", "after")
+			coldTestKey(t, e, "k")
+			base := e.index.ContainsInternal(key).Tips()[0]
+			if old == base || e.effectCache.getVertex(old) != nil {
+				t.Fatal("expected an evicted predecessor below the published tip")
+			}
+
+			// A second branch joins the published graph below its frontier.
+			id := Tip{77, 1}
+			eff := residentScalarSet("k", "")
+			eff.Kind = &pb.Effect_Noop{Noop: &pb.NoopEffect{}}
+			eff.Deps = toPbRefs([]Tip{old})
+			if err := e.effectCache.Put(id, eff); err != nil {
+				t.Fatal(err)
+			}
+			e.updateIndex(key, nil, id)
+			if err := e.SyncStorage(); err != nil {
+				t.Fatal(err)
+			}
+			if replace {
+				// Rewrite the published frontier with the same partial residency.
+				c, err := e.tier.store.UpdateKey(key, true, func(_ string, tips []Tip, full bool) (*graphstore.Update, error) {
+					return &graphstore.Update{Tips: tips, Replace: full, WriteRecords: func(emit func(graphstore.Record) error, shared graphstore.SharedEmitter) error {
+						return e.writeGraphRecords(key, tips, tips, full, false, emit, shared)
+					}}, nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = c.Wait(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if e.effectCache.getVertex(old) != nil {
+				t.Fatal("publication readmitted the evicted history")
+			}
+			if err := e.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened := durableTestEngine(t, dir)
+			tips := reopened.index.ContainsInternal(key).Tips()
+			if len(tips) != 2 || !slices.Contains(tips, base) || !slices.Contains(tips, id) {
+				t.Fatalf("restored frontier %v, want %v and %v", tips, base, id)
+			}
+			if got := durableValue(t, reopened, "k"); got != "after" {
+				t.Fatalf("restored %q, want after", got)
+			}
+		})
+	}
+}
+
 func TestGraphDurabilityLateFrontierNotification(t *testing.T) {
 	e := durableTestEngine(t, t.TempDir())
 	stopMemoryGovernorForTest(e)

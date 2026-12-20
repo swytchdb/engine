@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -550,6 +549,16 @@ func (s *Store) Read(key string) ([]Record, []ID, error) {
 	return s.ReadWithResident(key, nil)
 }
 
+// ReadForUpdate is only valid inside the current key's physical writer.
+// The writer already owns this key's generation and Close waits for it.
+// Re-entering Read here could deadlock on the shutdown gate.
+func (s *Store) ReadForUpdate(key string) ([]Record, error) {
+	s.reads.Add(1)
+	sh := s.shard(key)
+	records, _, err := sh.read(sh.readers, key, nil, nil)
+	return records, err
+}
+
 // ReadWithResident returns the full ordered graph. When resident accepts a
 // shared effect ID, its record contains only the ID and no payload is fetched.
 func (s *Store) ReadWithResident(key string, resident func(ID) bool) ([]Record, []ID, error) {
@@ -772,29 +781,3 @@ func (s *Store) TryUpdate(key string, full bool, build Builder) error {
 }
 func (s *Store) Skipped() uint64 { return s.skipped.Load() }
 func (s *Store) Failed() uint64  { return s.failed.Load() }
-
-// OpenSubscriptions keeps membership independent of graph checkpoint success.
-// Only initial migration may create the file.
-func OpenSubscriptions(dir string, existing bool) (*sql.DB, error) {
-	path, err := filepath.Abs(filepath.Join(dir, "subscriptions.sqlite"))
-	if err != nil {
-		return nil, err
-	}
-
-	mode := "rwc"
-	if existing {
-		mode = "rw"
-	}
-
-	db, err := sql.Open("sqlite", sqliteFileURI(path)+"?mode="+mode+"&_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=cache_size(-128)")
-	if err != nil {
-		return nil, err
-	}
-	// Subscription reads arrive in bursts. Reuse connections instead of
-	// reopening SQLite and applying the pragmas for each burst. Bound idle
-	// retention independently of the number of concurrent readers.
-	db.SetMaxIdleConns(128)
-	db.SetConnMaxIdleTime(time.Minute)
-
-	return db, nil
-}

@@ -37,6 +37,18 @@ import (
 // encounters a real conflict that cannot be resolved.
 var ErrTxnAborted = errors.New("transaction aborted")
 
+// TxnAbortError preserves the decision for diagnostics without exposing
+// transaction details in the client error. Evidence identifies the effect
+// that triggered the decision, when known.
+type TxnAbortError struct {
+	Stage, Reason       string
+	TxnID, CompetingTxn string
+	Evidence            Tip
+}
+
+func (*TxnAbortError) Error() string { return ErrTxnAborted.Error() }
+func (*TxnAbortError) Unwrap() error { return ErrTxnAborted }
+
 // ErrTxnAmbiguous is returned when a published bind could not be confirmed by
 // every subscriber. Its effects may become visible; callers must not treat
 // this as a definite abort or automatically retry the transaction.
@@ -118,6 +130,7 @@ type observationCheck struct {
 	load         func(Tip) (*pb.Effect, error)
 	newTip       Tip // nonzero enables bind admission in addition to write validation
 	competingTxn string
+	abort        *TxnAbortError
 }
 
 func (e *Engine) newWriteObservation(key string, observed []Tip, txnID string) *observationCheck {
@@ -154,12 +167,14 @@ func (e *Engine) newAdmissionCheck(key string, observed []Tip, txnID string, new
 
 func (w *observationCheck) changed() bool {
 	w.competingTxn = ""
+	w.abort = nil
 
 	e, key, txnID := w.engine, w.key, w.txnID
 	w.frontier = e.index.ContainsInternal(key)
 
 	current := w.frontier.Tips()
 	if len(current) == 0 && len(w.observed) != 0 {
+		w.abort = &TxnAbortError{Reason: "frontier_disappeared"}
 		return true
 	}
 
@@ -178,6 +193,7 @@ func (w *observationCheck) changed() bool {
 
 	seen := make(map[Tip]bool)
 	ancestry := newAncestrySearch(key, w.observed, w.load)
+	var losses recordedLosses
 
 	for len(stack) > 0 {
 		tip := stack[len(stack)-1]
@@ -195,6 +211,7 @@ func (w *observationCheck) changed() bool {
 				continue
 			}
 
+			w.abort = &TxnAbortError{Reason: "ancestry_unavailable", Evidence: tip}
 			return true
 		}
 
@@ -202,6 +219,13 @@ func (w *observationCheck) changed() bool {
 			continue
 		}
 
+		losses.observe(eff)
+		if losses.rejected(eff) {
+			for ref := range losses.deps(key, eff) {
+				stack = append(stack, r(ref))
+			}
+			continue
+		}
 		if eff.GetTxnId() != txnID || txnID == "" {
 			writes := eff.GetTxnId() == "" && (eff.GetData() != nil || eff.GetMeta() != nil)
 			if eff.GetTxnBind() != nil {
@@ -212,6 +236,7 @@ func (w *observationCheck) changed() bool {
 
 				effects, err := collectBindEffects(eff, key, w.load)
 				if err != nil {
+					w.abort = &TxnAbortError{Reason: "bind_effects_unavailable", Evidence: tip, CompetingTxn: eff.GetTxnId()}
 					return true
 				}
 
@@ -220,7 +245,8 @@ func (w *observationCheck) changed() bool {
 				}
 
 				if w.newTip != (Tip{}) {
-					if !w.disjointFrom(effects) {
+					if reason := w.bindConflict(effects); reason != "" {
+						w.abort = &TxnAbortError{Reason: reason, CompetingTxn: eff.GetTxnId(), Evidence: tip}
 						if !writes {
 							w.competingTxn = eff.GetTxnId()
 						}
@@ -236,6 +262,7 @@ func (w *observationCheck) changed() bool {
 
 			if writes {
 				if !ancestry.contains(tip) {
+					w.abort = &TxnAbortError{Reason: "unobserved_write", CompetingTxn: eff.GetTxnId(), Evidence: tip}
 					return true
 				}
 
@@ -255,9 +282,9 @@ func (w *observationCheck) changed() bool {
 	return false
 }
 
-// disjointFrom checks admission against the already verified per-key bind
+// bindConflict checks admission against the already verified per-key bind
 // chain. Missing evidence retains the conservative shared-key conflict.
-func (w *observationCheck) disjointFrom(bound []*pb.Effect) bool {
+func (w *observationCheck) bindConflict(bound []*pb.Effect) string {
 	var theirs predicateEvidence
 	for _, eff := range bound {
 		theirs.add(eff)
@@ -274,7 +301,16 @@ func (w *observationCheck) disjointFrom(bound []*pb.Effect) bool {
 	}, w.newTip)
 	conflict, evidence := predicateEvidenceConflict(ours, theirs)
 
-	return complete && evidence && !conflict
+	switch {
+	case !complete:
+		return "local_effects_unavailable"
+	case !evidence:
+		return "shared_key_fallback"
+	case conflict:
+		return "predicate_conflict"
+	default:
+		return ""
+	}
 }
 
 func (e *Engine) nackCandidatesWithVerdicts(order *nackOrder, ptxn *pendingTxn, key string, details []*pb.NackTipDetail, verdicts verdictMap) ([]*pb.NackTipDetail, error) {
@@ -345,7 +381,7 @@ func (e *Engine) nackCandidatesWithVerdicts(order *nackOrder, ptxn *pendingTxn, 
 func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, verdicts verdictMap) (map[string]Tip, error) {
 	ptxn.proofSources = nil
 	if verdicts[ptxn.txnID].verdict == pb.Verdict_LOST {
-		return nil, ErrTxnAborted
+		return nil, &TxnAbortError{Stage: "certification", Reason: "recorded_loss", TxnID: ptxn.txnID, Evidence: verdicts[ptxn.txnID].snapshotTip}
 	}
 
 	type candidate struct {
@@ -379,7 +415,7 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 	}
 
 	if verdicts[ptxn.txnID].verdict == pb.Verdict_LOST {
-		return nil, ErrTxnAborted
+		return nil, &TxnAbortError{Stage: "certification", Reason: "recorded_loss", TxnID: ptxn.txnID, Evidence: verdicts[ptxn.txnID].snapshotTip}
 	}
 
 	// Establish priority before evaluating competing candidates. Predicate-
@@ -414,7 +450,11 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 
 	for _, c := range candidates {
 		if c.conflict {
-			return nil, ErrTxnAborted
+			reason := "fork_choice_loss"
+			if verdicts[c.txn].settledWin() {
+				reason = "settled_winner"
+			}
+			return nil, &TxnAbortError{Stage: "certification", Reason: reason, TxnID: ptxn.txnID, CompetingTxn: c.txn, Evidence: r(c.detail.GetRef())}
 		}
 
 		if verdicts.adjudicated(c.txn) {
@@ -466,7 +506,7 @@ func (e *Engine) priorityPredecessors(prior []*pendingTxn, ref Tip, eff *pb.Effe
 		}
 
 		for _, kb := range eff.GetTxnBind().GetKeys() {
-			key := string(kb.GetKey())
+			key := bindKeyString(kb)
 			if findPendingKey(txn, key) == nil {
 				continue
 			}
@@ -553,9 +593,11 @@ func (e *Engine) nackOrder(txn *pendingTxn, key string, details ...*pb.NackTipDe
 		}
 	}
 
-	nodes, err := newDag(e, key, "").bindEvidence(tips)
-
-	return &nackOrder{ours: ours, nodes: nodes, ancestry: nodes.ancestry(key), err: err}
+	d := newDag(e, key, "")
+	nodes, err := d.bindEvidence(tips)
+	ancestry := nodes.ancestry(key)
+	ancestry.losses = d.lost
+	return &nackOrder{ours: ours, nodes: nodes, ancestry: ancestry, err: err}
 }
 
 func (order *nackOrder) contains(target Tip) bool {

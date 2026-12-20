@@ -108,7 +108,7 @@ type Engine struct {
 	historyMu       sync.Mutex
 	historyOverlays *historyOverlay
 
-	// Durable nodes retain only concurrent bootstrap waiters here.
+	// Local subscriptions and their bootstrap state.
 	subscriptions *xsync.Map[string, *subscriptionState]
 
 	safety atomic.Pointer[safetyMap]
@@ -703,16 +703,17 @@ func (e *Engine) InstallCloudTipsInternal(key string, tips []Tip, sidecar []Clou
 // mintVerdict publishes the verdict locally before notifying peers.
 func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Effect) (Tip, error) {
 	e.effectCache.holdAdmission(key)
-	defer e.effectCache.finishPublication(key)
 
 	data, err := e.effectCache.MarshalEffect(eff)
 	if err != nil {
+		e.effectCache.finishPublication(key)
 		return Tip{}, err
 	}
 
 	offset := e.nextOffset()
 	if e.effectCache != nil {
 		if err := e.effectCache.Put(offset, eff); err != nil {
+			e.effectCache.finishPublication(key)
 			return Tip{}, err
 		}
 	}
@@ -729,6 +730,8 @@ func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Eff
 		}
 	}
 
+	e.effectCache.finishPublication(key)
+	e.reclaimPublished(key)
 	return offset, nil
 }
 
@@ -964,13 +967,14 @@ func (e *Engine) emitVerdict(key string, verdicts map[string]pb.Verdict, evidenc
 		view = e.verdictView([]string{key}, &pb.SnapshotEffect{TxnVerdicts: verdicts, OutstandingSubscribers: outstanding}, nil)
 	}
 
-	return e.publishVerdict(key, verdicts, evidence, outstanding, view)
+	return e.publishVerdict(key, verdicts, evidence, outstanding, view, nil)
 }
 
-func (e *Engine) publishVerdict(key string, verdicts map[string]pb.Verdict, evidence *pb.BindEvidence, outstanding *pb.SubscriberSet, view *snapshotReadView) error {
+func (e *Engine) publishVerdict(key string, verdicts map[string]pb.Verdict, evidence *pb.BindEvidence, outstanding *pb.SubscriberSet, view *snapshotReadView, binds []Tip) error {
 	hlc := timestamppb.New(e.clock.Now())
+	address := []byte(key)
 	eff := &pb.Effect{
-		Key: []byte(wireKey(key)), IKey: []byte(key),
+		Key: keytrie.WireKeyBytes(address), IKey: address,
 		Hlc:            hlc,
 		NodeId:         uint64(e.nodeID),
 		ForkChoiceHash: ComputeForkChoiceHash(e.nodeID, hlc),
@@ -1005,9 +1009,14 @@ func (e *Engine) publishVerdict(key string, verdicts map[string]pb.Verdict, evid
 				break
 			}
 		}
+	}
 
+	// A verdict without a local value frontier still follows the binds
+	// it adjudicates. Only materialize state for the captured frontier.
+	if len(frontier.resolved) == 0 {
+		eff.Deps = toPbRefs(compactTips(binds))
+	} else {
 		eff.Deps = toPbRefs(frontier.resolved)
-
 		if view != nil {
 			snapshot.State = view.materializeVerdict(key)
 			snapshot.Collection = snapshot.GetState().GetCollection()
@@ -1127,7 +1136,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 	// handle them before fork_choice_hash validation and log storage since
 	// they are never persisted and only need to trigger a NACK response.
 	if sub := eff.GetSubscription(); sub != nil && sub.GetDiscovery() {
-		key := string(eff.GetIKey())
+		key := immutableKeyString(eff.GetIKey())
 		slog.Debug("HandleRemote: discovery probe, sending NACK only",
 			"key", key, "from_node", eff.GetNodeId())
 
@@ -1205,7 +1214,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 	// to peers subscribed to any touched key, so the gate must accept
 	// the bind when authority holds for any key in bind.Keys (not just
 	// eff.Key, the canonical first key).
-	key := string(eff.GetIKey())
+	key := immutableKeyString(eff.GetIKey())
 	_, subscribed := e.subscription(key)
 	{
 		authoritative := subscribed || e.index.ContainsInternal(key) != nil
@@ -1213,7 +1222,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 		if !authoritative {
 			if bind := eff.GetTxnBind(); bind != nil {
 				for _, kb := range bind.GetKeys() {
-					kbKey := string(kb.GetKey())
+					kbKey := bindKeyString(kb)
 					if _, sub := e.subscription(kbKey); sub || e.index.ContainsInternal(kbKey) != nil {
 						authoritative = true
 
@@ -1322,7 +1331,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 	initialTips := e.index.ContainsInternal(key)
 
 	// Durable eviction keeps a confirmed subscription valid through publication.
-	subscribedSnapshot := subscribed && eff.GetSnapshot() != nil && e.tier != nil && e.tier.subs != nil
+	subscribedSnapshot := subscribed && eff.GetSnapshot() != nil && e.Durable()
 	canonicalIndexable := subscribedSnapshot || e.isServed(eff.GetIKey())
 
 	indexed := canonicalIndexable
@@ -1335,7 +1344,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 		}
 
 		for _, kb := range bind.GetKeys() {
-			kbKey := string(kb.GetKey())
+			kbKey := bindKeyString(kb)
 			if _, ok := e.subscription(kbKey); ok {
 				frontiers.add(kbKey, r(notify.GetOrigin()))
 			}
@@ -1372,7 +1381,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 		lock := e.takeNodeLock()
 
 		for _, kb := range bind.GetKeys() {
-			kbKey := string(kb.GetKey())
+			kbKey := bindKeyString(kb)
 
 			kbTips := e.index.ContainsInternal(kbKey)
 			if kbTips == nil {
@@ -1441,7 +1450,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 	// always NACK back with our current tips so the subscriber can fetch state.
 	// Send pre-update tips (excluding the subscription itself).
 	//
-	// A successful reply promises we remember this peer through restart.
+	// Record peer membership before replying.
 	if sub := eff.GetSubscription(); sub != nil && eff.GetNodeId() != uint64(e.nodeID) {
 		if err := e.changePeer(key, pb.NodeID(eff.GetNodeId()), !sub.GetUnsubscribe()); err != nil {
 			return nil, err
@@ -1483,7 +1492,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 				e.ownFilterAdd(string(kb.GetKey()))
 
 				if e.OnKeyDataAdded != nil {
-					e.OnKeyDataAdded(string(keytrie.WireKeyBytes(kb.GetKey())))
+					e.OnKeyDataAdded(wireKey(bindKeyString(kb)))
 				}
 			}
 		}
@@ -1647,19 +1656,27 @@ func (e *Engine) handleNack(nack *pb.NackNotify, peer *pb.NodeID) error {
 		"conflicting_offset", nack.GetConflicting().GetOffset(),
 		"tip_count", len(nack.GetTips()))
 
-	// Forward to bootstrap collector if subscription bootstrapping is in progress
+	// Delivery can wake the probe and retire its collector immediately.
+	// Keep the canonical address from this lookup through publication.
+	var key string
 	if bc, ok := e.pendingBootstraps.Load(r(nack.GetConflicting())); ok {
-		if peer != nil && string(nack.GetKey()) == wireKey(bc.key) {
-			e.storagePeerFrontier(bc.key, *peer, nack)
+		key = bc.key
+		if string(nack.GetKey()) != wireKey(key) {
+			return fmt.Errorf("discovery NACK %v: got key %q, want %q", r(nack.GetConflicting()), nack.GetKey(), wireKey(key))
+		}
+		if peer != nil {
+			e.storagePeerFrontier(key, *peer, nack)
 		}
 
 		select {
 		case bc.nacks <- nack:
 		default: // channel full, drop
 		}
+	} else {
+		key = e.nackKey(nack)
 	}
 
-	groups := e.groupNacks([]*pb.NackNotify{nack})
+	groups := []keyNacks{{key: key, details: nack.GetTipDetails()}}
 	if _, err := e.receiveFrontiers(advertisedFrontiers(groups)); err != nil {
 		return fmt.Errorf("ingest NACK for key %q: %w", nack.GetKey(), err)
 	}
@@ -1917,8 +1934,9 @@ func (e *Engine) announceUnsubscribe(key string, leaving bool) error {
 		hlc := timestamppb.New(e.clock.Now())
 		offset := e.nextOffset()
 
+		address := []byte(key)
 		unsub := &pb.Effect{
-			Key: []byte(wireKey(key)), IKey: []byte(key),
+			Key: keytrie.WireKeyBytes(address), IKey: address,
 			Hlc:            hlc,
 			NodeId:         uint64(e.nodeID),
 			ForkChoiceHash: ComputeForkChoiceHash(e.nodeID, hlc),
@@ -1974,8 +1992,15 @@ func (e *Engine) sendBeforeLeave(notify *pb.OffsetNotify) error {
 }
 
 // Close performs graceful shutdown of the engine and its background components.
-func (e *Engine) Close() error {
+func (e *Engine) Close() error { return e.CloseWithDisconnect(nil) }
+
+// CloseWithDisconnect lets the runtime keep acquisition available through
+// the last durable publication, then drain transport before closing storage.
+func (e *Engine) CloseWithDisconnect(disconnect func()) error {
 	if e.closed.Swap(true) {
+		if disconnect != nil {
+			disconnect()
+		}
 		return nil
 	}
 
@@ -1989,21 +2014,26 @@ func (e *Engine) Close() error {
 		e.memGovWg.Wait()
 	}
 
+	var err error
+	if e.tier != nil && e.tier.store != nil && e.tier.checkpointDir != "" {
+		// Save subscription inventory even if a subsequent graph fails.
+		err = e.saveParticipant()
+		if err == nil {
+			err = e.SyncStorage()
+		}
+		err = errors.Join(err, e.subscriptionErr())
+	}
+	if disconnect != nil {
+		disconnect()
+	}
 	if e.effectCache != nil && e.effectCache.mirror != nil {
 		e.reclaimUnreferenced()
-
-		return e.effectCache.mirror.Close()
+		return errors.Join(err, e.effectCache.mirror.Close())
 	}
-
 	if e.tier != nil {
-		if e.tier.store == nil || e.tier.checkpointDir == "" {
-			return e.tier.close()
-		}
-
-		return errors.Join(e.SyncStorage(), e.subscriptionErr(), e.tier.close())
+		return e.tier.close(err)
 	}
-
-	return nil
+	return err
 }
 
 // ReconvergeAllKeys triggers a debounced background anti-entropy pass
@@ -2120,8 +2150,9 @@ func (e *Engine) runAntiEntropy() {
 // The probe is NOT persisted to the log — it's a lightweight wire-only message.
 func (e *Engine) probeAndFetchKey(key string) {
 	hlc := timestamppb.Now()
+	address := []byte(key)
 	eff := &pb.Effect{
-		Key: []byte(wireKey(key)), IKey: []byte(key),
+		Key: keytrie.WireKeyBytes(address), IKey: address,
 		Hlc:            hlc,
 		NodeId:         uint64(e.nodeID),
 		ForkChoiceHash: ComputeForkChoiceHash(e.nodeID, hlc),
@@ -2136,17 +2167,18 @@ func (e *Engine) probeAndFetchKey(key string) {
 		return
 	}
 
-	// The offset is synthetic because discovery is never persisted, but the
-	// origin node must identify us: the peer routes its NACK reply there.
-	notify := BuildOffsetNotify(e.nodeID, Tip{uint64(e.nodeID), uint64(hlc.GetSeconds())}, eff, data, nil)
+	// Probes share the reply namespace with subscription effects. Reserve
+	// a unique origin even though the probe itself is never persisted.
+	origin := e.nextOffset()
+	notify := BuildOffsetNotify(e.nodeID, origin, eff, data, nil)
 
 	collector := &bootstrapCollector{
 		key:   key,
 		nacks: make(chan *pb.NackNotify, 64),
 	}
 
-	e.pendingBootstraps.Store(r(notify.GetOrigin()), collector)
-	defer e.pendingBootstraps.Delete(r(notify.GetOrigin()))
+	e.pendingBootstraps.Store(origin, collector)
+	defer e.pendingBootstraps.Delete(origin)
 
 	var alivePeers []pb.NodeID
 	if e.rttProvider != nil {

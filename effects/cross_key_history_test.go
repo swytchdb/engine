@@ -73,7 +73,9 @@ func (f crossKeyHistory) compact(t *testing.T) {
 
 	d := newDag(f.engine, logicalAddress("el-4"), "")
 
-	d.compact = true
+	if err := f.engine.reclaimHistory(d.key); err != nil {
+		t.Fatal(err)
+	}
 	if err := d.prepare([]Tip{f.latest}); err != nil {
 		t.Fatal(err)
 	}

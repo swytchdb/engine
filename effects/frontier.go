@@ -161,6 +161,7 @@ func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, fai
 // publishing. Optional observation and an explicit CAS let regressions count
 // actual graph work and force contention without timing-dependent goroutines.
 type closureOperation struct {
+	published        []string          // changed frontiers to reconsider once the batch is installed
 	subscribedKey    string            // durable subscription confirmed for this notification
 	batchEvidence    *batchEvidence    // attribution for best-effort multi-key batches
 	evidence         *closureOperation // associated discovery without frontier publication
@@ -285,6 +286,10 @@ func (op *closureOperation) release() {
 	op.engine.effectCache.releaseEvidence(op.pins)
 	op.pins = nil
 	op.resetDiscovery()
+	for _, key := range op.published {
+		op.engine.reclaimPublished(key)
+	}
+	op.published = nil
 }
 
 func (op *closureOperation) resetDiscovery() {
@@ -535,6 +540,9 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		e.effectCache.finishPublication(key)
 
 		if changed {
+			if complete && !op.subscriptionOnly {
+				op.published = append(op.published, key)
+			}
 			e.notifyKeyChanged(key)
 		}
 

@@ -84,7 +84,7 @@ func TestTierProtocolIsolation(t *testing.T) {
 			}
 
 			if mode != "memory" {
-				if err := e.openGraphTier(context.Background(), t.TempDir()); err != nil {
+				if err := e.openGraphTier(context.Background(), t.TempDir(), false); err != nil {
 					t.Fatal(err)
 				}
 

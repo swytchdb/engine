@@ -1155,6 +1155,12 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 				loserOnlyKey, loserTxnID, v)
 		}
 
+		// The winner has no local frontier here. Its verdict must extend
+		// the defeated bind rather than introduce a disconnected data root.
+		if deps := eff.GetDeps(); len(deps) != 1 || r(deps[0]) != loserBindOffset {
+			t.Fatalf("verdict on %q has dependencies %v, want defeated bind %v", loserOnlyKey, deps, loserBindOffset)
+		}
+
 		derived, err := e.proofVerdicts(tip, eff)
 		if err != nil || derived[loserTxnID].verdict != pb.Verdict_LOST {
 			t.Fatalf("loser-only proof: verdicts=%v error=%v", derived, err)

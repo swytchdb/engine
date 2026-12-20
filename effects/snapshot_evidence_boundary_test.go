@@ -265,10 +265,7 @@ func TestBindEvidence_ReclaimedPredecessorDoesNotBreakBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d := newDag(e, logicalAddress("k"), "")
-
-	d.compact = true
-	if err := d.prepare([]Tip{previous}); err != nil {
+	if err := e.reclaimHistory(logicalAddress("k")); err != nil {
 		t.Fatal(err)
 	}
 

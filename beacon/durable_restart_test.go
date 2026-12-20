@@ -12,27 +12,13 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
 )
 
 func TestDurableRestartMembership(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	config := func() RuntimeConfig {
-		l, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		port := l.LocalAddr().(*net.UDPAddr).Port
-		if err := l.Close(); err != nil {
-			t.Fatal(err)
-		}
-
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-
-		return RuntimeConfig{DataDir: t.TempDir(), ClusterPassphrase: t.Name(), ClusterPort: port, AdvertiseAddr: addr, JoinAddr: addr}
-	}
 	start := func(cfg RuntimeConfig) *Runtime {
 		r, err := NewRuntime(ctx, cfg)
 		if err != nil {
@@ -58,9 +44,9 @@ func TestDurableRestartMembership(t *testing.T) {
 			}
 		}
 	}
-	a := config()
+	a := durableRuntimeConfig(t)
 	first := start(a)
-	b := config()
+	b := durableRuntimeConfig(t)
 	b.JoinAddr = a.AdvertiseAddr
 	second := start(b)
 	id := second.Engine.NodeID()
@@ -154,5 +140,93 @@ func TestDurableRestartMembership(t *testing.T) {
 		_ = r.Stop()
 
 		t.Fatal("retired member restarted")
+	}
+}
+
+func durableRuntimeConfig(t *testing.T) RuntimeConfig {
+	t.Helper()
+	l, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	port := l.LocalAddr().(*net.UDPAddr).Port
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	return RuntimeConfig{DataDir: t.TempDir(), ClusterPassphrase: t.Name(), ClusterPort: port, AdvertiseAddr: addr, JoinAddr: addr}
+}
+
+// A missing predecessor must still be fetchable after the caller cancels
+// its context. Use the actual peer transport, then reopen without peers.
+func TestDurableShutdownAcquiresRequiredHistory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	a, b := durableRuntimeConfig(t), durableRuntimeConfig(t)
+	first, err := NewRuntime(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := first.Stop(); err != nil {
+			t.Error(err)
+		}
+	}()
+	b.JoinAddr = a.AdvertiseAddr
+	client, signal := context.WithCancel(ctx)
+	defer signal()
+	second, err := NewRuntime(client, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := second.Stop(); err != nil {
+			t.Error(err)
+		}
+	}()
+	for !second.PeerManager.AllRegionPeersReachable() || len(second.Beacon.Members()) != 2 {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	// Supply the predecessor only at its source, outside its published
+	// frontier, so ordinary bootstrap cannot fill the gap before close.
+	key := []byte("required")
+	prior := effects.Tip{uint64(first.Engine.NodeID()), 1 << 45}
+	value := &pb.Effect{NodeId: prior[0], Key: key, IKey: keytrie.LogicalAddressBytes(key), Kind: &pb.Effect_Data{Data: &pb.DataEffect{Op: pb.EffectOp_INSERT_OP, Merge: pb.MergeRule_LAST_WRITE_WINS, Collection: pb.CollectionKind_SCALAR, Value: &pb.DataEffect_Raw{Raw: []byte("persisted")}}}}
+	if err := first.Engine.EffectCache().Put(prior, value); err != nil {
+		t.Fatal(err)
+	}
+	c := second.Engine.NewContext()
+	if err := c.Emit(&pb.Effect{Key: key, Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}}, []effects.Tip{prior}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := second.Engine.EffectCache().Get(prior); ok {
+		t.Fatal("predecessor already resident")
+	}
+	signal()
+	if err := second.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := effects.OpenEngine(ctx, effects.EngineConfig{DataDir: b.DataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := restored.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	got, _, _, err := restored.GetSnapshot(string(key))
+	if err != nil || string(got.GetScalar().GetRaw()) != "persisted" {
+		t.Fatalf("restored %v, %v", got, err)
 	}
 }

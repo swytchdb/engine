@@ -38,8 +38,6 @@ import (
 	"time"
 	"unsafe"
 
-	"google.golang.org/protobuf/proto"
-
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/keytrie"
 	"github.com/swytchdb/engine/memsize"
@@ -97,13 +95,11 @@ type leafState struct {
 // that raced reclaim silently no-op'd), accumulating gigabytes of heap-live
 // effects invisible to vertex_count and unreachable by eviction.
 type cachedDag struct {
-	// May be retained on a leaf even when no value DAG has been cached.
-	lastReclamation *reclamationAttempt
-	foldLatches     bool
-	bytes           int64
-	tips            []Tip
-	topoOrder       []Tip
-	lcaTip          Tip
+	foldLatches bool
+	bytes       int64
+	tips        []Tip
+	topoOrder   []Tip
+	lcaTip      Tip
 }
 
 // evictedSubdag is the terminal sentinel releaseChainRefs installs on a
@@ -161,11 +157,10 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 			d.foldLatches = cs.foldLatches
 			d.recordHistoryProcessed()
 
-			return d.reclaimIfEligible(tips)
+			return nil
 		}
 	}
 
-	d.compact = true
 	if err := d.prepare(tips); err != nil {
 		if !errors.Is(err, errEffectNotResident) {
 			return err
@@ -243,11 +238,7 @@ func (e *Engine) publishSubdag(ls *leafState, d *dag, tips []Tip) {
 	}
 
 	old := ls.subdag.Load()
-	if old != nil {
-		cs.lastReclamation = old.lastReclamation
-	}
-
-	cs.bytes = cs.lastReclamation.bytes() + memsize.Alloc(int64(unsafe.Sizeof(*cs))) + memsize.Alloc(int64(cap(cs.tips))*16) + memsize.Alloc(int64(cap(cs.topoOrder))*16)
+	cs.bytes = memsize.Alloc(int64(unsafe.Sizeof(*cs))) + memsize.Alloc(int64(cap(cs.tips))*16) + memsize.Alloc(int64(cap(cs.topoOrder))*16)
 	e.cachedDagBytes.Add(cs.bytes)
 
 	if old == evictedSubdag || !ls.subdag.CompareAndSwap(old, cs) {
@@ -763,8 +754,7 @@ const (
 )
 
 func (e *Engine) failBootstrap(key string, state *subscriptionState) {
-	// A remote peer may already have accepted this announcement. Leave its
-	// durable identity pending for retry even if discovery failed.
+	// Allow a later call to retry discovery.
 	e.releaseBootstrap(key)
 	state.markFailed()
 }
@@ -774,16 +764,6 @@ func (e *Engine) completeBootstrap(key string, state *subscriptionState) error {
 		e.failBootstrap(key, state)
 
 		return err
-	}
-
-	if e.usesSQLiteSubscriptions() {
-		if err := e.subscriptionStore().publish(key, nil, false); err != nil {
-			e.failBootstrap(key, state)
-
-			return err
-		}
-
-		e.releaseBootstrap(key)
 	}
 
 	state.incomplete.Store(false)
@@ -812,13 +792,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	}
 
 	if present {
-		if record.state != nil {
-			return e.awaitSubscription(key, record.state, isUnsafe, mode == subscriptionOrdinary)
-		}
-
-		if len(record.pending) == 0 {
-			return nil
-		}
+		return e.awaitSubscription(key, record.state, isUnsafe, mode == subscriptionOrdinary)
 	}
 	// Callers on the Redis hot path may borrow key from a pooled command
 	// buffer. A new subscription outlives that command, so own the map/trie key
@@ -834,60 +808,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 		state.bootstrapMu.Unlock()
 		e.releaseKey(ownedKey)
 
-		err := e.awaitSubscription(key, existing, isUnsafe, mode == subscriptionOrdinary)
-		if err == nil && e.usesSQLiteSubscriptions() && mode != subscriptionOrdinary && !existing.incomplete.Load() {
-			// An async creator can finish without running discovery.
-			return e.ensureSubscribedMode(key, mode)
-		}
-
-		return err
-	}
-
-	if e.usesSQLiteSubscriptions() {
-		// Another bootstrap may have committed between the first read and
-		// acquiring this key's flight. Only the winner resumes a pending probe.
-		saved, ok, err := e.subscriptionStore().local(key)
-		if err != nil || ok {
-			state.bootstrapMu.Unlock()
-
-			if err != nil {
-				e.failBootstrap(ownedKey, state)
-
-				return err
-			}
-
-			if len(saved.pending) == 0 || (saved.async && mode == subscriptionOrdinary) {
-				e.releaseBootstrap(ownedKey)
-				state.markReady()
-
-				return nil
-			}
-
-			if e.broadcaster == nil {
-				e.failBootstrap(ownedKey, state)
-
-				return ErrBootstrapIncomplete
-			}
-
-			notify := new(pb.OffsetNotify)
-			if err := proto.Unmarshal(saved.pending, notify); err != nil {
-				e.failBootstrap(ownedKey, state)
-
-				return err
-			}
-
-			if saved.async {
-				// Once blocking discovery starts, a crash must not downgrade it to
-				// an ordinary announcement or mint a new subscription on retry.
-				if err := e.subscriptionStore().publish(ownedKey, notify, false); err != nil {
-					e.failBootstrap(ownedKey, state)
-
-					return err
-				}
-			}
-
-			return e.bootstrapSubscription(ownedKey, state, notify, isUnsafe)
-		}
+		return e.awaitSubscription(key, existing, isUnsafe, mode == subscriptionOrdinary)
 	}
 
 	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
@@ -948,10 +869,6 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	e.fireLocalEffect(offset, eff)
 
 	if e.broadcaster == nil {
-		if e.usesSQLiteSubscriptions() {
-			e.releaseBootstrap(ownedKey)
-		}
-
 		state.markReady()
 		state.bootstrapMu.Unlock()
 
@@ -961,14 +878,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	// Ordinary accesses can announce asynchronously when no peer holds the
 	// key. This announcement does not claim discovery is complete.
 	if async {
-		// Durable waiters consult the pending record. In memory, keep
-		// ready open until a blocking caller performs discovery.
-		if e.usesSQLiteSubscriptions() {
-			e.releaseBootstrap(ownedKey)
-			state.markReady()
-		} else {
-			state.announcement = notify
-		}
+		state.announcement = notify
 
 		go e.broadcaster.BroadcastWithData(notify, notify.GetEffectData())
 		state.bootstrapMu.Unlock()
@@ -1422,7 +1332,6 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 
 	d.lost = atomicallyLost
 	if view != nil && (view.historical || txID != "") {
-		d.compact = d.checkpoint == nil && len(d.lost) == 0 && txID != "" && e.index != nil
 		err = d.prepare(tips)
 	} else if len(d.lost) != 0 || txID != "" {
 		// A loss on another key can change this value DAG with identical
@@ -1609,7 +1518,7 @@ func (d *dag) bindEvidence(tips []Tip) (evidenceGraph, error) {
 	d.nodes = make(map[Tip]*vertex)
 	d.topoOrder = nil
 	d.lcaTip = Tip{}
-
+	d.discoverLosses = true
 	paths, err := d.profiledCollectPaths(tips, true, nil, bindEvidenceWalk)
 	defer paths.recycle()
 
@@ -1860,10 +1769,9 @@ func (e *Engine) bindKeyClosureWithVerdicts(startKeys []string, tipsFor func(str
 
 		for _, t := range walk.binds {
 			eff := nodes[t]
-			// An owned proof supplies the historical cross-key outcome without
-			// reopening another key's compacted value DAG. Bare cached labels
-			// retain the legacy discovery path.
-			if bind := eff.GetTxnBind(); bind != nil && !verdicts[eff.GetTxnId()].proven {
+			// A defeated bind cannot invalidate another key. Other outcomes
+			// still use the existing proof and competition rules.
+			if bind := eff.GetTxnBind(); bind != nil && !verdicts[eff.GetTxnId()].proven && verdicts[eff.GetTxnId()].verdict != pb.Verdict_LOST {
 				for _, kb := range bind.GetKeys() {
 					other := bindKeyString(kb)
 
@@ -2140,6 +2048,7 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 
 	// Both ancestry and predicate evidence must stay inside discovery.
 	ancestry := nodes.ancestry(key)
+	ancestry.losses = losers
 	ancestry.add(candidateTips...)
 
 	// Check reporting eligibility once per envelope for this scan, and defer

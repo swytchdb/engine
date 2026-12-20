@@ -61,14 +61,50 @@ func allDeps(eff *pb.Effect) iter.Seq[*pb.EffectRef] {
 	}
 }
 
+// Retain the bind itself, but follow its pre-transaction frontier when
+// this walk has already encountered a decision rejecting its proposal.
+// Legacy proofs must still be validated by the proof evaluator.
+type recordedLosses map[string]struct{}
+
+func (l *recordedLosses) observe(eff *pb.Effect) {
+	s := eff.GetSnapshot()
+	if s == nil || s.GetEvidence() != nil || eff.GetTxnId() != "" {
+		return
+	}
+	for txn, decision := range s.GetTxnVerdicts() {
+		if decision == pb.Verdict_LOST && txn != "" {
+			if *l == nil {
+				*l = make(recordedLosses)
+			}
+			(*l)[txn] = struct{}{}
+		}
+	}
+}
+
+func (l recordedLosses) rejected(eff *pb.Effect) bool {
+	_, ok := l[eff.GetTxnId()]
+	return ok && eff.GetTxnBind() != nil
+}
+
 // keyDeps follows a bind through this key's new tip, excluding other keys.
-// Ordinary effects retain all dependencies, including cross-key read evidence.
 func keyDeps(key string, eff *pb.Effect) iter.Seq[*pb.EffectRef] {
+	return recordedLosses(nil).deps(key, eff)
+}
+
+func (l recordedLosses) deps(key string, eff *pb.Effect) iter.Seq[*pb.EffectRef] {
 	return func(yield func(*pb.EffectRef) bool) {
 		if bind := eff.GetTxnBind(); bind != nil {
 			for _, kb := range bind.GetKeys() {
 				if string(kb.GetKey()) == key {
-					yield(kb.GetNewTip())
+					if l.rejected(eff) && len(kb.GetConsumedTips()) > 0 {
+						for _, ref := range kb.GetConsumedTips() {
+							if !yield(ref) {
+								return
+							}
+						}
+					} else {
+						yield(kb.GetNewTip())
+					}
 
 					return
 				}
@@ -158,13 +194,14 @@ func normalizeTipCandidates(key string, candidates, roots []Tip, load func(Tip) 
 }
 
 type dag struct {
-	lost        map[string]struct{} // read-specific cross-key verdicts; shared structural walks leave this nil
-	checkpoint  *pendingSnapshot
-	engine      *Engine
-	key         string
-	activeTxnID string
-	nodes       map[Tip]*vertex
-	lcaTip      Tip
+	discoverLosses bool
+	lost           map[string]struct{} // read-specific cross-key verdicts; shared structural walks leave this nil
+	checkpoint     *pendingSnapshot
+	engine         *Engine
+	key            string
+	activeTxnID    string
+	nodes          map[Tip]*vertex
+	lcaTip         Tip
 	// topoOrder is the post-order DFS sequence of every tip reached
 	// during preparation, including tx-data effects that iterate filters
 	// out of the processor stream. Callers that need to propagate
@@ -173,7 +210,7 @@ type dag struct {
 	// prepare and iterate.
 	topoOrder   []Tip
 	foldLatches bool // causal placement is needed only for a fork with defaults
-	compact     bool // only a live frontier may release folded history
+
 }
 
 var errEffectNotResident = errors.New("required effect is not resident")
@@ -216,8 +253,8 @@ func (d *dag) prepare(tips []Tip) error {
 	}
 
 	// Snapshot relationships were established from resident edges. Remove the
-	// folded ancestors from the output, retaining compaction's ownership checks.
-	if err := d.trimAncestorsOfLCA(tips); err != nil {
+	// folded ancestors from the output.
+	if err := d.trimAncestorsOfLCA(); err != nil {
 		return err
 	}
 
@@ -418,7 +455,7 @@ func visitDataDeps(key string, v *vertex, visit func(Tip) (*vertex, bool), lost 
 // convergence; their folded history need not remain available. Callers decide
 // how to use partial nodes when errors occur.
 func walkKeyHistory(key string, tips []Tip, load func(Tip) (*vertex, error)) (map[Tip]*vertex, error) {
-	nodes, _, err := walkDataFrontier(key, tips, load, false, "", nil)
+	nodes, _, err := walkDataFrontier(key, tips, load, false, "", nil, nil)
 
 	return nodes, err
 }
@@ -438,7 +475,7 @@ func snapshotStateFor(eff *pb.Effect, readerTxn string) *pb.ReducedEffect {
 // snapshots until ordinary paths converge; only the common snapshot is a cut.
 // Local reconstruction excludes cross-key observations, while recovery retains
 // them to establish causal availability.
-func walkDataFrontier(key string, tips []Tip, load func(Tip) (*vertex, error), local bool, readerTxn string, lost map[string]struct{}) (map[Tip]*vertex, Tip, error) {
+func walkDataFrontier(key string, tips []Tip, load func(Tip) (*vertex, error), local bool, readerTxn string, lost recordedLosses, discover *recordedLosses) (map[Tip]*vertex, Tip, error) {
 	nodes := make(map[Tip]*vertex, len(tips)*8)
 
 	var (
@@ -466,6 +503,10 @@ func walkDataFrontier(key string, tips []Tip, load func(Tip) (*vertex, error), l
 	snapshots := make([]Tip, 0, len(tips))
 	frontier := make(map[Tip]struct{}, len(tips))
 	enqueue := func(t Tip, eff *pb.Effect) {
+		if discover != nil && eff.GetSnapshot() != nil {
+			discover.observe(eff)
+			lost = *discover
+		}
 		if eff.GetSubscription() != nil {
 			delete(frontier, t)
 
@@ -545,7 +586,7 @@ func walkDataFrontier(key string, tips []Tip, load func(Tip) (*vertex, error), l
 }
 
 // trimAncestorsOfLCA removes folded nodes already present in the read DAG.
-func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
+func (d *dag) trimAncestorsOfLCA() error {
 	if d.lcaTip == (Tip{}) || d.nodes[d.lcaTip].effect().GetSnapshot().GetState() == nil {
 		return nil
 	}
@@ -564,223 +605,118 @@ func (d *dag) trimAncestorsOfLCA(tips []Tip) error {
 		}
 	}
 
-	if d.compact {
-		return d.reclaimIfEligible(tips)
-	}
-
 	return nil
 }
 
-func (d *dag) reclaimIfEligible(tips []Tip) error {
-	if d.lcaTip == (Tip{}) || snapshotStateFor(d.nodes[d.lcaTip].effect(), "") == nil {
-		return nil
+// Maintenance cannot change the outcome of an already published operation.
+func (e *Engine) reclaimPublished(key string) {
+	if e.effectCache == nil || !e.effectCache.canReclaim(key) {
+		return
 	}
+	if err := e.reclaimHistory(key); err != nil {
+		slog.Warn("history reclamation skipped", "key", key, "error", err)
+	}
+}
 
-	peers := d.engine.reclamationPeers(d.key)
-	if err := d.engine.subscriptionErr(); err != nil {
+func (e *Engine) reclaimHistory(key string) error {
+	peers := e.reclamationPeers(key)
+	if err := e.subscriptionErr(); err != nil {
 		return err
-	}
-
-	leaf := d.engine.index.LoadDataInternal(d.key)
-	if leaf == nil {
-		leaf, _ = d.engine.index.LoadOrStoreDataInternal(d.key, &leafState{})
-	}
-
-	if leaf == nil {
-		return nil
-	}
-
-	previous := leaf.subdag.Load()
-	if previous == evictedSubdag || previous != nil && previous.lastReclamation.unchanged(d, peers) {
-		return nil
-	}
-
-	if d.engine.effectCache.publicationInProgress(d.key) {
-		return nil
 	}
 
 	coverage := compactionPool.Get().(*compactionCoverage)
 	defer coverage.recycle()
 
 	boundary := &coverage.boundary
-	d.engine.historyBoundary(d.key, peers, boundary, &coverage.roots)
-	// Keep the raw and overlay-capped witness slices in the same order.
-	peers = slices.DeleteFunc(peers, func(p HistoryProgress) bool { return p.temporalOnly })
-
-	indexed := d.engine.index.ContainsInternal(d.key).Tips()
-	if !coverage.matchesIndex(indexed, tips) {
+	e.historyBoundary(key, peers, boundary, &coverage.roots)
+	if boundary.missingHeartbeat {
 		return nil
 	}
 
-	if boundary.missingHeartbeat != nil {
-		d.rememberReclamation(leaf, previous, &reclamationAttempt{peerConstraint: peerHeartbeat, peer: *boundary.missingHeartbeat})
-
+	frontier := e.index.ContainsInternal(key)
+	indexed := frontier.Tips()
+	if len(indexed) == 0 || !coverage.project(e, key, indexed, boundary.oldest) ||
+		!coverage.project(e, key, indexed, boundary.heartbeat) {
 		return nil
 	}
 
-	if !coverage.project(d.engine, d.key, indexed, boundary.oldest) {
-		return nil
-	}
-
-	transactionRoots := len(coverage.roots)
-	if !coverage.project(d.engine, d.key, indexed, boundary.heartbeat) {
-		return nil
-	}
-
-	projectedRoots := len(coverage.roots)
-	coverage.roots = append(coverage.roots, indexed...)
-	bindRootsStart := len(coverage.roots)
-	history := &dag{engine: d.engine, key: d.key, nodes: d.nodes}
-
-	paths, err := history.profiledCollectPaths([]Tip{d.lcaTip}, false, coverage, reclamationWalk)
-	if err != nil {
+	history := newDag(e, key, "")
+	paths, err := history.profiledCollectPaths(indexed, false, coverage, reclamationWalk)
+	if err != nil || history.lcaTip == (Tip{}) {
 		return err
 	}
 
 	cut := paths[history.lcaTip].parent
-	attempt := reclamationAttempt{snapshot: d.lcaTip}
-
-	if i := coverage.limitingRoot; i >= 0 && i < projectedRoots {
-		if i >= transactionRoots {
-			attempt = reclamationAttempt{peerConstraint: peerHeartbeat, peer: boundary.heartbeatPeer}
-		} else {
-			owner := boundary.oldestOwner
-			for _, p := range boundary.protections {
-				if i < p.rootsEnd {
-					owner = p.released
-
-					break
-				}
-			}
-
-			attempt = reclamationAttempt{}
-			attempt.releases[0] = owner
+	for _, peer := range boundary.peers {
+		if cut == (Tip{}) {
+			return nil
 		}
-	}
-
-	coverage.witnesses = append(coverage.witnesses[:0], make([]peerWitness, len(boundary.peers))...)
-	known := coverage.witnesses
-
-	for _, tip := range history.topoOrder {
-		for i, peer := range boundary.peers {
+		var witness Tip
+		for _, tip := range history.topoOrder {
 			if (tip[0] == peer.Node && tip[1] <= peer.Minted) ||
-				(tip[0] == uint64(d.engine.nodeID) && tip[1] == peer.Processed) {
-				// A witness proves only its own ancestry. Intersect it with the
-				// common snapshot chain before it can authorize reclamation.
+				(tip[0] == uint64(e.nodeID) && tip[1] == peer.Processed) {
+				// A witness proves only its own ancestry.
 				safe := paths.intersect(cut, paths[tip].root)
-				if safe != (Tip{}) && (known[i].cut == (Tip{}) || paths[safe].order > paths[known[i].cut].order) {
-					known[i].cut = safe
-				}
-			} else if tip[0] == peer.Node && tip[1] > peer.Minted && tip[1] <= peers[i].Minted {
-				known[i].mintedOrder = max(known[i].mintedOrder, paths.witnessOrder(cut, tip))
-			} else if tip[0] == uint64(d.engine.nodeID) && tip[1] > peer.Processed && tip[1] <= peers[i].Processed {
-				// Processed is exact. Releasing a cap can expose only the
-				// reported offset or another live overlay's pinned offset.
-				if tip[1] == peers[i].Processed || boundary.limitOwner(peer.Node, tip[1], true) != nil {
-					known[i].processedOrder = max(known[i].processedOrder, paths.witnessOrder(cut, tip))
+				if safe != (Tip{}) && (witness == (Tip{}) || paths[safe].order > paths[witness].order) {
+					witness = safe
 				}
 			}
 		}
-	}
-
-	for i, witness := range known {
-		next := paths.intersect(cut, witness.cut)
-		if next != cut {
-			raw, capped := peers[i], boundary.peers[i]
-			attempt = reclamationAttempt{peerConstraint: peerWitnessProgress, peer: raw}
-			// A frozen counter matters only if lifting it could expose
-			// a better witness. Other active contexts cannot help.
-			order := 0
-			if witness.cut != (Tip{}) {
-				order = paths[witness.cut].order + 1
-			}
-
-			if witness.mintedOrder > order {
-				attempt.releases[0] = boundary.limitOwner(raw.Node, capped.Minted, false)
-			}
-
-			if witness.processedOrder > order {
-				attempt.releases[1] = boundary.limitOwner(raw.Node, capped.Processed, true)
-			}
-		}
-
-		cut = next
+		cut = paths.intersect(cut, witness)
 	}
 
 	for cut != (Tip{}) && boundary.overlays && cut[1] > boundary.limits[cut[0]].Minted {
-		attempt = reclamationAttempt{}
-		attempt.releases[0] = boundary.limitOwner(cut[0], boundary.limits[cut[0]].Minted, false)
 		cut = paths[cut].parent
 	}
 
-	if cut != (Tip{}) {
-		if v := d.engine.effectCache.getVertex(cut); v != nil {
+	if cut != (Tip{}) && e.index.ContainsInternal(key) == frontier && e.effectCache.canReclaim(key) {
+		if v := e.effectCache.getVertex(cut); v != nil {
 			first := v.markRoot()
 
 			release := coverage.ancestors(history.topoOrder, paths[cut].order)
 			if traceReclamation && len(release) > 0 {
-				slog.Info("graph history release", "node_id", d.engine.nodeID, "key", d.key, "read_lca", d.lcaTip,
+				slog.Info("graph history release", "node_id", e.nodeID, "key", key,
 					"common_lca", history.lcaTip, "cut", cut, "release", release)
 			}
 
 			if len(release) > 0 && slog.Default().Enabled(context.Background(), slog.LevelDebug) {
-				slog.Debug("compaction: release proof", "key", d.key, "indexed", tips, "roots", coverage.roots,
+				slog.Debug("compaction: release proof", "key", key, "indexed", indexed, "roots", coverage.roots,
 					"oldest_txn", coverage.boundary.oldest, "heartbeat", coverage.boundary.heartbeat,
-					"peers", coverage.boundary.peers, "witnesses", coverage.witnesses,
-					"read_lca", d.lcaTip, "common_lca", history.lcaTip, "cut", cut, "release", release)
+					"peers", coverage.boundary.peers,
+					"common_lca", history.lcaTip, "cut", cut, "release", release)
 			}
 
 			for _, tip := range release {
-				d.engine.effectCache.decrefChainNode(d.key, tip)
+				e.effectCache.decrefChainNode(key, tip)
 			}
 
-			if first && d.engine.tier != nil {
-				if ls := d.engine.index.LoadDataInternal(d.key); ls != nil {
+			if first && e.tier != nil {
+				if ls := e.index.LoadDataInternal(key); ls != nil {
 					ls.covered.Store(nil)
 				}
 
-				if d.engine.tier.policy.requires(d.key) {
-					d.engine.scheduleGraph(d.key, true)
+				if e.tier.policy.requires(key) {
+					e.scheduleGraph(key, true)
 				}
 			}
 		}
-	}
-
-	// A verdict on another key can discharge this constraint without
-	// changing our own frontier or peer witnesses.
-	if coverage.limitingRoot < bindRootsStart {
-		d.rememberReclamation(leaf, previous, &attempt)
 	}
 
 	return nil
 }
 
-type peerWitness struct {
-	cut                         Tip
-	mintedOrder, processedOrder int // best cut a frozen counter could expose, one-based
-}
-
-func (paths dagPaths) witnessOrder(cut, tip Tip) int {
-	if safe := paths.intersect(cut, paths[tip].root); safe != (Tip{}) {
-		return paths[safe].order + 1
-	}
-
-	return 0
-}
-
 // compactionCoverage records the resident, key-scoped edges accepted by the
 // dominance calculation. Postorder puts every dependency before its child.
 type compactionCoverage struct {
-	limitingRoot        int // index of the last retention root that narrowed the read LCA
 	edges               []compactionEdge
 	roots, stack, order []Tip
-	witnesses           []peerWitness
-	covered             []bool
-	release             []Tip
-	seen                map[Tip]struct{}
-	nodes               map[Tip]*vertex
-	paths               dagPaths
-	boundary            historyBoundary
+
+	covered  []bool
+	release  []Tip
+	seen     map[Tip]struct{}
+	nodes    map[Tip]*vertex
+	paths    dagPaths
+	boundary historyBoundary
 }
 
 var compactionPool = sync.Pool{New: func() any {
@@ -791,29 +727,6 @@ var compactionPool = sync.Pool{New: func() any {
 		boundary: historyBoundary{limits: make(map[uint64]HistoryProgress)},
 	}
 }}
-
-// Index tips are unique. A differently ordered read must cover each one once.
-func (c *compactionCoverage) matchesIndex(indexed, tips []Tip) bool {
-	if slices.Equal(indexed, tips) {
-		return true
-	}
-
-	if len(indexed) != len(tips) {
-		return false
-	}
-
-	for _, t := range tips {
-		c.seen[t] = struct{}{}
-	}
-
-	for _, t := range indexed {
-		if _, ok := c.seen[t]; !ok {
-			return false
-		}
-	}
-
-	return true
-}
 
 func (c *compactionCoverage) recycle() {
 	clear(c.nodes)
@@ -1070,9 +983,11 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 			err   error
 		)
 
-		nodes, cut, err = walkDataFrontier(d.key, tips, func(t Tip) (*vertex, error) {
-			return lookup(t), nil
-		}, true, d.activeTxnID, d.lost)
+		var discover *recordedLosses
+		if d.discoverLosses {
+			discover = (*recordedLosses)(&d.lost)
+		}
+		nodes, cut, err = walkDataFrontier(d.key, tips, func(t Tip) (*vertex, error) { return lookup(t), nil }, true, d.activeTxnID, d.lost, discover)
 
 		if fresh {
 			d.nodes = nodes
@@ -1170,45 +1085,6 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 
 		return p, nil
 	}
-	// The first root is the reconstruction LCA. Track its ancestry
-	// separately for reconstruction while extending the same proof with
-	// retention-only roots. Never splice those roots into the read's DAG.
-	if coverage != nil {
-		p, err := visit(tips[0])
-		if err != nil {
-			return nil, err
-		}
-
-		d.lcaTip = p.root
-
-		coverage.addBindRoots(d, paths)
-
-		coverage.limitingRoot = -1
-		for i, tip := range coverage.roots {
-			p, err := visit(tip)
-			if err != nil {
-				return nil, err
-			}
-
-			if p.data {
-				next := paths.intersect(d.lcaTip, p.root)
-				if next != d.lcaTip {
-					coverage.limitingRoot = i
-				}
-
-				d.lcaTip = next
-			}
-
-			if d.lcaTip == (Tip{}) {
-				break
-			}
-		}
-
-		coverage.order = d.topoOrder
-
-		return paths, nil
-	}
-
 	sorted := make([]dagTip, 0, len(tips))
 
 	for _, tip := range tips {
@@ -1238,6 +1114,25 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 		}
 
 		hasData = true
+	}
+
+	// The indexed frontier bounds the candidate cut. Extend its proof
+	// with outstanding obligations, independent of any reader's view.
+	if coverage != nil {
+		coverage.addBindRoots(d, paths)
+		for _, tip := range coverage.roots {
+			if d.lcaTip == (Tip{}) {
+				break
+			}
+			p, err := visit(tip)
+			if err != nil {
+				return nil, err
+			}
+			if p.data {
+				d.lcaTip = paths.intersect(d.lcaTip, p.root)
+			}
+		}
+		coverage.order = d.topoOrder
 	}
 
 	return paths, nil

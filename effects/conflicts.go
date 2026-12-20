@@ -115,7 +115,7 @@ func (e *Engine) unresolvedConflictTip(key string, bind Tip, tips []Tip, nodes e
 	// A dependency on another participant also resolves a report. Use that
 	// key's own frontier and snapshot boundary, never the candidate key's.
 	for _, kb := range nodes[bind].GetTxnBind().GetKeys() {
-		other := string(kb.GetKey())
+		other := bindKeyString(kb)
 		if other == key {
 			continue
 		}
@@ -269,7 +269,7 @@ func (e *Engine) emitConflict(key string, a, b Tip, checks map[string]conflictDo
 
 	for _, envelope := range envelopes {
 		for _, kb := range envelope.GetTxnBind().GetKeys() {
-			key := string(kb.GetKey())
+			key := bindKeyString(kb)
 			if err := e.appendConflictValueInternal(ctx, conflictIndexAddress(key), []byte(envelope.GetTxnId())); err != nil {
 				return err
 			}
@@ -338,7 +338,7 @@ func (e *Engine) appendConflictValueInternal(ctx *Context, key string, value []b
 }
 
 func (e *Engine) describeConflictKey(bind *pb.Effect, kb *pb.TransactionalBindEffect_KeyBind, result *conflictKey) error {
-	operations, err := e.collectBindEffects(bind, string(kb.GetKey()))
+	operations, err := e.collectBindEffects(bind, bindKeyString(kb))
 	if err != nil {
 		return err
 	}
@@ -357,7 +357,7 @@ func (e *Engine) describeConflictKey(bind *pb.Effect, kb *pb.TransactionalBindEf
 		result.Effects = append(result.Effects, encoded)
 	}
 
-	before, err := e.conflictHistoricalState(string(kb.GetKey()), fromPbRefs(kb.GetConsumedTips()))
+	before, err := e.conflictHistoricalState(bindKeyString(kb), fromPbRefs(kb.GetConsumedTips()))
 	if err != nil {
 		return err
 	}

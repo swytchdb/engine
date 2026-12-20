@@ -55,10 +55,7 @@ func TestCompactionReclaimsCoveredSubscriptions(t *testing.T) {
 						defer e.unpinHistory(&overlay)
 					}
 
-					d := newDag(e, logicalAddress("k"), "")
-
-					d.compact = true
-					if err := d.prepare([]Tip{latest}); err != nil {
+					if err := e.reclaimHistory(logicalAddress("k")); err != nil {
 						t.Fatal(err)
 					}
 
@@ -196,6 +193,7 @@ func TestSubscriptionSnapshotsBoundChurn(t *testing.T) {
 	b.peerIDs = nil
 
 	e.DropPeer(2)
+	historicalTestWrite(t, e, map[string]string{"k": "value"}, false)
 
 	if _, _, _, err := e.GetSnapshot("k"); err != nil {
 		t.Fatal(err)
@@ -230,10 +228,7 @@ func TestSubscriptionBootstrapAfterCompaction(t *testing.T) {
 
 	putCutEffects(t, e, nodes)
 	e.index.Insert("k", nil, keytrie.NewTipSet(latest))
-	d := newDag(e, logicalAddress("k"), "")
-
-	d.compact = true
-	if err := d.prepare([]Tip{latest}); err != nil {
+	if err := e.reclaimHistory(logicalAddress("k")); err != nil {
 		t.Fatal(err)
 	}
 

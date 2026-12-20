@@ -1,0 +1,26 @@
+SwytchDB transaction mathematics: verification record
+UTC: 2026-11-23T22:37:50.526203+00:00
+Base revision: 449fa9ba639c1dd21d8e79b7ed0139cd5951e17d
+Toolchain: go version go1.27.2 linux/amd64
+
+All shell invocations used rtk proxy; test commands below show the inner command.
+
+GOCACHE=/tmp/engine-research-go-cache go test ./effects -run "Test(Reconstruct_WonSnapshotsPreserveConflictChecks|BindEvidence_|SnapshotEvidence|PriorityChain|PriorityReconstruction|SSI|Observ|Historical|NonTransactionalWriteAtBindPublication|CausalIndex_)" -count=1
+ok  	github.com/swytchdb/engine/effects	0.399s
+Exit status: 0
+
+GOCACHE=/tmp/engine-research-go-cache go test ./effects ./stn -count=1
+ok  	github.com/swytchdb/engine/effects	7.106s
+ok  	github.com/swytchdb/engine/stn	1.075s
+Exit status: 0
+
+python3 docs/transaction-mathematics/check_model.py
+PASS: 1100 graphs; 33867 graph/seed cases; 168146 query cones
+PASS: direct-neighbor truncation counterexample and seeded/unseeded distinction
+Scope: finite abstract arbitration equations only; no distributed correctness claim
+
+Source citation bounds audit: 406 occurrences across 50 files; all paths exist and all inclusive line ranges are valid.
+Working-tree preservation audit: all 728 pre-existing file hashes match source-state.json.
+This range audit checks locations, not semantic correctness of every assertion. Claims were traced manually to the cited source.
+Only docs/transaction-mathematics/ was added by this research. No production or B+ tree code edits, commits, deployments, new network protocols, or new performance measurements.
+No race-enabled or Jepsen run was performed. The mathematical check covers finite abstract graphs, not the distributed implementation.

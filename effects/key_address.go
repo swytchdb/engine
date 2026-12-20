@@ -72,10 +72,6 @@ func (e *Engine) subscription(key string) (localSubscription, bool) {
 // use canonical addresses because their projected names need not be unique.
 func (e *Engine) nackKey(nack *pb.NackNotify) string {
 	key := string(nack.GetKey())
-	if request, ok := e.pendingBootstraps.Load(r(nack.GetConflicting())); ok {
-		return request.key
-	}
-
 	if e.effectCache != nil {
 		if eff, ok := e.effectCache.Get(r(nack.GetConflicting())); ok {
 			if eff.GetTxnBind() != nil && !logicalOnlyBind(eff) {
@@ -83,12 +79,12 @@ func (e *Engine) nackKey(nack *pb.NackNotify) string {
 			}
 
 			if string(eff.GetKey()) == key {
-				return string(eff.GetIKey())
+				return immutableKeyString(eff.GetIKey())
 			}
 
 			for _, kb := range eff.GetTxnBind().GetKeys() {
 				if bytes.Equal(keytrie.WireKeyBytes(kb.GetKey()), nack.GetKey()) {
-					return string(kb.GetKey())
+					return bindKeyString(kb)
 				}
 			}
 		}
