@@ -1637,6 +1637,47 @@ func (e *Engine) handleRemoteBind(bind *pb.TransactionalBindEffect, bindOffset T
 	// published binds. Local publication rechecks the observed frontier.
 }
 
+// HandleReplicationNacks reconciles ordinary single-key fan-out replies.
+// Targeted binds and blocking subscriptions collect their own responses.
+func (e *Engine) HandleReplicationNacks(sent *pb.OffsetNotify, nacks []*pb.NackNotify) error {
+	eff, err := parseWireEffect(sent.GetEffectData())
+	if err != nil {
+		return fmt.Errorf("decode sent effect: %w", err)
+	}
+
+	if eff.GetSubscription().GetUnsubscribe() {
+		return nil
+	}
+
+	key := immutableKeyString(eff.GetIKey())
+	origin := r(sent.GetOrigin())
+	frontiers := make(ingestedFrontiers)
+
+	for _, nack := range nacks {
+		if !bytes.Equal(nack.GetKey(), eff.GetKey()) || r(nack.GetConflicting()) != origin {
+			return fmt.Errorf("NACK does not match sent effect %v on %q", origin, key)
+		}
+
+		// The peer reports its post-install frontier. Our own effect may
+		// already have been consumed locally by the time the reply arrives.
+		for _, ref := range nack.GetTips() {
+			if tip := r(ref); tip != origin && tip != (Tip{}) {
+				frontiers.add(key, tip)
+			}
+		}
+
+		for _, detail := range nack.GetTipDetails() {
+			if tip := r(detail.GetRef()); tip != origin && tip != (Tip{}) {
+				frontiers.add(key, tip)
+			}
+		}
+	}
+
+	_, err = e.receiveFrontiers(frontiers)
+
+	return err
+}
+
 // HandleNack processes a NACK from a remote peer.
 func (e *Engine) HandleNack(nack *pb.NackNotify) error {
 	return e.handleNack(nack, nil)

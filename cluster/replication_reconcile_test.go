@@ -1,0 +1,241 @@
+package cluster
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
+)
+
+type delayedDivergence struct {
+	*EngineEffectHandler
+
+	release <-chan struct{}
+}
+
+func (h delayedDivergence) HandleOffsetNotify(n *pb.OffsetNotify) ([]*pb.NackNotify, error) {
+	replies, err := h.EngineEffectHandler.HandleOffsetNotify(n)
+	<-h.release
+
+	return replies, err
+}
+
+// B can ACK immediately. C and D have independent writes that A has never
+// seen. Their replies are the only way for A to learn about those branches.
+func TestReplicationReconcilesAfterFirstACK(t *testing.T) {
+	key := keytrie.InternalKey("counter", "child")
+	release := make(chan struct{})
+	engines := make([]*effects.Engine, 4)
+	ids := make([]NodeId, 4)
+	handlers := make([]EffectHandler, 4)
+	readers := make([]LogReader, 4)
+
+	for i := range engines {
+		e := effects.NewEngine(effects.EngineConfig{})
+
+		t.Cleanup(func() {
+			if err := e.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+
+		if err := e.SubscribeInternal(key); err != nil {
+			t.Fatal(err)
+		}
+
+		engines[i] = e
+		ids[i] = e.NodeID()
+
+		h := NewEngineEffectHandler(e)
+		if i >= 2 {
+			handlers[i] = delayedDivergence{h, release}
+		} else {
+			handlers[i] = h
+		}
+
+		readers[i] = NewEngineLogReader(e.EffectCache())
+	}
+
+	frontier := func(e *effects.Engine) []effects.Tip {
+		t.Helper()
+
+		c := e.NewContext()
+		defer c.Abort()
+
+		tips, err := c.ObserveInternal(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return tips
+	}
+	notify := func(e *effects.Engine, tip effects.Tip) *pb.OffsetNotify {
+		t.Helper()
+
+		eff, ok := e.EffectCache().Get(tip)
+		if !ok {
+			t.Fatalf("missing effect %v", tip)
+		}
+
+		data, err := effects.MarshalEffect(eff)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return effects.BuildOffsetNotify(e.NodeID(), tip, eff, data, nil)
+	}
+	write := func(e *effects.Engine, value int64) effects.Tip {
+		t.Helper()
+
+		c := e.NewContext()
+		defer c.Abort()
+
+		if err := c.Emit(&pb.Effect{Key: []byte(key), IKey: []byte(key), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
+			Op: pb.EffectOp_INSERT_OP, Merge: pb.MergeRule_ADDITIVE_INT, Collection: pb.CollectionKind_SCALAR,
+			Value: &pb.DataEffect_IntVal{IntVal: value},
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := c.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		return frontier(e)[0]
+	}
+
+	a := engines[0]
+
+	base := notify(a, frontier(a)[0])
+	for _, e := range engines[1:] {
+		if _, err := e.HandleRemote(base); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	left := write(engines[2], 2)
+	right := write(engines[3], 4)
+	own := write(a, 1)
+	n := notify(a, own)
+	pms := startConfiguredNNodeCluster(t, handlers, readers, func(i int, pm *PeerManager) {
+		engines[i].SetBroadcaster(pm)
+	}, ids...)
+	// Exercise both same-region tracking and cross-region fire-and-forget.
+	pms[0].replicator.AddPeer(ids[3], "remote")
+
+	done := make(chan error, 1)
+	go func() { done <- pms[0].Replicate(n, n.GetEffectData()) }()
+
+	select {
+	case err := <-done:
+		close(release)
+
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("first ACK waited for divergent peers")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		tips := frontier(a)
+		if slices.Contains(tips, own) && slices.Contains(tips, left) && slices.Contains(tips, right) {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("frontier %v, want own %v and delayed branches %v and %v", tips, own, left, right)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	state, _, _, err := a.GetSnapshotInternal(key)
+	if err != nil || state.GetScalar().GetIntVal() != 7 {
+		t.Fatalf("reconciled counter = %v, err=%v", state, err)
+	}
+}
+
+type blockedReconciliation struct {
+	recordingHandler
+
+	entered chan NodeId
+	release chan struct{}
+}
+
+func (h *blockedReconciliation) HandlePeerNack(peer NodeId, _ *pb.NackNotify) error {
+	h.entered <- peer
+
+	<-h.release
+
+	return nil
+}
+
+func TestReplicationFirstNACKDoesNotWaitForReconciliation(t *testing.T) {
+	h := &blockedReconciliation{entered: make(chan NodeId, 4), release: make(chan struct{})}
+	health := NewPeerHealthTable(ClockConfig{})
+	r := NewReplicator(1, "local", health, nil, h, time.Second)
+	r.AddPeer(2, "local")
+
+	peer := health.GetOrCreate(2)
+	peer.alive.Store(true)
+	peer.symmetric.Store(true)
+
+	r.transport = notificationTransportFunc(func(peer NodeId, packet []byte) (int, error) {
+		request, _, err := parseNotifyPacket(packet)
+		if err != nil {
+			return 0, err
+		}
+
+		reply := MarshalNotifyNACKPacket(peer, request, []*pb.NackNotify{
+			{NotSubscribed: true}, {Key: []byte("k")},
+		}, 0)
+		// A retransmitted response must not start a second reconciliation.
+		for range 2 {
+			r.HandleNotifyACKWithData(peer, request, 1, 0, reply)
+		}
+
+		return len(packet), nil
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- r.Replicate(&pb.OffsetNotify{}, nil).Wait() }()
+
+	defer func() {
+		close(h.release)
+		r.Stop()
+
+		if len(h.entered) != 0 {
+			t.Error("unexpected reconciliation for refused, duplicate or targeted reply")
+		}
+	}()
+
+	select {
+	case id := <-h.entered:
+		if id != 2 {
+			t.Fatalf("reconciling peer %d, want 2", id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first NACK never reached reconciliation")
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("replication blocked behind reconciliation")
+	}
+
+	nacks, err := r.ReplicateTo(&pb.OffsetNotify{}, nil, 2)
+	if err != nil || len(nacks) != 2 || !nacks[0].GetNotSubscribed() || string(nacks[1].GetKey()) != "k" {
+		t.Fatalf("targeted response = %v, err=%v", nacks, err)
+	}
+}

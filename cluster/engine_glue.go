@@ -110,6 +110,20 @@ func (h *EngineEffectHandler) HandleOffsetNotify(notify *pb.OffsetNotify) ([]*pb
 	return nacks, nil
 }
 
+// HandleReplicationNacks retains the originating request for fan-out replies.
+func (h *EngineEffectHandler) HandleReplicationNacks(sent *pb.OffsetNotify, nacks []*pb.NackNotify) error {
+	if !h.accept() {
+		return errQuiesced
+	}
+	defer h.ingress.RUnlock()
+
+	if h.engine == nil {
+		return nil
+	}
+
+	return h.engine.HandleReplicationNacks(sent, nacks)
+}
+
 func (h *EngineEffectHandler) HandlePeerNack(peer NodeId, nack *pb.NackNotify) error {
 	if !h.accept() {
 		return errQuiesced

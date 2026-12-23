@@ -136,6 +136,7 @@ type trackedRequest struct {
 	// wall-clock deadline. When false (cross-region fire-and-forget, bind
 	// ReplicateTo) the sweep uses the deadline-based give-up below.
 	retransmit bool
+	reconcile  bool // fan-out replies belong to the engine, targeted replies to the caller
 
 	traceContext []byte // OTel trace context for correlating ACK spans
 }

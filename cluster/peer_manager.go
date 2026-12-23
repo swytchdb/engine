@@ -533,15 +533,7 @@ func (pm *PeerManager) BroadcastVerdict(notify *pb.OffsetNotify, effectData []by
 		return
 	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	select {
-	case <-r.stopCh:
-		return
-	default:
-		r.wg.Go(func() { r.Replicate(notify, effectData) })
-	}
+	r.startWorker(func() { r.Replicate(notify, effectData) })
 }
 
 // Replicate sends the notification using first-ACK semantics for same-region peers.
@@ -1068,14 +1060,18 @@ func (pm *PeerManager) HandleNotifyACKWithData(peerID NodeId, requestID uint64, 
 
 // HandleNackNotify routes inbound NACKs to the effect handler.
 func (pm *PeerManager) HandleNackNotify(peerID NodeId, nack *pb.NackNotify) {
-	if pm.handler != nil {
+	handlePeerNack(pm.handler, peerID, nack)
+}
+
+func handlePeerNack(h EffectHandler, peerID NodeId, nack *pb.NackNotify) {
+	if h != nil {
 		var err error
-		if handler, ok := pm.handler.(interface {
+		if handler, ok := h.(interface {
 			HandlePeerNack(NodeId, *pb.NackNotify) error
 		}); ok {
 			err = handler.HandlePeerNack(peerID, nack)
 		} else {
-			err = pm.handler.HandleNack(nack)
+			err = h.HandleNack(nack)
 		}
 
 		if err != nil {

@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,15 +68,16 @@ type Replicator struct {
 	transport   NotificationTransport
 	tracker     requestTracker
 
-	mu sync.Mutex // serializes membership updates and verdict dispatch against shutdown
+	mu sync.Mutex // serializes membership updates and worker admission against shutdown
 	// Published maps are immutable. Membership changes replace the map so
 	// replication can keep a snapshot without copying it or holding a lock.
 	peerRegions atomic.Pointer[map[NodeId]string]
 
 	handler EffectHandler // for handling inbound notifications
 
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	reconcileSlots chan struct{}
+	stopCh         chan struct{}
+	wg             sync.WaitGroup
 }
 
 // NotificationTransport delivers framed replication and control packets.
@@ -138,6 +140,7 @@ func NewReplicator(
 		handler:            handler,
 		tracker:            requestTracker{pending: xsync.NewMap[uint64, *trackedRequest]()},
 		stopCh:             make(chan struct{}),
+		reconcileSlots:     make(chan struct{}, 64),
 	}
 }
 
@@ -290,6 +293,7 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify, wireData []byte) *Replic
 				future:       future,
 				peerID:       targetID,
 				retransmit:   true,
+				reconcile:    true,
 				traceContext: notify.GetTraceContext(),
 			}
 			r.tracker.register(tr, body)
@@ -331,9 +335,10 @@ func (r *Replicator) sendCrossRegion(body []byte, regions map[NodeId]string) {
 		}
 
 		tr := &trackedRequest{
-			future:   nullFuture,
-			deadline: deadlineNano,
-			peerID:   peerID,
+			future:    nullFuture,
+			reconcile: true,
+			deadline:  deadlineNano,
+			peerID:    peerID,
 		}
 		requestID := r.tracker.register(tr, body)
 
@@ -483,37 +488,31 @@ func (r *Replicator) HandleNotifyACKWithData(peerID NodeId, requestID uint64, st
 		"peer", peerID, "requestID", requestID,
 		"rtt_ms", latencyMs)
 
-	// Parse and store NACKs BEFORE resolving the future so callers
-	// of Wait()/Nacks() see them immediately.
-	notSubscribed := false
-
 	if status != 0x01 || len(fullPacket) <= notifyACKHeaderSize {
 		tr.future.reject(fmt.Errorf("missing NACK payload"))
 
 		return
 	}
 
-	if status == 0x01 && len(fullPacket) > notifyACKHeaderSize {
-		nacks, err := parseNotifyNACKPayload(fullPacket[notifyACKHeaderSize:])
-		if err != nil {
-			slog.Debug("failed to parse NACK payload", "peer", peerID, "error", err)
-			tr.future.reject(err)
+	nacks, err := parseNotifyNACKPayload(fullPacket[notifyACKHeaderSize:])
+	if err != nil {
+		slog.Debug("failed to parse NACK payload", "peer", peerID, "error", err)
+		tr.future.reject(err)
 
-			return
-		}
+		return
+	}
 
-		if len(nacks) > 0 {
+	// Only targeted requests have a caller collecting the full response.
+	refused := func(n *pb.NackNotify) bool { return n.GetNotSubscribed() }
+	allRefused := false
+
+	if len(nacks) > 0 {
+		if tr.reconcile {
+			nacks = slices.DeleteFunc(nacks, refused)
+			allRefused = len(nacks) == 0
+		} else {
 			tr.future.nacks.Store(&nacks)
-
-			notSubscribed = true
-
-			for _, nack := range nacks {
-				if !nack.GetNotSubscribed() {
-					notSubscribed = false
-
-					break
-				}
-			}
+			allRefused = !slices.ContainsFunc(nacks, func(n *pb.NackNotify) bool { return !n.GetNotSubscribed() })
 		}
 	}
 
@@ -521,13 +520,69 @@ func (r *Replicator) HandleNotifyACKWithData(peerID NodeId, requestID uint64, st
 	// It must not satisfy first-ACK semantics — wait for a real
 	// accepting peer. When every tracked peer reports NotSubscribed
 	// the future rejects fast instead of waiting for the deadline.
-	if notSubscribed {
+	if allRefused {
 		tr.future.drop(ErrAllPeersNotSubscribed)
 
 		return
 	}
 
 	tr.future.resolve()
+
+	if tr.reconcile && len(nacks) > 0 && r.handler != nil {
+		r.reconcileReply(tr, nacks)
+	}
+}
+
+// Backpressure the reply reader before spawning work. Completion of this
+// peer's request never waits for ancestry acquisition or another peer.
+func (r *Replicator) reconcileReply(tr *trackedRequest, nacks []*pb.NackNotify) {
+	select {
+	case r.reconcileSlots <- struct{}{}:
+	case <-r.stopCh:
+		return
+	}
+
+	if !r.startWorker(func() {
+		defer func() { <-r.reconcileSlots }()
+
+		if h, ok := r.handler.(interface {
+			HandleReplicationNacks(*pb.OffsetNotify, []*pb.NackNotify) error
+		}); ok {
+			// The tracked packet owns the exact effect sent, including its
+			// canonical address, even after the caller and vertex are gone.
+			_, sent, err := parseNotifyPacket(tr.packetData)
+			if err == nil {
+				err = h.HandleReplicationNacks(sent, nacks)
+			}
+
+			if err != nil {
+				slog.Warn("replication reconciliation failed", "peer", tr.peerID, "error", err)
+			}
+
+			return
+		}
+
+		for _, nack := range nacks {
+			handlePeerNack(r.handler, tr.peerID, nack)
+		}
+	}) {
+		<-r.reconcileSlots
+	}
+}
+
+// Register before Stop can start waiting. No work runs under the lock.
+func (r *Replicator) startWorker(work func()) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	select {
+	case <-r.stopCh:
+		return false
+	default:
+		r.wg.Go(work)
+
+		return true
+	}
 }
 
 // ReplicateTo sends a notification to a specific peer and waits for ACK or NACK.
