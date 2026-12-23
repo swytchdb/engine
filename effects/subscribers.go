@@ -51,7 +51,7 @@ func (e *Engine) setSubscribers(key string, ls *leafState, ids []pb.NodeID) {
 // collectPeerTips announces a subscription concurrently, then folds the replies
 // on the caller. Each worker owns one slot; Wait publishes those slots without
 // a result mutex or atomic counter. Both bootstrap rounds use this same path.
-func (e *Engine) collectPeerTips(key string, notify *pb.OffsetNotify, peers []pb.NodeID, tips []Tip) ([]Tip, int) {
+func (e *Engine) collectPeerTips(key string, notify *pb.OffsetNotify, peers []pb.NodeID, tips []Tip) ([]Tip, []pb.NodeID) {
 	replies := make([]struct {
 		nacks []*pb.NackNotify
 		err   error
@@ -66,14 +66,14 @@ func (e *Engine) collectPeerTips(key string, notify *pb.OffsetNotify, peers []pb
 
 	wg.Wait()
 
-	acknowledged := 0
+	var missing []pb.NodeID
 
 	for i, reply := range replies {
 		if reply.err != nil {
+			missing = append(missing, peers[i])
 			continue
 		}
 
-		acknowledged++
 		// A NACK means this peer holds authoritative state for the key.
 		if len(reply.nacks) > 0 {
 			e.addPeerSubscriber(key, peers[i])
@@ -88,86 +88,85 @@ func (e *Engine) collectPeerTips(key string, notify *pb.OffsetNotify, peers []pb
 		}
 	}
 
-	return tips, acknowledged
+	return tips, missing
 }
 
-// addPeerSubscriber records that peer is subscribed to key. Idempotent.
-// Called from ensureSubscribed (peers that NACK back during bootstrap)
-// and HandleRemote (foreign SubscriptionEffect arrival). The subscriber set
-// lives on the key's leaf; if the key has no leaf (never read/written or
-// already evicted), there is nothing to subscribe to and the call is a no-op.
 func (e *Engine) addPeerSubscriber(key string, peer pb.NodeID) {
+	if err := e.changePeer(key, peer, true); err != nil {
+		e.subscriptionError(err)
+	}
+}
+
+func (e *Engine) removePeerSubscriber(key string, peer pb.NodeID) {
+	if err := e.changePeer(key, peer, false); err != nil {
+		e.subscriptionError(err)
+	}
+}
+
+func (e *Engine) changePeer(key string, peer pb.NodeID, add bool) error {
 	if peer == e.nodeID {
-		return
+		return nil
 	}
 
 	ls := e.index.LoadDataInternal(key)
-	if ls == nil {
+	if ls == nil && add {
 		ls, _ = e.index.LoadOrStoreDataInternal(key, &leafState{})
 	}
 
-	if ls == nil {
-		return
+	if ls != nil {
+		ls.subMu.Lock()
+		defer ls.subMu.Unlock()
+
+		if ls.subdag.Load() == evictedSubdag && !e.Durable() {
+			return nil
+		}
 	}
 
-	ls.subMu.Lock()
-	if ls.subdag.Load() == evictedSubdag {
-		ls.subMu.Unlock()
-
-		return
+	if err := e.subscriptionStore().changePeer(key, ls, peer, add); err != nil {
+		return err
 	}
 
-	added := !slices.Contains(ls.subscribers, peer)
-	if added {
-		e.setSubscribers(key, ls, append(ls.subscribers, peer))
+	if ls != nil && e.Durable() {
+		e.evaluateStoragePolicy(key, ls)
 	}
-	ls.subMu.Unlock()
+
+	return nil
 }
 
-// removePeerSubscriber removes peer from the subscriber set for key.
-// Called from HandleRemote on a foreign unsubscribe SubscriptionEffect.
-func (e *Engine) removePeerSubscriber(key string, peer pb.NodeID) {
-	ls := e.index.LoadDataInternal(key)
-	if ls == nil {
-		return
+func (e *Engine) peersLocked(key string, ls *leafState) []pb.NodeID {
+	ids, err := e.subscriptionStore().peers(key, ls)
+	if err != nil {
+		e.subscriptionError(err)
 	}
 
-	ls.subMu.Lock()
-	if i := slices.Index(ls.subscribers, peer); i >= 0 {
-		e.setSubscribers(key, ls, shrinkSlice(slices.Delete(ls.subscribers, i, i+1)))
-	}
-	ls.subMu.Unlock()
+	return ids
 }
 
-// snapshotSubscribers returns the key's current subscriber set in the proto
-// map form, for stamping into a compaction SnapshotEffect's reduced state so
-// the set survives chain compaction and is available to a bootstrapping peer.
-// Returns nil when there are no subscribers. Sourced from the authoritative
-// leafState set — no DAG walk. Prune departed peers as well as filtering the
-// snapshot: late notifications or old bootstrap snapshots must not accumulate
-// stale IDs in a long-lived leaf. Configured but unreachable peers remain.
+// Snapshot membership is filtered against permanent departures. Durable
+// removal is handled by DropPeer even for keys with no resident leaf.
 func (e *Engine) snapshotSubscribers(key string) map[uint64]bool {
 	ls := e.index.LoadDataInternal(key)
-	if ls == nil {
-		return nil
+	if ls != nil {
+		ls.subMu.Lock()
+		defer ls.subMu.Unlock()
 	}
 
-	ls.subMu.Lock()
-	defer ls.subMu.Unlock()
-
+	ids := e.peersLocked(key, ls)
 	if e.broadcaster != nil {
 		members := e.broadcaster.PeerIDs()
-		e.setSubscribers(key, ls, shrinkSlice(slices.DeleteFunc(ls.subscribers, func(peer pb.NodeID) bool {
-			return !slices.Contains(members, peer)
-		})))
+
+		ids = slices.DeleteFunc(ids, func(id pb.NodeID) bool { return !slices.Contains(members, id) })
+		if !e.Durable() && ls != nil {
+			e.setSubscribers(key, ls, shrinkSlice(ids))
+		}
 	}
 
-	if len(ls.subscribers) == 0 {
+	if len(ids) == 0 {
 		return nil
 	}
 
-	m := make(map[uint64]bool, len(ls.subscribers))
-	for _, id := range ls.subscribers {
+	m := make(map[uint64]bool, len(ids))
+	for _, id := range ids {
 		m[uint64(id)] = true
 	}
 
@@ -185,19 +184,16 @@ func (e *Engine) PeerSubscribers(key string) []pb.NodeID {
 // PeerSubscribersInternal uses a complete trie address.
 func (e *Engine) PeerSubscribersInternal(key string) []pb.NodeID {
 	ls := e.index.LoadDataInternal(key)
-	if ls == nil {
-		return nil
+	if ls != nil {
+		ls.subMu.Lock()
+		defer ls.subMu.Unlock()
 	}
 
-	ls.subMu.Lock()
-	defer ls.subMu.Unlock()
-
-	return slices.Clone(ls.subscribers)
+	return e.peersLocked(key, ls)
 }
 
 // collectSubscribers returns distinct subscribers that are still cluster members.
-// Unreachable members remain required; only departed peers are excluded. The
-// leaf's subscriber set is authoritative, including after DAG compaction.
+// Unreachable members remain required until explicit departure.
 func (c *Context) collectSubscribers() []pb.NodeID {
 	var members []pb.NodeID
 	if c.engine.broadcaster != nil {
@@ -207,13 +203,7 @@ func (c *Context) collectSubscribers() []pb.NodeID {
 	var result []pb.NodeID
 
 	for key := range c.keys {
-		ls := c.engine.index.LoadDataInternal(key)
-		if ls == nil {
-			continue
-		}
-
-		ls.subMu.Lock()
-		for _, id := range ls.subscribers {
+		for _, id := range c.engine.PeerSubscribersInternal(key) {
 			if c.engine.broadcaster != nil && !slices.Contains(members, id) {
 				continue
 			}
@@ -222,10 +212,29 @@ func (c *Context) collectSubscribers() []pb.NodeID {
 				result = append(result, id)
 			}
 		}
-		ls.subMu.Unlock()
 	}
 
 	return result
+}
+
+// canCertify checks missing replies after fan-out. A send failure or an
+// ACK timeout alone says nothing about whether a subscriber is dead.
+func (e *Engine) canCertify(subscribers []pb.NodeID, responded map[uint64]bool) bool {
+	if len(responded) == len(subscribers)+1 {
+		return true
+	} // includes origin
+
+	if e.rttProvider == nil || !e.inMajorityPartition() {
+		return false
+	}
+
+	for _, peer := range subscribers {
+		if !responded[uint64(peer)] && !e.rttProvider.DeclaredDead(peer) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // competitionOutstanding covers the whole adjudicated competition, not just

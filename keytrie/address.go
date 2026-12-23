@@ -62,9 +62,9 @@ func InternalKey(key, internal string) string {
 	return address.String()
 }
 
-// splitInternalKey recognizes a complete internal address and returns borrowed
+// SplitInternalKey recognizes a complete internal address and returns borrowed
 // component views. Ordinary application APIs never auto-detect this format.
-func splitInternalKey(address string) (key, internal string, ok bool) {
+func SplitInternalKey(address string) (key, internal string, ok bool) {
 	if !strings.HasPrefix(address, internalKeyPrefix+addressMagic) || !strings.HasSuffix(address, addressMagic) {
 		return "", "", false
 	}

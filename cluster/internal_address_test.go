@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -43,36 +44,7 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 			}
 		}, source.NodeID(), target.NodeID())
 
-	var last effects.Tip
-
-	var envelope *pb.Effect
-
-	source.OnLocalEffect = func(tip effects.Tip, eff *pb.Effect) {
-		if eff.GetTxnBind() != nil {
-			last, envelope = tip, eff
-		}
-	}
-	tx := source.NewContext()
-	tx.BeginTx()
-
-	for _, entry := range []struct{ key, internal, value string }{
-		{address, address, "otter"}, {"counter", "", "one"},
-	} {
-		if err := tx.Emit(&pb.Effect{Key: []byte(entry.key), IKey: []byte(entry.internal), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
-			Op: pb.EffectOp_INSERT_OP, Collection: pb.CollectionKind_SCALAR, Merge: pb.MergeRule_LAST_WRITE_WINS,
-			Value: &pb.DataEffect_Raw{Raw: []byte(entry.value)},
-		}}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	if err := tx.Flush(); err != nil {
-		t.Fatal(err)
-	}
-
-	if envelope.GetTxnBind() == nil {
-		t.Fatal("expected transaction bind")
-	}
+	last, envelope := writeInternalTransaction(t, source, address)
 
 	wire, err := effects.MarshalEffect(envelope)
 	if err != nil {
@@ -90,7 +62,7 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 
 	visited := make(map[effects.Tip]bool)
 
-	if err := pms[1].FetchAncestry(address, last, []pb.NodeID{source.NodeID()}, func(effects.Tip) bool { return false }, func(tip effects.Tip, _ []byte, _ bool) error {
+	if err := pms[1].FetchAncestry(t.Context(), address, last, []pb.NodeID{source.NodeID()}, func(effects.Tip) bool { return false }, func(tip effects.Tip, _ []byte, _ bool) error {
 		visited[tip] = true
 
 		return nil
@@ -205,4 +177,116 @@ func TestInternalAddressCloudReconcileAndPin(t *testing.T) {
 	}
 
 	e.UnpinKeyInternal(address)
+}
+
+func writeInternalTransaction(t *testing.T, source *effects.Engine, address string) (effects.Tip, *pb.Effect) {
+	t.Helper()
+
+	var last effects.Tip
+
+	var envelope *pb.Effect
+
+	source.OnLocalEffect = func(tip effects.Tip, eff *pb.Effect) {
+		if eff.GetTxnBind() != nil {
+			last, envelope = tip, eff
+		}
+	}
+	tx := source.NewContext()
+	tx.BeginTx()
+
+	for _, entry := range []struct{ key, internal, value string }{
+		{address, address, "otter"}, {"counter", "", "one"},
+	} {
+		if err := tx.Emit(&pb.Effect{Key: []byte(entry.key), IKey: []byte(entry.internal), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
+			Op: pb.EffectOp_INSERT_OP, Collection: pb.CollectionKind_SCALAR, Merge: pb.MergeRule_LAST_WRITE_WINS,
+			Value: &pb.DataEffect_Raw{Raw: []byte(entry.value)},
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := tx.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	if envelope.GetTxnBind() == nil {
+		t.Fatal("expected transaction bind")
+	}
+
+	return last, envelope
+}
+
+func TestFetchColdTransactionEffect(t *testing.T) {
+	cfg := effects.EngineConfig{DataDir: t.TempDir()}
+	open := func() *effects.Engine {
+		e, err := effects.OpenEngine(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return e
+	}
+	source := open()
+	address := keytrie.InternalKey("animals", "root")
+	_, bind := writeInternalTransaction(t, source, address)
+
+	var ref *pb.EffectRef
+
+	for _, kb := range bind.GetTxnBind().GetKeys() {
+		if string(kb.GetKey()) == address {
+			ref = kb.GetNewTip()
+		}
+	}
+
+	if ref == nil {
+		t.Fatal("missing data tip")
+	}
+
+	want, err := NewEngineLogReader(source.EffectCache()).ReadEffect(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	peer := open()
+
+	t.Cleanup(func() {
+		if err := peer.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	pm := startNNodeCluster(t, []EffectHandler{&recordingHandler{}, &recordingHandler{}},
+		[]LogReader{newStaticLogReader(), NewEngineLogReader(peer.EffectCache())})[0]
+	before := peer.DiskReads()
+
+	if _, err := pm.FetchFromAny(ref, effects.PreferPeers); !errors.Is(err, effects.ErrEffectNotFound) {
+		t.Fatalf("cold ID-only fetch: %v", err)
+	}
+
+	if _, err := pm.FetchFromAnyForKey(keytrie.LogicalAddress(address), ref, effects.PreferPeers); !errors.Is(err, effects.ErrEffectNotFound) {
+		t.Fatalf("wrong namespace: %v", err)
+	}
+
+	if peer.DiskReads() != before {
+		t.Fatal("unrelated fetch read the graph")
+	}
+
+	for _, key := range []string{address, address, ""} {
+		got, err := pm.FetchFromAnyForKey(key, ref, effects.PreferPeers)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("fetch %q: got %d bytes, want %d, err=%v", key, len(got), len(want), err)
+		}
+	}
+
+	if n := peer.DiskReads() - before; n != 1 {
+		t.Fatalf("graph reads = %d, want 1", n)
+	}
+
+	missing := &pb.EffectRef{NodeId: ref.GetNodeId(), Offset: ref.GetOffset() + 100}
+	if _, err := pm.FetchFromAnyForKey(address, missing, effects.PreferPeers); !errors.Is(err, effects.ErrEffectNotFound) {
+		t.Fatalf("unknown ID: %v", err)
+	}
 }

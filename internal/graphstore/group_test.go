@@ -233,3 +233,112 @@ func TestReservationCommitMode(t *testing.T) {
 		})
 	}
 }
+
+// A stalled WAL commit must leave the preparation slots available to other
+// keys. Queue a full physical batch behind it through ordinary store admission.
+func TestPreparedKeysFillNextCommit(t *testing.T) {
+	s := openTest(t, t.TempDir())
+	putTest(t, s, "first", 0, []byte("previous"))
+
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	sh := s.shard("first")
+	entered, release := make(chan struct{}), make(chan struct{})
+
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+
+	sh.stage = func(key, phase string) {
+		if key == "first" && phase == "staged" {
+			close(entered)
+			<-release
+		}
+	}
+	appendValue := func(key string) *Completion {
+		c, err := s.Append(key, []Record{{ID: ID{1, 1}, Data: []byte(key)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return c
+	}
+	first := appendValue("first")
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first commit did not reach WAL staging")
+	}
+	// The writer is stalled inside a real SQL transaction for this key.
+	// Its previous manifest and extents can still serve a reader.
+	read := make(chan error, 1)
+
+	go func() {
+		rs, _, err := s.Read("first")
+		if err == nil && (len(rs) != 1 || string(rs[0].Data) != "previous") {
+			err = fmt.Errorf("read previous generation: %v", rs)
+		}
+
+		read <- err
+	}()
+
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader waited for the unpublished commit")
+	}
+
+	batch := make(map[string]*Completion)
+	for i := 0; len(batch) < metadataBatch; i++ {
+		key := fmt.Sprintf("other-%d", i)
+		if s.shard(key) == sh {
+			batch[key] = appendValue(key)
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		sh.group.Lock()
+		queued := len(sh.group.queue)
+		sh.group.Unlock()
+
+		if queued == len(batch) {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d of %d keys reached the commit queue", queued, len(batch))
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	for key, c := range batch {
+		if c.Ready() {
+			t.Fatalf("%s completed before commit", key)
+		}
+	}
+
+	unblock()
+
+	if err := first.Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	for key, c := range batch {
+		if err := c.Wait(); err != nil {
+			t.Fatal(err)
+		}
+
+		records, _, err := s.Read(key)
+		if err != nil || len(records) != 1 || string(records[0].Data) != key {
+			t.Fatalf("read %q after commit: %v %v", key, records, err)
+		}
+	}
+}

@@ -34,30 +34,45 @@ import (
 // *pb.RowWriteEffect) so fork-choice in effects/ can run predicate
 // conflict checks without importing sql/.
 //
-// collectTxnEffectsOnKey and hasPredicateConflict live here too so
-// the fork-choice refinement is one import away from its evaluator.
-
-// collectTxnEffectsOnKey walks backward from startTips through Deps,
-// pulling effects from the cache / log, and returns the observation
-// and row-write payloads whose TxnId matches txnID and whose Key
-// matches key. Walk is unbounded — long transactions have already
-// paid the cost of their own history; the log retains it either way
-// and chain compaction is handled by SnapshotEffects elsewhere.
-//
-// `allDeps` is used (not `eff.Deps` directly) so that when a start
-// tip is a TransactionalBindEffect, the bind's per-key NewTips are
-// also followed — entering the bind from its offset reaches the
-// tx's entire reachable history.
-func (e *Engine) collectTxnEffectsOnKey(txnID, key string, startTips ...Tip) (
-	obs []*pb.ObservationEffect, rw []*pb.RowWriteEffect,
-) {
-	return collectTxnEffects(txnID, key, func(t Tip) (*pb.Effect, error) { return e.getEffect(key, t) }, startTips...)
+// Per-key effects shared by admission, certification and reconstruction.
+type predicateEvidence struct {
+	obs              []*pb.ObservationEffect
+	rw               []*pb.RowWriteEffect
+	wholeRead, write bool
+	member           *pb.DataEffect // only a single explicitly scoped keyed write
 }
 
-func collectTxnEffects(txnID, key string, load func(Tip) (*pb.Effect, error), startTips ...Tip) (
-	obs []*pb.ObservationEffect, rw []*pb.RowWriteEffect,
-) {
+func (p *predicateEvidence) add(eff *pb.Effect) {
+	switch {
+	case eff.GetNoop() != nil:
+		p.wholeRead = true
+	case eff.GetObservation() != nil:
+		p.obs = append(p.obs, eff.GetObservation())
+	case eff.GetRowWrite() != nil:
+		p.rw = append(p.rw, eff.GetRowWrite())
+		p.write = true
+	case eff.GetData() != nil || eff.GetMeta() != nil:
+		d := eff.GetData()
+		if !p.write && eff.GetMemberScoped() && d.GetCollection() == pb.CollectionKind_KEYED {
+			p.member = d
+		} else {
+			p.member = nil
+		}
+
+		p.write = true
+	}
+}
+
+func (p predicateEvidence) reader() bool {
+	return !p.write && (p.wholeRead || len(p.obs) != 0)
+}
+
+// collectTxnEffects reads transaction-local effects using the caller's
+// selected history. A different transaction ID ends that branch.
+func collectTxnEffects(txnID, key string, load func(Tip) (*pb.Effect, error), startTips ...Tip) (result predicateEvidence) {
 	var zero Tip
+
+	complete := true
 
 	visited := make(map[Tip]bool, 16)
 
@@ -80,6 +95,8 @@ func collectTxnEffects(txnID, key string, load func(Tip) (*pb.Effect, error), st
 
 		eff, err := load(off)
 		if err != nil {
+			complete = false
+
 			continue
 		}
 		// A different TxnId terminates this branch — we've crossed
@@ -89,13 +106,7 @@ func collectTxnEffects(txnID, key string, load func(Tip) (*pb.Effect, error), st
 		}
 
 		if string(eff.GetIKey()) == key {
-			if o := eff.GetObservation(); o != nil {
-				obs = append(obs, o)
-			}
-
-			if w := eff.GetRowWrite(); w != nil {
-				rw = append(rw, w)
-			}
+			result.add(eff)
 		}
 		// Use allDeps so that starting from a bind walks its
 		// per-key NewTips, not just its top-level Deps.
@@ -107,66 +118,57 @@ func collectTxnEffects(txnID, key string, load func(Tip) (*pb.Effect, error), st
 		}
 	}
 
+	if !complete {
+		// Missing effects could include a whole-key observation.
+		result.member = nil
+	}
+
 	return
 }
 
-// hasPredicateEvidence reports whether we found any observation or
-// row-write for the tx on the key. Used by fork-choice to decide
-// whether predicate refinement applies — if either side has no
-// evidence, we fall back to the conservative shared-base conflict
-// (the tx touched the key for some other reason, such as a schema
-// change, which still needs abort semantics).
-func hasPredicateEvidence(obs []*pb.ObservationEffect, rw []*pb.RowWriteEffect) bool {
-	return len(obs) > 0 || len(rw) > 0
+func (order *nackOrder) hasPredicateConflict(ourTxnID, theirTxnID, key string, theirBindOffset Tip) (conflict bool, bothSidesHadEvidence bool) {
+	ours := collectTxnEffects(ourTxnID, key, order.nodes.load, order.ours)
+	theirs := collectTxnEffects(theirTxnID, key, order.nodes.load, theirBindOffset)
+
+	return predicateEvidenceConflict(ours, theirs)
 }
 
-// hasPredicateConflict returns true iff our tx's observations on key
-// match any of their row-writes, or vice versa. Both sides must
-// have evidence; otherwise false is returned and the caller should
-// treat shared-base as a conflict (conservative fallback). That
-// preserves the old behaviour for non-SQL consumers whose binds
-// don't emit observations / row-writes.
-//
-// Each side is identified by its txnID plus a set of startTips for
-// the walk — typically the bind's per-key NewTip(s) plus the bind
-// offset itself. Multiple tips are accepted so callers can pass
-// whatever they have locally without having to re-derive a single
-// canonical entry point.
-func (e *Engine) hasPredicateConflict(
-	ourTxnID, theirTxnID, key string,
-	ourStartTips, theirStartTips []Tip,
-) (conflict bool, bothSidesHadEvidence bool) {
-	ourObs, ourRW := e.collectTxnEffectsOnKey(ourTxnID, key, ourStartTips...)
-	theirObs, theirRW := e.collectTxnEffectsOnKey(theirTxnID, key, theirStartTips...)
-
-	return predicateEvidenceConflict(ourObs, ourRW, theirObs, theirRW)
-}
-
-func predicateEvidenceConflict(ourObs []*pb.ObservationEffect, ourRW []*pb.RowWriteEffect,
-	theirObs []*pb.ObservationEffect, theirRW []*pb.RowWriteEffect,
-) (conflict bool, bothSidesHadEvidence bool) {
-	if !hasPredicateEvidence(ourObs, ourRW) || !hasPredicateEvidence(theirObs, theirRW) {
+func predicateEvidenceConflict(ours, theirs predicateEvidence) (conflict bool, known bool) {
+	// NOOP records a whole-key read. A transaction can also write that
+	// same key, so classify the complete projection, not just its tip.
+	if ours.reader() && theirs.reader() {
+		return false, true
+	}
+	// Only point operations can use the keyed ID as their full predicate.
+	// Never narrow a whole-key observation or a mixed projection.
+	if ours.member != nil && theirs.member != nil && !ours.wholeRead && !theirs.wholeRead &&
+		len(ours.obs)+len(theirs.obs)+len(ours.rw)+len(theirs.rw) == 0 {
+		return bytes.Equal(ours.member.GetId(), theirs.member.GetId()), true
+	}
+	// Keep predicate refinement for explicit row observations and writes.
+	// An unqualified reader facing a writer falls back to key conflict.
+	if len(ours.obs)+len(ours.rw) == 0 || len(theirs.obs)+len(theirs.rw) == 0 {
 		return false, false
 	}
 
-	for _, o := range ourObs {
+	for _, o := range ours.obs {
 		if o.GetPredicate() == nil {
 			continue
 		}
 
-		for _, w := range theirRW {
+		for _, w := range theirs.rw {
 			if predicateMatches(o.GetPredicate(), w) {
 				return true, true
 			}
 		}
 	}
 
-	for _, o := range theirObs {
+	for _, o := range theirs.obs {
 		if o.GetPredicate() == nil {
 			continue
 		}
 
-		for _, w := range ourRW {
+		for _, w := range ours.rw {
 			if predicateMatches(o.GetPredicate(), w) {
 				return true, true
 			}

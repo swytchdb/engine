@@ -13,6 +13,8 @@ const BoundedBatchingEnabled = false
 // batches. The first batch on an idle container has no one to gather with.
 type batchDispatch struct {
 	mu          sync.Mutex
+	ready       []func()
+	active      int
 	outstanding int
 	gathering   *dispatchWindow
 }
@@ -91,4 +93,43 @@ func (d *batchDispatch) finish() {
 	d.mu.Lock()
 	d.outstanding--
 	d.mu.Unlock()
+}
+
+// Each shard can have one metadata batch committing and another preparing.
+// Other admitted keys stay in the queue, charged to their admission lanes.
+// Only the scheduler bookkeeping is shared; key work runs outside the lock.
+func (s *batchDispatch) schedule(job func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.active < 2*metadataBatch {
+		s.active++
+		go s.run(job)
+
+		return
+	}
+
+	s.ready = append(s.ready, job)
+}
+
+func (s *batchDispatch) run(job func()) {
+	for {
+		job()
+		s.mu.Lock()
+		if len(s.ready) == 0 {
+			s.active--
+			s.mu.Unlock()
+
+			return
+		}
+
+		job = s.ready[0]
+		s.ready[0] = nil
+
+		s.ready = s.ready[1:]
+		if len(s.ready) == 0 {
+			s.ready = nil
+		}
+		s.mu.Unlock()
+	}
 }

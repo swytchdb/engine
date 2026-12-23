@@ -45,6 +45,8 @@ import (
 type RuntimeConfig struct {
 	// DataDir enables the engine's disk tier for retained causal history.
 	DataDir string
+	// ForceStart allows recovery after an unclean shutdown.
+	ForceStart bool
 	// MemoryLimit caps effects-engine memory at a fixed byte count.
 	// Mutually exclusive with MemoryLimitPercent — set one or the
 	// other. Forwarded to effects.EngineConfig.
@@ -128,6 +130,7 @@ type RuntimeConfig struct {
 // Fields are exported so transport code can wire additional
 // notifications onto the engine (e.g. redis subscription callbacks).
 type Runtime struct {
+	ingress     *cluster.EngineEffectHandler
 	Engine      *effects.Engine
 	PeerManager *cluster.PeerManager
 	Beacon      *Beacon
@@ -161,6 +164,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 	engine, err := effects.OpenEngine(ctx, effects.EngineConfig{
 		BuildVersion:       cluster.Version,
 		DataDir:            cfg.DataDir,
+		ForceStart:         cfg.ForceStart,
 		NodeID:             pb.NewNodeID(),
 		DefaultMode:        effects.SafeMode,
 		MemoryLimit:        cfg.MemoryLimit,
@@ -263,7 +267,8 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		TLSPassphrase: passphrase,
 	}
 
-	pm, err := cluster.NewPeerManager(peerCfg, cluster.NewEngineEffectHandler(engine), cluster.NewEngineLogReader(engine.EffectCache()))
+	rt.ingress = cluster.NewEngineEffectHandler(engine)
+	pm, err := cluster.NewPeerManager(peerCfg, rt.ingress, cluster.NewEngineLogReader(engine.EffectCache()))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create peer manager: %w", err)
 	}
@@ -276,7 +281,13 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 
 	engine.SetBroadcaster(pm)
 
-	if err := pm.Start(ctx); err != nil {
+	peerCtx := ctx
+	if engine.Durable() {
+		// A shutdown signal cancels the caller before Stop can checkpoint.
+		// PeerManager.Stop owns transport cancellation for durable participants.
+		peerCtx = context.WithoutCancel(ctx)
+	}
+	if err := pm.Start(peerCtx); err != nil {
 		return nil, fmt.Errorf("failed to start peer manager: %w", err)
 	}
 
@@ -360,12 +371,18 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 	return rt, nil
 }
 
-// Stop tears down the beacon, cloud sync, peer manager, and engine in the
-// order that avoids use-after-close races (beacon before PM because beacon
-// calls into PM; beacon before cloud sync so the departure REMOVE effect can
-// still reach the upload outbox; PM before engine because broadcast close
-// paths reference the engine).
-func (r *Runtime) Stop() error {
+// Stop drains replication before checkpointing. Durable nodes can still
+// acquire and serve history until the final checkpoint attempt completes.
+func (r *Runtime) Stop() error { return r.stop(false) }
+
+// Leave permanently relinquishes membership and closes this runtime. A retired
+// data directory cannot be reopened as a member. Use Stop for a restart.
+func (r *Runtime) Leave() error { return r.stop(true) }
+
+func (r *Runtime) stop(leave bool) error {
+	started := time.Now()
+
+	var departure error
 	// Drain an in-flight AsyncJoin first: b.Start touches the peer manager
 	// and engine, so it must fully return before we tear those down. No-op
 	// when AsyncJoin was false (joinCancel nil, joinWG empty).
@@ -380,32 +397,47 @@ func (r *Runtime) Stop() error {
 	}
 
 	if r.Beacon != nil {
-		r.Beacon.Stop()
+		departure = r.Beacon.stop(leave)
 		r.Beacon = nil
 	}
 
-	if r.CloudSync != nil {
-		r.CloudSync.Stop()
-		r.CloudSync = nil
+	disconnect := func() {
+		if r.CloudSync != nil {
+			r.CloudSync.Stop()
+			r.CloudSync = nil
+		}
+		if r.PeerManager != nil {
+			r.PeerManager.Stop()
+			r.PeerManager = nil
+		}
 	}
-
-	if r.PeerManager != nil {
-		r.PeerManager.Stop()
-		r.PeerManager = nil
-	}
-
 	if r.Engine == nil {
-		return nil
+		disconnect()
+		return departure
+	}
+	durable, id := r.Engine.Durable(), r.Engine.NodeID()
+	var err error
+	if durable {
+		if r.ingress != nil {
+			r.ingress.Quiesce()
+		}
+		slog.Info("replication quiesced", "node_id", id, "leave", leave, "elapsed", time.Since(started), "error", departure)
+		err = r.Engine.CloseWithDisconnect(disconnect)
+	} else {
+		disconnect()
+		err = r.Engine.Close()
+	}
+	if durable {
+		slog.Info("durable shutdown finished", "node_id", id, "elapsed", time.Since(started), "ok", err == nil && departure == nil)
 	}
 
-	err := r.Engine.Close()
 	r.Engine = nil
 
 	if err != nil {
-		return fmt.Errorf("close engine: %w", err)
+		return errors.Join(departure, fmt.Errorf("close engine: %w", err))
 	}
 
-	return nil
+	return departure
 }
 
 // SetForwardHandler wires the transport's ForwardHandler into the

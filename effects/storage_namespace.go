@@ -38,7 +38,7 @@ func (e *Engine) loadStorageNamespace(dir string) error {
 				return err
 			}
 
-			state, _, err := e.reconstructWithView(key, tips, "", false, &snapshotReadView{historical: true})
+			state, _, err := e.reconstructWithView(key, tips, "", &snapshotReadView{historical: true})
 			if err != nil {
 				return err
 			}
@@ -67,7 +67,11 @@ func (e *Engine) loadStorageNamespace(dir string) error {
 // The engine directory lock serializes upgrades. Publish the selection before
 // admitting writes, including when reopening after an interrupted upgrade.
 func writeStorageNamespace(dir string, data []byte) error {
-	path := filepath.Join(dir, "namespace")
+	return writeTierFile(dir, "namespace", data)
+}
+
+func writeTierFile(dir, name string, data []byte) error {
+	path := filepath.Join(dir, name)
 
 	f, err := os.OpenFile(path+".tmp", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {

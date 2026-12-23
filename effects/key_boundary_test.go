@@ -359,7 +359,9 @@ func TestBoundaryAuditBinaryApplicationSubscription(t *testing.T) {
 		}
 	}
 
-	e.dropSubscription(internal)
+	if err := e.dropSubscription(internal); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, ok := e.subscription(internal); ok {
 		t.Fatal("internal subscription survived teardown")
@@ -367,5 +369,57 @@ func TestBoundaryAuditBinaryApplicationSubscription(t *testing.T) {
 
 	if _, ok := e.subscription(application); !ok {
 		t.Fatal("internal teardown removed binary application subscription")
+	}
+}
+
+type replicationAddressProbe struct {
+	mockBroadcaster
+
+	keys []string
+	tips []Tip
+}
+
+func (b *replicationAddressProbe) FetchFromAnyForKey(key string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+	b.keys = append(b.keys, key)
+	b.tips = append(b.tips, r(ref))
+
+	return nil, ErrEffectNotFound
+}
+
+func TestReplicationNackUsesSentAddressWithoutResidentOrigin(t *testing.T) {
+	internal := keytrie.InternalKey("main", "a")
+	for _, key := range []string{internal, logicalAddress(internal)} {
+		e := auditEngine(t)
+		if err := e.SubscribeInternal(key); err != nil {
+			t.Fatal(err)
+		}
+
+		b := &replicationAddressProbe{}
+		e.SetBroadcaster(b)
+		// Both graphs have identical wire keys. Only the original request
+		// carries the address. Its effect is deliberately absent from the pool.
+		origin := Tip{uint64(e.nodeID), 123456}
+		other := Tip{7, 42}
+		eff := addressedValue(key, "value")
+
+		data, err := MarshalEffect(eff)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sent := BuildOffsetNotify(e.nodeID, origin, eff, data, nil)
+
+		reply := &pb.NackNotify{
+			Key: []byte(internal), Conflicting: toPbRef(origin),
+			Tips:       toPbRefs([]Tip{origin, other}),
+			TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(origin)}, {Ref: toPbRef(other)}},
+		}
+		if err := e.HandleReplicationNacks(sent, []*pb.NackNotify{reply}); err != nil {
+			t.Fatal(err)
+		}
+
+		if !slices.Equal(b.keys, []string{key}) || !slices.Equal(b.tips, []Tip{other}) {
+			t.Fatalf("requested %q %v, want only %q %v", b.keys, b.tips, key, other)
+		}
 	}
 }

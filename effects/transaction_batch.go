@@ -30,6 +30,14 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 		return nil, fmt.Errorf("transaction bind hash mismatch")
 	}
 
+	// The header identifies the bind before the first record arrives. Never
+	// wait on another producer here. A rejected or truncated batch must let
+	// closure retry without publishing anything from the header.
+	root := r(notify.GetOrigin())
+	if load, owner := e.beginAncestry(root, ""); owner {
+		defer e.endAncestry(root, load, nil)
+	}
+
 	records := make(map[Tip]*pb.Effect)
 
 	var order []Tip
@@ -46,7 +54,7 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 		}
 
 		tip := r(record.GetRef())
-		if _, duplicate := records[tip]; duplicate || tip == r(notify.GetOrigin()) {
+		if _, duplicate := records[tip]; duplicate || tip == root {
 			return fmt.Errorf("duplicate transaction record %v", tip)
 		}
 
@@ -83,20 +91,18 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 
 	for _, tip := range order {
 		eff := records[tip]
-		if err := e.putIngested(tip, eff); err != nil {
-			return nil, err
-		}
+		e.observeTemporal(tip, eff, true)
 
 		if eff.GetNoop() == nil && e.isServed(eff.GetIKey()) {
 			e.pendingTxTips.Store(tip, fromPbRefs(eff.GetDeps()))
 		}
 
+		e.receivedEffect(tip)
+
 		if sub := eff.GetSubscription(); sub != nil && eff.GetNodeId() != uint64(e.nodeID) {
 			key := string(eff.GetIKey())
-			if sub.GetUnsubscribe() {
-				e.removePeerSubscriber(key, pb.NodeID(eff.GetNodeId()))
-			} else {
-				e.addPeerSubscriber(key, pb.NodeID(eff.GetNodeId()))
+			if err := e.changePeer(key, pb.NodeID(eff.GetNodeId()), !sub.GetUnsubscribe()); err != nil {
+				return nil, err
 			}
 		}
 	}

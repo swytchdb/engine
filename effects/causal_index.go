@@ -36,7 +36,7 @@ import (
 // one full ancestor set per transaction with O(vertices * chains) integers;
 // chains can be reused after branches merge, even across different writers.
 type causalIndex struct {
-	engine *Engine
+	losses recordedLosses
 	key    string
 	load   func(Tip) (*pb.Effect, error)
 	ids    map[Tip]int
@@ -54,13 +54,22 @@ type causalNode struct {
 	seq   int
 }
 
-func newCausalIndex(e *Engine, key string) *causalIndex {
-	return &causalIndex{engine: e, key: key, ids: make(map[Tip]int), load: func(t Tip) (*pb.Effect, error) { return e.getEffect(key, t) }}
+// A read can compare only the effects selected by discovery. A missing
+// vertex is an endpoint, never a request to hydrate additional ancestry.
+type evidenceGraph map[Tip]*pb.Effect
+
+func (g evidenceGraph) load(t Tip) (*pb.Effect, error) { return g[t], nil }
+
+func (g evidenceGraph) ancestry(key string) *causalIndex {
+	return &causalIndex{key: key, ids: make(map[Tip]int), load: g.load}
 }
 
 func (c *causalIndex) deps(eff *pb.Effect) []*pb.EffectRef {
 	for _, kb := range eff.GetTxnBind().GetKeys() {
 		if string(kb.GetKey()) == c.key {
+			if c.losses.rejected(eff) && len(kb.GetConsumedTips()) > 0 {
+				return kb.GetConsumedTips()
+			}
 			return []*pb.EffectRef{kb.GetNewTip()}
 		}
 	}

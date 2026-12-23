@@ -20,6 +20,10 @@ import (
 )
 
 type diskTier struct {
+	checkpointDir   string
+	offsetLimit     uint64
+	registered      atomic.Bool
+	retired         atomic.Bool
 	legacyNamespace string // immutable physical prefix for upgraded stores
 	store           *graphstore.Store
 	builder         graphstore.Builder
@@ -29,19 +33,28 @@ type diskTier struct {
 	unavailable     atomic.Uint64
 	readFailures    atomic.Uint64
 	policy          redundancyPolicy
-	noEvictionSince time.Time // accessed only by the governor
 }
 
-func (t *diskTier) close() error {
-	var err error
+func (t *diskTier) close(err error) error {
 	if t.store != nil {
-		err = t.store.Close()
+		started := time.Now()
+		closeErr := t.store.Close()
+		slog.Info("graph store closed", "elapsed", time.Since(started), "error", closeErr)
+		err = errors.Join(err, closeErr)
 	}
 
+	// Only a fully opened engine can certify a successful shutdown. In
+	// particular, cleanup after refused recovery must leave the marker intact.
+	if err == nil && t.checkpointDir != "" {
+		dir := filepath.Dir(t.checkpointDir)
+		if err = os.Remove(filepath.Join(dir, "participant.running")); err == nil {
+			err = graphstore.SyncDirectory(dir)
+		}
+	}
 	return errors.Join(err, t.lock.Close())
 }
 
-func (e *Engine) openGraphTier(ctx context.Context, dir string) error {
+func (e *Engine) openGraphTier(ctx context.Context, dir string, forceStart bool) error {
 	lock, err := graphstore.LockEngineDirectory(dir)
 	if err != nil {
 		return err
@@ -50,8 +63,27 @@ func (e *Engine) openGraphTier(ctx context.Context, dir string) error {
 	t := &diskTier{lock: lock, builder: e.buildGraph, active: make(map[*leafState]*tierChange)}
 	e.tier = t
 
+	// A crash can leave a valid but stale graph and an older inventory.
+	// Check before migration can create a replacement directory or identity.
+	if marker, err := os.Lstat(filepath.Join(dir, "participant.running")); err == nil {
+		if !marker.Mode().IsRegular() {
+			return fmt.Errorf("%w: invalid shutdown marker", errIncompleteParticipant)
+		}
+		if !forceStart {
+			return fmt.Errorf("%w: previous shutdown did not complete (use -force-start to attempt recovery)", errIncompleteParticipant)
+		}
+		slog.Warn("FORCE START: clean shutdown verification overridden, checkpoint may be stale", "data_dir", dir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
 	path := filepath.Join(dir, "graphs")
+	fresh := false
 	if _, err = os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		if forceStart {
+			return fmt.Errorf("%w: force-start requires an existing graph store", errIncompleteParticipant)
+		}
+		fresh = true
 		if err = e.migrateGraphs(ctx, dir, path); err != nil {
 			return err
 		}
@@ -68,12 +100,15 @@ func (e *Engine) openGraphTier(ctx context.Context, dir string) error {
 		return err
 	}
 
+	graphs := 0
+
 	err = t.store.Inventory(ctx, func(address string, tips []Tip) error {
 		key := unpackStorageAddress(address)
 		if address != t.storageAddress(key) {
 			return nil
 		}
 
+		graphs++
 		frontier := e.index.ContainsInternal(key)
 
 		migrated := frontier != nil
@@ -93,6 +128,12 @@ func (e *Engine) openGraphTier(ctx context.Context, dir string) error {
 		return err
 	}
 
+	if err := e.restoreParticipant(path, fresh); err != nil {
+		return err
+	}
+
+	slog.Info("durable inventory restored", "node_id", e.nodeID, "registered", e.Registered(), "graphs", graphs, "local_subscriptions", e.subscriptions.Size())
+
 	e.effectCache.loadGraph = e.loadColdGraph
 	e.index.SetFrontierObserver(e.observeStorageFrontier)
 	e.setStoragePeerSource(e.broadcaster)
@@ -110,10 +151,19 @@ func (e *Engine) observeStorageFrontier(key string, ls *leafState, deleted bool)
 	}
 
 	if deleted {
-		e.tier.policy.forget(key)
+		if e.index.ContainsInternal(key) == nil {
+			e.tier.policy.forget(key)
+		}
+		// The trie releases its lock before notifying us. A new incarnation
+		// can already have published by the time this deletion reaches storage.
+		_, _ = e.tier.store.DeleteIf(e.tier.storageAddress(key), func() bool {
+			return e.index.ContainsInternal(key) == nil
+		})
+
+		return
 	}
 
-	if deleted || e.tier.policy.requires(key) {
+	if e.tier.policy.requires(key) {
 		e.scheduleGraph(key, false)
 	}
 }
@@ -186,7 +236,7 @@ func (e *Engine) scheduleGraph(key string, full bool) {
 	_ = e.tier.store.TryUpdate(e.tier.storageAddress(key), full, e.tier.builder)
 }
 
-// Inspect only the resident region newer than the physical frontier. A cut
+// Inspect the region newer than the physical frontier. A cut
 // selected by engine compaction starts a replacement generation. Missing
 // required input abandons this particular opportunity to store the graph.
 func (e *Engine) buildGraph(address string, base []Tip, full bool) (*graphstore.Update, error) {
@@ -196,7 +246,7 @@ func (e *Engine) buildGraph(address string, base []Tip, full bool) (*graphstore.
 func (e *Engine) collectGraph(key string, base []Tip, full, legacy bool) (*graphstore.Update, error) {
 	frontier := e.index.ContainsInternal(key)
 	if frontier == nil {
-		return &graphstore.Update{Delete: true}, nil
+		return nil, nil
 	}
 
 	ls, _ := e.index.LoadOrStoreDataInternal(key, &leafState{})
@@ -228,19 +278,46 @@ func (e *Engine) collectGraph(key string, base []Tip, full, legacy bool) (*graph
 			}
 		}
 	}}
-	update.WriteRecords = func(emit func(graphstore.Record) error) error {
-		return e.writeGraphRecords(key, frontier.Tips(), base, full, legacy, emit)
+	update.WriteRecords = func(emit func(graphstore.Record) error, shared graphstore.SharedEmitter) error {
+		return e.writeGraphRecords(key, frontier.Tips(), base, full, legacy, emit, shared)
 	}
 
 	return update, nil
 }
 
-func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bool, emit func(graphstore.Record) error) error {
-	seen := make(map[Tip]struct{})
+// graphGap identifies a required input after the physical writer exhausts
+// resident records and this key's on-disk generation.
+type graphGap struct {
+	missing Tip
+	cause   error
+}
 
-	stack := slices.Clone(tips)
+func (g *graphGap) Error() string { return g.cause.Error() }
+func (g *graphGap) Unwrap() error { return g.cause }
+
+func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bool, emit func(graphstore.Record) error, shared graphstore.SharedEmitter) error {
+	seen := make(map[Tip]struct{})
+	var stored map[Tip][]byte
+	var losses recordedLosses
+
+	// Carry the edge that queued each dependency so a failed publication
+	// can identify the exact gap without another traversal or a peer fetch.
+	type edge struct {
+		id, successor Tip
+		source        *pb.Effect
+		root          bool
+		foreign       bool
+	}
+
+	stack := make([]edge, len(tips))
+	for i, t := range tips {
+		stack[i].id = t
+	}
+
 	for len(stack) > 0 {
-		id := stack[len(stack)-1]
+		step := stack[len(stack)-1]
+		id := step.id
+		stack[len(stack)-1] = edge{}
 		stack = stack[:len(stack)-1]
 
 		if _, ok := seen[id]; ok {
@@ -253,42 +330,97 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 		}
 
 		v := e.effectCache.getVertex(id)
-		if v == nil {
+		if v == nil && stored == nil && !legacy {
+			// A resident bind can lead into a nonresident projection. Read
+			// only this key's published generation, once, without re-admission.
+			records, err := e.tier.store.ReadForUpdate(e.tier.storageAddress(key))
+			if err != nil {
+				return err
+			}
+			stored = make(map[Tip][]byte, len(records))
+			for _, rec := range records {
+				stored[rec.ID] = rec.Data
+			}
+		}
+
+		var eff *pb.Effect
+		var root bool
+		if v != nil {
+			eff, root = v.eff, v.root()
+		} else if data, ok := stored[id]; ok {
+			if !full {
+				// Appending retains the published records in place.
+				continue
+			}
+			eff = new(pb.Effect)
+			if err := UnmarshalEffect(data, eff); err != nil {
+				return err
+			}
+		} else if step.foreign && (!e.effectCache.ownsCreation(key, step.successor) || stored[step.successor] != nil) {
+			delete(seen, id) // a separate path can still require this record
+			// A locally published decision on an unowned projection only
+			// attests to the outcome. It does not claim the previous value.
+			continue
+		} else {
 			e.tier.unavailable.Add(1)
 
-			return graphstore.ErrIncomplete
+			return &graphGap{missing: id, cause: fmt.Errorf("%w: key=%q tips=%v base=%v replace=%t missing=%v successor=%v kind=%T state=%t root=%t visited=%d",
+				graphstore.ErrIncomplete, key, tips, base, full, id, step.successor, step.source.GetKind(),
+				step.source.GetSnapshot().GetState() != nil, step.root, len(seen))}
 		}
 
-		data, err := e.effectCache.MarshalEffect(v.eff)
+		encode := func() ([]byte, error) {
+			if v == nil {
+				return stored[id], nil
+			}
+			return e.effectCache.MarshalEffect(eff)
+		}
+		var err error
+		if len(eff.GetTxnBind().GetKeys()) > 1 {
+			err = shared(id, encode)
+		} else {
+			var data []byte
+
+			data, err = encode()
+			if err == nil {
+				err = emit(graphstore.Record{ID: id, Data: data})
+			}
+		}
+
 		if err != nil {
-			return err
-		}
-
-		if err := emit(graphstore.Record{ID: id, Data: data}); err != nil {
 			return err
 		}
 		// A root permits a missing predecessor. Keep other retained branches
 		// when their creation reference for this key still exists. In the released
 		// format state snapshots supply the boundary after physical reclamation.
-		boundary := v.root() || legacy && v.eff.GetSnapshot().GetState() != nil
-		for ref := range keyDeps(key, v.eff) {
+		boundary := root || legacy && snapshotStateFor(eff, "") != nil
+		losses.observe(eff)
+		foreign := v != nil && losses.rejected(eff) && len(v.bindKeys[key].GetConsumedTips()) > 0 &&
+			!e.isServed([]byte(key))
+		for ref := range losses.deps(key, eff) {
 			child := r(ref)
 			if child == (Tip{}) {
 				continue
 			}
 
-			if boundary {
-				next := e.effectCache.getVertex(child)
-				if next == nil {
+			// As in readGraph, the package defines the retained bottom of a
+			// disk-only vertex, even if a sibling owns older history in RAM.
+			if v == nil {
+				if _, ok := stored[child]; !ok {
 					continue
 				}
-
-				if !e.effectCache.ownsCreation(key, child) {
+			} else if boundary {
+				if e.effectCache.getVertex(child) == nil || !e.effectCache.ownsCreation(key, child) {
+					// Migrated graphs stay resident and skip readGraph. Preserve
+					// the same retained boundary for their next publication.
+					if legacy && !root {
+						v.markRoot()
+					}
 					continue
 				}
 			}
 
-			stack = append(stack, child)
+			stack = append(stack, edge{id: child, successor: id, source: eff, root: root, foreign: foreign})
 		}
 	}
 
@@ -395,7 +527,18 @@ func (e *Engine) hydrate(key string, peers bool) error {
 }
 
 func (e *Engine) readGraph(key string, ls *leafState) error {
-	records, _, err := e.tier.store.Read(e.tier.storageAddress(key))
+	// Keep the immutable object returned by the pool until ordinary admission
+	// associates it with this key, even if its previous owner is evicted.
+	ids := make(map[Tip]*pb.Effect)
+
+	records, _, err := e.tier.store.ReadWithResident(e.tier.storageAddress(key), func(id Tip) bool {
+		eff, ok := e.effectCache.Get(id)
+		if ok {
+			ids[id] = eff
+		}
+
+		return ok
+	})
 	if err != nil {
 		return err
 	}
@@ -409,23 +552,33 @@ func (e *Engine) readGraph(key string, ls *leafState) error {
 	}
 	// The package's identities identify dependencies outside the retained
 	// bottom, even when another key still owns a shared dependency in the pool.
-	ids := make(map[Tip]struct{}, len(records))
+	var losses recordedLosses
 	for _, rec := range records {
-		ids[rec.ID] = struct{}{}
+		eff := ids[rec.ID]
+		if eff == nil {
+			eff = new(pb.Effect)
+			if err := UnmarshalEffect(rec.Data, eff); err != nil {
+				return err
+			}
+			ids[rec.ID] = eff
+		}
+		losses.observe(eff)
 	}
 
 	owns := func(k []byte) bool { return string(k) == key }
 
 	for _, rec := range records {
-		eff := new(pb.Effect)
-		if err := UnmarshalEffect(rec.Data, eff); err != nil {
-			return err
-		}
-
+		eff := ids[rec.ID]
 		if err := e.effectCache.put(rec.ID, eff, true, owns); err != nil {
 			return err
 		}
 
+		// A rejected proposal is not a physical reclamation boundary.
+		if losses.rejected(eff) {
+			if v := e.effectCache.getVertex(rec.ID); v != nil && len(v.bindKeys[key].GetConsumedTips()) > 0 {
+				continue
+			}
+		}
 		for ref := range keyDeps(key, eff) {
 			if _, ok := ids[r(ref)]; !ok {
 				if v := e.effectCache.getVertex(rec.ID); v != nil {
@@ -518,24 +671,73 @@ func (e *Engine) SyncStorage() error {
 		return nil
 	}
 
-	if err := e.tier.store.Sync(); err != nil {
+	started := time.Now()
+	pending, bytes := e.tier.store.Outstanding()
+	slog.Info("draining graph writes", "node_id", e.nodeID, "pending", pending, "bytes", bytes)
+	err := e.tier.store.Sync()
+	slog.Info("graph drain finished", "node_id", e.nodeID, "elapsed", time.Since(started), "error", err)
+
+	if err != nil {
 		return err
 	}
 
-	var result error
+	started = time.Now()
 
-	for _, key := range e.index.KeysInternal() {
-		err := e.persistKey(context.Background(), key, true)
+	var (
+		result                             error
+		published, covered, absent, failed int
+	)
+
+	keys := e.index.KeysInternal()
+	for _, key := range keys {
+		status, err := e.syncKey(key)
 		if err != nil {
+			failed++
+
+			slog.Error("graph sync failed", "node_id", e.nodeID, "key", key, "error", err)
 			result = errors.Join(result, err)
 
 			if e.tier.store.Err() != nil {
 				break
 			}
+		} else {
+			switch status {
+			case graphCovered:
+				covered++
+			case graphAbsent:
+				absent++
+			case graphPublished:
+				published++
+			}
 		}
 	}
 
+	slog.Info("graph sync finished", "node_id", e.nodeID, "keys", len(keys), "published", published,
+		"covered", covered, "absent", absent, "failed", failed, "elapsed", time.Since(started))
+
 	return result
+}
+
+// syncKey runs outside the graph writer. A failed publication releases its
+// writer before we acquire a missing effect. Keep acquired records pinned
+// across retries, even when a subsequent gap is on the same path.
+func (e *Engine) syncKey(key string) (graphStatus, error) {
+	var pins []Tip
+	defer func() {
+		for _, id := range pins {
+			e.effectCache.Decref(id)
+		}
+	}()
+	for {
+		status, err := e.persistKeyStatus(context.Background(), key, true)
+		var gap *graphGap
+		if err == nil || e.broadcaster == nil || !errors.As(err, &gap) || slices.Contains(pins, gap.missing) {
+			return status, err
+		}
+		if _, fetchErr := e.getEffectWithPins(key, gap.missing, &pins); fetchErr != nil {
+			return status, errors.Join(err, fetchErr)
+		}
+	}
 }
 
 func (e *Engine) DiskReads() uint64 {
@@ -576,24 +778,42 @@ func (e *Engine) EvictResidentBatch(limit int) int {
 }
 
 // persistKey waits only for this key's physical batch. The caller holds no protocol locks.
-func (e *Engine) persistKey(ctx context.Context, key string, full bool) error {
+func (e *Engine) persistKey(ctx context.Context, key string) error {
+	_, err := e.persistKeyStatus(ctx, key, false)
+
+	return err
+}
+
+type graphStatus uint8
+
+const (
+	graphAbsent graphStatus = iota
+	graphCovered
+	graphPublished
+)
+
+func (e *Engine) persistKeyStatus(ctx context.Context, key string, full bool) (graphStatus, error) {
 	if err := e.tier.store.Err(); err != nil {
-		return err
+		return 0, err
 	}
 
 	ls := e.index.LoadDataInternal(key)
 
 	frontier := e.index.ContainsInternal(key)
-	if frontier == nil || ls != nil && ls.covered.Load() == frontier {
-		return nil
+	if frontier == nil {
+		return graphAbsent, nil
+	}
+
+	if ls != nil && ls.covered.Load() == frontier {
+		return graphCovered, nil
 	}
 
 	address := e.tier.storageAddress(key)
 
 	batch, err := e.tier.store.UpdateKey(address, full, e.tier.builder)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	return batch.WaitContext(ctx)
+	return graphPublished, batch.WaitContext(ctx)
 }

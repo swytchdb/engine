@@ -71,20 +71,22 @@ func (c *Completion) Wait() error {
 }
 
 type request struct {
-	key       string
-	records   []Record
-	remove    []ID
-	tips      []ID
-	build     Builder
-	full      bool
-	kind      byte
-	published bool
-	idleOnly  bool
-	bytes     int64
+	key          string
+	records      []Record
+	remove       []ID
+	tips         []ID
+	shouldDelete func() bool
+	build        Builder
+	full         bool
+	kind         byte
+	published    bool
+	idleOnly     bool
+	bytes        int64
 }
 type shard struct {
 	dispatch     batchDispatch
-	db           *sql.DB
+	db           *sql.DB // mutation preparation and manifest commits
+	readers      *sql.DB // foreground graph reads and inventory
 	reservations *sql.DB
 	data         *os.File
 	// Optional fault-injection observer used by crash/concurrency tests.
@@ -102,28 +104,28 @@ func (sh *shard) checkpoint(key, phase string) {
 }
 
 type keyWork struct {
-	window     *dispatchWindow
-	mu         sync.RWMutex
-	queue      []request
-	completion *Completion
-	requests   int
-	charged    int64
-	running    bool
-	readers    int
+	window        *dispatchWindow
+	extentReaders sync.RWMutex
+	queue         []request
+	completion    *Completion
+	requests      int
+	charged       int64
+	running       bool
+	readers       int
 }
 type Store struct {
-	lock    *os.File
-	shards  []shard
-	gate    sync.RWMutex // explicit shutdown/fences versus admission
-	closed  bool
-	lanes   [admissionLanes]lane
-	pending sync.WaitGroup
-	failure atomic.Pointer[storeError]
-	queued  atomic.Int64
-	reads   atomic.Uint64
-	skipped atomic.Uint64
-	failed  atomic.Uint64
-	workers chan struct{}
+	lock         *os.File
+	shards       []shard
+	gate         sync.RWMutex // explicit shutdown/fences versus admission
+	closed       bool
+	lanes        [admissionLanes]lane
+	pending      sync.WaitGroup
+	failure      atomic.Pointer[storeError]
+	queued       atomic.Int64
+	reads        atomic.Uint64
+	skipped      atomic.Uint64
+	failed       atomic.Uint64
+	prepareSlots chan struct{}
 }
 
 // lane owns only active keys. Its bounded admission budget includes in-flight I/O.
@@ -177,7 +179,7 @@ func open(dir string, containers int) (*Store, error) {
 		return nil, err
 	}
 
-	s := &Store{workers: make(chan struct{}, 16), lock: lock, shards: make([]shard, containers)}
+	s := &Store{prepareSlots: make(chan struct{}, 16), lock: lock, shards: make([]shard, containers)}
 	for i := range s.lanes {
 		l := &s.lanes[i]
 		l.space = sync.NewCond(l)
@@ -198,7 +200,7 @@ func open(dir string, containers int) (*Store, error) {
 			var version int
 
 			err = sh.db.QueryRow("PRAGMA user_version").Scan(&version)
-			if err == nil && version != 0 && version != 1 {
+			if err == nil && (version < 0 || version > 2) {
 				err = fmt.Errorf("unsupported graph store version %d", version)
 			}
 
@@ -212,7 +214,13 @@ CREATE INDEX IF NOT EXISTS free_size ON free(capacity,offset);
 CREATE TABLE IF NOT EXISTS allocator (id INTEGER PRIMARY KEY CHECK(id=1), next INTEGER NOT NULL);
 INSERT OR IGNORE INTO allocator VALUES(1,0);
 CREATE TABLE IF NOT EXISTS deltas (key BLOB NOT NULL, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(key,epoch,seq)) WITHOUT ROWID;
-PRAGMA user_version=1;
+CREATE TABLE IF NOT EXISTS shared_effects (id BLOB PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS shared_refs (key BLOB NOT NULL, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY(key,epoch,seq)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS refs_by_effect ON shared_refs(id);
+CREATE TRIGGER IF NOT EXISTS release_shared AFTER DELETE ON shared_refs BEGIN
+ DELETE FROM shared_effects WHERE id=OLD.id AND NOT EXISTS (SELECT 1 FROM shared_refs WHERE id=OLD.id);
+END;
+PRAGMA user_version=2;
 COMMIT;`)
 			}
 		}
@@ -223,6 +231,15 @@ COMMIT;`)
 			sh.reservations, err = sql.Open("sqlite", dsn+"&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(0)")
 			if err == nil {
 				sh.reservations.SetMaxOpenConns(1)
+			}
+		}
+
+		if err == nil {
+			// Reader connections share the WAL but have independent admission.
+			sh.readers, err = sql.Open("sqlite", sqliteFileURI(path)+"?mode=ro&_pragma=busy_timeout(30000)&_pragma=cache_size(-128)&_pragma=mmap_size(0)")
+			if err == nil {
+				sh.readers.SetMaxOpenConns(2)
+				sh.readers.SetMaxIdleConns(2)
 			}
 		}
 
@@ -416,7 +433,8 @@ func (s *Store) submit(r request) (*Completion, error) {
 
 		s.pending.Add(1)
 
-		go s.run(l, r.key, w)
+		key := r.key
+		s.schedule(l, key, w)
 	}
 
 	return w.completion, nil
@@ -440,7 +458,13 @@ func (s *Store) Publish(key string, tips []ID) (*Completion, error) {
 }
 
 func (s *Store) Delete(key string) (*Completion, error) {
-	return s.submit(request{key: key, kind: 'd'})
+	return s.DeleteIf(key, nil)
+}
+
+// DeleteIf checks the predicate when the deletion reaches its turn in the
+// key's publication order. A nil predicate requests unconditional deletion.
+func (s *Store) DeleteIf(key string, shouldDelete func() bool) (*Completion, error) {
+	return s.submit(request{key: key, kind: 'd', shouldDelete: shouldDelete, bytes: int64(len(key))})
 }
 
 func (s *Store) Sync() error {
@@ -478,7 +502,7 @@ func (s *Store) Sync() error {
 
 // Frontier reads just the published manifest during startup.
 func (s *Store) Frontier(key string) ([]ID, error) {
-	m, err := s.shard(key).manifest(key)
+	m, err := readManifest(s.shard(key).readers, key)
 	if err != nil {
 		return nil, err
 	}
@@ -492,7 +516,7 @@ func (s *Store) Keys(ctx context.Context, visit func(string) error) error {
 
 func (s *Store) Inventory(ctx context.Context, visit func(string, []ID) error) error {
 	for i := range s.shards {
-		rows, err := s.shards[i].db.QueryContext(ctx, "SELECT key,frontier FROM graphs")
+		rows, err := s.shards[i].readers.QueryContext(ctx, "SELECT key,frontier FROM graphs")
 		if err != nil {
 			return err
 		}
@@ -522,6 +546,22 @@ func (s *Store) Inventory(ctx context.Context, visit func(string, []ID) error) e
 }
 
 func (s *Store) Read(key string) ([]Record, []ID, error) {
+	return s.ReadWithResident(key, nil)
+}
+
+// ReadForUpdate is only valid inside the current key's physical writer.
+// The writer already owns this key's generation and Close waits for it.
+// Re-entering Read here could deadlock on the shutdown gate.
+func (s *Store) ReadForUpdate(key string) ([]Record, error) {
+	s.reads.Add(1)
+	sh := s.shard(key)
+	records, _, err := sh.read(sh.readers, key, nil, nil)
+	return records, err
+}
+
+// ReadWithResident returns the full ordered graph. When resident accepts a
+// shared effect ID, its record contains only the ID and no payload is fetched.
+func (s *Store) ReadWithResident(key string, resident func(ID) bool) ([]Record, []ID, error) {
 	s.gate.RLock()
 	defer s.gate.RUnlock()
 
@@ -551,80 +591,84 @@ func (s *Store) Read(key string) ([]Record, []ID, error) {
 		l.Unlock()
 	}()
 
-	w.mu.RLock()
-	defer w.mu.RUnlock()
+	w.extentReaders.RLock()
+	defer w.extentReaders.RUnlock()
 
 	s.reads.Add(1)
 
-	return s.shard(key).read(key)
+	sh := s.shard(key)
+
+	return sh.read(sh.readers, key, nil, resident)
+}
+
+func (s *Store) schedule(l *lane, key string, w *keyWork) {
+	s.shard(key).dispatch.schedule(func() { s.run(l, key, w) })
 }
 
 func (s *Store) run(l *lane, key string, w *keyWork) {
-	defer s.pending.Done()
-
-	for {
-		l.Lock()
-		if BoundedBatchingEnabled && w.window != nil {
-			window := w.window
-			l.Unlock()
-			<-window.ready
-			l.Lock()
-			w.window = nil
-		}
-
-		batch, completion := w.queue, w.completion
-		size, count := w.charged, w.requests
-		w.charged = 0
-		w.requests = 0
-		w.queue = nil
+	l.Lock()
+	if BoundedBatchingEnabled && w.window != nil {
+		window := w.window
 		l.Unlock()
-		w.mu.Lock()
-
-		err := s.Err()
-		if err == nil {
-			s.workers <- struct{}{}
-
-			err = s.shard(key).mutate(key, batch)
-			<-s.workers
-		}
-		w.mu.Unlock()
-
-		if err != nil && !errors.Is(err, ErrIncomplete) {
-			s.failed.Add(1)
-
-			if s.failure.CompareAndSwap(nil, &storeError{err}) {
-				slog.Error("disk tier publication failed", "key", key, "error", err)
-			}
-		}
-
-		s.queued.Add(-size)
+		<-window.ready
 		l.Lock()
-		l.count -= count
-		l.bytes -= size
+		w.window = nil
+	}
 
-		if BoundedBatchingEnabled {
-			s.shard(key).dispatch.finish()
+	batch, completion := w.queue, w.completion
+	size, count := w.charged, w.requests
+	w.charged = 0
+	w.requests = 0
+	w.queue = nil
+	l.Unlock()
+
+	op := mutation{shard: s.shard(key), slots: s.prepareSlots, extentReaders: &w.extentReaders}
+
+	err := s.Err()
+	if err == nil {
+		err = op.mutate(key, batch)
+	}
+
+	op.releasePreparation()
+
+	if err != nil && !errors.Is(err, ErrIncomplete) {
+		s.failed.Add(1)
+
+		if s.failure.CompareAndSwap(nil, &storeError{err}) {
+			slog.Error("disk tier publication failed", "key", key, "error", err)
 		}
+	}
 
-		completion.err = err
-		close(completion.done)
+	s.queued.Add(-size)
+	l.Lock()
+	l.count -= count
+	l.bytes -= size
 
-		finished := len(w.queue) == 0
-		if finished {
-			w.completion = nil
+	if BoundedBatchingEnabled {
+		s.shard(key).dispatch.finish()
+	}
 
-			w.running = false
-			if w.readers == 0 {
-				delete(l.work, key)
-			}
+	completion.err = err
+	close(completion.done)
+
+	finished := len(w.queue) == 0
+	if finished {
+		w.completion = nil
+
+		w.running = false
+		if w.readers == 0 {
+			delete(l.work, key)
 		}
+	}
 
-		l.space.Broadcast()
-		l.Unlock()
+	l.space.Broadcast()
+	l.Unlock()
 
-		if finished {
-			return
-		}
+	if finished {
+		s.pending.Done()
+	} else {
+		// Offer the next ordered batch behind other keys already waiting.
+		s.schedule(l, key, w)
 	}
 }
 
@@ -644,6 +688,10 @@ func (s *Store) Close() error {
 		sh := &s.shards[i]
 		if sh.reservations != nil {
 			err = errors.Join(err, sh.reservations.Close())
+		}
+
+		if sh.readers != nil {
+			err = errors.Join(err, sh.readers.Close())
 		}
 
 		if sh.db != nil {
@@ -688,14 +736,16 @@ func decodeTips(b []byte) ([]ID, error) {
 // Builder runs on the physical writer. Its base is the last atomically published
 // frontier. A nil update abandons this attempt and leaves the package intact.
 type (
-	Builder func(key string, base []ID, full bool) (*Update, error)
-	Update  struct {
+	// SharedEmitter records an immutable multi-key effect by identity. The
+	// loader is called only when this shard needs its first physical copy.
+	SharedEmitter func(ID, func() ([]byte, error)) error
+	Builder       func(key string, base []ID, full bool) (*Update, error)
+	Update        struct {
 		// WriteRecords emits envelopes on the physical writer during the DAG walk.
-		WriteRecords func(emit func(Record) error) error
+		WriteRecords func(emit func(Record) error, shared SharedEmitter) error
 		Committed    func()
 		Tips         []ID
 		Replace      bool
-		Delete       bool
 	}
 )
 

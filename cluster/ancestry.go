@@ -225,13 +225,23 @@ func (pm *PeerManager) ancestryConn(peer NodeId) *quic.Conn {
 
 // FetchAncestry streams one selected holder's available closure, with one
 // fallback peer. Subscription replication reconciles further divergence.
-func (pm *PeerManager) FetchAncestry(key string, root effects.Tip, peers []pb.NodeID,
+func (pm *PeerManager) FetchAncestry(ctx context.Context, key string, root effects.Tip, peers []pb.NodeID,
 	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error,
 ) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	stop := context.AfterFunc(pm.ctx, cancel)
+	defer stop()
+
 	var unavailable error
 
 	for _, peer := range peers[:min(2, len(peers))] {
-		err := ancestryOverConn(pm.ctx, pm.ancestryConn(peer), key, root, have, receive)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		err := ancestryOverConn(ctx, pm.ancestryConn(peer), key, root, have, receive)
 		if err == nil {
 			return nil
 		}
@@ -241,12 +251,16 @@ func (pm *PeerManager) FetchAncestry(key string, root effects.Tip, peers []pb.No
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	token := pm.mu.RLock()
 	cdn := pm.cdnFetcher
 	pm.mu.RUnlock(token)
 
 	if cdn != nil {
-		ctx, cancel := context.WithTimeout(pm.ctx, cloudBackstopTimeout)
+		ctx, cancel := context.WithTimeout(ctx, cloudBackstopTimeout)
 		defer cancel()
 
 		data, err := cdn.FetchFromCDN(ctx, &pb.EffectRef{NodeId: root[0], Offset: root[1]})

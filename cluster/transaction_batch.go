@@ -69,6 +69,10 @@ func (pm *PeerManager) HandleTransactionNotify(peer NodeId, request uint64, noti
 }
 
 func (h *EngineEffectHandler) HandleTransaction(notify *pb.OffsetNotify, receive effects.TransactionReceiver) ([]*pb.NackNotify, error) {
+	if !h.accept() {
+		return nil, errQuiesced
+	}
+	defer h.ingress.RUnlock()
 	if h.engine == nil {
 		return nil, fmt.Errorf("transaction receiver unavailable")
 	}

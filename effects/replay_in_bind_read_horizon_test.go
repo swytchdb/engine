@@ -31,7 +31,6 @@ import (
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
-	clox "github.com/swytchdb/engine/cache"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/crdt"
 	"github.com/swytchdb/engine/keytrie"
@@ -321,7 +320,7 @@ func TestReplayRun26373595271InBindReadDiverges(t *testing.T) {
 	// --- Step 6: do a fresh reconstruct from the SAME logical tip set
 	// preTxTips (the index state BEFORE T's emits). With R promoted, this
 	// is the read every other client / process would do post-promotion.
-	postReduced, _, err := e.reconstruct(logicalAddress("el-0"), preTxTips, "", false)
+	postReduced, _, err := e.reconstruct(logicalAddress("el-0"), preTxTips, "")
 	if err != nil {
 		t.Fatalf("post-promotion reconstruct: %v", err)
 	}
@@ -375,7 +374,6 @@ func newInBindReadReplayEngine(t *testing.T) *Engine {
 		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
 		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
 	}
 	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
 	e.horizon = newHorizonSet(e)

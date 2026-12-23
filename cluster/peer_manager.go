@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"sync"
 	"time"
@@ -275,7 +276,7 @@ func (pm *PeerManager) Start(ctx context.Context) error {
 		// Start heartbeat manager
 		pm.heartbeat = NewHeartbeatManager(pm.config.NodeID, pm.healthTable, pm.config.Clock)
 		if handler, ok := pm.handler.(interface {
-			ConstrainHistoryProgress(NodeId, uint64, uint64) (uint64, uint64)
+			ConstrainHistoryProgress(NodeId, uint64, uint64, effects.HistoryTick) (uint64, uint64, effects.HistoryTick)
 		}); ok {
 			pm.heartbeat.constrainProgress = handler.ConstrainHistoryProgress
 		}
@@ -466,6 +467,19 @@ func (pm *PeerManager) Stop() {
 		}
 	}
 
+	// Notify peers that dialed us before closing their shared UDP socket.
+	// Otherwise their outbound connection can shadow a restarted member's
+	// new inbound connection until the old connection times out.
+	pm.inboundMu.RLock()
+	inbound := maps.Clone(pm.inboundConns)
+	pm.inboundMu.RUnlock()
+
+	for id, conn := range inbound {
+		if err := conn.CloseWithError(0, "shutdown"); err != nil {
+			slog.Warn("failed to close inbound peer connection", "peer", id, "error", err)
+		}
+	}
+
 	if pm.serverTransport != nil {
 		if err := pm.serverTransport.Close(); err != nil {
 			slog.Error("failed to close QUIC server transport", "error", err)
@@ -519,15 +533,7 @@ func (pm *PeerManager) BroadcastVerdict(notify *pb.OffsetNotify, effectData []by
 		return
 	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	select {
-	case <-r.stopCh:
-		return
-	default:
-		r.wg.Go(func() { r.Replicate(notify, effectData) })
-	}
+	r.startWorker(func() { r.Replicate(notify, effectData) })
 }
 
 // Replicate sends the notification using first-ACK semantics for same-region peers.
@@ -545,7 +551,7 @@ func (pm *PeerManager) ReplicateAsync(notify *pb.OffsetNotify, wireData []byte) 
 	remoteCtx := tracing.ExtractFromBytes(notify.GetTraceContext())
 
 	_, waitSpan := tracing.Tracer().Start(remoteCtx, "replication.wait_ack",
-		trace.WithAttributes(attribute.String("effect.key", string(notify.GetKey()))))
+		trace.WithAttributes(attribute.String("effect.key", tracing.Key(string(notify.GetKey())))))
 
 	future := pm.replicator.Replicate(notify, wireData)
 
@@ -619,7 +625,8 @@ func (pm *PeerManager) HistoryProgress() []effects.HistoryProgress {
 			p.Minted, p.Processed = ph.peerSent.Load(), ph.peerProcessed.Load()
 			p.Received = ph.processed.Load()
 			ph.clock.mu.Lock()
-			p.Heartbeat = ph.clock.lastEcho
+			p.Heartbeat = ph.clock.historyThrough
+			p.Observed = ph.clock.observed
 			ph.clock.mu.Unlock()
 		}
 
@@ -680,6 +687,12 @@ func (pm *PeerManager) SetCDNFetcher(f CDNFetcher) {
 // origin legitimately takes seconds), and connection death is keepalive's
 // job to surface.
 func (pm *PeerManager) FetchFromAny(offset *pb.EffectRef, hint effects.FetchHint) ([]byte, error) {
+	return pm.FetchFromAnyForKey("", offset, hint)
+}
+
+// FetchFromAnyForKey supplies the full trie address only to peers. CDN
+// lookups remain content-addressed by the original effect reference.
+func (pm *PeerManager) FetchFromAnyForKey(key string, offset *pb.EffectRef, hint effects.FetchHint) ([]byte, error) {
 	token := pm.mu.RLock()
 	cdnFetcher := pm.cdnFetcher
 	pm.mu.RUnlock(token)
@@ -688,7 +701,7 @@ func (pm *PeerManager) FetchFromAny(offset *pb.EffectRef, hint effects.FetchHint
 		ctx, cancel := context.WithTimeout(pm.ctx, 10*time.Second)
 		defer cancel()
 
-		return pm.fetchFromConns(ctx, offset, pm.fetchConns())
+		return pm.fetchFromConns(ctx, &pb.FetchRequest{Ref: offset, Key: []byte(key)}, pm.fetchConns())
 	}
 
 	if cdnFetcher == nil {
@@ -785,14 +798,14 @@ func (pm *PeerManager) fetchConns() []*quic.Conn {
 
 // fetchFromConns fetches the offset over every connection in parallel,
 // returning the first successful result and cancelling the rest.
-func (pm *PeerManager) fetchFromConns(ctx context.Context, offset *pb.EffectRef, conns []*quic.Conn) ([]byte, error) {
+func (pm *PeerManager) fetchFromConns(ctx context.Context, req *pb.FetchRequest, conns []*quic.Conn) ([]byte, error) {
 	if len(conns) == 0 {
 		return nil, ErrPeerUnavailable
 	}
 
 	// The usual two-node cluster needs no fan-out goroutine or result channel.
 	if len(conns) == 1 {
-		data, err := fetchOverConn(ctx, conns[0], offset)
+		data, err := fetchOverConn(ctx, conns[0], req)
 		if err == nil && len(data) == 0 {
 			err = errFetchNotFound
 		}
@@ -811,7 +824,7 @@ func (pm *PeerManager) fetchFromConns(ctx context.Context, offset *pb.EffectRef,
 	ch := make(chan result, len(conns))
 	for _, c := range conns {
 		go func(c *quic.Conn) {
-			data, err := fetchOverConn(ctx, c, offset)
+			data, err := fetchOverConn(ctx, c, req)
 			if err == nil && len(data) == 0 {
 				err = errFetchNotFound
 			}
@@ -1047,14 +1060,18 @@ func (pm *PeerManager) HandleNotifyACKWithData(peerID NodeId, requestID uint64, 
 
 // HandleNackNotify routes inbound NACKs to the effect handler.
 func (pm *PeerManager) HandleNackNotify(peerID NodeId, nack *pb.NackNotify) {
-	if pm.handler != nil {
+	handlePeerNack(pm.handler, peerID, nack)
+}
+
+func handlePeerNack(h EffectHandler, peerID NodeId, nack *pb.NackNotify) {
+	if h != nil {
 		var err error
-		if handler, ok := pm.handler.(interface {
+		if handler, ok := h.(interface {
 			HandlePeerNack(NodeId, *pb.NackNotify) error
 		}); ok {
 			err = handler.HandlePeerNack(peerID, nack)
 		} else {
-			err = pm.handler.HandleNack(nack)
+			err = h.HandleNack(nack)
 		}
 
 		if err != nil {

@@ -2,11 +2,11 @@ package effects
 
 import "sync"
 
-// takeNodeLock orders local bind publication against the promises made by
-// incoming bind responses. Either the remote bind is recorded before our final
-// conflict check, or our bind is published on every touched key before the
-// incoming handler constructs its response. A better fork-choice hash cannot
-// override a promise already made to a conflicting transaction.
+// takeNodeLock orders local bind publication against remote response decisions.
+// If a local commit wins, the responder sees all of its projections and its
+// pending record. Otherwise the commit must validate the remote frontier.
+// Installation must finish before the response, so unpublished arrivals
+// require no separate history of promises.
 //
 // This is one lock per Engine, not per key or per process. Keep the protocol
 // boundary behind these helpers so its implementation can change without
@@ -14,9 +14,8 @@ import "sync"
 //
 // The lock is not reentrant. Hooks called while holding it (including local
 // effect and key-change hooks) must not enter a path that takes it, directly or
-// by waiting for another goroutine. Dependency fetches may read remote effect
-// caches, but must not depend on bind processing or transaction completion.
-// Release it before replicating a bind or waiting for replication responses.
+// by waiting for another goroutine. Discovery, ancestry classification and
+// replication waits all run outside this boundary.
 func (e *Engine) takeNodeLock() *nodeLockGuard {
 	e.nodeMu.Lock()
 

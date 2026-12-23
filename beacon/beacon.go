@@ -25,6 +25,7 @@ package beacon
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -39,7 +40,7 @@ type Config struct {
 	JoinAddr      string    // DNS name to resolve for peer discovery (empty = solo)
 	ClusterPort   int       // QUIC listen port for cluster traffic
 	AdvertiseAddr string    // host:port this node advertises (empty = auto-detect)
-	NodeID        pb.NodeID // ephemeral node ID
+	NodeID        pb.NodeID // stable for a durable data directory
 	Passphrase    string    // shared mTLS passphrase
 
 	// Cloud, when set, replaces DNS peer discovery: candidate addresses come
@@ -77,6 +78,7 @@ type Beacon struct {
 
 	selfRegistered bool
 	stopOnce       sync.Once
+	stopErr        error
 	safety         *safetyWatcher
 }
 
@@ -163,14 +165,44 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 		}
 	}
 
-	// Phase 2: Register self in membership. Local emit — fast.
-	if err := b.registerSelf(); err != nil {
+	// A returning member must observe an explicit removal instead of
+	// overwriting it with a new INSERT before the roster exchange.
+	resume, err := b.engine.Registration()
+	if err != nil {
 		return err
+	}
+
+	if !resume {
+		if err := b.registerSelf(); err != nil {
+			return err
+		}
 	}
 
 	// Phase 3: Exchange membership and attempt each discovered peer before
 	// opening the transport. Unreachable members need not converge first.
 	if err := b.joinMembership(b.ctx); err != nil {
+		return err
+	}
+
+	if resume {
+		b.mu.RLock()
+		addr, ok := b.members[uint64(b.cfg.NodeID)]
+		b.mu.RUnlock()
+
+		if !ok {
+			return fmt.Errorf("durable member %d absent from exchanged membership", b.cfg.NodeID)
+		}
+
+		if addr != b.cfg.AdvertiseAddr {
+			if err := b.registerSelf(); err != nil {
+				return err
+			}
+		}
+
+		b.selfRegistered = true
+	}
+
+	if err := b.engine.MarkRegistered(); err != nil {
 		return err
 	}
 
@@ -199,11 +231,26 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 	return nil
 }
 
-// Stop sends a REMOVE_OP for this node and stops background loops.
+// Stop disconnects a durable member. Ephemeral membership ends with the process.
 func (b *Beacon) Stop() {
+	if err := b.stop(false); err != nil {
+		slog.Error("beacon departure failed", "error", err)
+	}
+}
+
+func (b *Beacon) stop(leave bool) error {
 	b.stopOnce.Do(func() {
 		b.safety.stop()
-		b.unregisterSelf()
+
+		registered, err := b.engine.Registration()
+		if err != nil {
+			b.stopErr = err
+		} else if leave || !b.engine.Durable() || !registered {
+			b.stopErr = b.unregisterSelf(leave && !b.engine.Durable())
+			if leave && b.stopErr == nil {
+				b.stopErr = b.engine.Retire()
+			}
+		}
 
 		if b.cancel != nil {
 			b.cancel()
@@ -213,6 +260,8 @@ func (b *Beacon) Stop() {
 
 		slog.Info("beacon stopped", "node_id", b.cfg.NodeID)
 	})
+
+	return b.stopErr
 }
 
 // waitForSymmetricPeers blocks until at least one peer is alive+symmetric
@@ -273,25 +322,27 @@ func (b *Beacon) registerSelf() error {
 // unregisterSelf removes this node's membership entry after a successful
 // registration. Stop's sync.Once makes this shared normal-shutdown and
 // failed-start rollback path one-shot.
-func (b *Beacon) unregisterSelf() {
+func (b *Beacon) unregisterSelf(wait bool) error {
 	if !b.selfRegistered {
-		return
+		return nil
 	}
 
 	// A failure here means peers keep our entry and redial us until an operator
 	// intervenes, so it must be loud.
 	ctx := b.engine.NewContext()
 	if err := ctx.Emit(buildMemberRemove(uint64(b.cfg.NodeID))); err != nil {
-		slog.Error("beacon: departure remove emit failed", "node_id", b.cfg.NodeID, "error", err)
-
-		return
+		return err
 	}
 
-	if err := ctx.Flush(); err != nil {
-		slog.Error("beacon: departure remove flush failed", "node_id", b.cfg.NodeID, "error", err)
-
-		return
+	flush := ctx.Flush
+	if wait {
+		flush = ctx.FlushBeforeLeave
+	}
+	if err := flush(); err != nil {
+		return err
 	}
 
 	b.selfRegistered = false
+
+	return nil
 }

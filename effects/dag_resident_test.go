@@ -75,7 +75,7 @@ func TestResidentReconstructionNestedSnapshots(t *testing.T) {
 					t.Fatal("reconstruction retained folded ancestry")
 				}
 
-				state, _, err := e.reconstruct(logicalAddress("k"), tips, "", false)
+				state, _, err := e.reconstruct(logicalAddress("k"), tips, "")
 				if err != nil || state.GetScalar().GetIntVal() != 14 {
 					t.Fatalf("reconstruction=%v error=%v, want 14", state, err)
 				}

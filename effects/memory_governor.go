@@ -138,10 +138,6 @@ func (e *Engine) evictToTarget(target int64) MemoryStats {
 	defer e.evictBudget.Store(0)
 
 	if s.ResidentBytes <= target {
-		if e.tier != nil {
-			e.tier.noEvictionSince = time.Time{}
-		}
-
 		return s
 	}
 
@@ -255,19 +251,7 @@ func (e *Engine) drainEvictBudget(maxKeys int) {
 		var n int
 		if e.tier != nil {
 			n = e.index.EvictDataBatch(want, e.evictGraph)
-		}
-		// Give a healthy writer time to make a sampled key evictable.
-		// Under sustained pressure a stalled or absent tier must give way to
-		// ordinary whole-key eviction, including when inventory alone is too large.
-		if e.tier != nil {
-			if n > 0 {
-				e.tier.noEvictionSince = time.Time{}
-			} else if e.tier.noEvictionSince.IsZero() {
-				e.tier.noEvictionSince = time.Now()
-			}
-		}
-
-		if n == 0 && (e.tier == nil || e.tier.store.Err() != nil || time.Since(e.tier.noEvictionSince) > time.Second) {
+		} else {
 			n = e.index.EvictBatch(want)
 		}
 

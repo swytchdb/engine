@@ -25,6 +25,7 @@ package effects
 
 import (
 	"encoding/binary"
+	"slices"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -200,7 +201,7 @@ func TestOrdered_StableUnderGrowth(t *testing.T) {
 	c := orderedAppend(log, 30, 1, "id-c", []byte("c"), b)
 
 	// Initial: linear [a, b, c]
-	r1, _, err := e.reconstruct(logicalAddress("k"), []Tip{c}, "", false)
+	r1, _, err := e.reconstruct(logicalAddress("k"), []Tip{c}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +218,7 @@ func TestOrdered_StableUnderGrowth(t *testing.T) {
 	ee := orderedAppend(log, 25, 3, "id-e", []byte("e"), d)
 
 	// Grown: same effects plus concurrent branch, tips = [c, ee]
-	r2, _, err := e.reconstruct(logicalAddress("k"), []Tip{c, ee}, "", false)
+	r2, _, err := e.reconstruct(logicalAddress("k"), []Tip{c, ee}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -702,6 +703,37 @@ func TestCompetingBinds_FirstWins(t *testing.T) {
 		t.Fatalf("expected %d (only winner visible), got %d (both txns applied = %d)",
 			expectedVal, r.GetScalar().GetIntVal(), 10+1+2)
 	}
+	// The wp_options sequence stalled here. A fresh transaction observed
+	// the winner, but admission kept rejecting it against the same loser.
+	// Both binds are still present and reclamation may never run.
+	t.Run("advance without reclamation", func(t *testing.T) {
+		c := e.NewContext()
+		c.BeginTx()
+		value, tips, err := c.GetSnapshot("k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := value.GetScalar().GetIntVal(); got != expectedVal {
+			t.Fatalf("read %d, want %d", got, expectedVal)
+		}
+		increment := &pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Data{Data: scalarInsertInt(pb.MergeRule_ADDITIVE_INT, 1)}}
+		if err := c.Emit(increment, tips); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("advancing from observed tips %v: %v", tips, err)
+		}
+		if !slices.Contains(tips, bindA) || !slices.Contains(tips, bindB) {
+			t.Fatalf("observed %v, want both %v and %v", tips, bindA, bindB)
+		}
+		after, _, _, err := e.GetSnapshot("k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := after.GetScalar().GetIntVal(); got != expectedVal+1 {
+			t.Fatalf("after commit got %d, want %d", got, expectedVal+1)
+		}
+	})
 }
 
 // TestCompetingBinds_LoserDependentsInvisible verifies that non-txn effects
@@ -977,8 +1009,8 @@ func TestCompaction_SnapshotAppearsInDAG(t *testing.T) {
 	// Check that we collected a snapshot node
 	hasSnapshot := false
 
-	for _, eff := range d.nodes {
-		if eff.GetSnapshot() != nil {
+	for _, v := range d.nodes {
+		if v.effect().GetSnapshot() != nil {
 			hasSnapshot = true
 
 			break
@@ -1113,8 +1145,8 @@ func TestCompaction_BeaconPattern(t *testing.T) {
 
 	hasSnapshot := false
 
-	for _, eff := range d.nodes {
-		if eff.GetSnapshot() != nil {
+	for _, v := range d.nodes {
+		if v.effect().GetSnapshot() != nil {
 			hasSnapshot = true
 
 			break

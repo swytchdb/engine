@@ -18,6 +18,35 @@ import (
 	"github.com/swytchdb/engine/internal/graphstore"
 )
 
+func TestGraphPublicationGapDiagnostics(t *testing.T) {
+	e := durableTestEngine(t, t.TempDir())
+	key := logicalAddress("k")
+	missing, snapshot := Tip{7, 11}, Tip{7, 12}
+	eff := residentCutEffect(snapshot, missing)
+	eff.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
+	putCutEffects(t, e, map[Tip]*pb.Effect{snapshot: eff})
+
+	for _, tip := range []Tip{snapshot, missing} {
+		err := e.writeGraphRecords(key, []Tip{tip}, []Tip{{7, 8}}, true, false, func(graphstore.Record) error { return nil }, nil)
+		if !errors.Is(err, graphstore.ErrIncomplete) {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		want := []string{"missing=[7 11]", "base=[[7 8]]", "replace=true"}
+		if tip == snapshot {
+			want = append(want, "successor=[7 12]", "kind=*proto.Effect_Snapshot", "state=true", "root=false", "visited=2")
+		} else {
+			want = append(want, "successor=[0 0]", "visited=1")
+		}
+
+		for _, field := range want {
+			if !strings.Contains(err.Error(), field) {
+				t.Errorf("missing %q in %v", field, err)
+			}
+		}
+	}
+}
+
 func TestGraphDurabilityGovernorPressure(t *testing.T) {
 	for _, large := range []bool{false, true} {
 		t.Run(fmt.Sprint(large), func(t *testing.T) {
@@ -109,6 +138,66 @@ func coldTestKey(t *testing.T, e *Engine, key string) {
 	}
 
 	e.reclaimUnreferenced()
+}
+
+func TestGraphPublicationDiskOnlyAncestor(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+			dir := t.TempDir()
+			e := durableTestEngine(t, dir)
+			stopMemoryGovernorForTest(e)
+			key := logicalAddress("k")
+			durableSet(t, e, "k", "before")
+			old := e.index.ContainsInternal(key).Tips()[0]
+			durableSet(t, e, "k", "after")
+			coldTestKey(t, e, "k")
+			base := e.index.ContainsInternal(key).Tips()[0]
+			if old == base || e.effectCache.getVertex(old) != nil {
+				t.Fatal("expected an evicted predecessor below the published tip")
+			}
+
+			// A second branch joins the published graph below its frontier.
+			id := Tip{77, 1}
+			eff := residentScalarSet("k", "")
+			eff.Kind = &pb.Effect_Noop{Noop: &pb.NoopEffect{}}
+			eff.Deps = toPbRefs([]Tip{old})
+			if err := e.effectCache.Put(id, eff); err != nil {
+				t.Fatal(err)
+			}
+			e.updateIndex(key, nil, id)
+			if err := e.SyncStorage(); err != nil {
+				t.Fatal(err)
+			}
+			if replace {
+				// Rewrite the published frontier with the same partial residency.
+				c, err := e.tier.store.UpdateKey(key, true, func(_ string, tips []Tip, full bool) (*graphstore.Update, error) {
+					return &graphstore.Update{Tips: tips, Replace: full, WriteRecords: func(emit func(graphstore.Record) error, shared graphstore.SharedEmitter) error {
+						return e.writeGraphRecords(key, tips, tips, full, false, emit, shared)
+					}}, nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = c.Wait(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if e.effectCache.getVertex(old) != nil {
+				t.Fatal("publication readmitted the evicted history")
+			}
+			if err := e.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened := durableTestEngine(t, dir)
+			tips := reopened.index.ContainsInternal(key).Tips()
+			if len(tips) != 2 || !slices.Contains(tips, base) || !slices.Contains(tips, id) {
+				t.Fatalf("restored frontier %v, want %v and %v", tips, base, id)
+			}
+			if got := durableValue(t, reopened, "k"); got != "after" {
+				t.Fatalf("restored %q, want after", got)
+			}
+		})
+	}
 }
 
 func TestGraphDurabilityLateFrontierNotification(t *testing.T) {
@@ -405,6 +494,85 @@ func TestGraphDurabilityTransactions(t *testing.T) {
 	}
 }
 
+func TestHydratedKeyAcquiresResidentBind(t *testing.T) {
+	e := durableTestEngine(t, t.TempDir())
+	stopMemoryGovernorForTest(e)
+	c := e.NewContext()
+	c.BeginTx()
+
+	for _, key := range []string{"a", "b"} {
+		if err := c.Emit(scalarSet(key, "shared")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	coldTestKey(t, e, "b")
+
+	var (
+		id   Tip
+		bind *pb.Effect
+	)
+
+	e.effectCache.m.Range(func(tip Tip, v *vertex) bool {
+		if v.eff.GetTxnBind() == nil {
+			return true
+		}
+
+		id, bind = tip, v.eff
+
+		return false
+	})
+
+	key := logicalAddress("b")
+	if bind == nil || e.effectCache.ownsCreation(key, id) {
+		t.Fatal("expected bind resident on a with b evicted")
+	}
+
+	if err := e.loadColdGraph(key); err != nil {
+		t.Fatal(err)
+	}
+
+	if !e.effectCache.ownsCreation(key, id) {
+		t.Fatal("hydrated key did not acquire the bind")
+	}
+
+	coldTestKey(t, e, "a")
+
+	if got, _ := e.effectCache.Get(id); got != bind {
+		t.Fatal("evicting the first owner lost the hydrated key's bind")
+	}
+
+	if value := durableValue(t, e, "b"); value != "shared" {
+		t.Fatalf("read %q after evicting the first owner", value)
+	}
+}
+
+func TestTransactionRereadsEvictedObservedValue(t *testing.T) {
+	e := durableTestEngine(t, t.TempDir())
+	stopMemoryGovernorForTest(e)
+	durableSet(t, e, "key", "committed")
+	reader := e.NewContext()
+
+	reader.BeginTx()
+	defer reader.Abort()
+
+	read := func() {
+		t.Helper()
+
+		value, _, err := reader.GetSnapshot("key")
+		if err != nil || string(value.GetScalar().GetRaw()) != "committed" {
+			t.Fatalf("read observed value: %v, %v", value, err)
+		}
+	}
+	read() // Leaves a pending observation and a selected historical view.
+	coldTestKey(t, e, "key")
+	read()
+}
+
 func TestGraphDurabilityHistoryMemory(t *testing.T) {
 	for _, large := range []bool{false, true} {
 		t.Run(fmt.Sprint(large), func(t *testing.T) {
@@ -486,7 +654,7 @@ func TestGraphDurabilityIndependentCompaction(t *testing.T) {
 		}
 
 		ctx := e.NewContext()
-		if _, err = ctx.emitStateSnapshot(logicalAddress("a"), state, tips); err != nil {
+		if err = ctx.emitStateSnapshot(logicalAddress("a"), state, tips); err != nil {
 			t.Fatal(err)
 		}
 
@@ -613,7 +781,7 @@ func TestGraphDurabilityConcurrentResidency(t *testing.T) {
 					}
 
 					c = e.NewContext()
-					if _, err = c.emitStateSnapshot(logicalAddress(key), state, tips); err != nil {
+					if err = c.emitStateSnapshot(logicalAddress(key), state, tips); err != nil {
 						t.Error(err)
 
 						return
@@ -769,7 +937,7 @@ func TestTierMigratesReleasedCompactedSnapshots(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if _, err = c.emitStateSnapshot(logicalAddress("legacy"), state, tips); err != nil {
+		if err = c.emitStateSnapshot(logicalAddress("legacy"), state, tips); err != nil {
 			t.Fatal(err)
 		}
 
@@ -862,5 +1030,183 @@ func TestColdCacheReaderWinsRefCounts(t *testing.T) {
 
 	if p.EntryCount() != 0 {
 		t.Fatal("vertex leak")
+	}
+}
+
+func TestDurableEvictionWaitsForStalledSpill(t *testing.T) {
+	dir := t.TempDir()
+
+	e, err := OpenEngine(context.Background(), EngineConfig{DataDir: dir, MemoryLimit: 1 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := e.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	stopMemoryGovernorForTest(e)
+	durableSet(t, e, "k", "v1")
+
+	if err := e.SyncStorage(); err != nil {
+		t.Fatal(err)
+	}
+
+	durableSet(t, e, "k", "v2")
+
+	started, gate := make(chan struct{}), make(chan struct{})
+
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+
+	signal := sync.OnceFunc(func() { close(started) })
+	build := e.tier.builder
+	e.tier.builder = func(key string, base []Tip, full bool) (*graphstore.Update, error) {
+		signal()
+		<-gate
+
+		return build(key, base, full)
+	}
+	e.evictBudget.Store(1)
+	e.drainEvictBudget(1)
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("governor did not request a spill")
+	}
+
+	time.Sleep(1100 * time.Millisecond) // Exercise a second sweep beyond the former fallback deadline.
+	e.drainEvictBudget(1)
+
+	if got := durableValue(t, e, "k"); got != "v2" {
+		t.Fatalf("while spill was stalled, read %q", got)
+	}
+
+	release()
+
+	if err := e.tier.store.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	if !e.EvictResident("k") {
+		t.Fatal("completed spill did not permit resident eviction")
+	}
+
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := durableValue(t, durableTestEngine(t, dir), "k"); got != "v2" {
+		t.Fatalf("after reopening, read %q", got)
+	}
+}
+
+func TestDurableDeletionRequiresCurrentIntent(t *testing.T) {
+	for _, recreate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recreate=%t", recreate), func(t *testing.T) {
+			e := durableTestEngine(t, t.TempDir())
+			stopMemoryGovernorForTest(e)
+
+			const key = "k"
+
+			addr := logicalAddress(key)
+			durableSet(t, e, key, "v1")
+
+			if err := e.SyncStorage(); err != nil {
+				t.Fatal(err)
+			}
+
+			var notify func()
+
+			e.index.SetFrontierObserver(func(k string, ls *leafState, deleted bool) {
+				if deleted {
+					notify = func() { e.observeStorageFrontier(k, ls, true) }
+
+					return
+				}
+
+				e.observeStorageFrontier(k, ls, false)
+			})
+
+			if e.index.DeleteAndSnapshot(key, e.index.Contains(key)) == nil {
+				t.Fatal("delete did not remove the frontier")
+			}
+			// Run an ordinary checkpoint after detachment, before the delete notification arrives.
+			c, err := e.tier.store.UpdateKey(e.tier.storageAddress(addr), true, e.tier.builder)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err = c.Wait(); !errors.Is(err, graphstore.ErrIncomplete) {
+				t.Fatalf("checkpoint returned %v", err)
+			}
+
+			read := func() []Tip {
+				t.Helper()
+
+				_, tips, err := e.tier.store.Read(e.tier.storageAddress(addr))
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				return tips
+			}
+			if len(read()) == 0 {
+				t.Fatal("ordinary checkpoint removed the durable graph")
+			}
+
+			var want []Tip
+
+			if recreate {
+				durableSet(t, e, key, "v2")
+
+				if err := e.SyncStorage(); err != nil {
+					t.Fatal(err)
+				}
+
+				want = e.index.Contains(key).Tips()
+			}
+
+			notify()
+
+			if err := e.tier.store.Sync(); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := read(); !slices.Equal(got, want) {
+				t.Fatalf("after delete notification, stored frontier %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestStoredEffectAfterEviction(t *testing.T) {
+	e := durableTestEngine(t, t.TempDir())
+	stopMemoryGovernorForTest(e)
+
+	const key = "evicted"
+	durableSet(t, e, key, "seed")
+
+	_, tips, _, err := e.GetSnapshot(key)
+	if err != nil || len(tips) != 1 {
+		t.Fatalf("tips %v, err %v", tips, err)
+	}
+
+	pool := e.EffectCache()
+	for range 2 {
+		coldTestKey(t, e, key)
+
+		if _, ok := pool.Get(tips[0]); ok {
+			t.Fatal("evicted tip still resident")
+		}
+
+		before := e.DiskReads()
+
+		eff, err := pool.GetStoredInternal(logicalAddress(key), tips[0])
+		if err != nil || eff == nil || e.DiskReads() != before+1 {
+			t.Fatalf("hydrate after eviction: effect %v, err %v, reads %d", eff, err, e.DiskReads()-before)
+		}
 	}
 }

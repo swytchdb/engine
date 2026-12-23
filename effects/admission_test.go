@@ -22,8 +22,7 @@ func (b *admissionArrivalBroadcaster) BroadcastWithData(*pb.OffsetNotify, []byte
 }
 
 // Observing an unbound reader's NOOP does not observe its later bind. Its
-// consumed base differs from our observation, so the spoken-tip cache cannot
-// substitute for checking the bound observation at the publication boundary.
+// consumed base differs from our observation. Check the bind itself.
 func TestAdmissionHonorsReadBind(t *testing.T) {
 	for _, late := range []bool{false, true} {
 		for _, wrapped := range []bool{false, true} {
@@ -75,10 +74,6 @@ func TestAdmissionHonorsReadBind(t *testing.T) {
 					if e.hasWritesSince(logicalAddress("k"), []Tip{observation}, writer.txnID) {
 						t.Fatal("read-only bind dirtied write-only validation")
 					}
-
-					if _, hit := e.spokenBinds.Get(observation, 0); hit {
-						t.Fatal("fixture must exercise the different-base lookup gap")
-					}
 				}
 				if late {
 					// Legacy transport publishes effects after preflight and before taking
@@ -97,6 +92,15 @@ func TestAdmissionHonorsReadBind(t *testing.T) {
 				})
 
 				err := writer.Flush()
+				var detail *TxnAbortError
+				stage := "preflight"
+				if late {
+					stage = "publication"
+				}
+				if !errors.As(err, &detail) || detail.Stage != stage || detail.CompetingTxn != "reader" ||
+					detail.TxnID == "" || detail.Evidence != (Tip{7, 101}) || detail.Reason != "shared_key_fallback" {
+					t.Fatalf("missing admission details: %+v", detail)
+				}
 				if !arrived || !errors.Is(err, ErrTxnAborted) || published {
 					t.Fatalf("arrival=%t flush=%v published=%t", arrived, err, published)
 				}
@@ -185,6 +189,39 @@ func TestAdmissionDisjointReadBindDoesNotHideEarlierCompetitor(t *testing.T) {
 			check := e.newAdmissionCheck(logicalAddress("k"), []Tip{base}, "ours", ours)
 			if got := check.changed(); got != earlier {
 				t.Fatalf("rejected=%t want=%t competitor=%s", got, earlier, check.competingTxn)
+			}
+		})
+	}
+}
+
+// A missing competing tip, or a missing operation of a resident bind,
+// cannot be evidence of disjointness. Neither should start a peer request.
+func TestAdmissionMissingEvidenceIsLocal(t *testing.T) {
+	for _, resident := range []bool{false, true} {
+		t.Run(fmt.Sprint(resident), func(t *testing.T) {
+			e := newSnapshotEngine(nil)
+			defer func() { _ = e.Close() }()
+
+			e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
+				t.Fatalf("admission fetched %v", tip)
+
+				return nil, ErrEffectNotFound
+			}}
+
+			remote, absent := Tip{2, 2}, Tip{2, 1}
+			if resident {
+				bind := &pb.TransactionalBindEffect{Keys: []*pb.TransactionalBindEffect_KeyBind{
+					{Key: []byte("k"), NewTip: toPbRef(absent)},
+				}}
+				putCutEffects(t, e, map[Tip]*pb.Effect{remote: {
+					Key: []byte("k"), TxnId: "r", Kind: &pb.Effect_TxnBind{TxnBind: bind},
+				}})
+			}
+
+			e.updateIndex(logicalAddress("k"), nil, remote)
+
+			if !e.newAdmissionCheck(logicalAddress("k"), nil, "ours", Tip{1, 1}).changed() {
+				t.Fatal("missing evidence admitted")
 			}
 		})
 	}

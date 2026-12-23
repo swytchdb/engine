@@ -33,27 +33,22 @@ func frontierEffect(id uint64, deps ...uint64) *pb.Effect {
 
 // Deliver the payload inline, then advertise its tip through NACK recovery.
 func (e *Engine) handleBackfill(notify *pb.OffsetNotify) error {
-	if err := e.ingestBackfill(notify); err != nil {
+	tip := r(notify.GetOrigin())
+
+	eff, err := parseWireEffect(notify.GetEffectData())
+	if err != nil {
 		return err
 	}
 
-	eff, ok := e.effectCache.Get(r(notify.GetOrigin()))
-	if !ok {
-		return nil
+	if err := e.putIngested(tip, eff, nil); err != nil {
+		return err
 	}
 
-	key := string(eff.GetIKey())
-	group := keyNacks{key: key, wireKey: []byte(wireKey(key)), details: []*pb.NackTipDetail{{Ref: notify.GetOrigin()}}}
 	frontiers := make(ingestedFrontiers)
+	frontiers.add(string(eff.GetIKey()), tip)
+	_, err = e.receiveFrontiers(frontiers)
 
-	verdicts := make(verdictMap)
-	if err := e.ingestNackKey(group, frontiers, verdicts); err != nil {
-		return err
-	}
-
-	e.installIngestedFrontiers(frontiers, verdicts)
-
-	return nil
+	return err
 }
 
 func TestBackfillFrontierMissingLink(t *testing.T) {
@@ -123,7 +118,18 @@ func TestBackfillFrontierConcurrentDelivery(t *testing.T) {
 			}
 
 			wg.Wait()
-			requireFrontier(t, e, want...)
+			// Reverse delivery can leave redundant ancestors in the frontier.
+			// Every chain head must survive and every tip must have been delivered.
+			got := e.index.Contains("k")
+			if !got.ContainsAll(want) {
+				t.Fatalf("frontier %v missing one or more heads %v", got.Tips(), want)
+			}
+
+			for _, tip := range got.Tips() {
+				if tip[0] != 7 || tip[1] == 0 || tip[1] > writers*length {
+					t.Fatalf("frontier contains undelivered tip %v", tip)
+				}
+			}
 
 			state, _, _, err := e.GetSnapshot("k")
 			if err != nil || state.GetScalar().GetIntVal() != writers*length {
@@ -165,7 +171,7 @@ func TestBackfillFrontierBindKeys(t *testing.T) {
 					e.index.Insert("other", nil, keytrie.NewTipSet(otherWant))
 				}
 
-				_ = e.ingestNackTips(&pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 3})}}})
+				_ = e.HandleNack(&pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 3})}}})
 				requireFrontier(t, e, Tip{7, 3})
 
 				got := e.index.Contains("other")
@@ -221,7 +227,7 @@ func TestBackfillFrontierSingleAdvertisedTip(t *testing.T) {
 
 			nack := &pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, n})}}}
 			for range 3 {
-				_ = e.ingestNackTips(nack)
+				_ = e.HandleNack(nack)
 				requireFrontier(t, e, Tip{7, n})
 
 				out := e.buildEnrichedNack(logicalAddress("k"), nil, e.index.Contains("k").Tips())

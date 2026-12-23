@@ -73,9 +73,12 @@ func NewEngine(cfg EngineConfig) *Engine {
 }
 
 // OpenEngine restores local effects before returning an engine ready to serve.
-// A new incarnation ID is minted on every start; restored effects keep their
-// original IDs, so the new offset sequence never reuses a persisted identity.
+// A data directory owns one identity. Restore its subscriptions and reserve
+// effect IDs before any peer can send traffic to the new process.
 func OpenEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
+	if cfg.ForceStart && cfg.DataDir == "" {
+		return nil, fmt.Errorf("%w: force-start requires a data directory", errIncompleteParticipant)
+	}
 	e := newEngine(cfg)
 	if cfg.DataDir == "" {
 		e.startMemoryGovernor(e.memTarget)
@@ -83,7 +86,7 @@ func OpenEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		return e, nil
 	}
 
-	if err := e.openGraphTier(ctx, cfg.DataDir); err != nil {
+	if err := e.openGraphTier(ctx, cfg.DataDir, cfg.ForceStart); err != nil {
 		return nil, errors.Join(err, e.Close())
 	}
 

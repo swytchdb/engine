@@ -37,7 +37,7 @@ func (t *Tree) Delete(c *effects.Context, key []byte) (found bool, err error) {
 
 		at := entries.SeekGE(string(key))
 		if !at.Valid() || at.Key() != string(key) {
-			return false, o.observe(n.address, keyCmp(pb.PredicateCmpOp_CMP_EQ, key))
+			return false, o.observe(n.address, n.tips, keyCmp(pb.PredicateCmpOp_CMP_EQ, key))
 		}
 
 		if n.Parent == "" || entries.Len() >= o.minimum(n) {

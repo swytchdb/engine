@@ -2,6 +2,8 @@ package cluster
 
 import (
 	"testing"
+
+	"github.com/swytchdb/engine/effects"
 )
 
 func TestHeartbeatEffectCountersArePerRecipient(t *testing.T) {
@@ -71,12 +73,12 @@ func TestHeartbeatAppliesOverlayWithoutChangingTruth(t *testing.T) {
 	peer.sent.Store(12)
 	peer.processed.Store(30)
 
-	hm.constrainProgress = func(id NodeId, my, your uint64) (uint64, uint64) {
+	hm.constrainProgress = func(id NodeId, my, your uint64, echo effects.HistoryTick) (uint64, uint64, effects.HistoryTick) {
 		if id != 2 || my != 12 || your != 30 {
 			t.Fatal("overlay did not receive the authoritative peer counters")
 		}
 
-		return 7, 17
+		return 7, 17, echo
 	}
 
 	var sent int

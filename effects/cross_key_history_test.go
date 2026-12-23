@@ -73,7 +73,9 @@ func (f crossKeyHistory) compact(t *testing.T) {
 
 	d := newDag(f.engine, logicalAddress("el-4"), "")
 
-	d.compact = true
+	if err := f.engine.reclaimHistory(d.key); err != nil {
+		t.Fatal(err)
+	}
 	if err := d.prepare([]Tip{f.latest}); err != nil {
 		t.Fatal(err)
 	}
@@ -85,6 +87,17 @@ func (f crossKeyHistory) compact(t *testing.T) {
 	f.engine.reclaimUnreferenced()
 }
 
+// A private key can stop depending on the shared competition once its
+// own frontier carries the settled outcome.
+func (f crossKeyHistory) settle(t *testing.T) {
+	t.Helper()
+
+	outcomes := map[string]pb.Verdict{"shared": pb.Verdict_WON, "competitor": pb.Verdict_LOST}
+	if err := f.engine.emitSnapshot(logicalAddress("el-0"), outcomes, nil, &pb.SubscriberSet{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 	f := newCrossKeyHistory(t, false)
 	p := f.engine.effectCache
@@ -94,6 +107,18 @@ func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 		t.Fatalf("shared bind has %d refs before compaction, want one per key", got)
 	}
 
+	f.compact(t)
+
+	if p.getVertex(f.shared) != shared || shared.refs.Load() != 2 || !p.ownsCreation(logicalAddress("el-4"), f.data4) {
+		t.Fatal("unresolved el-0 bind lost its el-4 projection")
+	}
+
+	got, _, _, err := f.engine.GetSnapshot("el-0")
+	if err != nil || string(got.GetScalar().GetRaw()) != "100" {
+		t.Fatalf("unresolved read = %v, %v", got, err)
+	}
+
+	f.settle(t)
 	f.compact(t)
 
 	if p.getVertex(f.shared) != shared || shared.refs.Load() != 1 {
@@ -123,7 +148,11 @@ func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 		t.Fatal("el-0 no longer reaches its bind and data")
 	}
 
-	losers, _ := f.engine.losersOnKey(logicalAddress("el-0"), nil, nil)
+	losers, _, choiceErr := f.engine.losersOnKey(logicalAddress("el-0"), nil, nil)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	if _, lost := losers["competitor"]; !lost || len(losers) != 1 {
 		t.Fatalf("retained el-0 evidence gives losers %v, want only competitor", losers)
 	}
@@ -273,7 +302,7 @@ func TestCrossKeyClosureEquivalentDiscovery(t *testing.T) {
 					}
 
 					eff, _ := pool.Get(incoming)
-					if err := e.putIngested(incoming, eff); err != nil {
+					if err := e.putIngested(incoming, eff, nil); err != nil {
 						t.Fatal(err)
 					}
 
@@ -312,7 +341,7 @@ func TestCrossKeyClosureEquivalentDiscovery(t *testing.T) {
 
 // Folding a bind into another key's state does not prove that it won. The
 // shared bind beats competitor on el-0, but loses to winner on el-4; therefore
-// competitor must survive on el-0. No cached verdicts supply this evidence.
+// competitor must survive on el-0. The commit verdict survives folding.
 func TestHistoricalBindRetainsOtherKeyLoss(t *testing.T) {
 	f := newCrossKeyHistory(t, false)
 	data, bind, snapshot, latest := Tip{2, 1}, Tip{2, 2}, Tip{2, 3}, Tip{2, 4}
@@ -329,6 +358,14 @@ func TestHistoricalBindRetainsOtherKeyLoss(t *testing.T) {
 		latest:   {Key: []byte("el-4"), Deps: toPbRefs([]Tip{snapshot}), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: state}}},
 	})
 	f.engine.installIngestedTips(logicalAddress("el-4"), latest)
+
+	// As in flushTx, retain the result of the competition independently
+	// of the data dependencies folded into the state snapshot.
+	if err := f.engine.emitSnapshot(logicalAddress("el-4"), map[string]pb.Verdict{
+		"shared": pb.Verdict_LOST, "winner": pb.Verdict_WON,
+	}, nil, &pb.SubscriberSet{}); err != nil {
+		t.Fatal(err)
+	}
 
 	got, err := f.engine.GetSnapshots(context.Background(), []string{"el-0", "el-4"})
 	if err != nil {
@@ -462,5 +499,43 @@ func TestBindIngestionClosesAllSubscribedKeys(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestCompactionPreservesColdSiblingProjection(t *testing.T) {
+	f := newCrossKeyHistory(t, false)
+	source := f.engine
+	f.engine = durableTestEngine(t, t.TempDir())
+	e := f.engine
+	vertices := make(map[Tip]*pb.Effect)
+	for _, key := range []string{"el-0", "el-4"} {
+		for _, tip := range source.index.Contains(key).Tips() {
+			source.effectCache.VisitAncestry(key, tip, func(id Tip, v *pb.Effect, _ bool) bool {
+				vertices[id] = v
+				return true
+			})
+		}
+	}
+	putCutEffects(t, e, vertices)
+	for _, key := range []string{"el-0", "el-4"} {
+		e.installIngestedTips(logicalAddress(key), source.index.Contains(key).Tips()...)
+	}
+	if err := e.SyncStorage(); err != nil {
+		t.Fatal(err)
+	}
+	if !e.EvictResident("el-0") || e.effectCache.ownsCreation(logicalAddress("el-0"), f.shared) {
+		t.Fatal("expected el-0 to relinquish resident ownership")
+	}
+
+	f.compact(t)
+	if !e.index.LoadDataInternal(logicalAddress("el-0")).cold.Load() {
+		t.Fatal("reclamation hydrated the sibling")
+	}
+	if !e.effectCache.ownsCreation(logicalAddress("el-4"), f.data4) {
+		t.Fatal("reclaimed the table projection needed by a cold sibling")
+	}
+	got, _, _, err := e.GetSnapshot("el-0")
+	if err != nil || string(got.GetScalar().GetRaw()) != "100" {
+		t.Fatalf("read after eviction and compaction = %v, %v", got, err)
 	}
 }

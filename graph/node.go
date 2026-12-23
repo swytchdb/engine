@@ -89,6 +89,9 @@ type EmitsGraph interface {
 // Address returns the borrowed object address. Do not modify its bytes.
 func (n *Node[T]) Address() []byte { return n.address }
 
+// Tips returns the borrowed frontier for predicates on this node.
+func (n *Node[T]) Tips() []effects.Tip { return n.tips }
+
 // Value returns the retained runtime value, binding it on first access after a
 // load. Missing data reads as an empty value without queuing effects. Mutations
 // through the returned reference participate in this node.

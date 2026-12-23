@@ -7,10 +7,11 @@ import pb "github.com/swytchdb/engine/cluster/proto"
 // only real dependency edges establish reachability. Keep it local to a check
 // so a later check can retry history that was unavailable during this one.
 type ancestrySearch struct {
-	key   string
-	load  func(Tip) (*pb.Effect, error)
-	seen  map[Tip]bool
-	stack []Tip
+	losses recordedLosses
+	key    string
+	load   func(Tip) (*pb.Effect, error)
+	seen   map[Tip]bool
+	stack  []Tip
 }
 
 func newAncestrySearch(key string, roots []Tip, load func(Tip) (*pb.Effect, error)) *ancestrySearch {
@@ -49,7 +50,8 @@ func (s *ancestrySearch) contains(target Tip) bool {
 			continue
 		}
 
-		for ref := range keyDeps(s.key, eff) {
+		s.losses.observe(eff)
+		for ref := range s.losses.deps(s.key, eff) {
 			s.push(r(ref))
 		}
 

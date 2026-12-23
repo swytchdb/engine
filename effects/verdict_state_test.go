@@ -1,0 +1,221 @@
+package effects
+
+import (
+	"testing"
+
+	pb "github.com/swytchdb/engine/cluster/proto"
+)
+
+func TestStateBearingVerdictPublication(t *testing.T) {
+	e := newTestEngine(nil)
+	defer func() { _ = e.Close() }()
+
+	preSubscribe(e, "k")
+
+	for range 16 {
+		historicalTestWrite(t, e, map[string]string{"k": "before"}, false)
+	}
+
+	b := &batchBroadcaster{version: "dev"}
+	b.peerIDs = []pb.NodeID{77}
+	b.allRegionPeersReachable = true
+	e.SetBroadcaster(b)
+	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+
+	key := logicalAddress("k")
+	e.addPeerSubscriber(key, 77)
+	before := e.index.Contains("k").Tips()
+
+	c := e.NewContext()
+	defer c.Abort()
+
+	c.BeginTx()
+	id := c.txnID
+
+	value, tips, err := c.ReadForPredicate(key)
+	if err != nil || string(value.GetScalar().GetRaw()) != "before" || !tipsEqual(tips, before) {
+		t.Fatalf("read value=%v tips=%v err=%v", value, tips, err)
+	}
+
+	if len(b.replicates) != 0 || len(b.broadcasts) != 0 || !tipsEqual(e.index.Contains("k").Tips(), before) {
+		t.Fatal("transaction read published maintenance")
+	}
+
+	if err := c.Emit(&pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Observation{Observation: &pb.ObservationEffect{Predicate: &pb.Predicate{Kind: pb.Predicate_CMP}}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Emit(scalarSet("k", "after")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	if b.batchCount != 1 || len(b.records) != 2 || len(b.replicates) != 0 || len(b.broadcasts) != 1 {
+		t.Fatalf("batch=%d records=%d other waits=%d broadcasts=%d", b.batchCount, len(b.records), len(b.replicates), len(b.broadcasts))
+	}
+
+	wire, err := parseWireEffect(b.broadcasts[0].GetEffectData())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap := wire.GetSnapshot()
+	if wire.GetTxnId() != "" || snap.GetTxnVerdicts()[id] != pb.Verdict_WON || string(snap.GetState().GetScalar().GetRaw()) != "after" || !tipsEqual(fromPbRefs(wire.GetDeps()), []Tip{r(b.bind.GetOrigin())}) {
+		t.Fatalf("wrong state or dependencies: %v", wire)
+	}
+
+	e.reclaimUnreferenced()
+
+	got, _, walked, err := e.GetSnapshot("k")
+	if err != nil || walked != 1 || string(got.GetScalar().GetRaw()) != "after" {
+		t.Fatalf("value=%v walked=%d err=%v", got, walked, err)
+	}
+
+	_, verdicts, err := e.bindKeyClosure(key, e.index.ContainsInternal(key).Tips(), nil, nil)
+	if err != nil || verdicts[id].verdict != pb.Verdict_WON {
+		t.Fatalf("boundary lost verdict: %v %v", verdicts, err)
+	}
+}
+
+func TestStateBearingVerdictFork(t *testing.T) {
+	e := newTestEngine(nil)
+	defer func() { _ = e.Close() }()
+
+	preSubscribe(e, "k")
+
+	key := logicalAddress("k")
+	add := func(c *Context, n int64) {
+		t.Helper()
+
+		if err := c.Emit(&pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Data{Data: scalarInsertInt(pb.MergeRule_ADDITIVE_INT, n)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left, right := e.NewContext(), e.NewContext()
+	left.BeginTx()
+	id := left.txnID
+	add(left, 3)
+	add(right, 5)
+
+	if err := left.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := right.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := e.index.Contains("k").Tips()
+	if len(deps) != 2 {
+		t.Fatalf("expected fork: %v", deps)
+	}
+
+	outstanding := &pb.SubscriberSet{NodeIds: []uint64{77}}
+	if err := e.emitVerdict(key, map[string]pb.Verdict{id: pb.Verdict_WON}, nil, outstanding, true); err != nil {
+		t.Fatal(err)
+	}
+
+	tips := e.index.Contains("k").Tips()
+	if len(tips) != 1 {
+		t.Fatalf("unmerged tips: %v", tips)
+	}
+
+	eff, err := e.getEffect(key, tips[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap := eff.GetSnapshot()
+	if !tipsEqual(deps, fromPbRefs(eff.GetDeps())) || snap.GetState().GetScalar().GetIntVal() != 8 || len(snap.GetOutstandingSubscribers().GetNodeIds()) != 1 {
+		t.Fatalf("fork snapshot: %v", eff)
+	}
+}
+
+func TestStateBearingVerdictReadOnly(t *testing.T) {
+	e := newTestEngine(nil)
+	defer func() { _ = e.Close() }()
+
+	preSubscribe(e, "k")
+	historicalTestWrite(t, e, map[string]string{"k": "original"}, false)
+
+	snapshots := 0
+
+	for range 20 {
+		c := e.NewContext()
+		c.BeginTx()
+
+		id := c.txnID
+		if _, _, err := c.GetSnapshot("k"); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := c.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		eff, err := e.getEffect(logicalAddress("k"), e.index.Contains("k").Tips()[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		snap := eff.GetSnapshot()
+		if snap.GetTxnVerdicts()[id] != pb.Verdict_WON {
+			t.Fatal("missing verdict")
+		}
+
+		if snap.GetState() != nil {
+			snapshots++
+
+			if string(snap.GetState().GetScalar().GetRaw()) != "original" {
+				t.Fatal("read changed value")
+			}
+		}
+	}
+
+	if snapshots < 2 || snapshots == 20 {
+		t.Fatalf("state-bearing verdicts=%d", snapshots)
+	}
+}
+
+// Inspect the actual in-flight bind during replication, before the peer
+// responds. A different verdict cannot fold an invisible write into state.
+type inspectVerdictBatch struct {
+	batchBroadcaster
+
+	engine  *Engine
+	checked bool
+}
+
+func (b *inspectVerdictBatch) ReplicateTransaction(bind *pb.OffsetNotify, body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	deps := []Tip{r(bind.GetOrigin())}
+	b.checked = b.engine.verdictState(logicalAddress("k"), deps, &pb.SnapshotEffect{}) == nil
+
+	return b.batchBroadcaster.ReplicateTransaction(bind, body, records, target)
+}
+
+func TestStateBearingVerdictPendingBind(t *testing.T) {
+	e := newTestEngine(nil)
+	defer func() { _ = e.Close() }()
+
+	preSubscribe(e, "k")
+	historicalTestWrite(t, e, map[string]string{"k": "before"}, false)
+	b := &inspectVerdictBatch{engine: e}
+	b.version = "dev"
+	b.peerIDs = []pb.NodeID{77}
+	b.allRegionPeersReachable = true
+	e.SetBroadcaster(b)
+	e.addPeerSubscriber(logicalAddress("k"), 77)
+	historicalTestWrite(t, e, map[string]string{"k": "after"}, true)
+
+	if !b.checked {
+		t.Fatal("published partial state during an unrelated bind")
+	}
+
+	state := e.verdictState(logicalAddress("k"), []Tip{r(b.bind.GetOrigin())}, &pb.SnapshotEffect{})
+	if string(state.GetScalar().GetRaw()) != "after" {
+		t.Fatalf("resolved state=%v", state)
+	}
+}

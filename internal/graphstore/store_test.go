@@ -42,6 +42,50 @@ func putTest(t *testing.T, s *Store, key string, id uint64, data []byte) {
 	}
 }
 
+func TestPublishedGraphReadableWithMutationPoolOccupied(t *testing.T) {
+	s := openTest(t, t.TempDir())
+
+	const key = "hot"
+	putTest(t, s, key, 1, []byte("value"))
+
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	db := s.shard(key).db
+	for range db.Stats().MaxOpenConnections {
+		conn, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := conn.Close(); err != nil {
+				t.Errorf("release mutation connection: %v", err)
+			}
+		}()
+	}
+
+	read := make(chan error, 1)
+
+	go func() {
+		records, tips, err := s.Read(key)
+		if err == nil && (len(records) != 1 || string(records[0].Data) != "value" || !slices.Equal(tips, []ID{{1, 1}})) {
+			err = fmt.Errorf("unexpected published graph: %v, %v", records, tips)
+		}
+
+		read <- err
+	}()
+
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("graph read blocked behind occupied mutation connections")
+	}
+}
+
 func TestDeltaRoundTripAndCorruption(t *testing.T) {
 	records := make([]Record, 0, 1000)
 	for i := range 1000 {
@@ -209,7 +253,7 @@ func TestGraphStoreCrashHelper(t *testing.T) {
 		data := make([]byte, 1<<20)
 		_, _ = rand.New(rand.NewSource(3)).Read(data)
 		batch = []request{{build: func(string, []ID, bool) (*Update, error) {
-			return &Update{Replace: true, Tips: []ID{{2, 12}}, WriteRecords: func(emit func(Record) error) error {
+			return &Update{Replace: true, Tips: []ID{{2, 12}}, WriteRecords: func(emit func(Record) error, _ SharedEmitter) error {
 				for i := range 12 {
 					if err := emit(Record{ID{2, uint64(i + 1)}, data}); err != nil {
 						return err
@@ -221,7 +265,8 @@ func TestGraphStoreCrashHelper(t *testing.T) {
 		}}}
 	}
 
-	if err = s.shard("key").mutate("key", batch); err != nil {
+	op := mutation{shard: s.shard("key")}
+	if err = op.mutate("key", batch); err != nil {
 		t.Fatal(err)
 	}
 
@@ -423,7 +468,7 @@ func TestStreamedPublication(t *testing.T) {
 	next := ID{2, 32}
 	attempt := func(stop error) Builder {
 		return func(_ string, _ []ID, full bool) (*Update, error) {
-			return &Update{Replace: full, Tips: []ID{next}, WriteRecords: func(emit func(Record) error) error {
+			return &Update{Replace: full, Tips: []ID{next}, WriteRecords: func(emit func(Record) error, _ SharedEmitter) error {
 				before := written
 
 				for i := range 32 {
@@ -516,5 +561,256 @@ func TestOpenEscapedSQLitePath(t *testing.T) {
 
 	if _, err = os.Stat(filepath.Join(dir, "lane-00.sqlite")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSharedEffectLifetime(t *testing.T) {
+	dir := t.TempDir()
+	s := openTest(t, dir)
+	key := "first"
+
+	second := "second"
+	for s.shard(second) != s.shard(key) {
+		second += "x"
+	}
+
+	id := ID{17, 2}
+	value := bytes.Repeat([]byte("bind"), 1024)
+	loads := 0
+
+	for i, k := range []string{key, second} {
+		completion, err := s.UpdateKey(k, i == 0, func(string, []ID, bool) (*Update, error) {
+			return &Update{Replace: i == 0, Tips: []ID{id}, WriteRecords: func(emit func(Record) error, shared SharedEmitter) error {
+				if err := emit(Record{ID{17, 1}, []byte("before")}); err != nil {
+					return err
+				}
+
+				if err := shared(id, func() ([]byte, error) {
+					loads++
+
+					return value, nil
+				}); err != nil {
+					return err
+				}
+
+				return emit(Record{ID{17, 3}, []byte("after")})
+			}}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err = completion.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if loads != 1 {
+		t.Fatalf("marshaled one shared effect %d times", loads)
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s = openTest(t, dir)
+	// Make any access to the payload table fail. Resolving a resident
+	// identity still returns the complete package in manifest order.
+	db := s.shard(key).db
+	if _, err := db.Exec("ALTER TABLE shared_effects RENAME TO unavailable"); err != nil {
+		t.Fatal(err)
+	}
+
+	records, tips, err := s.ReadWithResident(second, func(candidate ID) bool { return candidate == id })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(records) != 3 || string(records[0].Data) != "before" || records[1].ID != id ||
+		records[1].Data != nil || string(records[2].Data) != "after" || !slices.Equal(tips, []ID{id}) {
+		t.Fatalf("unexpected resident read: records=%v tips=%v", records, tips)
+	}
+
+	if _, _, err = s.ReadWithResident(second, func(ID) bool { return false }); err == nil {
+		t.Fatal("expected unavailable shared payload to fail a cache miss")
+	}
+
+	if _, err = db.Exec("ALTER TABLE unavailable RENAME TO shared_effects"); err != nil {
+		t.Fatal(err)
+	}
+
+	records, _, err = s.ReadWithResident(second, func(ID) bool { return false })
+	if err != nil || len(records) != 3 || !bytes.Equal(records[1].Data, value) {
+		t.Fatalf("missing shared effect was not loaded: err=%v", err)
+	}
+
+	for _, k := range []string{key, second} {
+		records, _, err := s.Read(k)
+		if err != nil || len(records) != 3 || records[1].ID != id || !bytes.Equal(records[1].Data, value) {
+			t.Fatalf("reopened %q: records=%d err=%v", k, len(records), err)
+		}
+
+		completion, err := s.Compact(k, []ID{id})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err = completion.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var count int
+	if err := s.shard(key).db.QueryRow("SELECT count(*) FROM shared_effects").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("after last reference: count=%d err=%v", count, err)
+	}
+}
+
+func TestRetiredExtentReaderFinishesAfterManifestReplacement(t *testing.T) {
+	s := openTest(t, t.TempDir())
+	key := "replace"
+	old := bytes.Repeat([]byte("previous generation"), 8192)
+	putTest(t, s, key, 1, old)
+
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	readStarted, published, resume := make(chan struct{}), make(chan struct{}), make(chan struct{})
+
+	defer func() {
+		select {
+		case <-resume:
+		default:
+			close(resume)
+		}
+	}()
+
+	sh := s.shard(key)
+	sh.stage = func(_ string, phase string) {
+		switch phase {
+		case "read-manifest":
+			select {
+			case <-readStarted:
+			default:
+				close(readStarted)
+				<-resume
+			}
+		case "published":
+			close(published)
+		}
+	}
+	got := make(chan error, 1)
+
+	go func() {
+		rs, _, err := s.Read(key)
+		if err == nil && (len(rs) != 1 || !bytes.Equal(rs[0].Data, old)) {
+			err = fmt.Errorf("retired generation read %d records with wrong contents", len(rs))
+		}
+
+		got <- err
+	}()
+
+	select {
+	case <-readStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader never selected the old manifest")
+	}
+
+	c, err := s.UpdateKey(key, true, func(string, []ID, bool) (*Update, error) {
+		return &Update{Replace: true, Tips: []ID{{1, 2}}, WriteRecords: func(emit func(Record) error, _ SharedEmitter) error {
+			return emit(Record{ID{1, 2}, []byte("new generation")})
+		}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-published:
+	case <-time.After(5 * time.Second):
+		t.Fatal("old reader blocked manifest publication")
+	}
+
+	select {
+	case <-c.Done():
+		t.Fatal("replacement finished reclaiming while a reader still holds its old manifest")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	var blocks int
+	if err := sh.db.QueryRow("SELECT count(*) FROM blocks WHERE key=? AND epoch=1", []byte(key)).Scan(&blocks); err != nil || blocks == 0 {
+		t.Fatalf("retired extents while old reader active: count=%d err=%v", blocks, err)
+	}
+
+	close(resume)
+
+	if err := <-got; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sh.db.QueryRow("SELECT count(*) FROM blocks WHERE key=? AND epoch=1", []byte(key)).Scan(&blocks); err != nil || blocks != 0 {
+		t.Fatalf("retired extents after reader release: count=%d err=%v", blocks, err)
+	}
+
+	records, _, err := s.Read(key)
+	if err != nil || len(records) != 1 || string(records[0].Data) != "new generation" {
+		t.Fatalf("read replacement: %v %v", records, err)
+	}
+}
+
+func TestQueuedDeleteAfterAbandonedCheckpoint(t *testing.T) {
+	s := openTest(t, t.TempDir())
+	putTest(t, s, "key", 1, []byte("old"))
+
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the active publication while the checkpoint and deletion are admitted
+	// to the same subsequent batch through the production scheduler.
+	gate, started := make(chan struct{}), make(chan struct{})
+
+	defer func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	}()
+
+	_, err := s.UpdateKey("key", false, func(_ string, base []ID, _ bool) (*Update, error) {
+		close(started)
+		<-gate
+
+		return &Update{Tips: base}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	<-started
+
+	if _, err := s.UpdateKey("key", false, func(string, []ID, bool) (*Update, error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Delete("key"); err != nil {
+		t.Fatal(err)
+	}
+
+	close(gate)
+
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, tips, err := s.Read("key")
+	if err != nil || len(rec) != 0 || len(tips) != 0 {
+		t.Fatalf("after deletion read %d records, tips %v, error %v", len(rec), tips, err)
 	}
 }

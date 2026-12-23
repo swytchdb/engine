@@ -58,16 +58,31 @@ func (e *Engine) historicalFrontier(ctx context.Context, key string, tips []Tip,
 
 		seen[t] = true
 
-		eff, err := e.getEffect(key, t)
-		if err != nil {
-			return nil, fmt.Errorf("historical frontier %q: %w", key, err)
+		var v *vertex
+		if e.effectCache != nil {
+			v = e.effectCache.getVertex(t)
 		}
 
+		if v == nil {
+			eff, err := e.getEffect(key, t)
+			if err != nil {
+				return nil, fmt.Errorf("historical frontier %q: %w", key, err)
+			}
+
+			if e.effectCache != nil {
+				v = e.effectCache.getVertex(t)
+			}
+
+			if v == nil {
+				v = newVertex(eff)
+			}
+		}
 		// Cross-key observations carry causality, not this key's value.
-		// Match reconstruction's dependency filtering while stepping back.
-		if !effectHasAddress(eff, key) {
+		if !v.hasAddress(key) {
 			continue
 		}
+
+		eff := v.eff
 
 		include, err := member(t, eff)
 		if err != nil {
@@ -80,7 +95,11 @@ func (e *Engine) historicalFrontier(ctx context.Context, key string, tips []Tip,
 			continue
 		}
 
-		stack = appendHistoricalDeps(stack, key, eff)
+		if eff.GetTxnBind() != nil {
+			stack = appendRefs(stack, v.bindKeys[key].GetConsumedTips())
+		} else {
+			stack = appendRefs(stack, eff.GetDeps())
+		}
 	}
 
 	return frontier, nil

@@ -76,7 +76,7 @@ func TestGraphEmissionIndependentFrontiers(t *testing.T) {
 				t.Fatalf("node %q has tips %v", address, tips)
 			}
 
-			state, _, err := e.reconstruct(keytrie.InternalKey(key, address), tips, "", false)
+			state, _, err := e.reconstruct(keytrie.InternalKey(key, address), tips, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -228,7 +228,7 @@ func TestGraphRemoteAndBackfillUseInternalIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	state, _, err := receiver.reconstruct(keytrie.InternalKey("animals", "n"), receiver.index.ContainsInternal(keytrie.InternalKey("animals", "n")).Tips(), "", false)
+	state, _, err := receiver.reconstruct(keytrie.InternalKey("animals", "n"), receiver.index.ContainsInternal(keytrie.InternalKey("animals", "n")).Tips(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func TestGraphTransactionBindsDistinctInternalNodes(t *testing.T) {
 			t.Fatal("collapsed internal key binds")
 		}
 
-		state, _, err := e.reconstruct(keytrie.InternalKey("animals", address), tips, "", false)
+		state, _, err := e.reconstruct(keytrie.InternalKey("animals", address), tips, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -345,7 +345,7 @@ func TestGraphSharedDescriptorAndNodeBindRemainsANodeDependency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	state, _, err := e.reconstruct(keytrie.InternalKey("animals", "n"), e.index.ContainsInternal(keytrie.InternalKey("animals", "n")).Tips(), "", false)
+	state, _, err := e.reconstruct(keytrie.InternalKey("animals", "n"), e.index.ContainsInternal(keytrie.InternalKey("animals", "n")).Tips(), "")
 	if err != nil || state.GetScalar().GetIntVal() != 1 {
 		t.Fatalf("descriptor filtering discarded the node's shared dependency: %v %v", state, err)
 	}

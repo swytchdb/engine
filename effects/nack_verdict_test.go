@@ -17,7 +17,7 @@ func TestNackVerdictsPrecedeCandidateAncestry(t *testing.T) {
 		skip    bool
 	}{
 		{"lost", pb.Verdict_LOST, false, true},
-		{"closed-win", pb.Verdict_WON, true, true},
+		{"closed-win", pb.Verdict_WON, true, false},
 		{"open-win", pb.Verdict_WON, false, false},
 		{"unresolved", pb.Verdict_VERDICT_UNSPECIFIED, false, false},
 	} {
@@ -94,13 +94,10 @@ func TestNackVerdictsPrecedeCandidateAncestry(t *testing.T) {
 							t.Fatal("reused verdict lost its legacy evidence source")
 						}
 					} else {
-						want := ErrTxnAborted
-						if tc.outcome == pb.Verdict_VERDICT_UNSPECIFIED {
-							want = ErrTxnAmbiguous
-						}
-
-						if !errors.Is(err, want) || loads == 0 {
-							t.Fatalf("unsettled competitor skipped: err=%v want=%v fetches=%d", err, want, loads)
+						// Even a settled win cannot establish whether the missing path conflicts with us.
+						want := ErrTxnAmbiguous
+						if !errors.Is(err, want) || loads != 0 {
+							t.Fatalf("missing ancestry should be ambiguous without fetching: err=%v want=%v fetches=%d", err, want, loads)
 						}
 					}
 				})
@@ -147,6 +144,11 @@ func TestNackVerdictForCurrentTransaction(t *testing.T) {
 				want := ErrTxnAborted
 				if contradict {
 					want = ErrTxnAmbiguous
+				} else {
+					var detail *TxnAbortError
+					if !errors.As(err, &detail) || detail.Reason != "recorded_loss" || detail.TxnID != "ours" || detail.CompetingTxn != "" {
+						t.Fatalf("missing recorded loss details: %v", err)
+					}
 				}
 
 				if !errors.Is(err, want) {
@@ -188,7 +190,7 @@ func TestNackAdjudicatedReplayKeepsOtherFrontiers(t *testing.T) {
 					slices.Reverse(responses)
 				}
 
-				verdicts, err := e.ingestNackBatch(responses)
+				verdicts, err := e.receiveFrontiers(advertisedFrontiers(e.groupNacks(responses)))
 				if err != nil || !verdicts.adjudicated("txn-0") {
 					t.Fatalf("response verdict was lost during closure: %v, %v", verdicts, err)
 				}

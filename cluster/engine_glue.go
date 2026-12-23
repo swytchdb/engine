@@ -25,8 +25,10 @@ package cluster
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
@@ -39,7 +41,12 @@ import (
 // transport (redis, sql, future ones) builds a PeerManager the same
 // way.
 type EngineEffectHandler struct {
-	engine *effects.Engine
+	// A notification admitted before shutdown can still publish after its key
+	// has been checkpointed. Drain admitted handlers together, leaving fetch
+	// streams independent so this participant can still serve history.
+	ingress sync.RWMutex
+	stopped bool
+	engine  *effects.Engine
 }
 
 // NewEngineEffectHandler wraps the given engine so it satisfies the
@@ -48,18 +55,44 @@ func NewEngineEffectHandler(engine *effects.Engine) *EngineEffectHandler {
 	return &EngineEffectHandler{engine: engine}
 }
 
-func (h *EngineEffectHandler) ConstrainHistoryProgress(peer NodeId, my, your uint64) (uint64, uint64) {
+// Quiesce stops new replication obligations and drains admitted handlers.
+func (h *EngineEffectHandler) Quiesce() {
+	h.ingress.Lock()
+	h.stopped = true
+	h.ingress.Unlock()
+}
+
+// Only Quiesce takes the write side. Reject new work as soon as the
+// drain starts, without queueing notification handlers behind shutdown.
+func (h *EngineEffectHandler) accept() bool {
+	if !h.ingress.TryRLock() {
+		return false
+	}
+	if h.stopped {
+		h.ingress.RUnlock()
+		return false
+	}
+	return true
+}
+
+var errQuiesced = errors.New("replication quiesced")
+
+func (h *EngineEffectHandler) ConstrainHistoryProgress(peer NodeId, my, your uint64, echo effects.HistoryTick) (uint64, uint64, effects.HistoryTick) {
 	if h.engine == nil {
-		return 0, 0
+		return 0, 0, effects.HistoryTick{}
 	}
 
-	return h.engine.ConstrainHistoryProgress(peer, my, your)
+	return h.engine.ConstrainHistoryProgress(peer, my, your, echo)
 }
 
 // HandleOffsetNotify delegates to the engine's HandleRemote. The
 // engine handles log storage, keytrie update, cache invalidation, NACK
 // generation, and notification callbacks.
 func (h *EngineEffectHandler) HandleOffsetNotify(notify *pb.OffsetNotify) ([]*pb.NackNotify, error) {
+	if !h.accept() {
+		return nil, errQuiesced
+	}
+	defer h.ingress.RUnlock()
 	if h.engine == nil {
 		return nil, nil
 	}
@@ -77,7 +110,25 @@ func (h *EngineEffectHandler) HandleOffsetNotify(notify *pb.OffsetNotify) ([]*pb
 	return nacks, nil
 }
 
+// HandleReplicationNacks retains the originating request for fan-out replies.
+func (h *EngineEffectHandler) HandleReplicationNacks(sent *pb.OffsetNotify, nacks []*pb.NackNotify) error {
+	if !h.accept() {
+		return errQuiesced
+	}
+	defer h.ingress.RUnlock()
+
+	if h.engine == nil {
+		return nil
+	}
+
+	return h.engine.HandleReplicationNacks(sent, nacks)
+}
+
 func (h *EngineEffectHandler) HandlePeerNack(peer NodeId, nack *pb.NackNotify) error {
+	if !h.accept() {
+		return errQuiesced
+	}
+	defer h.ingress.RUnlock()
 	if h.engine != nil {
 		return h.engine.HandlePeerNack(peer, nack)
 	}
@@ -87,6 +138,10 @@ func (h *EngineEffectHandler) HandlePeerNack(peer NodeId, nack *pb.NackNotify) e
 
 // HandleNack forwards NACKs to the engine.
 func (h *EngineEffectHandler) HandleNack(nack *pb.NackNotify) error {
+	if !h.accept() {
+		return errQuiesced
+	}
+	defer h.ingress.RUnlock()
 	if h.engine != nil {
 		return h.engine.HandleNack(nack)
 	}
@@ -115,15 +170,24 @@ func NewEngineLogReader(pool *effects.VertexPool) *EngineLogReader {
 // ReadEffect looks the effect up in the cache and returns it in wire
 // format.
 func (r *EngineLogReader) ReadEffect(ref *pb.EffectRef) ([]byte, error) {
+	return r.ReadEffectForKey("", ref)
+}
+
+// ReadEffectForKey permits one local graph load, never another peer fetch.
+func (r *EngineLogReader) ReadEffectForKey(address string, ref *pb.EffectRef) ([]byte, error) {
 	if r.effectCache == nil {
 		return nil, fmt.Errorf("effect cache not initialized")
 	}
 
 	key := effects.Tip{ref.GetNodeId(), ref.GetOffset()}
 
-	eff, ok := r.effectCache.Get(key)
-	if !ok {
-		return nil, fmt.Errorf("effect not found at %v", ref)
+	eff, err := r.effectCache.GetStoredInternal(address, key)
+	if err != nil {
+		return nil, err
+	}
+
+	if eff == nil {
+		return nil, fmt.Errorf("%w at %v", effects.ErrEffectNotFound, ref)
 	}
 
 	return MarshalEffectWire(eff, r.effectCache)

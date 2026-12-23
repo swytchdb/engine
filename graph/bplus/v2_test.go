@@ -402,3 +402,31 @@ func TestV2ConcurrentBinaryKeys(t *testing.T) {
 
 	assertContents(t, e, tree, want)
 }
+
+func TestOrderedSplitsBoundPageAddresses(t *testing.T) {
+	tree, e := newV2(t, 3)
+
+	c := e.NewContext()
+	defer c.Abort()
+
+	for i := range 160 {
+		key := []byte(fmt.Sprintf("%04d", i))
+		if err := tree.Put(c, key, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	op, err := tree.operation(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leaf, err := op.find([]byte("0159"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(leaf.address) > len(tree.Address(""))+50 {
+		t.Fatalf("rightmost leaf has a %d-byte address after 160 ascending inserts", len(leaf.address))
+	}
+}

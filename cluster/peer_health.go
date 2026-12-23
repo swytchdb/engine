@@ -240,6 +240,15 @@ func (t *PeerHealthTable) PruneUnknownPeers(known map[NodeId]struct{}) {
 	})
 }
 
+// DeclaredDead distinguishes heartbeat expiry from a peer awaiting its
+// first tick. ProcessInboundTick sets symmetric only after marking the
+// peer alive. Only CheckLiveness clears alive for that incarnation.
+func (t *PeerHealthTable) DeclaredDead(id NodeId) bool {
+	ph := t.Get(id)
+
+	return ph != nil && ph.symmetric.Load() && !ph.alive.Load()
+}
+
 // CheckLiveness marks peers as dead when the monotonic elapsed time since
 // their last tick exceeds their timeout. Once a peer's inter-arrival window
 // is primed, the timeout adapts to its observed tick rate
