@@ -22,10 +22,14 @@ var frontierClosureWalk = pprof.Labels("engine_walk", "frontier_closure")
 // Closure discovers graph relationships, not values: snapshots have the same
 // dependency semantics as any other vertex here.
 func (e *Engine) installIngestedTips(key string, arrivals ...Tip) {
-	e.installIngestedTipsWithOwnership(key, false, arrivals...)
+	if _, _, err := e.installIngestedTipsWithOwnership(key, false, arrivals...); err != nil {
+		slog.Warn("frontier closure incomplete; retaining unresolved tips", "key", key, "error", err)
+	}
 }
 
-func (e *Engine) installIngestedTipsWithOwnership(key string, subscribed bool, arrivals ...Tip) {
+// Ordinary receipt can publish unresolved evidence. The returned frontier is
+// the one validated at publication, even when the arrival was a duplicate.
+func (e *Engine) installIngestedTipsWithOwnership(key string, subscribed bool, arrivals ...Tip) ([]Tip, bool, error) {
 	op := newClosureOperation(e, make(map[Tip]error))
 	defer op.release()
 
@@ -52,10 +56,7 @@ func (e *Engine) installIngestedTipsWithOwnership(key string, subscribed bool, a
 		}
 	}
 
-	_, _, err := op.publish(key, arrivals, false)
-	if err != nil {
-		slog.Warn("frontier closure incomplete; retaining unresolved tips", "key", key, "error", err)
-	}
+	return op.publish(key, arrivals, false)
 }
 
 // ingestedFrontiers collects publication obligations across a recovery batch.
@@ -320,8 +321,56 @@ func (op *closureOperation) resetDiscovery() {
 	op.completed = nil
 }
 
+// A private write or a borrowed acquisition may already be resident. Only
+// creation ownership says that this key has accounted for the arrival. The
+// frontier itself must also have completed discovery before we skip the walk.
+func (op *closureOperation) coveredReplay(key string, tip Tip) *keytrie.TipSet {
+	e := op.engine
+
+	p := e.effectCache
+	if p == nil || op.work[key] != nil || len(op.admitted) > 1 || op.validateArrival != nil || op.subscriptionOnly {
+		return nil
+	}
+
+	current := e.index.ContainsInternal(key)
+	if current.Len() == 0 || !p.ownsCreation(key, tip) || !op.serves(key) {
+		return nil
+	}
+
+	for _, head := range current.Tips() {
+		v := p.getVertex(head)
+		if v == nil || !v.explored.Load() || head != tip && !p.ownsCreation(key, head) {
+			return nil
+		}
+	}
+
+	if op.evictionEpoch != p.evictionEpoch.Load() || e.index.ContainsInternal(key) != current {
+		return nil
+	}
+
+	return current
+}
+
 func (op *closureOperation) publish(key string, arrivals []Tip, failOnError bool) ([]Tip, bool, error) {
+	if len(arrivals) == 1 {
+		if current := op.coveredReplay(key, arrivals[0]); current != nil {
+			op.noteProgress(current.Tips(), failOnError)
+
+			return slices.Clone(current.Tips()), true, nil
+		}
+	}
 	return op.run(key, arrivals, true, failOnError)
+}
+
+func (op *closureOperation) noteProgress(live []Tip, failOnError bool) {
+	e := op.engine
+	if (!failOnError || op.recordProgress) && len(live) == 1 && e.effectCache != nil {
+		if _, ok := e.broadcaster.(historyProgressProvider); ok {
+			tip := live[0]
+			eff, _ := e.effectCache.Get(tip)
+			e.recordHistoryProcessed(tip, eff)
+		}
+	}
 }
 
 func (e *Engine) closeIngestedFrontier(key string, supplied []Tip, attempted map[Tip]error) ([]Tip, bool, error) {
@@ -379,7 +428,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		// A completion on a different path may arrive after its bind.
 		for _, candidate := range discovered {
 			tip, eff := candidate.tip, candidate.v.eff
-			if op.resolved(eff.GetTxnId()) {
+			if candidate.v.explored.Load() || op.resolved(eff.GetTxnId()) {
 				continue
 			}
 
@@ -494,6 +543,9 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 
 		complete := err == nil
 		if !publish || failOnError && !complete {
+			if complete && !op.readOnly && !op.deferEvidence {
+				op.work[key].rememberExploration()
+			}
 			return live, complete, err
 		}
 
@@ -511,6 +563,26 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			continue
 		}
 
+		// Current tips remain candidates. An arrival already accounted
+		// for by this projection and absent from the current frontier was
+		// consumed. Recheck after discovery on every CAS retry, including
+		// when a competing publication adopted one of our pinned records.
+		if current.Len() != 0 {
+			live = slices.DeleteFunc(live, func(tip Tip) bool {
+				if current.Contains(tip) {
+					return false
+				}
+
+				w := op.work[key]
+				if w.visits[w.intern(tip)].flags&closureOwned != 0 {
+					return true
+				}
+
+				_, pinned := op.adoptions[key][tip]
+
+				return pinned && e.effectCache.ownsCreation(key, tip)
+			})
+		}
 		next := keytrie.NewTipSet(live...)
 
 		changed := current.Len() != next.Len() || !current.ContainsAll(live)
@@ -537,6 +609,10 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		}
 
 		delete(op.adoptions, key)
+
+		if complete && !op.subscriptionOnly {
+			op.work[key].rememberExploration()
+		}
 		e.effectCache.finishPublication(key)
 
 		if changed {
@@ -546,10 +622,8 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			e.notifyKeyChanged(key)
 		}
 
-		if (!failOnError || op.recordProgress) && complete && len(live) == 1 && e.effectCache != nil {
-			tip := live[0]
-			eff, _ := e.effectCache.Get(tip)
-			e.recordHistoryProcessed(tip, eff)
+		if complete {
+			op.noteProgress(live, failOnError)
 		}
 
 		return live, complete, err
@@ -578,6 +652,7 @@ const (
 	closureLive
 	closureOwned
 	closureConsumed
+	closurePrivate // An unbound record supplied as a standalone seed.
 )
 
 // Cuts express connected membership, never dominance or downward expansion.
@@ -661,6 +736,17 @@ func (w *closureWork) release() {
 	closureWorkPool.Put(w)
 }
 
+// Do not let a failed or incomplete traversal close the next operation's
+// search. Ownership has transferred before we cache completed discovery.
+func (w *closureWork) rememberExploration() {
+	for i := range w.visits {
+		visit := &w.visits[i]
+		if visit.flags&(closureExpanded|closureNoFetch) == closureExpanded && visit.vertex != nil {
+			visit.vertex.explored.Store(true)
+		}
+	}
+}
+
 // walk extends this operation's per-key cuts.
 // New seeds add work; established consumption and expanded ancestry survive CAS
 // retries. Cross-key branches are queued rather than taking a second shard.
@@ -698,7 +784,16 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 			visit.vertex = v
 		}
 
-		if owns && v != nil && visit.flags&(closureNoFetch|closureOwned) == 0 {
+		// A legacy advertisement can still name a private transaction record.
+		// Only a real dependency or an already indexed legacy observation
+		// permits traversal of this record.
+		if !op.readOnly && v != nil && visit.flags&closureLive != 0 && transactionRecord(v.eff) &&
+			!e.index.ContainsInternal(key).Contains(visit.tip) {
+			visit.flags &^= closureLive
+			visit.flags |= closurePrivate
+		}
+
+		if owns && v != nil && visit.flags&(closureNoFetch|closureOwned|closurePrivate) == 0 {
 			alreadyOwned, ok := op.reserveForPublication(key, visit.tip, v)
 			if !ok {
 				visit.vertex = nil
@@ -890,12 +985,18 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 			delete(pending, i)
 			delete(w.failures, i)
 
+			if w.visits[i].flags&closurePrivate != 0 {
+				w.visits[i].flags &^= closureScheduled
+
+				continue
+			}
+
 			w.visits[i].flags |= closureExpanded
 
 			op.noteCompletion(v.eff.GetSnapshot())
 			// An explored vertex may still need adoption after eviction or a
 			// new subscription. Follow this key without reopening the other keys.
-			explored := !op.subscriptionOnly && v.explored.Swap(true)
+			explored := !op.subscriptionOnly && !op.readOnly && v.explored.Load()
 
 			needsOwnership := owns && w.visits[i].flags&(closureOwned|closureNoFetch) == 0
 			if explored && !needsOwnership && !op.binds[tip] {
@@ -939,7 +1040,7 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 
 				j := w.intern(dep)
 				// Only this genuine downward edge establishes consumption.
-				w.visits[j].flags &^= closureLive
+				w.visits[j].flags &^= closureLive | closurePrivate
 				w.visits[j].flags |= closureConsumed
 
 				if w.visits[i].flags&closureNoFetch != 0 && w.visits[j].flags&closureNoFetch == 0 {

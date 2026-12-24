@@ -25,6 +25,7 @@ package cluster
 
 import (
 	"fmt"
+	"iter"
 	"log/slog"
 
 	"github.com/swytchdb/engine/keytrie"
@@ -59,10 +60,8 @@ func cloudUploadable(eff *pb.Effect) bool {
 	return eff.GetPubsubMessage() == nil
 }
 
-// handleLocalEffect is the engine's OnLocalEffect hook: enqueue the mint with
-// whatever locally-authored history the cloud is still missing, and return.
-// Runs inside the emit path, so it must not block — the walk is one dep level
-// here and continues off-path as each entry is sent.
+// Queue the published head and one level of locally authored ancestry.
+// The sender continues the walk off the publication path.
 func (cs *CloudSync) handleLocalEffect(offset effects.Tip, eff *pb.Effect) {
 	if !cloudUploadable(eff) {
 		return
@@ -72,14 +71,9 @@ func (cs *CloudSync) handleLocalEffect(offset effects.Tip, eff *pb.Effect) {
 	// deps, producing root-to-head wire order instead of advertising the head
 	// first and trying to fill its hole afterwards.
 	cs.expandAncestry(eff)
-	// OnLocalEffect fires synchronously in emit, after PutSized installed the
-	// vertex with its creation ref — the incref cannot find it missing or
-	// claimed, and a freshly-allocated offset cannot already be queued. If it
-	// ever is, the ref protocol is broken and retire's Decref would steal
-	// another holder's reference (premature reclaim of a vertex someone still
-	// reads); fail at the violation, same policy as decref's underflow panic.
+	// The engine holds this vertex throughout the publication callback.
 	if !cs.enqueueUpload(offset, eff, true, true) {
-		panic(fmt.Sprintf("cloud sync: outbox enqueue failed for just-emitted %v — vertex missing, claimed, or already queued at emit time", offset))
+		panic(fmt.Sprintf("cloud sync: missing published vertex %v", offset))
 	}
 
 	cs.wakeSender()
@@ -95,10 +89,8 @@ func (cs *CloudSync) handleLocalEffect(offset effects.Tip, eff *pb.Effect) {
 // this node's new frontier, so they take neither: naming one as a tip could hand
 // a reader a frontier containing an effect and its own ancestor.
 //
-// Reports false when the tip is already queued or its vertex could not be
-// referenced — evicted, or claimed for reclamation. For an ancestor that
-// simply means the cloud keeps whatever hole it has there; nothing local can
-// fill it.
+// Reports whether the frontier is now registered or a new interior upload was
+// queued. An unavailable vertex cannot be enqueued.
 func (cs *CloudSync) enqueueUpload(tip effects.Tip, eff *pb.Effect, frontier, expand bool) bool {
 	// Anything cloud-bound is filter-positive from the moment it's enqueued,
 	// even if it's later evicted locally before the cloud's push reflects it.
@@ -108,10 +100,12 @@ func (cs *CloudSync) enqueueUpload(tip effects.Tip, eff *pb.Effect, frontier, ex
 	// missed, turning every first-touch read into a wasted consult of a
 	// stateless chain.
 	if eff.GetSubscription() == nil {
-		name := CloudKeyName(cs.keyNameKey, eff.GetKey())
-		cs.filterMu.Lock()
-		cs.filterOwn.add(name)
-		cs.filterMu.Unlock()
+		for address := range cloudEffectAddresses(eff) {
+			name := CloudKeyName(cs.keyNameKey, []byte(keytrie.WireKey(address)))
+			cs.filterMu.Lock()
+			cs.filterOwn.add(name)
+			cs.filterMu.Unlock()
+		}
 	}
 
 	// Reference before claiming the slot, so a duplicate loses its own ref
@@ -121,7 +115,11 @@ func (cs *CloudSync) enqueueUpload(tip effects.Tip, eff *pb.Effect, frontier, ex
 	}
 
 	cs.mu.Lock()
-	if _, dup := cs.pending[tip]; dup {
+	// A later writer can see this publication and queue it as ancestry
+	// before its own publication callback runs. Promote that existing
+	// upload to a frontier without taking a second reference or queue slot.
+	prior, dup := cs.pending[tip]
+	if dup && !frontier {
 		cs.mu.Unlock()
 		cs.engine.EffectCache().Decref(tip)
 
@@ -132,32 +130,39 @@ func (cs *CloudSync) enqueueUpload(tip effects.Tip, eff *pb.Effect, frontier, ex
 		cs.pending = make(map[effects.Tip]pendingUpload)
 	}
 
-	cs.pending[tip] = pendingUpload{effect: eff, expand: expand}
+	cs.pending[tip] = pendingUpload{effect: eff, expand: expand || prior.expand}
 
 	if frontier {
-		k := cloudEffectAddress(eff)
+		for k := range cloudEffectAddresses(eff) {
+			entry := cs.pendingKeys[k]
+			if entry == nil {
+				if cs.pendingKeys == nil {
+					cs.pendingKeys = make(map[string]*pendingKeyEntry)
+				}
 
-		entry := cs.pendingKeys[k]
-		if entry == nil {
-			if cs.pendingKeys == nil {
-				cs.pendingKeys = make(map[string]*pendingKeyEntry)
+				// First un-acked upload on this key: hold it in the index until the
+				// cloud acks everything. Evicting it early frees almost nothing (the
+				// outbox pins the bytes) but unsubscribes and drops the tips, making
+				// data only this node holds invisible to every reader in the cluster
+				// until the upload drains. Pin/Unpin ride cs.mu so the first-effect /
+				// last-ack transitions can't interleave their index calls. PinKey
+				// reports false when the key has no live leaf (the eviction path's own
+				// unsubscribe mint) — nothing to keep findable, nothing to unpin later.
+				entry = &pendingKeyEntry{tips: make(map[effects.Tip]struct{})}
+				entry.pinned = cs.engine.PinKeyInternal(k)
+
+				cs.pendingKeys[k] = entry
 			}
 
-			// First un-acked upload on this key: hold it in the index until the
-			// cloud acks everything. Evicting it early frees almost nothing (the
-			// outbox pins the bytes) but unsubscribes and drops the tips, making
-			// data only this node holds invisible to every reader in the cluster
-			// until the upload drains. Pin/Unpin ride cs.mu so the first-effect /
-			// last-ack transitions can't interleave their index calls. PinKey
-			// reports false when the key has no live leaf (the eviction path's own
-			// unsubscribe mint) — nothing to keep findable, nothing to unpin later.
-			entry = &pendingKeyEntry{tips: make(map[effects.Tip]struct{})}
-			entry.pinned = cs.engine.PinKeyInternal(k)
-
-			cs.pendingKeys[k] = entry
+			entry.tips[tip] = struct{}{}
 		}
+	}
 
-		entry.tips[tip] = struct{}{}
+	if dup {
+		cs.mu.Unlock()
+		cs.engine.EffectCache().Decref(tip)
+
+		return true
 	}
 
 	cs.sendQ = append(cs.sendQ, tip)
@@ -320,16 +325,17 @@ func (cs *CloudSync) retire(tip effects.Tip) bool {
 	delete(cs.pending, tip)
 
 	if held {
-		k := cloudEffectAddress(upload.effect)
-		if entry := cs.pendingKeys[k]; entry != nil {
-			delete(entry.tips, tip)
+		for k := range cloudEffectAddresses(upload.effect) {
+			if entry := cs.pendingKeys[k]; entry != nil {
+				delete(entry.tips, tip)
 
-			if len(entry.tips) == 0 {
-				delete(cs.pendingKeys, k)
-				// Last un-acked upload on this key drained: the key is
-				// cloud-durable, eviction may take it again.
-				if entry.pinned {
-					cs.engine.UnpinKeyInternal(k)
+				if len(entry.tips) == 0 {
+					delete(cs.pendingKeys, k)
+					// Last un-acked upload on this key drained: the key is
+					// cloud-durable, eviction may take it again.
+					if entry.pinned {
+						cs.engine.UnpinKeyInternal(k)
+					}
 				}
 			}
 		}
@@ -374,12 +380,28 @@ func (cs *CloudSync) pendingTipsFor(key string) []effects.Tip {
 	return tips
 }
 
-// cloudEffectAddress adapts legacy hook inputs once at the cloud boundary.
+// cloudEffectAddresses adapts legacy hook inputs once at the cloud boundary.
 // The outbox itself uses the same opaque identity as the engine.
-func cloudEffectAddress(eff *pb.Effect) string {
-	if len(eff.GetIKey()) != 0 {
-		return string(eff.GetIKey())
-	}
+// A single outstanding bind covers every projection. Each key must keep
+// its pin and offer the bind to local Cloud reads until that one ACK.
+func cloudEffectAddresses(eff *pb.Effect) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		if keys := eff.GetTxnBind().GetKeys(); len(keys) != 0 {
+			for _, kb := range keys {
+				if !yield(string(kb.GetKey())) {
+					return
+				}
+			}
 
-	return keytrie.LogicalAddress(string(eff.GetKey()))
+			return
+		}
+
+		if len(eff.GetIKey()) != 0 {
+			yield(string(eff.GetIKey()))
+
+			return
+		}
+
+		yield(keytrie.LogicalAddress(string(eff.GetKey())))
+	}
 }

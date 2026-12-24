@@ -1192,3 +1192,216 @@ func TestTipGenSetRotation(t *testing.T) {
 		t.Fatalf("set holds %d tips, above the %d bound", total, 2*cloudHasGenSize)
 	}
 }
+
+func TestCloudOutboxPublishesOnlyBoundProjections(t *testing.T) {
+	engine := effects.NewEngine(effects.EngineConfig{NodeID: 1})
+	defer func() {
+		if err := engine.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	for _, k := range []string{"a", "b"} {
+		if err := engine.Subscribe(k); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cs := &CloudSync{engine: engine, keyNameKey: DeriveKeyNameKey("bind-outbox"), wake: make(chan struct{}, 1)}
+
+	engine.SetOnLocalEffect(cs.handleLocalEffect)
+	defer engine.SetOnLocalEffect(nil)
+
+	for _, commit := range []bool{false, true} {
+		tx := engine.NewContext()
+		tx.BeginTx()
+
+		if _, _, err := tx.GetSnapshot("a"); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := tx.Emit(&pb.Effect{Key: []byte("b"), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
+			Op: pb.EffectOp_INSERT_OP, Collection: pb.CollectionKind_SCALAR,
+			Value: &pb.DataEffect_Raw{Raw: []byte("new")},
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+
+		if len(cs.pending) != 0 {
+			t.Fatal("outbox retained private records")
+		}
+
+		if !commit {
+			tx.Abort()
+
+			continue
+		}
+
+		if err := tx.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var bind effects.Tip
+
+	for tip, upload := range cs.pending {
+		if b := upload.effect.GetTxnBind(); b != nil {
+			bind = tip
+
+			for _, kb := range b.GetKeys() {
+				id := effects.Tip{kb.GetNewTip().GetNodeId(), kb.GetNewTip().GetOffset()}
+				if _, ok := cs.pending[id]; !ok {
+					t.Errorf("missing bind ancestry %v", id)
+				}
+			}
+		}
+	}
+
+	for _, k := range []string{"a", "b"} {
+		found := false
+
+		for _, tip := range cs.pendingTipsFor(keytrie.LogicalAddress(k)) {
+			eff := cs.pending[tip].effect
+			if eff.GetTxnId() != "" && eff.GetTxnBind() == nil {
+				t.Errorf("outbox advertised standalone transaction record %v", tip)
+			}
+
+			found = found || tip == bind
+		}
+
+		if !found {
+			t.Fatalf("outbox lost bind on %s", k)
+		}
+	}
+
+	for tip := range cs.pending {
+		if !cs.retire(tip) {
+			t.Fatalf("failed to retire %v", tip)
+		}
+	}
+
+	if len(cs.pendingKeys) != 0 {
+		t.Fatal("outbox retained projection pins")
+	}
+}
+
+func cloudTestWrite(key, value string) *pb.Effect {
+	return &pb.Effect{Key: []byte(key), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
+		Op: pb.EffectOp_INSERT_OP, Merge: pb.MergeRule_LAST_WRITE_WINS, Collection: pb.CollectionKind_SCALAR,
+		Value: &pb.DataEffect_Raw{Raw: []byte(value)},
+	}}}
+}
+
+func TestCloudCannotReadPrivateWrites(t *testing.T) {
+	e := effects.NewEngine(effects.EngineConfig{NodeID: 1})
+	defer func() {
+		if err := e.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	cs := &CloudSync{
+		engine: e, client: &staticTipsClient{response: &dp.GetTipsResponse{}},
+		keyNameKey: DeriveKeyNameKey("local-test"), wake: make(chan struct{}, 1),
+	}
+	e.SetCloudReader(cs)
+
+	e.SetOnLocalEffect(cs.handleLocalEffect)
+	defer func() {
+		e.SetOnLocalEffect(nil)
+
+		for tip := range cs.pending {
+			cs.retire(tip)
+		}
+	}()
+
+	for _, key := range []string{"before-abort", "after-abort", "transaction"} {
+		c := e.NewContext()
+		if key == "transaction" {
+			c.BeginTx()
+		}
+
+		if err := c.Emit(cloudTestWrite(key, "private")); err != nil {
+			t.Fatal(err)
+		}
+
+		if key == "after-abort" {
+			c.Abort()
+		}
+
+		if value, _, err := e.NewContext().GetSnapshot(key); err != nil || value != nil {
+			t.Fatalf("reader of %s saw %v, %v", key, value, err)
+		}
+
+		c.Abort()
+
+		for _, upload := range cs.pending {
+			if upload.effect.GetData() != nil {
+				t.Fatalf("outbox retained private write to %s", key)
+			}
+		}
+	}
+}
+
+func TestCloudOutboxAncestryBeforePublicationCallback(t *testing.T) {
+	e := effects.NewEngine(effects.EngineConfig{NodeID: 1})
+	defer func() {
+		if err := e.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	if err := e.Subscribe("k"); err != nil {
+		t.Fatal(err)
+	}
+
+	cs := &CloudSync{engine: e, keyNameKey: DeriveKeyNameKey("reordering"), wake: make(chan struct{}, 1)}
+
+	var first effects.Tip
+
+	var delayed *pb.Effect
+	// Deliver the second callback first. Both writes use the engine's
+	// actual index so the second one has already consumed the first.
+	e.SetOnLocalEffect(func(tip effects.Tip, eff *pb.Effect) {
+		if delayed == nil {
+			first, delayed = tip, eff
+
+			return
+		}
+
+		cs.handleLocalEffect(tip, eff)
+	})
+	defer e.SetOnLocalEffect(nil)
+
+	for _, value := range []string{"one", "two"} {
+		c := e.NewContext()
+		if err := c.Emit(cloudTestWrite("k", value)); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := c.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	key := keytrie.LogicalAddress("k")
+	if _, ok := cs.pending[first]; !ok || slices.Contains(cs.pendingTipsFor(key), first) {
+		t.Fatal("first write should be queued as ancestry")
+	}
+
+	cs.handleLocalEffect(first, delayed)
+
+	if !slices.Contains(cs.pendingTipsFor(key), first) || len(cs.sendQ) != len(cs.pending) {
+		t.Fatalf("promotion lost a publication or duplicated an upload: %v, %v", cs.pendingTipsFor(key), cs.sendQ)
+	}
+
+	for tip := range cs.pending {
+		if !cs.retire(tip) {
+			t.Fatalf("failed to retire %v", tip)
+		}
+	}
+
+	if len(cs.pendingKeys) != 0 {
+		t.Fatal("retained a key after all acknowledgements")
+	}
+}

@@ -232,13 +232,13 @@ func TestCommittedRoundTrip(t *testing.T) {
 
 	var emitted atomic.Int64
 
-	e.SetOnLocalEffect(func(_ effects.Tip, effect *pb.Effect) {
+	e.SetOnLocalMint(func(_ effects.Tip, effect *pb.Effect) {
 		// Engine snapshot materialization is not a graph mutation.
 		if effect.GetData() != nil || effect.GetMeta() != nil {
 			emitted.Add(1)
 		}
 	})
-	defer e.SetOnLocalEffect(nil)
+	defer e.SetOnLocalMint(nil)
 
 	for _, key := range []string{"a", "z", "absent", "m"} {
 		if _, err := tree.Find(key); err != nil {
@@ -310,7 +310,7 @@ func TestConcurrentPayloadSlotsAndWriterCleanup(t *testing.T) {
 
 	var emitted atomic.Int64
 
-	e.SetOnLocalEffect(func(_ effects.Tip, effect *pb.Effect) {
+	e.SetOnLocalMint(func(_ effects.Tip, effect *pb.Effect) {
 		// Engine snapshot materialization is not a graph mutation.
 		if effect.GetData() != nil || effect.GetMeta() != nil {
 			emitted.Add(1)
@@ -318,7 +318,7 @@ func TestConcurrentPayloadSlotsAndWriterCleanup(t *testing.T) {
 	})
 	requireValue(t, tree, "key", values[len(values)-1])
 	commit(t, tree, c)
-	e.SetOnLocalEffect(nil)
+	e.SetOnLocalMint(nil)
 
 	if emitted.Load() != 0 {
 		t.Fatal("reader reconciled competing values")
@@ -385,7 +385,7 @@ func TestConcurrentRoutingReconciliation(t *testing.T) {
 
 			var emitted atomic.Int64
 
-			e.SetOnLocalEffect(func(_ effects.Tip, effect *pb.Effect) {
+			e.SetOnLocalMint(func(_ effects.Tip, effect *pb.Effect) {
 				// Engine snapshot materialization is not a graph mutation.
 				if effect.GetData() != nil || effect.GetMeta() != nil {
 					emitted.Add(1)
@@ -399,7 +399,7 @@ func TestConcurrentRoutingReconciliation(t *testing.T) {
 			}
 
 			commit(t, tree, c)
-			e.SetOnLocalEffect(nil)
+			e.SetOnLocalMint(nil)
 
 			if emitted.Load() != 0 {
 				t.Fatal("reader reconciled competing paths")

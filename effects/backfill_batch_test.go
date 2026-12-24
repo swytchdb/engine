@@ -113,8 +113,24 @@ func TestNackBatchPublishesOnlyAdvertisedKeysAfterAllGroups(t *testing.T) {
 }
 
 func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
-	e, binds, _ := backfillHistory(4, []string{"a", "b"})
-	defer func() { _ = e.Close() }()
+	source, binds, records := backfillHistory(4, []string{"a", "b"})
+	defer closeTestEngine(t, source)
+
+	e := newSnapshotEngine(nil)
+	defer closeTestEngine(t, e)
+
+	preSubscribe(e, "a", "b")
+
+	// The donor owns both projections. Receipt on this engine pins the
+	// same records until each key actually publishes its projection.
+	var pins []Tip
+	defer func() { e.effectCache.releaseEvidence(pins) }()
+
+	for tip, eff := range records {
+		if err := e.putIngested(tip, eff, &pins); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	latest, concurrent := binds[len(binds)-1], Tip{9, 1}
 	if err := e.effectCache.Put(concurrent, residentScalarSet("b", "concurrent")); err != nil {
@@ -161,8 +177,9 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 	preSubscribe(e, "a", "b")
 
 	bind, data, missing, old := Tip{7, 1}, Tip{7, 2}, Tip{8, 1}, Tip{9, 1}
-	putCutEffects(t, e, map[Tip]*pb.Effect{
-		data: scalarSet("a", "value"), old: scalarSet("b", "old"),
+	putCutEffects(t, e, map[Tip]*pb.Effect{old: scalarSet("b", "old")})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{
+		data: scalarSet("a", "value"),
 		bind: {Key: []byte("a"), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
 			Keys: []*pb.TransactionalBindEffect_KeyBind{
 				{Key: []byte("a"), NewTip: toPbRef(data)},

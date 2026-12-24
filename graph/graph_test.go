@@ -300,7 +300,7 @@ func TestGraphNodeTipsMatchObservedReads(t *testing.T) {
 				emittedTips []effects.Tip
 			)
 
-			e.SetOnLocalEffect(func(tip effects.Tip, eff *pb.Effect) {
+			e.SetOnLocalMint(func(tip effects.Tip, eff *pb.Effect) {
 				if string(eff.GetIKey()) == address && eff.GetData() != nil {
 					mu.Lock()
 
@@ -309,13 +309,13 @@ func TestGraphNodeTipsMatchObservedReads(t *testing.T) {
 					mu.Unlock()
 				}
 			})
-			defer e.SetOnLocalEffect(nil)
+			defer e.SetOnLocalMint(nil)
 
 			if err := g.Flush(c); err != nil {
 				t.Fatal(err)
 			}
 
-			e.SetOnLocalEffect(nil)
+			e.SetOnLocalMint(nil)
 			mu.Lock()
 			observed := slices.Clone(emitted)
 			observedTips := slices.Clone(emittedTips)
@@ -560,7 +560,7 @@ func TestGraphNewNodesKeepIndependentFrontiers(t *testing.T) {
 		records []recorded
 	)
 
-	e.SetOnLocalEffect(func(tip effects.Tip, eff *pb.Effect) {
+	e.SetOnLocalMint(func(tip effects.Tip, eff *pb.Effect) {
 		if eff.GetData() == nil {
 			return
 		}
@@ -575,7 +575,7 @@ func TestGraphNewNodesKeepIndependentFrontiers(t *testing.T) {
 		records = append(records, r)
 		mu.Unlock()
 	})
-	defer e.SetOnLocalEffect(nil)
+	defer e.SetOnLocalMint(nil)
 
 	c := e.NewContext()
 	defer c.Abort()
@@ -584,7 +584,7 @@ func TestGraphNewNodesKeepIndependentFrontiers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.SetOnLocalEffect(nil)
+	e.SetOnLocalMint(nil)
 	mu.Lock()
 	observed := slices.Clone(records)
 	mu.Unlock()

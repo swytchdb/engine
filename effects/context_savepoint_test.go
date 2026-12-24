@@ -128,8 +128,59 @@ func TestRolledBackReadOwnsOnlyItsMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := e.index.ContainsInternal(key).Tips(); !slices.Equal(got, []Tip{marker}) {
-		t.Fatalf("saved read published %v, want %v", got, marker)
+	if e.index.ContainsInternal(key).Contains(marker) {
+		t.Fatal("restoring an aborted transaction exposed a standalone read")
+	}
+
+	bind := findBindOnKey(t, e, "missing")
+	if len(bind.GetKeys()) != 1 || len(bind.GetKeys()[0].GetConsumedTips()) != 0 {
+		t.Fatalf("restored read lost its absence observation: %v", bind)
+	}
+
+	if eff, ok := e.effectCache.Get(r(bind.GetKeys()[0].GetNewTip())); !ok || eff.GetNoop() == nil {
+		t.Fatalf("missing bound read marker: %v", eff)
+	}
+}
+
+func TestRestoredTransactionRetainsAbsentRead(t *testing.T) {
+	e := newTestEngine(&mockBroadcaster{})
+	defer closeTestEngine(t, e)
+
+	preSubscribe(e, "missing", "result")
+
+	tx := e.NewContext()
+	tx.BeginTx()
+
+	if value, _, err := tx.GetSnapshot("missing"); err != nil || value != nil {
+		t.Fatalf("read missing key: %v, %v", value, err)
+	}
+
+	for _, value := range []string{"first", "second"} {
+		if err := tx.Emit(scalarSet("result", value)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	id := tx.txnID
+	saved := tx.TakeSavepoint()
+	tx.Abort()
+	historicalTestWrite(t, e, map[string]string{"missing": "concurrent"}, false)
+	tx.RestoreSavepoint(saved)
+
+	if tx.txnID == "" || tx.txnID == id {
+		t.Fatalf("expected a fresh transaction, got %q", tx.txnID)
+	}
+
+	if value, _, err := tx.GetSnapshot("result"); err != nil || string(value.GetScalar().GetRaw()) != "second" {
+		t.Fatalf("restored write chain: %v, %v", value, err)
+	}
+
+	if err := tx.Flush(); !errors.Is(err, ErrTxnAborted) {
+		t.Fatalf("restored transaction ignored the concurrent insert: %v", err)
+	}
+
+	if value, _, _, err := e.GetSnapshot("result"); err != nil || value != nil {
+		t.Fatalf("failed restoration published a write: %v, %v", value, err)
 	}
 }
 
@@ -473,54 +524,54 @@ func TestSavepointRestoresReadErrorWithoutChangingReadView(t *testing.T) {
 	}
 }
 
-func TestPendingHistoryDurabilityAndFailedEmit(t *testing.T) {
+func TestPendingHistoryDurabilityAtFlush(t *testing.T) {
 	store, err := durability.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-
 	e := newHorizonTestEngine()
 	e.effectCache.mirror = store
 	c := e.NewContext()
-	tip := pendingTestEmit(t, c, "key")
+	discarded := pendingTestEmit(t, c, "key")
+	saved := c.TakeSavepoint()
+	c.Abort()
+	first := pendingTestEmit(t, c, "key")
 
-	var persisted bool
+	last := pendingTestEmit(t, c, "key")
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
 
+	persisted := map[Tip]bool{}
 	if err := store.Recover(context.Background(), 1, func(id durability.ID, _ []byte) error {
-		if id == tip {
-			persisted = true
-		}
-
+		persisted[id] = true
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	if !persisted {
-		t.Fatal("pending-history pin skipped persistence")
+	if persisted[discarded] || !persisted[first] || !persisted[last] {
+		t.Fatalf("recovered %v, want only published history %v and %v", persisted, first, last)
 	}
 
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	saved := c.TakeSavepoint()
-	if err := c.Emit(scalarSet("key", "failed")); err == nil {
-		t.Fatal("write to closed store succeeded")
+	failed := pendingTestEmit(t, c, "key")
+	if err := c.Flush(); err == nil {
+		t.Fatal("flush to closed store succeeded")
 	}
 
-	if c.pending != saved.state.position || c.keys[logicalAddress("key")].lastOffset != tip {
-		t.Fatal("failed emission changed the saved pending state")
+	if got := e.index.Contains("key"); got.Len() != 1 || !got.Contains(last) || e.effectCache.ownsCreation(logicalAddress("key"), failed) {
+		t.Fatalf("failed flush changed published history: %v", got.Tips())
 	}
-	// Reclamation against a closed mirror is intentionally retried by the pool;
-	// detach it here so this test can check in-memory cleanup independently.
 	e.effectCache.mirror = nil
-
 	c.Abort()
 	runtime.KeepAlive(saved)
 }
 
-func TestFailedBindPersistenceKeepsPublishedHistory(t *testing.T) {
+func TestFailedTransactionPersistenceReleasesPrivateHistory(t *testing.T) {
 	store, err := durability.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -531,6 +582,9 @@ func TestFailedBindPersistenceKeepsPublishedHistory(t *testing.T) {
 	}
 
 	e := newTestEngine(nil)
+	preSubscribe(e, "one", "two", "three")
+	historicalTestWrite(t, e, map[string]string{"one": "before"}, false)
+	base := e.index.Contains("one").Tips()
 	c := e.NewContext()
 	c.BeginTx()
 
@@ -538,27 +592,42 @@ func TestFailedBindPersistenceKeepsPublishedHistory(t *testing.T) {
 	for _, key := range []string{"one", "two", "three"} {
 		tips[key] = pendingTestEmit(t, c, key)
 	}
-	// Individual effects are already resident. The bind's persistence fails
-	// after Flush has published them, so Abort must not release their ownership.
+	// Persistence fails after staging every private projection.
 	e.effectCache.mirror = store
 
 	if err := c.Flush(); err == nil {
-		t.Fatal("bind persistence unexpectedly succeeded")
+		t.Fatal("transaction persistence unexpectedly succeeded")
 	}
 
 	e.effectCache.mirror = nil
 
-	c.Abort()
 	e.effectCache.drainReclaim()
 
 	for key, tip := range tips {
-		if _, ok := e.effectCache.Get(tip); !ok {
-			t.Fatalf("abort reclaimed published effect for %s", key)
+		if _, ok := e.effectCache.Get(tip); ok {
+			t.Errorf("failed flush retained private effect for %s", key)
 		}
 
-		if got := e.index.Contains(key).Tips(); !slices.Equal(got, []Tip{tip}) {
-			t.Fatalf("wrong published frontier for %s: %v", key, got)
+		var want []Tip
+		if key == "one" {
+			want = base
 		}
+
+		if got := e.index.Contains(key).Tips(); !slices.Equal(got, want) {
+			t.Errorf("failed flush changed frontier for %s: got %v want %v", key, got, want)
+		}
+	}
+
+	if err := c.Emit(scalarSet("one", "next")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := e.index.Contains("two").Len(); got != 0 {
+		t.Fatal("context reuse published the failed transaction")
 	}
 }
 

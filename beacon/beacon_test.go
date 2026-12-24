@@ -64,7 +64,7 @@ func TestStartCancellationAfterRegistrationRollsBackMembership(t *testing.T) {
 
 	selfOps := make(chan pb.EffectOp, 2)
 
-	engine.SetOnLocalEffect(func(_ effects.Tip, eff *pb.Effect) {
+	engine.SetOnLocalMint(func(_ effects.Tip, eff *pb.Effect) {
 		data := eff.GetData()
 		if string(eff.GetKey()) != MembershipKey || data == nil ||
 			nodeIDFromBytes(data.GetId()) != uint64(nodeID) {

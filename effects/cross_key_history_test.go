@@ -346,7 +346,7 @@ func TestHistoricalBindRetainsOtherKeyLoss(t *testing.T) {
 	f := newCrossKeyHistory(t, false)
 	data, bind, snapshot, latest := Tip{2, 1}, Tip{2, 2}, Tip{2, 3}, Tip{2, 4}
 	state := &pb.ReducedEffect{Scalar: scalarInsertRaw([]byte("other"))}
-	putCutEffects(t, f.engine, map[Tip]*pb.Effect{
+	receiveCutEffects(t, f.engine, map[Tip]*pb.Effect{
 		data: {Key: []byte("el-4"), TxnId: "winner", Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("other"))}},
 		bind: {
 			Key: []byte("el-4"), TxnId: "winner", ForkChoiceHash: []byte{0}, Deps: toPbRefs([]Tip{data}),

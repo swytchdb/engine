@@ -57,7 +57,7 @@ func TestSTNRealHistoryNumericalInference(t *testing.T) {
 		e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
 		skews[uint64(e.NodeID())] = skew
 		e.clock.SetClock(func() time.Time { return epoch.Add(time.Since(start)).Add(skew) })
-		e.SetOnLocalEffect(func(tip Tip, eff *pb.Effect) {
+		e.SetOnLocalMint(func(tip Tip, eff *pb.Effect) {
 			history = append(history, record{tip, proto.Clone(eff).(*pb.Effect)})
 		})
 		t.Cleanup(func() {
@@ -392,7 +392,7 @@ func TestSTNRejectsInjectedClockDiscontinuity(t *testing.T) {
 
 	var emitted []*pb.Effect
 
-	e.SetOnLocalEffect(func(_ Tip, eff *pb.Effect) {
+	e.SetOnLocalMint(func(_ Tip, eff *pb.Effect) {
 		if eff.GetData() != nil {
 			emitted = append(emitted, proto.Clone(eff).(*pb.Effect))
 		}

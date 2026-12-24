@@ -155,10 +155,9 @@ func (e *Engine) recordHistorySent(tip Tip, eff *pb.Effect) {
 		return
 	}
 
-	// A bind already froze its subscribers before taking nodeMu.
-	// flushTx calls recordHistoryTargets after releasing it. Looking them
-	// up here would perform SQLite reads inside the publication lock.
-	if eff.GetTxnBind() != nil {
+	// flushTx records the bind against its frozen participants. Looking
+	// up the canonical key here could miss subscribers of other keys.
+	if eff.GetTxnId() != "" || eff.GetTxnBind() != nil {
 		return
 	}
 
@@ -334,12 +333,12 @@ func (c *compactionCoverage) project(e *Engine, key string, tips []Tip, when tim
 
 		if lower <= 0 {
 			c.roots = append(c.roots, t)
-			if _, pending := e.pendingTxTips.Load(t); pending {
-				c.roots = append(c.roots, e.resolveTipDeps([]Tip{t})...)
-			}
 		}
 
-		if upper <= 0 {
+		// Historical selection steps from a bind to its consumed base.
+		// Legacy standalone records may still be encountered on an older
+		// path. Keep their predecessors as well as the observation.
+		if upper <= 0 && !transactionRecord(eff) {
 			continue
 		}
 

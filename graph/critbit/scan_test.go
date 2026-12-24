@@ -102,12 +102,12 @@ func TestScanStoredValuesAndReadOnly(t *testing.T) {
 
 	var emitted atomic.Int64
 
-	e.SetOnLocalEffect(func(_ effects.Tip, effect *pb.Effect) {
+	e.SetOnLocalMint(func(_ effects.Tip, effect *pb.Effect) {
 		if effect.GetData() != nil || effect.GetMeta() != nil {
 			emitted.Add(1)
 		}
 	})
-	defer e.SetOnLocalEffect(nil)
+	defer e.SetOnLocalMint(nil)
 
 	tree, c = openStored(t, e, graph.StringType)
 
@@ -180,12 +180,12 @@ func TestScanUsesLastLiveSlots(t *testing.T) {
 
 	var emitted atomic.Int64
 
-	e.SetOnLocalEffect(func(_ effects.Tip, effect *pb.Effect) {
+	e.SetOnLocalMint(func(_ effects.Tip, effect *pb.Effect) {
 		if effect.GetData() != nil || effect.GetMeta() != nil {
 			emitted.Add(1)
 		}
 	})
-	defer e.SetOnLocalEffect(nil)
+	defer e.SetOnLocalMint(nil)
 
 	tree, c = openStored(t, e, graph.StringType)
 

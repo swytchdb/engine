@@ -112,14 +112,16 @@ func (out *report) inject(rt *beacon.Runtime, key string, tips []effects.Tip, v 
 		}
 	}
 	var minted effects.Tip
-	e.SetOnLocalEffect(func(t effects.Tip, eff *pb.Effect) {
+
+	e.SetOnLocalMint(func(t effects.Tip, eff *pb.Effect) {
 		if eff == v {
 			minted = t
 		}
 	})
 	c := e.NewContext()
 	err := c.Emit(v, tips)
-	e.SetOnLocalEffect(nil)
+
+	e.SetOnLocalMint(nil)
 	if err != nil {
 		return err
 	}

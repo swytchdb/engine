@@ -31,8 +31,8 @@ func TestClosurePublicationCrossKeyErrorSurvivesCASRetry(t *testing.T) {
 	preSubscribe(e, "k", "other")
 
 	base, bind, missing := Tip{7, 1}, Tip{8, 1}, Tip{9, 1}
-	putCutEffects(t, e, map[Tip]*pb.Effect{
-		base: cutEffect(base),
+	putCutEffects(t, e, map[Tip]*pb.Effect{base: cutEffect(base)})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{
 		bind: {
 			Key: []byte("k"), ForkChoiceHash: []byte{8},
 			Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{

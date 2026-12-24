@@ -189,7 +189,50 @@ func (e *Engine) receivedEffect(tip Tip) {
 	}
 }
 
+func (p *VertexPool) getWithPins(tip Tip, pins *[]Tip) *pb.Effect {
+	if p == nil {
+		return nil
+	}
+
+	eff, ok := p.Get(tip)
+	if !ok {
+		return nil
+	}
+
+	if pins != nil {
+		if !p.incref(tip) {
+			return nil
+		}
+
+		*pins = append(*pins, tip)
+	}
+
+	return eff
+}
+
+// Advertised roots and holes discovered during closure share the same local
+// acquisition path. A cold graph still owns the history on disk. A peer may
+// lack the very edge that proves we have already consumed the incoming tip.
+func (e *Engine) localFrontierRecord(key string, tip Tip, pins *[]Tip) (*pb.Effect, error) {
+	if eff := e.effectCache.getWithPins(tip, pins); eff != nil || e.tier == nil || key == "" {
+		return eff, nil
+	}
+
+	// Keep the existing bounded wait when peers can supply a slow local read.
+	if err := e.hydrate(key, e.broadcaster != nil); err != nil && e.broadcaster == nil {
+		return nil, err
+	}
+
+	return e.effectCache.getWithPins(tip, pins), nil
+}
+
 func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip) ([]Tip, error) {
+	if e.tier != nil {
+		if eff, err := e.localFrontierRecord(key, root, pins); eff != nil || err != nil {
+			return nil, err
+		}
+	}
+
 	fetcher, ok := e.broadcaster.(AncestryFetcher)
 	if !ok || key == "" || e.effectCache == nil {
 		_, err := e.getEffectWithPins(key, root, pins)

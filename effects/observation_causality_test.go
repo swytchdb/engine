@@ -27,6 +27,17 @@ func ingestObservation(t *testing.T, e *Engine, tip Tip, deps []Tip) {
 	}
 }
 
+// Old engines could publish a standalone observation. Model an already
+// installed legacy frontier separately from receipt of a new record.
+func legacyObservation(t *testing.T, e *Engine, tip Tip) {
+	t.Helper()
+
+	base := e.index.Contains("k")
+	ingestObservation(t, e, tip, base.Tips())
+	e.effectCache.acquireCreation(logicalAddress("k"), tip)
+	e.updateIndex(logicalAddress("k"), base, tip)
+}
+
 func TestObservationsRemainCausalDependencies(t *testing.T) {
 	for _, kind := range []string{"noop", "snapshot", "write", "verdict"} {
 		t.Run(kind, func(t *testing.T) {
@@ -37,11 +48,11 @@ func TestObservationsRemainCausalDependencies(t *testing.T) {
 			historicalTestWrite(t, e, map[string]string{"k": "value"}, false)
 
 			observation := Tip{7, 100}
-			ingestObservation(t, e, observation, e.index.Contains("k").Tips())
+			legacyObservation(t, e, observation)
 
 			var emitted *pb.Effect
 
-			e.SetOnLocalEffect(func(_ Tip, eff *pb.Effect) { emitted = eff })
+			e.SetOnLocalMint(func(_ Tip, eff *pb.Effect) { emitted = eff })
 
 			c := e.NewContext()
 			defer c.Abort()
@@ -50,7 +61,8 @@ func TestObservationsRemainCausalDependencies(t *testing.T) {
 
 			switch kind {
 			case "noop":
-				err = c.Emit(&pb.Effect{Key: []byte("k"), TxnId: "next-reader", Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}})
+				c.BeginTx()
+				err = c.Emit(&pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}})
 			case "snapshot":
 				value, _, _, readErr := e.GetSnapshot("k")
 				if readErr != nil {
@@ -121,7 +133,7 @@ func TestObservationDoesNotInvalidateTransaction(t *testing.T) {
 	}
 }
 
-func TestCompactionConsumesRemoteObservations(t *testing.T) {
+func TestCompactionConsumesRemoteHistory(t *testing.T) {
 	e := newTxnTestEngine(nil)
 
 	t.Cleanup(func() { _ = e.Close() })
@@ -131,7 +143,14 @@ func TestCompactionConsumesRemoteObservations(t *testing.T) {
 	first := Tip{7, 100}
 
 	for i := range 12 {
-		ingestObservation(t, e, Tip{7, uint64(100 + i)}, e.index.Contains("k").Tips())
+		tip := Tip{7, uint64(100 + i)}
+		eff := frontierEffect(tip[1])
+		eff.Kind = scalarSet("k", "value").GetKind()
+
+		eff.Deps = toPbRefs(e.index.Contains("k").Tips())
+		if _, err := e.HandleRemote(&pb.OffsetNotify{Origin: toPbRef(tip), EffectData: wireEffect(eff)}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	c := e.NewContext()
@@ -142,20 +161,20 @@ func TestCompactionConsumesRemoteObservations(t *testing.T) {
 	}
 
 	if c.keys[logicalAddress("k")] == nil {
-		t.Fatal("remote observation history did not trigger compaction")
+		t.Fatal("remote history did not trigger compaction")
 	}
 
 	snapshot := c.keys[logicalAddress("k")].lastOffset
 	if err := c.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	// Reconciliation must recognize the old observation as consumed, rather
+	// Reconciliation must recognize the old write as consumed, rather
 	// than restoring it as a competing branch beside the snapshot.
 	e.installIngestedTips(logicalAddress("k"), first)
 
 	tips := e.index.Contains("k").Tips()
 	if len(tips) != 1 || tips[0] != snapshot {
-		t.Fatalf("compacted observations returned to the frontier: %v", tips)
+		t.Fatalf("compacted writes returned to the frontier: %v", tips)
 	}
 
 	value, _, walked, err := e.GetSnapshot("k")
@@ -181,7 +200,7 @@ func TestWriteBehindObservationInvalidatesTransaction(t *testing.T) {
 	}
 
 	historicalTestWrite(t, e, map[string]string{"k": "after"}, false)
-	ingestObservation(t, e, Tip{7, 100}, e.index.Contains("k").Tips())
+	legacyObservation(t, e, Tip{7, 100})
 
 	if err := c.Emit(scalarSet("other", "must abort")); err != nil {
 		t.Fatal(err)

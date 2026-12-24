@@ -93,10 +93,6 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 		eff := records[tip]
 		e.observeTemporal(tip, eff, true)
 
-		if eff.GetNoop() == nil && e.isServed(eff.GetIKey()) {
-			e.pendingTxTips.Store(tip, fromPbRefs(eff.GetDeps()))
-		}
-
 		e.receivedEffect(tip)
 
 		if sub := eff.GetSubscription(); sub != nil && eff.GetNodeId() != uint64(e.nodeID) {

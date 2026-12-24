@@ -82,9 +82,9 @@ func (s *transactionSnapshot) writeTips(ctx context.Context, key string) ([]Tip,
 		return tips, nil
 	}
 	// Emit has already subscribed. Only a potential Cloud miss needs the
-	// read backstop: reconstructLocal returns empty tips if all are tentative.
+	// read backstop when there is no local data frontier.
 	current := s.engine.index.ContainsInternal(key).Tips()
-	if s.engine.cloudReader != nil && (s.engine.subscriptionOnlyTips(current) || len(s.engine.resolveTipDeps(current)) == 0) {
+	if s.engine.cloudReader != nil && (s.engine.subscriptionOnlyTips(current) || len(current) == 0) {
 		if _, _, _, err := s.engine.GetSnapshotInternal(key); err != nil {
 			return nil, err
 		}
@@ -104,7 +104,7 @@ func (s *transactionSnapshot) writeTips(ctx context.Context, key string) ([]Tip,
 	}
 
 	s.writeFrontiers[key] = tips
-	s.engine.retainReadTips(s.history, key, tips, s.engine.resolveTipDeps(tips))
+	s.engine.retainReadTips(s.history, key, tips)
 
 	return tips, nil
 }
@@ -200,7 +200,7 @@ func (s *transactionSnapshot) prepare(ctx context.Context, requested []string) e
 		if old := s.views[key]; old != nil {
 			selected = old.frontiers[key].resolved
 		} else if written, ok := s.writeFrontiers[key]; ok {
-			selected = s.engine.resolveTipDeps(written)
+			selected = written
 		} else {
 			f := view.frontiers[key]
 
@@ -213,7 +213,7 @@ func (s *transactionSnapshot) prepare(ctx context.Context, requested []string) e
 				return live, nil
 			}
 
-			selected = s.engine.resolveTipDeps(tips)
+			selected = tips
 
 			if frozen == nil {
 				frozen = make(map[string]snapshotFrontier)
@@ -248,7 +248,7 @@ func (s *transactionSnapshot) prepare(ctx context.Context, requested []string) e
 		f := view.frontiers[key]
 		if written, ok := s.writeFrontiers[key]; ok {
 			f.index = keytrie.NewTipSet(written...)
-			f.resolved = s.engine.resolveTipDeps(written)
+			f.resolved = written
 			view.frontiers[key] = f
 		}
 		// Admission consumes the raw index tips. Reduction uses their

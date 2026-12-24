@@ -61,7 +61,7 @@ type vertex struct {
 	// discards the bookkeeping. Bits are set only after evidence publication.
 	temporal   atomic.Uint32
 	creationMu sync.Mutex
-	// Closure expands each resident vertex once. Reconstruction ignores this flag.
+	// Completed dependency discovery. Ownership remains specific to each key.
 	explored atomic.Bool
 }
 
@@ -542,7 +542,7 @@ func (p *VertexPool) decrefChainNode(key string, tip Tip) (*pb.Effect, bool) {
 
 // acquireCreation restores key ownership of a vertex held by a pending-history
 // pin. That pin must remain held throughout acquisition, including accounting.
-func (p *VertexPool) acquireCreation(key string, tip Tip) {
+func (p *VertexPool) acquireCreation(key string, tip Tip) *pb.Effect {
 	v := p.getVertex(tip)
 	if v == nil {
 		panic("pending history lost its vertex pin")
@@ -563,6 +563,8 @@ func (p *VertexPool) acquireCreation(key string, tip Tip) {
 
 		v.refs.Add(1) // the caller's pin prevents reclamation
 	}
+
+	return v.eff
 }
 
 // recordColdEviction counts one key evicted by the index's bounded sweep under

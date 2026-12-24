@@ -476,7 +476,7 @@ func TestScalarEmissionsReuseSnapshotTips(t *testing.T) {
 
 				emitted := make(map[string][]emission)
 
-				e.SetOnLocalEffect(func(tip effects.Tip, eff *pb.Effect) {
+				e.SetOnLocalMint(func(tip effects.Tip, eff *pb.Effect) {
 					if eff.GetData() == nil {
 						return
 					}
@@ -491,7 +491,7 @@ func TestScalarEmissionsReuseSnapshotTips(t *testing.T) {
 					emitted[string(eff.GetKey())] = append(emitted[string(eff.GetKey())], entry)
 					mu.Unlock()
 				})
-				defer e.SetOnLocalEffect(nil)
+				defer e.SetOnLocalMint(nil)
 				// Reuse each key's original tips both within a builder's Emit loop
 				// and across distinct builders. Interleave keys to verify that the
 				// context chains each key independently. Never reuse emitted builders.
@@ -531,7 +531,7 @@ func TestScalarEmissionsReuseSnapshotTips(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				e.SetOnLocalEffect(nil)
+				e.SetOnLocalMint(nil)
 
 				for _, check := range []struct {
 					key   string

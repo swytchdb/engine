@@ -104,33 +104,47 @@ func (e *Engine) removePeerSubscriber(key string, peer pb.NodeID) {
 }
 
 func (e *Engine) changePeer(key string, peer pb.NodeID, add bool) error {
-	if peer == e.nodeID {
-		return nil
-	}
-
-	ls := e.index.LoadDataInternal(key)
-	if ls == nil && add {
-		ls, _ = e.index.LoadOrStoreDataInternal(key, &leafState{})
-	}
-
-	if ls != nil {
-		ls.subMu.Lock()
-		defer ls.subMu.Unlock()
-
-		if ls.subdag.Load() == evictedSubdag && !e.Durable() {
-			return nil
-		}
-	}
-
-	if err := e.subscriptionStore().changePeer(key, ls, peer, add); err != nil {
+	if err := e.subscriptionErr(); err != nil {
 		return err
 	}
 
-	if ls != nil && e.Durable() {
-		e.evaluateStoragePolicy(key, ls)
-	}
+	e.applyPeerChange(key, subOp{peer: peer, unsubscribe: !add})
 
 	return nil
+}
+
+// Membership storage is in the leaf. Reapply just the staged delta to
+// preserve unrelated subscriptions that arrived since the participant read.
+func (e *Engine) applyPeerChange(key string, op subOp) {
+	if op.peer == e.nodeID {
+		return
+	}
+
+	ls := e.index.LoadDataInternal(key)
+	if ls == nil {
+		if op.unsubscribe {
+			return
+		}
+
+		ls, _ = e.index.LoadOrStoreDataInternal(key, &leafState{})
+		if ls == nil {
+			// A subscription alone cannot create a trie leaf.
+			return
+		}
+	}
+
+	ls.subMu.Lock()
+	defer ls.subMu.Unlock()
+
+	if ls.subdag.Load() == evictedSubdag && !e.Durable() {
+		return
+	}
+
+	e.setSubscribers(key, ls, op.apply(ls.subscribers))
+
+	if e.Durable() {
+		e.evaluateStoragePolicy(key, ls)
+	}
 }
 
 func (e *Engine) peersLocked(key string, ls *leafState) []pb.NodeID {
@@ -202,8 +216,15 @@ func (c *Context) collectSubscribers() []pb.NodeID {
 
 	var result []pb.NodeID
 
-	for key := range c.keys {
-		for _, id := range c.engine.PeerSubscribersInternal(key) {
+	for key, ck := range c.keys {
+		ids := c.engine.PeerSubscribersInternal(key)
+		for _, op := range ck.subOps {
+			if op.peer != c.engine.nodeID {
+				ids = op.apply(ids)
+			}
+		}
+
+		for _, id := range ids {
 			if c.engine.broadcaster != nil && !slices.Contains(members, id) {
 				continue
 			}

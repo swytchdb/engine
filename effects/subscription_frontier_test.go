@@ -110,7 +110,11 @@ func TestSubscriptionObservationNormalization(t *testing.T) {
 						slices.Reverse(child.GetDeps())
 					}
 
-					for tip, eff := range map[Tip]*pb.Effect{u: sub, s: snap, c: residentFrontierEffect(c[1], s[1]), d: child} {
+					if arrival == "normalize" {
+						receiveCutEffects(t, e, map[Tip]*pb.Effect{d: child})
+					}
+
+					for tip, eff := range map[Tip]*pb.Effect{u: sub, s: snap, c: residentFrontierEffect(c[1], s[1])} {
 						if err := e.effectCache.Put(tip, eff); err != nil {
 							t.Fatal(err)
 						}

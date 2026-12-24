@@ -161,7 +161,9 @@ func (e *Engine) restoreEffects(ctx context.Context, s *durability.Store, rn *re
 			for _, kb := range bind.GetKeys() {
 				add(kb.GetKey(), id, kb.GetConsumedTips(), kb.GetNewTip())
 			}
-		} else {
+		} else if !transactionRecord(eff) {
+			// A vintage log can end between data and bind. Keep data
+			// available for bindings without consuming published history.
 			add(eff.GetIKey(), id, eff.GetDeps(), nil)
 		}
 

@@ -56,7 +56,7 @@ func BenchmarkTemporalEngine(b *testing.B) {
 
 			var remote Tip
 
-			source.SetOnLocalEffect(func(tip Tip, effect *pb.Effect) {
+			source.SetOnLocalMint(func(tip Tip, effect *pb.Effect) {
 				wire, err := MarshalEffect(effect)
 				if err != nil {
 					b.Fatal(err)

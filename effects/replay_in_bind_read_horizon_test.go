@@ -371,7 +371,6 @@ func newInBindReadReplayEngine(t *testing.T) *Engine {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
 		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}

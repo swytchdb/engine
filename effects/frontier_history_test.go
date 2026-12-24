@@ -241,7 +241,7 @@ func TestClosureRetainsCrossKeyFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	putCutEffects(t, e, map[Tip]*pb.Effect{bind: {
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{bind: {
 		Key: []byte("k"), TxnId: "cross-key", Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
 			Keys: []*pb.TransactionalBindEffect_KeyBind{
 				{Key: []byte("k"), NewTip: toPbRef(base)},
@@ -318,6 +318,8 @@ func TestClosureRetryPreservesRecoveryVerdict(t *testing.T) {
 			}}}
 			putCutEffects(t, e, map[Tip]*pb.Effect{
 				base: cutEffect(base), disposable: cutEffect(disposable), owner: proof,
+			})
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{
 				bind: {Key: []byte("k"), TxnId: "txn", Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
 					Keys: []*pb.TransactionalBindEffect_KeyBind{
 						{Key: []byte("k"), NewTip: toPbRef(base)}, {Key: []byte("other"), NewTip: toPbRef(missing)},

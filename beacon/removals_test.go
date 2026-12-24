@@ -33,7 +33,7 @@ func TestQueuedRemovalsSkipAbsentAndInvalidMembers(t *testing.T) {
 
 			var removed []uint64
 
-			e.SetOnLocalEffect(func(_ effects.Tip, eff *pb.Effect) {
+			e.SetOnLocalMint(func(_ effects.Tip, eff *pb.Effect) {
 				if eff.GetData().GetOp() == pb.EffectOp_REMOVE_OP {
 					removed = append(removed, nodeIDFromBytes(eff.GetData().GetId()))
 				}
@@ -75,7 +75,7 @@ func TestQueuedRemovalsEmptyRoster(t *testing.T) {
 		}
 	})
 
-	e.SetOnLocalEffect(func(_ effects.Tip, _ *pb.Effect) {
+	e.SetOnLocalMint(func(_ effects.Tip, _ *pb.Effect) {
 		t.Error("removal from an empty roster emitted an effect")
 	})
 

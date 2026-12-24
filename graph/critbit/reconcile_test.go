@@ -195,12 +195,12 @@ func TestReconcileDefersConflictsInsideSharedNode(t *testing.T) {
 	// Deleting its Left leaf must not rewrite its competing Right slots.
 	var changedRight atomic.Bool
 
-	e.SetOnLocalEffect(func(_ effects.Tip, effect *pb.Effect) {
+	e.SetOnLocalMint(func(_ effects.Tip, effect *pb.Effect) {
 		if effect.GetData() != nil && string(effect.GetKey()) == sharedAddress && string(effect.GetVirtual()) == "right" {
 			changedRight.Store(true)
 		}
 	})
-	defer e.SetOnLocalEffect(nil)
+	defer e.SetOnLocalMint(nil)
 
 	tree, c = openStored(t, e, graph.StringType)
 	if deleted, err := tree.Delete("a"); err != nil || !deleted {
@@ -213,7 +213,7 @@ func TestReconcileDefersConflictsInsideSharedNode(t *testing.T) {
 		t.Fatal("outer reconciliation rewrote the unvisited child list")
 	}
 
-	e.SetOnLocalEffect(nil)
+	e.SetOnLocalMint(nil)
 	tree, c = openStored(t, e, graph.StringType)
 
 	shared, err := tree.GetNode(sharedAddress, c, meta.CritMetaType)

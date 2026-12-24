@@ -38,6 +38,20 @@ func cutEffect(tip Tip, deps ...Tip) *pb.Effect {
 
 func putCutEffects(t *testing.T, e *Engine, effects map[Tip]*pb.Effect) {
 	t.Helper()
+	storeCutEffects(t, effects, e.effectCache.Put)
+}
+
+// Receipt of an advertised branch makes its records available without
+// granting creation ownership to a projection before publication.
+func receiveCutEffects(t *testing.T, e *Engine, effects map[Tip]*pb.Effect) {
+	t.Helper()
+	storeCutEffects(t, effects, func(tip Tip, eff *pb.Effect) error {
+		return e.putIngested(tip, eff, nil)
+	})
+}
+
+func storeCutEffects(t *testing.T, effects map[Tip]*pb.Effect, put func(Tip, *pb.Effect) error) {
+	t.Helper()
 
 	for tip, eff := range effects {
 		resident := proto.Clone(eff).(*pb.Effect)
@@ -45,7 +59,7 @@ func putCutEffects(t *testing.T, e *Engine, effects map[Tip]*pb.Effect) {
 			t.Fatal(err)
 		}
 
-		if err := e.effectCache.Put(tip, resident); err != nil {
+		if err := put(tip, resident); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -630,11 +644,15 @@ func TestFrontierCutReclaimedWhileOpening(t *testing.T) {
 
 			key := logicalAddress("k")
 			base, middle, current, separate := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}, Tip{9, 1}
-			putCutEffects(t, e, map[Tip]*pb.Effect{
-				base: cutEffect(base), middle: cutEffect(middle, base),
-				current: cutEffect(current, middle), separate: cutEffect(separate),
+
+			preSubscribe(e, "k")
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{
+				base: cutEffect(base), current: cutEffect(current, base),
 			})
 			e.installIngestedTips(key, current)
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{
+				middle: cutEffect(middle, base), separate: cutEffect(separate, middle),
+			})
 
 			op := newClosureOperation(e, make(map[Tip]error))
 			defer op.release()
@@ -644,9 +662,8 @@ func TestFrontierCutReclaimedWhileOpening(t *testing.T) {
 				if tip != separate || ref != nil || reclaimed {
 					return
 				}
-				// The first seed's reverse link stopped at middle. Reclaim it
-				// before the second region forces that boundary to reopen.
-				e.effectCache.decrefChainNode(key, middle)
+				// Only the new branch needs middle. It is still a borrowed
+				// acquisition until the publisher follows the edge and pins it.
 				e.effectCache.drainReclaim()
 
 				if e.effectCache.getVertex(middle) != nil {

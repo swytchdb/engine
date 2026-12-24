@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"slices"
 	"testing"
 	"time"
 
@@ -28,15 +27,27 @@ func TestRuntimeFailedJoinReleasesResources(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	var ops []pb.EffectOp
+	var registered bool
+
+	var removed int
 
 	rt, err := NewRuntime(ctx, RuntimeConfig{
 		ClusterPassphrase: t.Name(), ClusterPort: port, AdvertiseAddr: address,
-		OnLocalEffect: func(_ effects.Tip, eff *pb.Effect) {
-			if string(eff.GetKey()) == MembershipKey && eff.GetData() != nil {
-				ops = append(ops, eff.GetData().GetOp())
-
+		// Registration publishes a metadata head over the insert. Cancel
+		// on the data notification, then count actual published removals.
+		OnKeyDataAdded: func(key string) {
+			if key == MembershipKey && !registered {
+				registered = true
 				cancel()
+			}
+		},
+		OnLocalEffect: func(_ effects.Tip, eff *pb.Effect) {
+			if string(eff.GetKey()) == MembershipKey && eff.GetData().GetOp() == pb.EffectOp_REMOVE_OP {
+				if !registered {
+					t.Error("membership removed before registration")
+				}
+
+				removed++
 			}
 		},
 	})
@@ -52,8 +63,8 @@ func TestRuntimeFailedJoinReleasesResources(t *testing.T) {
 		t.Fatalf("startup error = %v, want context cancellation", err)
 	}
 
-	if !slices.Equal(ops, []pb.EffectOp{pb.EffectOp_INSERT_OP, pb.EffectOp_REMOVE_OP}) {
-		t.Fatalf("membership operations = %v, want registration and one rollback", ops)
+	if !registered || removed != 1 {
+		t.Fatalf("want registration and one rollback, got registered=%t removals=%d", registered, removed)
 	}
 
 	// Failed startup must close the QUIC listener before returning to its caller.

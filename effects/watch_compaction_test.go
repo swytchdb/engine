@@ -59,7 +59,7 @@ func TestReconstructionCountsFilteredHistory(t *testing.T) {
 	}
 
 	c := e.NewContext()
-	if err := c.Emit(&pb.Effect{Key: []byte("key"), TxnId: "observation", Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}}); err != nil {
+	if err := c.Emit(&pb.Effect{Key: []byte("key"), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}}); err != nil {
 		t.Fatal(err)
 	}
 

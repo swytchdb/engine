@@ -193,7 +193,7 @@ func TestComposedEmissionsReuseSnapshotTips(t *testing.T) {
 							observed []observation
 						)
 
-						e.SetOnLocalEffect(func(tip effects.Tip, eff *pb.Effect) {
+						e.SetOnLocalMint(func(tip effects.Tip, eff *pb.Effect) {
 							if eff.GetData() == nil || string(eff.GetKey()) != key {
 								return
 							}
@@ -208,7 +208,7 @@ func TestComposedEmissionsReuseSnapshotTips(t *testing.T) {
 							observed = append(observed, o)
 							mu.Unlock()
 						})
-						defer e.SetOnLocalEffect(nil)
+						defer e.SetOnLocalMint(nil)
 
 						count := 0
 						for _, b := range batches {
@@ -218,7 +218,7 @@ func TestComposedEmissionsReuseSnapshotTips(t *testing.T) {
 							}
 						}
 
-						e.SetOnLocalEffect(nil)
+						e.SetOnLocalMint(nil)
 						mu.Lock()
 						observations := slices.Clone(observed)
 						mu.Unlock()

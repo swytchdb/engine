@@ -30,41 +30,10 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 )
 
-// TestBindConsumedTipsSubstitutesForeignInflightTip reproduces the
-// ConsumedTips half of Jepsen run 27070432424's :G1a / :dirty-update.
-//
-// Mechanism under test (CLAUDE.md "resolveTipDeps substitutes pending tx
-// tips"): a transaction captures its ConsumedTips RAW from the index tips
-// at Emit time (context.go:985-986, `consumedTips = toPbRefs(
-// ck.initialTips.Tips())`), while the matching eff.Deps for the same key
-// are run through resolveTipDeps (context.go:565). When a FOREIGN in-flight
-// tx-marked effect (TxnId != "", no bind yet — "inert state in the DAG"
-// per CLAUDE.md) is the live index tip at Emit time, the committing
-// transaction records that foreign in-flight effect in its bind's
-// ConsumedTips. eff.Deps, by contrast, correctly substitutes it for its
-// pre-tx predecessor. If the originating txn later aborts, its in-progress
-// write has leaked into the committing txn's committed causal base.
-//
-// Timeline rows modeled (ANALYSIS.md "Timeline" / "DAG"):
-//   - (18:59:09.382483, 10.0.2.92, "Emit: wrote effect" el-1 value 31947,
-//     offset A:491, tx:true, no bind) — the foreign in-flight append. Here:
-//     foreignInflight.
-//   - (18:59:09.383360, 10.0.0.217, "HandleRemote: updating index" el-1
-//     offset 491) — A:491 ingested at the competing node while still
-//     in-flight. Here: e.HandleRemote(foreignInflight).
-//   - (18:59:09.410815, 10.0.0.217, "Emit: wrote effect" competing bind
-//     anchor B:527, bind el-1 ConsumedTips = [B:522, A:491]) — the
-//     committed bind records the foreign in-flight tip A:491 in its el-1
-//     ConsumedTips. Here: the bind this test captures.
-//   - (18:59:09.412389, 10.0.2.92, "flushTx: voided by concurrent bind,
-//     aborting" txn ...68) — A:491's originating txn aborts, so A:491 is a
-//     dirty value that B:527 has committed atop.
-//
-// The assertion: the committed bind's ConsumedTips on the key must NOT
-// contain the foreign in-flight tip. The correct value is `base` (the
-// pre-tx committed predecessor), exactly what resolveTipDeps substitutes
-// and exactly what the emitted data effect's Deps already resolved to.
-func TestBindConsumedTipsSubstitutesForeignInflightTip(t *testing.T) {
+// TestBindConsumedTipsExcludeForeignInflightTip exercises the competing
+// append from Jepsen run 27070432424. A:491 was acquired before B:527
+// committed, but A:491's own transaction never bound.
+func TestBindConsumedTipsExcludeForeignInflightTip(t *testing.T) {
 	const key = "el-1"
 
 	const foreignNode = pb.NodeID(7) // the op-801 origin (.92) analog
@@ -72,17 +41,8 @@ func TestBindConsumedTipsSubstitutesForeignInflightTip(t *testing.T) {
 	bc := &txnMockBroadcaster{}
 	e := newTxnTestEngine(bc) // nodeID 42 (the competing .217 analog)
 
-	// Mark the key already subscribed + ready so (a) HandleRemote treats us
-	// as authoritative and indexes the foreign tx-marked effect, and (b)
-	// flushTx's ensureSubscribed is a no-op (no SubscriptionEffect emitted
-	// mid-flush that would perturb the tip set).
-	subState := &subscriptionState{ready: make(chan struct{})}
-	close(subState.ready)
-	e.subscriptions.Store(logicalAddress(key), subState)
+	preSubscribe(e, key)
 
-	// Step 2: committed base on the key — a plain, non-tx data effect in
-	// both index and effectCache. This is what a correct ConsumedTips/deps
-	// SHOULD reference.
 	base := Tip{99, 400}
 
 	baseEff := &pb.Effect{
@@ -103,9 +63,7 @@ func TestBindConsumedTipsSubstitutesForeignInflightTip(t *testing.T) {
 
 	e.index.Insert(key, nil, keytrie.NewTipSet(base))
 
-	// Step 3: inject the FOREIGN in-flight tx-marked effect on the same key:
-	// TxnId != "", no bind, depping on base. Ingest via HandleRemote so it
-	// lands through the real path (cache + index + pendingTxTips).
+	// A legacy notification arrives ahead of the decision.
 	foreignInflight := Tip{uint64(foreignNode), 491}
 	foreignEff := &pb.Effect{
 		Key:            []byte(key),
@@ -132,26 +90,10 @@ func TestBindConsumedTipsSubstitutesForeignInflightTip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Confirm the foreign in-flight effect is (a) a live index tip and (b)
-	// tracked in pendingTxTips with base as its pre-tx dep.
-	idx := e.index.Contains(key)
-	if idx == nil || !idx.Contains(foreignInflight) {
-		t.Fatalf("foreign in-flight tip %v is not a live index tip; tips=%v",
-			foreignInflight, idx)
+	if idx := e.index.Contains(key); idx.Len() != 1 || !idx.Contains(base) {
+		t.Fatalf("published unbound record: %v", idx.Tips())
 	}
 
-	preTxDeps, ok := e.pendingTxTips.Load(foreignInflight)
-	if !ok {
-		t.Fatalf("foreign in-flight tip %v not tracked in pendingTxTips", foreignInflight)
-	}
-
-	if len(preTxDeps) != 1 || preTxDeps[0] != base {
-		t.Fatalf("pendingTxTips[%v] = %v; want pre-tx dep [%v]",
-			foreignInflight, preTxDeps, base)
-	}
-
-	// Step 4: run a local transaction that writes the same key, then commit.
-	// No subscribers → flushTx commits immediately and emits the bind.
 	ctx := e.NewContext()
 	ctx.BeginTx()
 
@@ -163,7 +105,7 @@ func TestBindConsumedTipsSubstitutesForeignInflightTip(t *testing.T) {
 		t.Fatalf("local txn did not commit: %v", err)
 	}
 
-	// Step 5: locate the emitted bind through the verdict snapshot.
+	// Locate the emitted bind through the verdict snapshot.
 	bind := findBindOnKey(t, e, key)
 
 	// Inspect its ConsumedTips for the key.
@@ -177,21 +119,6 @@ func TestBindConsumedTipsSubstitutesForeignInflightTip(t *testing.T) {
 		}
 	}
 
-	// The data effect's Deps for the same key are the resolved truth: a
-	// correct ConsumedTips must equal them (base, not the foreign in-flight
-	// tip).
-	for _, c := range consumed {
-		if c == foreignInflight {
-			t.Fatalf("bind.ConsumedTips[%s] = %v; contains foreign in-flight tip %v "+
-				"(expected [%v] — the pre-tx committed predecessor, as resolveTipDeps "+
-				"substitutes for eff.Deps). The committing txn recorded an aborting "+
-				"peer's in-progress write as part of its committed causal base (G1a).",
-				key, consumed, foreignInflight, base)
-		}
-	}
-
-	// Positive form of the same assertion: ConsumedTips should be exactly
-	// [base].
 	if len(consumed) != 1 || consumed[0] != base {
 		t.Fatalf("bind.ConsumedTips[%s] = %v; want [%v] (the resolved pre-tx base)",
 			key, consumed, base)

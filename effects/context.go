@@ -133,7 +133,7 @@ type pendingSnapshot struct {
 type contextKey struct {
 	address     []byte             // immutable canonical address shared by pending effects
 	change      *contextChange     // latest pending change for this key
-	initialTips *keytrie.TipSet    // raw frontier before transactional visibility filtering
+	initialTips *keytrie.TipSet    // frontier observed before the first change
 	consumed    *keytrie.TipSet    // dependencies of the first pending effect
 	lastOffset  Tip                // most recently written effect (nodeID + offset)
 	notifies    []*pb.OffsetNotify // all notifies in emit order — every effect must be broadcast for durability
@@ -149,8 +149,7 @@ type contextKey struct {
 	shouldNotifyData   bool // an INSERT_OP was the last data-modifying op on this key
 	shouldNotifyDelete bool // a full-key REMOVE was the last data-modifying op
 
-	// Apply subscriptions after updateIndex creates the leaf required
-	// by the memory store, before broadcasting the change.
+	// Membership changes take effect at publication.
 	subOps []subOp
 }
 
@@ -720,9 +719,8 @@ func (c *Context) Abort() {
 	c.watchedKeys = nil
 }
 
-// Emit writes a single effect to the log. The context tracks per-key
-// state so that consecutive effects on the same key form a dep chain.
-// The index is NOT updated until Flush.
+// Emit stages a private effect. Consecutive effects on the same key form a
+// dependency chain. Flush publishes its head or the transaction's bind.
 //
 // Emit takes ownership of eff: it fills causality fields in place and
 // caches the message itself, so the caller must not retain, reuse, or
@@ -742,6 +740,10 @@ func (c *Context) Emit(eff *pb.Effect, snapshotTips ...[]Tip) error {
 func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) error {
 	if c.engine.closed.Load() {
 		return durability.ErrClosed
+	}
+
+	if !c.inTx && transactionRecord(eff) {
+		return errors.New("transaction record requires an active transaction")
 	}
 
 	if err := prepareEffectAddress(eff); err != nil {
@@ -865,10 +867,6 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 			if !explicit {
 				consumed = keytrie.NewTipSet(slices.Concat(view.frontiers[key].resolved, view.anchors[key])...)
 			}
-		} else if !watched {
-			if resolved := c.engine.resolveTipDeps(tips.Tips()); !slices.Equal(resolved, tips.Tips()) {
-				consumed = keytrie.NewTipSet(resolved...)
-			}
 		}
 
 		if !watched && (c.inTx || len(snapshotTips) > 0 && snapshotTips[0] != nil) {
@@ -983,9 +981,7 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	ck.notifies = append(ck.notifies, notify)
 	c.readOnly = false
 
-	// Defer peer-subscriber tracking to Flush: the subscriber set lives on the
-	// key's leaf, which updateIndex only creates at Flush time. Self-subscribes
-	// are filtered inside changePeer when applied.
+	// Keep membership changes on the same savepoint chain as the effect.
 	if sub := eff.GetSubscription(); sub != nil && !sub.GetEphemeral() {
 		ck.subOps = append(ck.subOps, subOp{
 			peer:        pb.NodeID(sub.GetSubscriberNodeId()),
@@ -1071,15 +1067,13 @@ func (c *Context) applySubOps(key string, ck *contextKey) error {
 	return nil
 }
 
-// rawEmit is the core write path: serialize, write to log, cache, and
-// build notify. The caller is responsible for setting all fields on the
-// effect (Key, IKey, Hlc, NodeId, ForkChoiceHash, TxnId, Deps, Kind).
-// Returns the log offset and the constructed OffsetNotify.
+// rawEmit mints a fully populated record, pins it for the context and
+// prepares its notification. The record stays private until publication.
 func (c *Context) rawEmit(eff *pb.Effect) (Tip, *pb.OffsetNotify, error) {
 	offset := c.engine.nextOffset()
 
 	if slog.Default().Enabled(c.TraceCtx(), slog.LevelDebug) {
-		slog.Debug("Emit: wrote effect",
+		slog.Debug("Emit: staging effect",
 			"key", string(eff.GetIKey()), "offset", offset, "deps", eff.GetDeps(), "tx", eff.GetTxnId() != "")
 	}
 
@@ -1089,18 +1083,16 @@ func (c *Context) rawEmit(eff *pb.Effect) (Tip, *pb.OffsetNotify, error) {
 	}
 
 	if c.engine.effectCache != nil {
-		if err := c.engine.effectCache.Put(offset, eff); err != nil {
+		// A private record has a context pin only. Successful publication
+		// transfers responsibility for its projection to the indexed chain.
+		if err := c.engine.effectCache.putWithPin(offset, eff, false, nil, true); err != nil {
 			return Tip{}, nil, err
 		}
 	}
 
-	if c.engine.effectCache != nil && !c.engine.effectCache.incref(offset) {
-		return Tip{}, nil, fmt.Errorf("retain pending effect %v: missing vertex", offset)
-	}
+	c.engine.fireLocalMint(offset, eff)
 
-	c.engine.fireLocalEffect(offset, eff)
-
-	// The local effect hook can change the broadcaster after frame preparation.
+	// The mint hook can change the broadcaster after frame preparation.
 	if frame == nil {
 		return offset, nil, nil
 	}
@@ -1162,8 +1154,6 @@ func (c *Context) flush(leaving bool) error {
 	if !c.inTx {
 		err = c.flushNonTx(leaving)
 	} else {
-		defer c.engine.unpinHistory(&c.history)
-
 		err = c.flushTx()
 	}
 
@@ -1197,6 +1187,10 @@ func (c *Context) flushNonTx(leaving bool) error {
 		wait func() error // nil when the key needs no acknowledgement
 	}
 
+	if err := c.persistPending(); err != nil {
+		return err
+	}
+
 	flushed := make([]flushedKey, 0, len(c.keys))
 	async, _ := c.engine.broadcaster.(AsyncReplicator)
 
@@ -1212,8 +1206,11 @@ func (c *Context) flushNonTx(leaving bool) error {
 		}
 
 		slog.Debug("Flush: updating index", "key", key, "offset", ck.lastOffset)
-		c.publishPending(ck)
 		c.engine.updateIndex(key, ck.initialTips, ck.lastOffset)
+
+		if head := c.publishPending(ck); head != nil {
+			c.engine.fireLocalPublication(ck.lastOffset, head)
+		}
 
 		if err := c.applySubOps(key, ck); err != nil {
 			return err
@@ -1345,6 +1342,22 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	slog.Debug("Flush: transactional commit", "keys", len(c.keys))
 	c.inTx = false
 
+	// Drop private pins and admission holds before attempting a cut.
+	// Published chains retain their own creation references.
+	var ptxn *pendingTxn
+
+	defer func() {
+		c.reset()
+
+		if ptxn != nil && ptxn.bindOffset != (Tip{}) {
+			close(ptxn.resolved)
+
+			for _, pk := range ptxn.keys {
+				c.engine.reclaimPublished(pk.key)
+			}
+		}
+	}()
+
 	c.releaseReadMarkers()
 
 	compact := c.txSnapshot.compact
@@ -1360,8 +1373,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		for key := range c.keys {
 			if c.engine.modeForKey(key) == SafeMode {
 				if !c.engine.broadcaster.InMajorityPartition() {
-					c.reset()
-
 					return ErrRegionPartitioned
 				}
 
@@ -1379,8 +1390,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	// not take the async-announce shortcut even for a key held nowhere.
 	for key := range c.keys {
 		if err := c.engine.ensureSubscribedBlocking(key); err != nil {
-			c.reset()
-
 			return ErrRegionPartitioned
 		}
 	}
@@ -1405,36 +1414,14 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 	var batchRecords []*pb.OffsetNotify
 
-	// Publish locally first. Capable clusters receive the effects with the
-	// bind, instead of starting an independent ingestion for every mutation.
-	for key, ck := range c.keys {
-		c.publishPending(ck)
-		c.engine.updateIndex(key, ck.consumed, ck.lastOffset)
-
-		if err := c.applySubOps(key, ck); err != nil {
-			return err
-		}
-
-		// Register as pending tx tip
-		if eff, _ := c.engine.effectCache.Get(ck.lastOffset); eff.GetNoop() == nil {
-			c.engine.pendingTxTips.Store(ck.lastOffset, ck.consumed.Tips())
-		}
-
-		if c.engine.broadcaster != nil {
-			if batchBroadcaster != nil {
-				batchRecords = append(batchRecords, ck.notifies...)
-
-				continue
-			}
-
-			for _, n := range ck.notifies {
-				c.engine.broadcaster.BroadcastWithData(n, n.GetEffectData())
-			}
+	if batchBroadcaster != nil {
+		for _, ck := range c.keys {
+			batchRecords = append(batchRecords, ck.notifies...)
 		}
 	}
 
-	// Build the bind. Other tentative tips on the frontier are not abort
-	// evidence: competing binds are adjudicated below and by peer responses.
+	// Construct the bind over the private chains. No frontier changes until
+	// all fallible preparation and the final admission check have passed.
 	txnHLC := c.engine.clock.Now()
 	hlcTs := timestamppb.New(txnHLC)
 	bind := &pb.TransactionalBindEffect{
@@ -1444,8 +1431,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 	pendingKeys := make([]pendingTxnKey, 0, len(c.keys))
 	for key, ck := range c.keys {
-		// Use precisely the dependencies emitted before certification, even
-		// if the horizon or pending tip set has since changed.
+		// Preserve the original observation even if the horizon has changed.
 		consumedTips := ck.consumed.Tips()
 
 		kb := &pb.TransactionalBindEffect_KeyBind{
@@ -1512,8 +1498,26 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		return err
 	}
 
-	// Step 4: Create pending txn for NACK tracking
-	ptxn := &pendingTxn{
+	bindOffset := c.engine.nextOffset()
+
+	var bindNotify *pb.OffsetNotify
+
+	var bindBody []byte
+
+	if broadcaster != nil && len(subscribers) > 0 {
+		bindNotify = notifyWithFrame(bindOffset, bindEff, frame, c.TraceCtx())
+		// All peers share the same immutable body.
+		bindBody, err = proto.Marshal(bindNotify)
+		if err != nil {
+			return fmt.Errorf("flushTx: marshal bind notify: %w", err)
+		}
+	}
+
+	if err := c.persistPending(); err != nil {
+		return err
+	}
+
+	ptxn = &pendingTxn{
 		txnID:          c.txnID,
 		txnHLC:         txnHLC,
 		originNode:     c.engine.nodeID,
@@ -1522,15 +1526,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		done:           make(chan struct{}),
 		resolved:       make(chan struct{}),
 	}
-	// Release priority waiters before doing maintenance on the published batch.
-	defer func() {
-		close(ptxn.resolved)
-		if ptxn.bindOffset != (Tip{}) {
-			for _, pk := range ptxn.keys {
-				c.engine.reclaimPublished(pk.key)
-			}
-		}
-	}()
 
 	// Incoming responders must see either the prior frontier or the published
 	// bind on every key together with its pending priority record.
@@ -1564,7 +1559,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		nodeLock.release()
 	}
 
-	bindOffset := c.engine.nextOffset()
 	if c.engine.effectCache != nil {
 		if err := c.engine.effectCache.Put(bindOffset, bindEff); err != nil {
 			nodeLock.release()
@@ -1572,31 +1566,55 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 			return err
 		}
 	}
-	// The Cloud mint hook must claim its outbox slot before another writer
-	// can discover this bind in the index and enqueue it as ancestry.
-	c.engine.fireLocalEffect(bindOffset, bindEff)
+	// The bind is the first published projection on every key. Readers
+	// can reach the first projection before we finish installing the rest.
+	horizonRegistered := broadcaster != nil && len(subscribers) != 0 && c.engine.horizon != nil
+	if horizonRegistered {
+		c.engine.horizon.Add(c.txnID, bindOffset, bind)
+	}
+
+	c.engine.fireLocalMint(bindOffset, bindEff)
 
 	for _, kb := range bind.GetKeys() {
 		key := bindKeyString(kb)
-		c.engine.updateIndex(key, keytrie.NewTipSet(c.keys[key].lastOffset), bindOffset)
+		ck := c.keys[key]
+		c.engine.updateIndex(key, ck.consumed, bindOffset)
+
+		for _, op := range ck.subOps {
+			c.engine.applyPeerChange(key, op)
+		}
 	}
 
 	ptxn.bindOffset = bindOffset
 	c.engine.pendingTxns.Store(bindOffset, ptxn)
 	nodeLock.release()
 
-	var bindNotify *pb.OffsetNotify
-	if frame != nil {
-		bindNotify = notifyWithFrame(bindOffset, bindEff, frame, c.TraceCtx())
+	// Pins and admission holds keep the records available while ownership
+	// transfers outside the node lock. Only the bind is a published head.
+	for _, ck := range c.keys {
+		c.publishPending(ck)
 	}
+
+	c.engine.fireLocalPublication(bindOffset, bindEff)
+
+	// Legacy peers receive the records individually. Only send records
+	// after the bind exists and is available for acquisition.
+	if broadcaster != nil && batchBroadcaster == nil {
+		for _, ck := range c.keys {
+			for _, n := range ck.notifies {
+				if n != nil {
+					broadcaster.BroadcastWithData(n, n.GetEffectData())
+				}
+			}
+		}
+	}
+
 	// Step 5: Replicate to the frozen bind-time subscribers.
 	decision := txnStateCommitted
 	var abortErr error
 	responded := map[uint64]bool{uint64(c.engine.nodeID): true}
 
 	var defeatedSet map[string]Tip
-
-	horizonRegistered := false
 
 	if broadcaster != nil {
 		c.engine.recordHistoryTargets(bindOffset, subscribers)
@@ -1611,17 +1629,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 			slog.Debug("flushTx: no subscribers, committing immediately",
 				"bind_offset", bindOffset)
 		} else {
-			// Peers exist — bind stays invisible until we finish processing
-			// peer responses and explicitly call MakeVisible (commit) or
-			// Abort (abort) below. The decision must happen AFTER the NACK
-			// loop, otherwise the bind can briefly become visible while a
-			// concurrent reader picks up its effects before isRealConflict
-			// has had a chance to fire.
-			if c.engine.horizon != nil {
-				c.engine.horizon.Add(c.txnID, bindOffset, bind)
-
-				horizonRegistered = true
-			}
 			// Dead subscribers stay on the bind and in history accounting.
 			// Only a received ACK or NACK clears their obligation.
 			type replicaResult struct {
@@ -1629,15 +1636,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 				replied bool
 				nacks   []*pb.NackNotify
 				err     error
-			}
-
-			// Marshal the bind notify once: the proto body is identical for
-			// every subscriber (only the per-peer request header differs), so
-			// re-marshalling per goroutine is wasted work — and would race on
-			// the shared bindNotify. The fan-out reuses this single body.
-			bindBody, marshalErr := proto.Marshal(bindNotify)
-			if marshalErr != nil {
-				return fmt.Errorf("flushTx: marshal bind notify: %w", marshalErr)
 			}
 
 			results := make([]replicaResult, len(subscribers))
@@ -1851,18 +1849,8 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	c.engine.pendingTxns.Delete(bindOffset)
 
 	if state != txnStateCommitted {
-		// Release local pending state. Horizon.Abort already did this for
-		// registered binds; neither path retracts the published bind from peers.
-		if !horizonRegistered {
-			for _, pk := range ptxn.keys {
-				c.engine.pendingTxTips.Delete(pk.newTip)
-			}
-		}
-
 		if state == txnStateAmbiguous {
 			slog.Debug("Flush: transaction outcome unknown", "bind_offset", bindOffset)
-			c.reset()
-
 			return ErrTxnAmbiguous
 		}
 
@@ -1877,8 +1865,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 			}
 		}
 
-		c.reset()
-
 		if abortErr != nil {
 			return abortErr
 		}
@@ -1886,13 +1872,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	}
 
 	slog.Debug("Flush: transaction committed", "bind_offset", bindOffset)
-	// Committed: clean up pending tx tips, reset abort counts.
-	// For horizon-registered binds, MakeVisible handles pendingTxTips cleanup.
 	for _, pk := range ptxn.keys {
-		if !horizonRegistered {
-			c.engine.pendingTxTips.Delete(pk.newTip)
-		}
-
 		c.engine.resetAbortCount(pk.key)
 	}
 
@@ -1912,8 +1892,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	}
 
 	*protect = c.protectedWriteKeys()
-	c.reset()
-
 	return nil
 }
 
@@ -1923,24 +1901,18 @@ func (c *Context) rejectAdmission(key string, check *observationCheck, stage str
 	slog.Debug("flushTx: observation invalidated, aborting", "key", key, "txn", c.txnID,
 		"competing_txn", check.competingTxn)
 
-	for key, pending := range c.keys {
-		c.engine.pendingTxTips.Delete(pending.lastOffset)
-
+	for key := range c.keys {
 		if check.competingTxn != "" && c.engine.CheckSerializationLeaderInternal(key) == nil && c.engine.incrementAbortCount(key) {
 			slog.Info("adaptive serialization: abort threshold exceeded", "key", key, "threshold", DefaultSerializationThreshold)
 			c.emitSerializationEffect(key)
 		}
 	}
 
-	c.reset()
-
 	return check.abort
 }
 
 // emitSerializationEffect emits a serialization request for a key without
-// a transaction so it becomes visible immediately. Under heavy contention
-// the transactional path would abort or remain invisible behind pending
-// tx tips, causing concurrent GetSnapshot calls to clear the leader.
+// a transaction so it becomes visible immediately, even under contention.
 // The leader is selected using RTT measurements when available.
 func (c *Context) emitSerializationEffect(key string) {
 	if !adaptiveSerializationEnabled {

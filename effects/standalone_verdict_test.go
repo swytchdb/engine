@@ -71,7 +71,7 @@ func TestFlushTx_StandaloneEmitsVerdictSnapshots(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				if e.pendingTxns.Size() != 0 || e.pendingTxTips.Size() != 0 {
+				if e.pendingTxns.Size() != 0 {
 					t.Fatal("commit left pending transaction state")
 				}
 

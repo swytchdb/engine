@@ -1,11 +1,13 @@
 package effects
 
 import (
+	"fmt"
 	"runtime"
 	"slices"
 	"sync/atomic"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"google.golang.org/protobuf/proto"
 )
 
 // contextChange records one pending key mutation. Previous states share slice
@@ -37,6 +39,7 @@ type ContextSavepoint struct {
 type savedContextState struct {
 	position *contextChange
 	readErr  error
+	txnID    string
 }
 
 // TakeSavepoint captures pending state in constant time, without cloning keys
@@ -44,6 +47,9 @@ type savedContextState struct {
 func (c *Context) TakeSavepoint() *ContextSavepoint {
 	state := &savedContextState{position: c.pending, readErr: c.readErr}
 	if state.position != nil {
+		if c.inTx {
+			state.txnID = c.txnID
+		}
 		state.position.refs.Add(1)
 		runtime.AddCleanup(state, releaseContextHistory, state.position)
 	}
@@ -57,6 +63,17 @@ func (c *Context) TakeSavepoint() *ContextSavepoint {
 // when neither the context nor a retained savepoint needs them.
 func (c *Context) RestoreSavepoint(sp *ContextSavepoint) {
 	if sp == nil {
+		return
+	}
+
+	if state := sp.state; state != nil && state.txnID != "" && state.txnID != c.txnID {
+		// An ended transaction's identity can already name a published
+		// bind. Never flush its saved records as ordinary effects or issue
+		// a second bind under that identity.
+		c.RestoreSavepoint(&ContextSavepoint{})
+		c.restoreTransaction(state)
+		runtime.KeepAlive(sp)
+
 		return
 	}
 
@@ -134,6 +151,57 @@ func (c *Context) RestoreSavepoint(sp *ContextSavepoint) {
 	}
 
 	releaseContextHistory(previous)
+}
+
+// Re-stage a detached transaction under a fresh identity. Preserve its original
+// observations (including empty ones) for admission. Same-transaction rollback
+// above continues to share the original records and their pins.
+func (c *Context) restoreTransaction(state *savedContextState) {
+	c.BeginTx()
+
+	if state.readErr != nil {
+		c.readErr = state.readErr
+
+		return
+	}
+
+	var history []*contextChange
+	for change := state.position; change != nil; change = change.prev {
+		history = append(history, change)
+	}
+
+	for _, change := range slices.Backward(history) {
+		if change.read != nil {
+			change = change.read
+		}
+
+		if change.tip == (Tip{}) {
+			continue
+		}
+
+		eff, ok := change.pool.Get(change.tip)
+		if !ok {
+			c.readErr = fmt.Errorf("restore transaction: lost saved effect %v", change.tip)
+
+			return
+		}
+
+		deps := eff.GetDeps()
+		if change.before != nil && len(deps) != 0 {
+			deps = deps[1:] // Emit chains to the newly staged predecessor.
+		}
+
+		err := c.emit(proto.Clone(eff).(*pb.Effect), change.after.watched, appendRefs([]Tip{}, deps))
+		if err != nil {
+			c.readErr = err
+
+			return
+		}
+
+		if change.before == nil && eff.GetNoop() != nil {
+			c.pending.readTxn = c.txnID
+		}
+	}
 }
 
 func (c *Context) restoreKey(key string, state *contextKey) {
@@ -230,10 +298,45 @@ func (c *Context) releaseReadMarkers() {
 	c.reads = nil
 }
 
+// The legacy log recovers ordinary records as published effects. Keep private
+// records out of that log until flush, even if a savepoint retains their pins.
+// The graph store persists from the published index independently.
+func (c *Context) persistPending() error {
+	p := c.engine.effectCache
+	if p == nil || p.mirror == nil {
+		return nil
+	}
+
+	for change := c.pending; change != nil; change = change.prev {
+		record := change
+		if record.read != nil {
+			record = record.read
+		}
+
+		if record.tip == (Tip{}) || record.published {
+			continue
+		}
+
+		eff, ok := p.Get(record.tip)
+		if !ok {
+			return fmt.Errorf("lost pinned effect %v during flush", record.tip)
+		}
+
+		if err := p.put(record.tip, eff, false, nil); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // Publication transfers creation ownership to the indexed chain. Saved history
 // retains its separate pin until released. Re-publication can follow compaction
 // or eviction, so restore any creation ownership those operations released.
-func (c *Context) publishPending(state *contextKey) {
+func (c *Context) publishPending(state *contextKey) *pb.Effect {
+	var head *pb.Effect
+
+	last := state.lastOffset
 	for state != nil && state.change != nil {
 		change := state.change
 		if change.read != nil {
@@ -241,12 +344,17 @@ func (c *Context) publishPending(state *contextKey) {
 		}
 
 		if change.tip != (Tip{}) && change.pool != nil {
-			change.pool.acquireCreation(change.key, change.tip)
+			eff := change.pool.acquireCreation(change.key, change.tip)
+			if change.tip == last && !change.published {
+				head = eff
+			}
 			change.published = true
 		}
 
 		state = change.before
 	}
+
+	return head
 }
 
 func (c *Context) releasePending() {
@@ -280,10 +388,6 @@ func clearContextAppends(previous, after *contextKey) {
 func releaseContextHistory(change *contextChange) {
 	for change != nil && change.refs.Add(-1) == 0 {
 		if change.tip != (Tip{}) && change.pool != nil {
-			if !change.published {
-				change.pool.decrefChainNode(change.key, change.tip)
-			}
-
 			change.pool.decref(change.tip)
 
 			if change.before == nil {

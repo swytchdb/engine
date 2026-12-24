@@ -109,7 +109,7 @@ func TestCritMetaNodeRoundTrip(t *testing.T) {
 				emitted []*pb.Effect
 			)
 
-			e.SetOnLocalEffect(func(_ effects.Tip, effect *pb.Effect) {
+			e.SetOnLocalMint(func(_ effects.Tip, effect *pb.Effect) {
 				if string(effect.GetIKey()) == address && effect.GetData() != nil {
 					mu.Lock()
 
@@ -117,7 +117,7 @@ func TestCritMetaNodeRoundTrip(t *testing.T) {
 					mu.Unlock()
 				}
 			})
-			defer e.SetOnLocalEffect(nil)
+			defer e.SetOnLocalMint(nil)
 
 			commit(g, c)
 

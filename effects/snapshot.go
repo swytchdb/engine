@@ -669,19 +669,13 @@ func (e *Engine) reconstructLocal(key string) (*pb.ReducedEffect, []Tip, int, er
 		return nil, nil, 0, nil
 	}
 
-	// Visibility fence: exclude in-progress tx tips, substitute pre-tx deps
-	tipOffsets := e.resolveTipDeps(snapshotTips)
-	if len(tipOffsets) == 0 {
-		return nil, nil, 0, nil
-	}
-
 	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
-		slog.Debug("GetSnapshot: reconstructing", "key", key, "tips", tipOffsets)
+		slog.Debug("GetSnapshot: reconstructing", "key", key, "tips", snapshotTips)
 	}
 
 	var effective []Tip
 
-	result, chainLen, err := e.reconstructRead(key, tipOffsets, "", nil, &effective, nil)
+	result, chainLen, err := e.reconstructRead(key, snapshotTips, "", nil, &effective, nil)
 	if err != nil {
 		// A missing dependency makes the value unknown, not absent. In
 		// particular, membership observers must retain their last valid view.
@@ -1116,6 +1110,9 @@ func (e *Engine) walkAndInstall(key string, tips []Tip) (installed, skipped int)
 		// root itself must be available before bootstrap publishes it.
 		op.validateArrival = func() error {
 			v := e.effectCache.getVertex(tipOff)
+			if v != nil && transactionRecord(v.eff) {
+				return fmt.Errorf("bootstrap tip %v is an unbound transaction record", tipOff)
+			}
 			if _, ok := op.reserveForPublication(key, tipOff, v); !ok {
 				return fmt.Errorf("bootstrap tip %v: %w", tipOff, errEffectNotResident)
 			}
@@ -2344,14 +2341,8 @@ func (e *Engine) getEffect(key string, offset Tip) (*pb.Effect, error) {
 }
 
 func (e *Engine) getEffectWithPins(key string, offset Tip, pins *[]Tip) (*pb.Effect, error) {
-	if e.effectCache != nil {
-		if cached, ok := e.effectCache.Get(offset); ok && (pins == nil || e.effectCache.incref(offset)) {
-			if pins != nil {
-				*pins = append(*pins, offset)
-			}
-
-			return cached, nil
-		}
+	if eff := e.effectCache.getWithPins(offset, pins); eff != nil {
+		return eff, nil
 	}
 
 	// Not in cache — try to fetch from remote

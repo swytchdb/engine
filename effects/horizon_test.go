@@ -45,7 +45,6 @@ func newHorizonTestEngine() *Engine {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
 		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
@@ -91,7 +90,6 @@ func TestHorizonSet_StandaloneEngineNilHorizon(t *testing.T) {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
 		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
@@ -129,11 +127,9 @@ func TestHorizonSet_AddMakesInvisible(t *testing.T) {
 	}
 }
 
-// MakeVisible promotes the entry and cleans pendingTxTips.
+// MakeVisible ends the bind's visibility wait.
 func TestHorizonSet_MakeVisibleRemovesEntry(t *testing.T) {
 	e := newHorizonTestEngine()
-
-	e.pendingTxTips.Store(Tip{1, 20}, []Tip{{1, 10}})
 
 	bind := testBind(
 		[]*pb.EffectRef{{NodeId: 1, Offset: 10}},
@@ -146,17 +142,11 @@ func TestHorizonSet_MakeVisibleRemovesEntry(t *testing.T) {
 	if e.horizon.IsInvisible("tx1") {
 		t.Fatal("tx1 should be visible after MakeVisible")
 	}
-
-	if _, ok := e.pendingTxTips.Load(Tip{1, 20}); ok {
-		t.Fatal("pendingTxTips should be cleaned after MakeVisible")
-	}
 }
 
 // Abort removes the entry without making it visible.
 func TestHorizonSet_AbortRemovesEntryWithoutPromotion(t *testing.T) {
 	e := newHorizonTestEngine()
-
-	e.pendingTxTips.Store(Tip{1, 20}, []Tip{{1, 10}})
 
 	bind := testBind(
 		[]*pb.EffectRef{{NodeId: 1, Offset: 10}},
@@ -169,10 +159,6 @@ func TestHorizonSet_AbortRemovesEntryWithoutPromotion(t *testing.T) {
 	if e.horizon.IsInvisible("tx1") {
 		t.Fatal("tx1 should no longer be in the invisible set after Abort")
 	}
-
-	if _, ok := e.pendingTxTips.Load(Tip{1, 20}); ok {
-		t.Fatal("pendingTxTips should be cleaned after Abort")
-	}
 }
 
 // applySnapshotVerdicts promotes every txn named in the verdict map out
@@ -181,9 +167,6 @@ func TestHorizonSet_AbortRemovesEntryWithoutPromotion(t *testing.T) {
 func TestHorizonSet_VerdictSnapshotEndsWaitEarly(t *testing.T) {
 	e := newHorizonTestEngine()
 	installFakeTimers(e.horizon) // fake timer never fires
-
-	e.pendingTxTips.Store(Tip{1, 20}, []Tip{{1, 10}})
-	e.pendingTxTips.Store(Tip{1, 40}, []Tip{{1, 10}})
 
 	winnerBind := testBind(
 		[]*pb.EffectRef{{NodeId: 1, Offset: 10}},
@@ -220,14 +203,6 @@ func TestHorizonSet_VerdictSnapshotEndsWaitEarly(t *testing.T) {
 	if e.horizon.IsInvisible("loser") {
 		t.Fatal("loser should be visible after verdict snapshot (DAG/snapshot will filter it on reconstruct)")
 	}
-
-	if _, ok := e.pendingTxTips.Load(Tip{1, 20}); ok {
-		t.Fatal("winner pendingTxTips should be cleaned after MakeVisible")
-	}
-
-	if _, ok := e.pendingTxTips.Load(Tip{1, 40}); ok {
-		t.Fatal("loser pendingTxTips should be cleaned after MakeVisible")
-	}
 }
 
 // applySnapshotVerdicts is a no-op when the txn isn't in horizon (e.g.,
@@ -248,8 +223,6 @@ func TestHorizonSet_ScheduledTimerFiresMakesVisible(t *testing.T) {
 	e := newHorizonTestEngine()
 	fireTimer := installFakeTimers(e.horizon)
 
-	e.pendingTxTips.Store(Tip{1, 20}, []Tip{{1, 10}})
-
 	bind := testBind(
 		[]*pb.EffectRef{{NodeId: 1, Offset: 10}},
 		&pb.EffectRef{NodeId: 1, Offset: 20},
@@ -266,10 +239,6 @@ func TestHorizonSet_ScheduledTimerFiresMakesVisible(t *testing.T) {
 
 	if e.horizon.IsInvisible("tx1") {
 		t.Fatal("tx1 should be visible after timer fires")
-	}
-
-	if _, ok := e.pendingTxTips.Load(Tip{1, 20}); ok {
-		t.Fatal("pendingTxTips should be cleaned after timer fires")
 	}
 }
 

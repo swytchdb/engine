@@ -177,7 +177,6 @@ func newTestEngine(bc Broadcaster) *Engine {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
 		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 		effectCache:       newVertexPool(),
@@ -811,7 +810,6 @@ func newTxnTestEngine(bc Broadcaster) *Engine {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
 		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 		effectCache:       newVertexPool(),
@@ -1210,50 +1208,6 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	}
 }
 
-func TestEmit_ExcludesInProgressTxTips(t *testing.T) {
-	e := newTxnTestEngine(nil)
-	preSubscribe(e, "k")
-
-	// Simulate an in-progress tx tip at offset 500 with pre-tx deps [200]
-	e.pendingTxTips.Store(Tip{42, 500}, []Tip{{42, 200}})
-
-	// Set up index with tip 500
-	e.index.Insert("k", nil, keytrie.NewTipSet(Tip{42, 500}))
-
-	// Non-tx emit should resolve tip 500 → pre-tx dep 200
-	ctx := e.NewContext()
-	if err := ctx.Emit(dataEffect("k")); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := ctx.Flush(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Check the emitted effect's deps via effectCache
-	tips := e.index.Contains("k")
-	if tips == nil {
-		t.Fatal("expected index entry for key k")
-	}
-
-	for _, off := range tips.Tips() {
-		cached, ok := e.effectCache.Get(off)
-		if !ok {
-			continue
-		}
-
-		if cached.GetData() != nil {
-			if len(cached.GetDeps()) != 1 || cached.GetDeps()[0].GetOffset() != 200 {
-				t.Fatalf("expected deps with offset 200 (pre-tx dep), got %v", cached.GetDeps())
-			}
-
-			return
-		}
-	}
-
-	t.Fatal("did not find data effect in cache")
-}
-
 func TestFlushNonTx_Unchanged(t *testing.T) {
 	// Regression: non-tx flush should work identically to before
 	bc := &mockBroadcaster{}
@@ -1283,46 +1237,6 @@ func TestFlushNonTx_Unchanged(t *testing.T) {
 
 	if len(bc.broadcasts) != 2 {
 		t.Fatalf("expected 2 broadcasts, got %d", len(bc.broadcasts))
-	}
-}
-
-func TestResolveTipDeps_NoPendingTips(t *testing.T) {
-	e := newTxnTestEngine(nil)
-
-	tips := []Tip{{42, 100}, {42, 200}, {42, 300}}
-	resolved := e.resolveTipDeps(tips)
-
-	if len(resolved) != 3 {
-		t.Fatalf("expected 3 tips, got %d", len(resolved))
-	}
-
-	for i, tip := range tips {
-		if resolved[i] != tip {
-			t.Fatalf("expected tip %v, got %v", tip, resolved[i])
-		}
-	}
-}
-
-func TestResolveTipDeps_WithPendingTips(t *testing.T) {
-	e := newTxnTestEngine(nil)
-
-	// {42,200} is an in-progress tx tip, with pre-tx deps [{42,50}, {42,60}]
-	e.pendingTxTips.Store(Tip{42, 200}, []Tip{{42, 50}, {42, 60}})
-
-	tips := []Tip{{42, 100}, {42, 200}, {42, 300}}
-	resolved := e.resolveTipDeps(tips)
-
-	// Should be [{42,100}, {42,50}, {42,60}, {42,300}] (200 replaced with 50, 60)
-	expected := map[Tip]bool{{42, 100}: true, {42, 50}: true, {42, 60}: true, {42, 300}: true}
-
-	if len(resolved) != 4 {
-		t.Fatalf("expected 4 resolved tips, got %d: %v", len(resolved), resolved)
-	}
-
-	for _, r := range resolved {
-		if !expected[r] {
-			t.Fatalf("unexpected tip %v in resolved %v", r, resolved)
-		}
 	}
 }
 
@@ -1446,7 +1360,6 @@ func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
 				done: make(chan struct{}),
 			}
 			e.pendingTxns.Store(localBind, ptxn)
-			e.pendingTxTips.Store(localTip, []Tip{base})
 			e.updateIndex(logicalAddress("k"), nil, localBind)
 			e.updateIndex(logicalAddress("k"), nil, remoteBind)
 
@@ -1457,10 +1370,6 @@ func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
 
 			if ptxn.state.Load() != txnStatePending {
 				t.Fatal("abort_deps decided the transaction before bind conflict classification")
-			}
-
-			if _, ok := e.pendingTxTips.Load(localTip); !ok {
-				t.Fatal("abort_deps released another transaction's tentative tip")
 			}
 
 			if err := e.HandleNack(&pb.NackNotify{
@@ -1494,7 +1403,6 @@ func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
 			}
 
 			e.pendingTxns.Delete(localBind)
-			e.pendingTxTips.Delete(localTip)
 
 			value, _, _, err := e.GetSnapshot("k")
 			if err != nil {
@@ -1510,66 +1418,6 @@ func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
 				t.Fatalf("reconstruction returned %q, want %q", got, want)
 			}
 		})
-	}
-}
-
-func TestHandleRemoteBind_CleansNormalKeyTips(t *testing.T) {
-	e := newTxnTestEngine(nil)
-
-	// Set up a pending tx tip for a key that will be committed (not aborted)
-	e.pendingTxTips.Store(Tip{99, 600}, []Tip{{99, 300}})
-
-	bind := &pb.TransactionalBindEffect{
-		TxnHlc:           timestamppb.New(time.Unix(0, 50)),
-		OriginatorNodeId: 99,
-		Keys: []*pb.TransactionalBindEffect_KeyBind{
-			{Key: []byte("k"), NewTip: &pb.EffectRef{NodeId: 99, Offset: 600}},
-		},
-	}
-
-	e.handleRemoteBind(bind, Tip{99, 7777}, "99:50:2")
-
-	// pendingTxTips for the committed key should be cleaned
-	if _, ok := e.pendingTxTips.Load(Tip{99, 600}); ok {
-		t.Fatal("pendingTxTips should be cleaned for committed key tip")
-	}
-}
-
-func TestResolveTipDeps_DeduplicatesOverlapping(t *testing.T) {
-	e := newTxnTestEngine(nil)
-
-	// Two in-progress tx tips both resolve to the same pre-tx dep
-	e.pendingTxTips.Store(Tip{42, 200}, []Tip{{42, 50}})
-	e.pendingTxTips.Store(Tip{42, 300}, []Tip{{42, 50}})
-
-	tips := []Tip{{42, 200}, {42, 300}}
-	resolved := e.resolveTipDeps(tips)
-
-	// Should deduplicate: just [{42,50}]
-	if len(resolved) != 1 || resolved[0] != (Tip{42, 50}) {
-		t.Fatalf("expected [{42,50}], got %v", resolved)
-	}
-}
-
-func TestResolveTipDeps_NilDepsKeepsTip(t *testing.T) {
-	e := newTxnTestEngine(nil)
-
-	// {42,200} is an in-progress tx tip that created a new key (nil pre-tx deps)
-	e.pendingTxTips.Store(Tip{42, 200}, []Tip(nil))
-
-	tips := []Tip{{42, 100}, {42, 200}, {42, 300}}
-	resolved := e.resolveTipDeps(tips)
-
-	// {42,200} should be kept since it has no pre-tx deps (key creation)
-	if len(resolved) != 3 {
-		t.Fatalf("expected 3 resolved tips, got %d: %v", len(resolved), resolved)
-	}
-
-	expected := []Tip{{42, 100}, {42, 200}, {42, 300}}
-	for i, r := range resolved {
-		if r != expected[i] {
-			t.Fatalf("expected tip %v at index %d, got %v; full: %v", expected[i], i, r, resolved)
-		}
 	}
 }
 
@@ -1625,90 +1473,6 @@ func TestHandleNack_TransactionalKey_DefersEvaluation(t *testing.T) {
 
 	if _, err := e.evaluateNacks(ptxn, []*pb.NackNotify{nack}); err != nil {
 		t.Fatalf("completed responses must not treat non-transactional data as a defeated bind: %v", err)
-	}
-}
-
-func TestGetSnapshot_ExcludesPendingTxTips(t *testing.T) {
-	e := newTxnTestEngine(nil)
-
-	// Write a committed effect via normal emit
-	ctxCommit := e.NewContext()
-	if err := ctxCommit.Emit(scalarSet("k", "committed")); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := ctxCommit.Flush(); err != nil {
-		t.Fatal(err)
-	}
-
-	committedTips := e.index.Contains("k")
-	if committedTips == nil || committedTips.Len() != 1 {
-		t.Fatal("expected 1 tip after committed write")
-	}
-
-	committedOff := committedTips.Tips()[0]
-
-	// Write an in-progress tx effect
-	ctxTx := e.NewContext()
-	ctxTx.BeginTx()
-
-	if err := ctxTx.Emit(scalarSet("k", "uncommitted")); err != nil {
-		t.Fatal(err)
-	}
-	// Flush the tx (this updates the index), then simulate it being pending
-	if err := ctxTx.Flush(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Get the new tip (the tx BIND)
-	txTips := e.index.Contains("k")
-	if txTips == nil {
-		t.Fatal("expected tips after tx flush")
-	}
-	// Find the tx bind tip (differs from committed offset, and skip the
-	// originator's own subscription tip that ensureSubscribed installed
-	// during the tx flush — that one is commutative metadata, not the
-	// bind we want to simulate as pending).
-	var txOff Tip
-
-	for _, off := range txTips.Tips() {
-		if off == committedOff {
-			continue
-		}
-
-		eff, ok := e.effectCache.Get(off)
-		if !ok {
-			continue
-		}
-
-		if eff.GetSubscription() != nil {
-			continue
-		}
-
-		txOff = off
-
-		break
-	}
-
-	if txOff == (Tip{}) {
-		t.Fatal("did not find tx bind tip in index after tx flush")
-	}
-
-	// Register as in-progress tx tip (simulating the tx being pending)
-	e.pendingTxTips.Store(txOff, []Tip{committedOff})
-
-	// GetSnapshot should see the committed state, not the uncommitted tx
-	result, _, _, err := e.GetSnapshot("k")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if result == nil {
-		t.Fatal("expected non-nil result")
-	}
-
-	if string(result.GetScalar().GetRaw()) != "committed" {
-		t.Fatalf("expected committed value, got %q", string(result.GetScalar().GetRaw()))
 	}
 }
 

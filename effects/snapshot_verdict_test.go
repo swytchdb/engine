@@ -96,11 +96,12 @@ func TestIngestionPreservesAssociatedFrontier(t *testing.T) {
 
 			payoutTips := e.index.Contains("payout").Tips()
 			// The middle node writes only winner; its ancestry carries draw.
-			middle := log.putEffect(&pb.Effect{
+			middle := Tip{1, log.nextOff}
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{middle: {
 				Key: []byte("winner"), NodeId: 1, Hlc: sTs(30),
 				Deps: []*pb.EffectRef{toPbRef(bind)},
 				Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("charlie"))},
-			})
+			}})
 			e.installIngestedTips(logicalAddress("winner"), middle)
 
 			if state == "transaction_snapshot" {

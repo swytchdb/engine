@@ -14,12 +14,19 @@ type delayedDivergence struct {
 	*EngineEffectHandler
 
 	release <-chan struct{}
+	replies chan<- []*pb.NackNotify
 }
 
 func (h delayedDivergence) HandleOffsetNotify(n *pb.OffsetNotify) ([]*pb.NackNotify, error) {
 	replies, err := h.EngineEffectHandler.HandleOffsetNotify(n)
-	<-h.release
+	if h.release != nil {
+		<-h.release
+	}
 
+	select {
+	case h.replies <- replies:
+	default:
+	}
 	return replies, err
 }
 
@@ -28,6 +35,8 @@ func (h delayedDivergence) HandleOffsetNotify(n *pb.OffsetNotify) ([]*pb.NackNot
 func TestReplicationReconcilesAfterFirstACK(t *testing.T) {
 	key := keytrie.InternalKey("counter", "child")
 	release := make(chan struct{})
+	first := make(chan []*pb.NackNotify, 1)
+	later := make(chan []*pb.NackNotify, 1)
 	engines := make([]*effects.Engine, 4)
 	ids := make([]NodeId, 4)
 	handlers := make([]EffectHandler, 4)
@@ -50,10 +59,14 @@ func TestReplicationReconcilesAfterFirstACK(t *testing.T) {
 		ids[i] = e.NodeID()
 
 		h := NewEngineEffectHandler(e)
-		if i >= 2 {
-			handlers[i] = delayedDivergence{h, release}
-		} else {
-			handlers[i] = h
+
+		switch i {
+		case 0:
+			handlers[i] = delayedDivergence{EngineEffectHandler: h, replies: later}
+		case 1:
+			handlers[i] = delayedDivergence{EngineEffectHandler: h, replies: first}
+		default:
+			handlers[i] = delayedDivergence{EngineEffectHandler: h, release: release}
 		}
 
 		readers[i] = NewEngineLogReader(e.EffectCache())
@@ -107,9 +120,13 @@ func TestReplicationReconcilesAfterFirstACK(t *testing.T) {
 		return frontier(e)[0]
 	}
 
-	a := engines[0]
+	a, b := engines[0], engines[1]
 
+	// Give A and B the same initial frontier so B has a clean ACK.
 	base := notify(a, frontier(a)[0])
+	if _, err := a.HandleRemote(notify(b, frontier(b)[0])); err != nil {
+		t.Fatal(err)
+	}
 	for _, e := range engines[1:] {
 		if _, err := e.HandleRemote(base); err != nil {
 			t.Fatal(err)
@@ -141,6 +158,15 @@ func TestReplicationReconcilesAfterFirstACK(t *testing.T) {
 		t.Fatal("first ACK waited for divergent peers")
 	}
 
+	select {
+	case reply := <-first:
+		if len(reply) != 0 {
+			t.Fatalf("B returned %v instead of a clean ACK", reply)
+		}
+	default:
+		t.Fatal("first ACK did not come from B")
+	}
+
 	deadline := time.Now().Add(5 * time.Second)
 
 	for {
@@ -159,6 +185,57 @@ func TestReplicationReconcilesAfterFirstACK(t *testing.T) {
 	state, _, _, err := a.GetSnapshotInternal(key)
 	if err != nil || state.GetScalar().GetIntVal() != 7 {
 		t.Fatalf("reconciled counter = %v, err=%v", state, err)
+	}
+
+	// Per-peer reconciliation is local. With no periodic anti-entropy,
+	// learning C and D's branches at A does not itself write anything to B.
+	if tips := frontier(b); !slices.Equal(tips, []effects.Tip{own}) {
+		t.Fatalf("quiescent B: frontier %v, want only %v", tips, own)
+	}
+
+	// B writes over K. Send only to A so neither original holder can
+	// supply the missing tips in a separate reply. A recognizes every
+	// dependency of this write but must still return both surviving tips.
+	pms[1].replicator.RemovePeer(ids[2])
+	pms[1].replicator.RemovePeer(ids[3])
+	write(b, 8)
+
+	select {
+	case replies := <-later:
+		if len(replies) != 1 || string(replies[0].GetKey()) != key {
+			t.Fatalf("expected one reply on the internal key, got %v", replies)
+		}
+
+		advertised := make([]effects.Tip, 0, len(replies[0].GetTips()))
+		for _, ref := range replies[0].GetTips() {
+			advertised = append(advertised, effects.Tip{ref.GetNodeId(), ref.GetOffset()})
+		}
+
+		if len(advertised) != 2 || !slices.Contains(advertised, left) || !slices.Contains(advertised, right) {
+			t.Fatalf("A advertised %v, want exactly %v and %v", advertised, left, right)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("A never received B's flush")
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+
+	for {
+		tips := frontier(b)
+		if len(tips) == 3 && slices.Contains(tips, left) && slices.Contains(tips, right) {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("B did not reconcile A's reply: %v", tips)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	state, _, _, err = b.GetSnapshotInternal(key)
+	if err != nil || state.GetScalar().GetIntVal() != 15 {
+		t.Fatalf("B after flush: counter = %v, err=%v", state, err)
 	}
 }
 

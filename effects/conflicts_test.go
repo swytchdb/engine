@@ -102,7 +102,7 @@ func TestConflictEffects_EmittedAndDocumentGate(t *testing.T) {
 
 	var emitted []*pb.Effect
 
-	e.SetOnLocalEffect(func(_ Tip, eff *pb.Effect) {
+	e.SetOnLocalMint(func(_ Tip, eff *pb.Effect) {
 		if strings.HasPrefix(string(eff.GetKey()), "__swytch::conflict") && eff.GetData() != nil {
 			emitted = append(emitted, eff)
 		}
@@ -167,7 +167,7 @@ func TestConflictEffects_NewCompetitorPreservesDocuments(t *testing.T) {
 
 	var rewritten bool
 
-	e.SetOnLocalEffect(func(_ Tip, eff *pb.Effect) {
+	e.SetOnLocalMint(func(_ Tip, eff *pb.Effect) {
 		if string(eff.GetKey()) == conflictDocumentPrefix+"alice" && eff.GetData() != nil {
 			rewritten = true
 		}
@@ -204,7 +204,7 @@ func TestConflictEffects_ConcurrentReportsPreserveDuplicates(t *testing.T) {
 	release := make(chan struct{})
 	done := make(chan error, 2)
 
-	e.SetOnLocalEffect(func(_ Tip, eff *pb.Effect) {
+	e.SetOnLocalMint(func(_ Tip, eff *pb.Effect) {
 		if string(eff.GetKey()) == conflictDocumentPrefix+"alice" && eff.GetData() != nil {
 			ready <- struct{}{}
 

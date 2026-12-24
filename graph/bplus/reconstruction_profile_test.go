@@ -221,7 +221,7 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 	result["before_queries"] = measure()
 	stateSnapshots, verdictSnapshots := 0, 0
 
-	e.SetOnLocalEffect(func(_ effects.Tip, eff *pb.Effect) {
+	e.SetOnLocalMint(func(_ effects.Tip, eff *pb.Effect) {
 		if s := eff.GetSnapshot(); s != nil {
 			if s.GetState() != nil {
 				stateSnapshots++
@@ -248,7 +248,7 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 		}
 	}
 
-	e.SetOnLocalEffect(nil)
+	e.SetOnLocalMint(nil)
 
 	result["compaction"] = map[string]any{"elapsed_ns": time.Since(compactStart).Nanoseconds(), "state_snapshots_emitted": stateSnapshots, "verdict_snapshots_emitted": verdictSnapshots}
 	verify := e.NewContext()

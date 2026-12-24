@@ -91,7 +91,7 @@ func TestBindPublicationSerializesIncomingResponse(t *testing.T) {
 		done[i] = make(chan error, 1)
 
 		t.Cleanup(func() { resume(i) })
-		e.SetOnLocalEffect(func(_ Tip, eff *pb.Effect) {
+		e.SetOnLocalMint(func(_ Tip, eff *pb.Effect) {
 			if eff.GetTxnBind() != nil {
 				paused[i] <- eff
 
@@ -220,7 +220,7 @@ func TestIncomingDiscoveryAllowsLocalPublication(t *testing.T) {
 
 	var local Tip
 
-	e.SetOnLocalEffect(func(tip Tip, eff *pb.Effect) {
+	e.SetOnLocalMint(func(tip Tip, eff *pb.Effect) {
 		if eff.GetTxnBind() != nil {
 			local = tip
 		}

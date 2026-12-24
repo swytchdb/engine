@@ -54,21 +54,19 @@ func (m memorySubscriptions) peers(_ string, ls *leafState) ([]pb.NodeID, error)
 	return slices.Clone(ls.subscribers), nil
 }
 
-func (m memorySubscriptions) changePeer(key string, ls *leafState, id pb.NodeID, add bool) error {
-	if ls == nil {
-		return nil
+// apply is shared by the private bind-time membership calculation and the
+// in-memory update at publication. The caller owns the slice.
+func (op subOp) apply(ids []pb.NodeID) []pb.NodeID {
+	i := slices.Index(ids, op.peer)
+	if !op.unsubscribe && i < 0 {
+		return append(ids, op.peer)
 	}
 
-	i := slices.Index(ls.subscribers, id)
-	if add && i < 0 {
-		m.e.setSubscribers(key, ls, append(ls.subscribers, id))
+	if op.unsubscribe && i >= 0 {
+		return shrinkSlice(slices.Delete(ids, i, i+1))
 	}
 
-	if !add && i >= 0 {
-		m.e.setSubscribers(key, ls, shrinkSlice(slices.Delete(ls.subscribers, i, i+1)))
-	}
-
-	return nil
+	return ids
 }
 
 func (m memorySubscriptions) dropPeer(peer pb.NodeID) error {

@@ -23,7 +23,7 @@ func TestV2RoutingAndPredicateReads(t *testing.T) {
 
 	var noops int
 
-	e.SetOnLocalEffect(func(_ effects.Tip, eff *pb.Effect) {
+	e.SetOnLocalMint(func(_ effects.Tip, eff *pb.Effect) {
 		if eff.GetNoop() != nil {
 			noops++
 		}
@@ -32,7 +32,7 @@ func TestV2RoutingAndPredicateReads(t *testing.T) {
 			counts[string(eff.GetIKey())]++
 		}
 	})
-	defer e.SetOnLocalEffect(nil)
+	defer e.SetOnLocalMint(nil)
 
 	c := e.NewContext()
 	for _, key := range []string{"a", "aa", "a", "aa"} {

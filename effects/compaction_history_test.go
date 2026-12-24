@@ -367,7 +367,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 				snap := cutEffect(tip, parent)
 				snap.Hlc = sTs(now.Add(-time.Minute + time.Duration(i)*time.Second).UnixNano())
 				snap.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
-				putCutEffects(t, e, map[Tip]*pb.Effect{tip: snap})
+				receiveCutEffects(t, e, map[Tip]*pb.Effect{tip: snap})
 			}
 
 			e.installIngestedTips(key, latest)
@@ -437,7 +437,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			next := Tip{42, latest[1] + 1}
 			write := cutEffect(next, latest)
 			write.Hlc = sTs(now.UnixNano())
-			putCutEffects(t, e, map[Tip]*pb.Effect{next: write})
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{next: write})
 			e.installIngestedTips(key, next)
 
 			before, _, _ := e.effectCache.Stats()
@@ -463,10 +463,11 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			}
 
 			checkSkipped("read after retention ended")
-			arrival := Tip{42, next[1]+1}
+
+			arrival := Tip{42, next[1] + 1}
 			eff := cutEffect(arrival, next)
 			eff.Hlc = sTs(now.Add(time.Second).UnixNano())
-			putCutEffects(t, e, map[Tip]*pb.Effect{arrival: eff})
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{arrival: eff})
 			e.installIngestedTips(key, arrival)
 
 			if !e.effectCache.getVertex(previous).root() {

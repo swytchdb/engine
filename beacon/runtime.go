@@ -112,7 +112,7 @@ type RuntimeConfig struct {
 	// Embedder durability seams, installed before the beacon starts so no emit
 	// or remote arrival races their wiring. They are how an embedder brings its
 	// own durable store (e.g. the cloud dataplane's internal S3): OnLocalEffect
-	// sees every persisted local mint, CloudReader answers read-misses with a
+	// sees locally published heads, CloudReader answers read-misses with a
 	// tip frontier, CDNFetcher joins the blob-fetch race, and OnKeyDataAdded
 	// wakes data consumers. Membership uses the separate index-change observer.
 	// Mutually exclusive with ConnectionSecret, which wires Swytch

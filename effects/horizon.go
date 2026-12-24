@@ -227,7 +227,7 @@ func (h *HorizonSet) ScheduleMakeVisible(txnID string, wait time.Duration) {
 }
 
 // MakeVisible promotes an entire group: removes all txnIDs from the invisible
-// set, cleans up pendingTxTips, evicts cache, and fires OnKeyDataAdded callbacks.
+// set and fires OnKeyDataAdded callbacks.
 func (h *HorizonSet) MakeVisible(txnID string) {
 	h.mu.Lock()
 
@@ -252,7 +252,7 @@ func (h *HorizonSet) makeGroupVisible(group *horizonGroup, txnID string) {
 			keys = append(keys, bindKeyString(kb))
 		}
 
-		h.removeEntry(member)
+		h.entries.Delete(member.txnID)
 	}
 
 	// A reader waking on any member must see every competitor past horizon wait.
@@ -301,7 +301,7 @@ func (h *HorizonSet) Abort(txnID string) {
 	i := slices.Index(group.entries, entry)
 	group.entries = shrinkSlice(slices.Delete(group.entries, i, i+1))
 
-	h.removeEntry(entry)
+	h.entries.Delete(entry.txnID)
 	close(entry.ready)
 	h.pruneGroups()
 
@@ -322,15 +322,6 @@ func (h *HorizonSet) IsInvisible(txnID string) bool {
 // empty horizon at reconstruct setup proves no walked bind is invisible.
 func (h *HorizonSet) Empty() bool {
 	return h.entries.Size() == 0
-}
-
-// removeEntry releases one bind's bookkeeping. Caller holds h.mu.
-func (h *HorizonSet) removeEntry(entry *horizonEntry) {
-	for _, kb := range entry.bind.GetKeys() {
-		h.engine.pendingTxTips.Delete(r(kb.GetNewTip()))
-	}
-
-	h.entries.Delete(entry.txnID)
 }
 
 // pruneGroups releases completed/merged groups and their timer and key storage.

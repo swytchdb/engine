@@ -14,11 +14,14 @@ type admissionArrivalBroadcaster struct {
 	arrive func()
 }
 
-func (b *admissionArrivalBroadcaster) BroadcastWithData(*pb.OffsetNotify, []byte) {
+// Membership is sampled between preflight and the final admission check.
+func (b *admissionArrivalBroadcaster) PeerIDs() []pb.NodeID {
 	if arrive := b.arrive; arrive != nil {
 		b.arrive = nil
 		arrive()
 	}
+
+	return b.mockBroadcaster.PeerIDs()
 }
 
 // Observing an unbound reader's NOOP does not observe its later bind. Its
@@ -76,8 +79,7 @@ func TestAdmissionHonorsReadBind(t *testing.T) {
 					}
 				}
 				if late {
-					// Legacy transport publishes effects after preflight and before taking
-					// nodeMu. Deliver the read bind precisely in that allowed interval.
+					// Deliver the competing bind while the writer freezes membership.
 					e.broadcaster = &admissionArrivalBroadcaster{arrive: arrive}
 				} else {
 					arrive()

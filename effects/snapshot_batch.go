@@ -76,7 +76,7 @@ func (v *snapshotReadView) capture(key string) ([]Tip, error) {
 		}
 
 		tips := v.engine.index.ContainsInternal(key)
-		frontier = snapshotFrontier{index: tips, resolved: v.engine.resolveTipDeps(tips.Tips())}
+		frontier = snapshotFrontier{index: tips, resolved: tips.Tips()}
 		v.frontiers[key] = frontier
 	}
 
@@ -110,8 +110,7 @@ func (v *snapshotReadView) valid() bool {
 	}
 
 	for key, frontier := range v.frontiers {
-		if v.engine.index.ContainsInternal(key) != frontier.index ||
-			!tipsEqual(frontier.resolved, v.engine.resolveTipDeps(frontier.index.Tips())) {
+		if v.engine.index.ContainsInternal(key) != frontier.index {
 			return false
 		}
 	}

@@ -20,7 +20,7 @@ func TestBoundaryAuditCloudOutboxIdentity(t *testing.T) {
 		tips   []effects.Tip
 	)
 
-	e.SetOnLocalEffect(func(tip effects.Tip, eff *pb.Effect) {
+	e.SetOnLocalMint(func(tip effects.Tip, eff *pb.Effect) {
 		if eff.GetData() != nil {
 			values = append(values, eff)
 			tips = append(tips, tip)

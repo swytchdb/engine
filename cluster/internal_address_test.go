@@ -74,13 +74,40 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 		t.Fatal("graph ancestry omitted its data branch")
 	}
 
-	data, err := effects.MarshalEffect(envelope)
+	notify := effects.BuildOffsetNotify(source.NodeID(), last, envelope, wire, nil)
+	if _, err := pms[0].ReplicateTo(notify, notify.GetEffectData(), target.NodeID()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Receipt must acquire both branches even while the bind is invisible.
+	for _, projection := range envelope.GetTxnBind().GetKeys() {
+		ref := projection.GetNewTip()
+		if _, ok := target.EffectCache().Get(effects.Tip{ref.GetNodeId(), ref.GetOffset()}); !ok {
+			t.Fatalf("bind did not acquire %q", projection.GetKey())
+		}
+	}
+
+	// Deliver the origin's decision without sending either value. A bare
+	// bind does not tell a remote reader whether the transaction won.
+	tips, err := source.NewContext().ObserveInternal(address)
+	if err != nil || len(tips) != 1 {
+		t.Fatalf("source graph tips = %v, error = %v", tips, err)
+	}
+
+	verdict, ok := source.EffectCache().Get(tips[0])
+
+	snap := verdict.GetSnapshot()
+	if !ok || snap.GetState() != nil || snap.GetTxnVerdicts()[envelope.GetTxnId()] != pb.Verdict_WON {
+		t.Fatalf("expected a decision without materialized state, got %v", verdict)
+	}
+
+	data, err := effects.MarshalEffect(verdict)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	notify := effects.BuildOffsetNotify(source.NodeID(), last, envelope, data, nil)
-	if _, err := pms[0].ReplicateTo(notify, notify.GetEffectData(), target.NodeID()); err != nil {
+	decision := effects.BuildOffsetNotify(source.NodeID(), tips[0], verdict, data, nil)
+	if _, err := pms[0].ReplicateTo(decision, decision.GetEffectData(), target.NodeID()); err != nil {
 		t.Fatal(err)
 	}
 

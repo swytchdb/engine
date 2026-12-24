@@ -115,7 +115,6 @@ type Engine struct {
 
 	// Transaction state
 	pendingTxns   *xsync.Map[keytrie.EffectRef, *pendingTxn]
-	pendingTxTips *xsync.Map[keytrie.EffectRef, []Tip]
 	txAbortCounts *xsync.Map[string, *atomic.Int32]
 
 	// Adaptive serialization state (§5)
@@ -207,17 +206,14 @@ type Engine struct {
 	OnKeyDeleted   func(key string) // wake all waiters (key removed)
 	keyChanged     atomic.Pointer[func(string)]
 
-	// OnLocalEffect fires once for every effect this node mints and persists —
-	// data/meta/bind via Context, verdict snapshots, subscriptions,
-	// unsubscribes. This is the originator-uploads-its-own-writes hook for
-	// cloud durability: exactly the locally-authored DAG, never a peer's
-	// effects and never wire-only probes (discovery subscriptions, ephemeral
-	// pub/sub, PUBLISH payloads — those bypass the mint path entirely). Called
-	// synchronously on the emit path; implementations must not block. Bind
-	// emission holds the node publication lock: hooks must not flush a
-	// transaction, ingest a remote bind, or wait for work that does either.
+	// OnLocalEffect reports locally published frontier effects, including
+	// binds, verdicts and subscription changes. The engine holds the vertex
+	// for the call. Private records are reachable through a published head's
+	// dependencies and never announced individually. Publication of a bind
+	// precedes its decision. Hooks must be nonblocking and non-reentrant.
 	localEffectMu sync.RWMutex
 	OnLocalEffect func(offset Tip, eff *pb.Effect)
+	onLocalMint   func(offset Tip, eff *pb.Effect)
 
 	// Ephemeral pub/sub callbacks — fired from HandleRemote on
 	// receive of wire-only effects that are never stored or indexed.
@@ -393,7 +389,6 @@ func newEngine(cfg EngineConfig) *Engine {
 		serializationState: xsync.NewMap[string, *keySerializationState](),
 		subscriptions:      xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:        xsync.NewMap[keytrie.EffectRef, *pendingTxn](),
-		pendingTxTips:      xsync.NewMap[keytrie.EffectRef, []Tip](),
 		txAbortCounts:      xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps:  xsync.NewMap[Tip, *bootstrapCollector](),
 		effectCache:        newVertexPool(),
@@ -735,23 +730,45 @@ func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Eff
 	return offset, nil
 }
 
-// fireLocalEffect invokes OnLocalEffect for a freshly-minted persisted effect.
+// Direct emissions have no private staging interval.
 func (e *Engine) fireLocalEffect(offset Tip, eff *pb.Effect) {
+	e.fireLocalMint(offset, eff)
+	e.fireLocalPublication(offset, eff)
+}
+
+func (e *Engine) fireLocalMint(offset Tip, eff *pb.Effect) {
 	e.observeTemporal(offset, eff, false)
-	e.recordHistorySent(offset, eff)
 
 	e.localEffectMu.RLock()
 	defer e.localEffectMu.RUnlock()
 
+	if e.onLocalMint != nil {
+		e.onLocalMint(offset, eff)
+	}
+}
+
+// SetOnLocalMint observes assigned IDs synchronously, including private
+// records which may be rolled back or never published. For diagnostics only.
+// The hook can run under the node lock and must not block or call back into
+// the engine. As with SetOnLocalEffect, replacement waits for active calls.
+func (e *Engine) SetOnLocalMint(hook func(Tip, *pb.Effect)) {
+	e.localEffectMu.Lock()
+	e.onLocalMint = hook
+	e.localEffectMu.Unlock()
+}
+
+func (e *Engine) fireLocalPublication(offset Tip, eff *pb.Effect) {
+	e.recordHistorySent(offset, eff)
+
+	e.localEffectMu.RLock()
+	defer e.localEffectMu.RUnlock()
 	if e.OnLocalEffect != nil {
 		e.OnLocalEffect(offset, eff)
 	}
 }
 
-// SetOnLocalEffect replaces the local-mint hook. It waits for callbacks already
-// in flight, which gives lifecycle owners a clean boundary before draining or
-// tearing down the hook's resources. Hooks must obey OnLocalEffect's nonblocking,
-// non-reentrant contract, including the node-lock restrictions on bind emission.
+// SetOnLocalEffect replaces the local publication hook. It waits for callbacks
+// already in flight so their resources can be safely drained or torn down.
 func (e *Engine) SetOnLocalEffect(hook func(offset Tip, eff *pb.Effect)) {
 	e.localEffectMu.Lock()
 	e.OnLocalEffect = hook
@@ -819,79 +836,7 @@ func fromPbRefs(refs []*pb.EffectRef) []Tip {
 	return tips
 }
 
-// resolveTipDeps excludes tentative writes from the value base. Observations
-// remain causal dependencies even when their transaction has not bound: seeing
-// a NOOP does not make that transaction committed or its future bind an ancestor.
-func (e *Engine) resolveTipDeps(tips []Tip) []Tip {
-	// Nearly every read is already at a committed frontier. Avoid allocating
-	// the recursive walk's closure, seen set, and output slice until at least
-	// one tip actually needs substitution.
-	needsResolution := false
-
-	for _, tp := range tips {
-		if _, ok := e.pendingTxTips.Load(tp); ok {
-			needsResolution = true
-
-			break
-		}
-	}
-
-	if !needsResolution {
-		return tips
-	}
-
-	seen := make(map[Tip]struct{}, len(tips))
-
-	var resolved []Tip
-
-	changed := false
-
-	var walk func(Tip)
-
-	walk = func(tp Tip) {
-		if _, dup := seen[tp]; dup {
-			return
-		}
-
-		seen[tp] = struct{}{}
-
-		deps, ok := e.pendingTxTips.Load(tp)
-		if !ok {
-			resolved = append(resolved, tp)
-
-			return
-		}
-
-		changed = true
-
-		if len(deps) == 0 {
-			// First write on this key; no committed predecessor exists.
-			// Keep the tx tip — the new emit has nothing else to anchor
-			// on, and reconstruct's tx-skip filtering handles it.
-			resolved = append(resolved, tp)
-
-			return
-		}
-
-		for _, d := range deps {
-			walk(d)
-		}
-	}
-	for _, tp := range tips {
-		walk(tp)
-	}
-
-	if !changed {
-		return tips
-	}
-
-	return resolved
-}
-
-// emitSnapshot writes a verdict-carrying SnapshotEffect on `key`, chained
-// via prev_snapshot to the latest existing snapshot tip. Deps are the
-// current tips with pending-tx tips substituted; the index is updated
-// and the effect is broadcast.
+// emitSnapshot writes a verdict-carrying snapshot over the published tips.
 func (e *Engine) emitSnapshot(key string, verdicts map[string]pb.Verdict, evidence *pb.BindEvidence, outstanding ...*pb.SubscriberSet) error {
 	var pending *pb.SubscriberSet
 	if len(outstanding) != 0 {
@@ -991,7 +936,7 @@ func (e *Engine) publishVerdict(key string, verdicts map[string]pb.Verdict, evid
 	if view != nil {
 		frontier = view.frontiers[key]
 	} else if set := e.index.ContainsInternal(key); set != nil {
-		frontier = snapshotFrontier{index: set, resolved: e.resolveTipDeps(set.Tips())}
+		frontier = snapshotFrontier{index: set, resolved: set.Tips()}
 	}
 
 	currentSet := frontier.index
@@ -1059,8 +1004,9 @@ func (e *Engine) applySnapshotVerdicts(eff *pb.Effect) {
 	}
 }
 
-// HandleRemote processes a remote effect notification: stores the effect
-// in the log, updates the index, and returns NACKs if deps don't match tips.
+// HandleRemote acquires a remote effect. Ordinary replies advertise surviving
+// frontier tips after closure. Bind replies observe all keys together, while
+// standalone transaction records can only satisfy dependency acquisition.
 //
 // EffectData may be in wire format [4-byte LE keyLen][key][protoData] or
 // raw proto bytes. Both are handled transparently.
@@ -1256,42 +1202,8 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 		return nil, fmt.Errorf("fork_choice_hash missing or mismatch for offset %v", notify.GetOrigin())
 	}
 
-	if e.tier != nil {
-		// Eviction may have released ownership while a context or the deferred
-		// reclaim queue still supplies these vertices. In that case the receiver
-		// already has its inputs and need not wait for a disk read.
-		for _, k := range missingCreationKeys(eff, nil, nil) {
-			ls := e.index.LoadDataInternal(k)
-			if ls == nil || !ls.cold.Load() {
-				continue
-			}
-
-			missing := false
-
-			for _, id := range e.index.ContainsInternal(k).Tips() {
-				if e.effectCache.getVertex(id) == nil {
-					missing = true
-
-					break
-				}
-			}
-
-			for ref := range keyDeps(k, eff) {
-				if e.effectCache.getVertex(r(ref)) == nil {
-					missing = true
-
-					break
-				}
-			}
-
-			if missing {
-				e.tryHydrate(k)
-			}
-		}
-	}
-
 	// Membership announcements publish directly, without a closure walk.
-	membership := emptySubscription(eff)
+	membership := !transactionRecord(eff) && emptySubscription(eff)
 	if membership {
 		e.effectCache.holdAdmission(key)
 		defer e.effectCache.finishPublication(key)
@@ -1303,15 +1215,17 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 	}
 	defer e.effectCache.releaseEvidence(pins)
 
+	// Legacy individual notifications can satisfy acquisition, including
+	// concurrent waits for a bind's dependencies. A transaction record
+	// cannot independently advance the frontier or convey a verdict.
+	if transactionRecord(eff) {
+		e.receivedEffect(r(notify.GetOrigin()))
+
+		return nil, nil
+	}
+
 	// Verdict-snapshot arrival ends horizon wait for every txn it adjudicates.
 	e.applySnapshotVerdicts(eff)
-
-	// Track tentative transaction effects. NOOPs carry observations, not
-	// tentative values, and remain consumable before their transaction binds.
-	if eff.GetTxnId() != "" && eff.GetTxnBind() == nil && eff.GetNoop() == nil {
-		slog.Debug("HandleRemote: tracking pending tx tip", "offset", notify.GetOrigin(), "deps", eff.GetDeps())
-		e.pendingTxTips.Store(r(notify.GetOrigin()), fromPbRefs(eff.GetDeps()))
-	}
 
 	// Register visibility before installing any projection. Receipt alone
 	// makes no promise: a failed install cannot ACK a bind.
@@ -1328,7 +1242,12 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 		"key", key, "offset", notify.GetOrigin().GetOffset(),
 		"deps", eff.GetDeps())
 
-	initialTips := e.index.ContainsInternal(key)
+	var subscriptionTips []Tip
+	if eff.GetSubscription() != nil {
+		subscriptionTips = e.index.ContainsInternal(key).Tips()
+	}
+
+	var nacks []*pb.NackNotify
 
 	// Durable eviction keeps a confirmed subscription valid through publication.
 	subscribedSnapshot := subscribed && eff.GetSnapshot() != nil && e.Durable()
@@ -1361,16 +1280,34 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 		e.effectCache.acquireCreation(key, r(notify.GetOrigin()))
 		e.updateIndex(key, nil, r(notify.GetOrigin()))
 	} else if canonicalIndexable {
-		e.installIngestedTipsWithOwnership(key, subscribedSnapshot, r(notify.GetOrigin()))
+		incoming := r(notify.GetOrigin())
+
+		live, complete, err := e.installIngestedTipsWithOwnership(key, subscribedSnapshot, incoming)
+		if !complete {
+			if len(live) == 0 && err != nil {
+				return nil, err
+			}
+
+			slog.Warn("frontier closure incomplete; retaining unresolved tips", "key", key, "error", err)
+		}
+
+		// The sender already has its own effect. Advertise the other
+		// surviving evidence without inferring conflict from missing edges.
+		if eff.GetSubscription() == nil {
+			others := slices.DeleteFunc(live, func(tip Tip) bool { return tip == incoming })
+			if len(others) != 0 {
+				nack := e.buildEnrichedNack(key, notify.GetOrigin(), others)
+				if len(nack.GetTips()) != 0 {
+					nacks = append(nacks, nack)
+				}
+			}
+		}
 	}
 
 	if indexed {
 		// Request reclamation without delaying the replication ACK/NACK.
 		defer e.wakeMemoryGovernor()
 	}
-
-	// Collect NACKs to return synchronously (replaces async SendNack calls).
-	var nacks []*pb.NackNotify
 
 	var prior []*pendingTxn
 
@@ -1425,25 +1362,6 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 		lock.release()
 
 		prior = e.priorityPredecessors(prior, r(notify.GetOrigin()), eff)
-	} else if eff.GetSubscription() == nil && initialTips != nil && len(eff.GetDeps()) > 0 {
-		for _, dep := range eff.GetDeps() {
-			if initialTips.Contains(r(dep)) {
-				continue
-			}
-
-			slog.Debug("HandleRemote: deps diverged, NACK",
-				"key", key, "deps", eff.GetDeps(), "tips", initialTips.Tips())
-			postTips := e.index.ContainsInternal(key)
-
-			var postTipOffsets []Tip
-			if postTips != nil {
-				postTipOffsets = postTips.Tips()
-			}
-
-			nacks = append(nacks, e.buildEnrichedNack(key, notify.GetOrigin(), postTipOffsets))
-
-			break
-		}
 	}
 
 	// Subscription bootstrapping: when a remote SubscriptionEffect arrives,
@@ -1459,12 +1377,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 		slog.Debug("HandleRemote: remote subscription, bootstrap NACK",
 			"key", key, "from_node", eff.GetNodeId(), "unsubscribe", sub.GetUnsubscribe())
 
-		var tipOffsets []Tip
-		if initialTips != nil {
-			tipOffsets = initialTips.Tips()
-		}
-
-		nacks = append(nacks, e.buildSubscriptionNack(key, notify.GetOrigin(), tipOffsets))
+		nacks = append(nacks, e.buildSubscriptionNack(key, notify.GetOrigin(), subscriptionTips))
 	}
 
 	if len(prior) > 0 {
@@ -1481,9 +1394,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 	}
 
 	// Fire notification callbacks for remote effects
-	if eff.GetTxnId() != "" && eff.GetTxnBind() == nil {
-		// In-progress transactional effect — skip notification until bind
-	} else if bind := eff.GetTxnBind(); bind != nil {
+	if bind := eff.GetTxnBind(); bind != nil {
 		if e.horizon != nil {
 			// Callbacks deferred to MakeVisible
 		} else {
@@ -1552,6 +1463,13 @@ func (e *Engine) receiveFrontiers(frontiers ingestedFrontiers) (verdictMap, erro
 				continue
 			}
 
+			if transactionRecord(eff) {
+				delete(tips, tip)
+				e.receivedEffect(tip)
+
+				continue
+			}
+
 			if eff.GetSnapshot() != nil {
 				err = errors.Join(err, e.harvestResponseVerdicts(tip, eff, verdicts))
 			}
@@ -1562,13 +1480,6 @@ func (e *Engine) receiveFrontiers(frontiers ingestedFrontiers) (verdictMap, erro
 
 			e.applySnapshotVerdicts(eff)
 
-			if eff.GetTxnId() != "" && eff.GetTxnBind() == nil && eff.GetNoop() == nil {
-				e.pendingTxTips.Store(tip, fromPbRefs(eff.GetDeps()))
-			}
-
-			for _, kb := range eff.GetTxnBind().GetKeys() {
-				e.pendingTxTips.Delete(r(kb.GetNewTip()))
-			}
 		}
 
 		if !subscribed || len(tips) == 0 {
@@ -1584,11 +1495,8 @@ func (e *Engine) receiveFrontiers(frontiers ingestedFrontiers) (verdictMap, erro
 }
 
 func (e *Engine) frontierRoot(key string, tip Tip, pins *[]Tip) (*pb.Effect, error) {
-	if e.effectCache.incref(tip) {
-		*pins = append(*pins, tip)
-		eff, _ := e.effectCache.Get(tip)
-
-		return eff, nil
+	if eff, err := e.localFrontierRecord(key, tip, pins); eff != nil || err != nil {
+		return eff, err
 	}
 
 	if e.broadcaster == nil {
@@ -1613,6 +1521,12 @@ func (e *Engine) frontierRoot(key string, tip Tip, pins *[]Tip) (*pb.Effect, err
 	return eff, e.putIngested(tip, eff, pins)
 }
 
+// Only the bind publishes transactional writes and read observations.
+// Their records can still be fetched and walked as dependencies.
+func transactionRecord(eff *pb.Effect) bool {
+	return eff.GetTxnId() != "" && eff.GetTxnBind() == nil
+}
+
 // handleRemoteBind processes a TransactionalBindEffect received remotely.
 func (e *Engine) handleRemoteBind(bind *pb.TransactionalBindEffect, bindOffset Tip, txnID string) {
 	if e.horizon != nil {
@@ -1624,11 +1538,6 @@ func (e *Engine) handleRemoteBind(bind *pb.TransactionalBindEffect, bindOffset T
 		// becomes a retroactive lie.
 		e.horizon.Add(txnID, bindOffset, bind)
 		e.horizon.ScheduleMakeVisible(txnID, horizonFallbackWait)
-	} else {
-		// Standalone: remove bound key tips from pendingTxTips immediately
-		for _, kb := range bind.GetKeys() {
-			e.pendingTxTips.Delete(r(kb.GetNewTip()))
-		}
 	}
 
 	// Ignore legacy abort_deps. A tentative tip does not establish a losing
