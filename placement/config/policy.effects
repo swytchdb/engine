@@ -1,0 +1,31 @@
+type Configuration {
+    state: uint8
+    current: Rules
+    proposed: Rules
+}
+
+type Rules {
+    fallback: Policy
+    prefixes: Selectors
+    exact: Selectors
+}
+
+// Each name selects a Policy child under records.
+type Selectors {
+    names: set<string>
+}
+
+type Policy {
+    level: uint32
+    d: uint32
+    f: uint32
+    relative: bool
+    relative_level: uint32
+    allow: Domains
+    deny: Domains
+}
+
+// Each name selects a list<string> child under records.
+type Domains {
+    names: set<string>
+}
