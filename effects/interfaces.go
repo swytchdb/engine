@@ -156,7 +156,7 @@ type CloudReader interface {
 	MarkPending(key string)
 }
 
-// PeerRTTProvider provides RTT measurements to peers for optimal leader selection.
+// PeerRTTProvider supplies RTT estimates for subscription routing and leader selection.
 type PeerRTTProvider interface {
 	// GetRTT returns the estimated round-trip time to the given peer.
 	// Returns 0 if the peer is unknown or RTT has not been measured.

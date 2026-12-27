@@ -11,7 +11,6 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -58,20 +57,28 @@ func testMembershipSnapshotUpdatesTopology(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 
-	state = proto.Clone(state).(*pb.ReducedEffect)
-
 	const peer = pb.NodeID(42)
 
-	state.NetAdds[string(nodeIDBytes(uint64(peer)))] = &pb.ReducedElement{
-		Data: buildMemberInsert(uint64(peer), "127.0.0.1:1").GetData(),
+	const key = "__swytch:member:42-initial"
+
+	if err := rt.Beacon.publish(key, NewMember().SetAddr("127.0.0.1:1"), nil, false); err != nil {
+		t.Fatal(err)
 	}
+
+	members, err := MembershipFromSnap(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	members.Members().Set("42", key)
+
 	stamp := timestamppb.Now()
 
 	eff := &pb.Effect{
 		Key: []byte(MembershipKey), NodeId: uint64(peer), Hlc: stamp,
 		ForkChoiceHash: effects.ComputeForkChoiceHash(peer, stamp),
 		Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
-			Collection: pb.CollectionKind_KEYED, State: state,
+			State: members.Snapshot(),
 		}},
 	}
 	for _, tip := range tips {
@@ -129,21 +136,21 @@ func TestMembershipObservationDoesNotCompact(t *testing.T) {
 
 	const address = "127.0.0.1:7380"
 
+	b := New(Config{NodeID: e.NodeID(), AdvertiseAddr: address}, e, nil)
 	for range 20 {
-		ctx := e.NewContext()
-		if err := ctx.Emit(buildMemberInsert(uint64(e.NodeID()), address)); err != nil {
-			t.Fatal(err)
-		}
-
-		if err := ctx.Flush(); err != nil {
+		if err := b.publishMember(uint64(e.NodeID()), NewMember().SetAddr(address)); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	b := New(Config{NodeID: e.NodeID(), AdvertiseAddr: address}, e, nil)
 	// The unchanged projection needs no PeerManager. A long uncompacted
 	// history still must not make observation emit more membership effects.
-	b.members = map[uint64]string{uint64(e.NodeID()): address}
+	var err error
+
+	b.members, b.memberTips, err = b.readMembership()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var minted atomic.Int32
 

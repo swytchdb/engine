@@ -155,7 +155,7 @@ func NewPeerManager(config *ClusterConfig, handler EffectHandler, logReader LogR
 	}
 
 	return &PeerManager{
-		config:       config,
+		config:       config.snapshot(),
 		selfID:       config.NodeID,
 		localVersion: localVersion,
 		versions:     make(map[NodeId]string),
@@ -301,7 +301,7 @@ func (pm *PeerManager) Start(ctx context.Context) error {
 	peers := pm.config.Peers()
 	pm.mu.Lock()
 	for _, peer := range peers {
-		pc := pm.newPeerConnection(peer, selfRegion)
+		pc := pm.newPeerConnection(peer)
 		pm.peers[peer.ID] = pc
 		pc.Start(pm.ctx)
 	}
@@ -880,17 +880,14 @@ func (pm *PeerManager) Fetch(ref *pb.EffectRef) ([]byte, error) {
 	return data, nil
 }
 
-// UpdateTopology applies a new cluster configuration, connecting to new peers
-// and disconnecting removed ones.
+// UpdateTopology refreshes remote declarations. The local capabilities and
+// location are fixed at startup, even if a rejoining node reads an old roster.
 func (pm *PeerManager) UpdateTopology(newCfg *ClusterConfig) {
 	if newCfg == nil {
 		return
 	}
 
-	selfRegion := ""
-	if self := newCfg.Self(); self != nil {
-		selfRegion = self.Region
-	}
+	newCfg = newCfg.snapshot()
 
 	// pm.mu only protects pm.peers and pm.config. Detach departing
 	// PeerConns under the lock; Stop() them (which closes QUIC
@@ -898,6 +895,12 @@ func (pm *PeerManager) UpdateTopology(newCfg *ClusterConfig) {
 	// also run after Unlock — they fire lifecycle hooks that re-enter
 	// PeerManager via the QUIC connFunc (which RLocks pm.mu).
 	pm.mu.Lock()
+
+	if local, self := pm.config.Self(), newCfg.Self(); local != nil && self != nil {
+		self.Region = local.Region
+		self.Location = local.Location
+		self.Capabilities = local.Capabilities
+	}
 
 	diff := DiffTopology(pm.config, newCfg)
 	stops := make([]*PeerConn, 0, len(diff.Removed)+len(diff.Changed))
@@ -916,12 +919,17 @@ func (pm *PeerManager) UpdateTopology(newCfg *ClusterConfig) {
 
 	for _, added := range diff.Added {
 		slog.Info("connecting to new peer", "peer", added.ID, "address", added.Address, "region", added.Region)
-		pc := pm.newPeerConnection(added, selfRegion)
+		pc := pm.newPeerConnection(added)
 		pm.peers[added.ID] = pc
 		pc.Start(pm.ctx)
 	}
 
 	for _, changed := range diff.Changed {
+		// Learning the region must not interrupt in-flight history reads.
+		if pc := pm.peers[changed.ID]; pc != nil && pc.addr == changed.Address {
+			continue
+		}
+
 		delete(pm.versions, changed.ID)
 
 		if pc, ok := pm.peers[changed.ID]; ok {
@@ -931,7 +939,7 @@ func (pm *PeerManager) UpdateTopology(newCfg *ClusterConfig) {
 			delete(pm.peers, changed.ID)
 		}
 
-		pc := pm.newPeerConnection(changed, selfRegion)
+		pc := pm.newPeerConnection(changed)
 		pm.peers[changed.ID] = pc
 		pc.Start(pm.ctx)
 	}
@@ -961,9 +969,12 @@ func (pm *PeerManager) UpdateTopology(newCfg *ClusterConfig) {
 		pm.registerPeer(added)
 	}
 
-	for _, changed := range diff.Changed {
-		pm.unregisterPeer(changed.ID)
-		pm.registerPeer(changed)
+	// A restarted member can change its region or address while retaining
+	// its identity and subscriptions. Only removal above may call DropPeer.
+	if pm.replicator != nil {
+		for _, changed := range diff.Changed {
+			pm.replicator.AddPeer(changed.ID, changed.Region)
+		}
 	}
 }
 
@@ -1199,7 +1210,7 @@ func (pm *PeerManager) acceptLoop() {
 // which is A's outbound-to-B from A's POV — and nobody on A was
 // calling AcceptUniStream on it).
 func (pm *PeerManager) dispatchConnStreams(conn *quic.Conn) {
-	go acceptStreams(conn, pm.logReader, pm.forwardHandler)
+	go acceptStreams(conn, pm.logReader, pm.handler, pm.forwardHandler)
 
 	if pm.quicTransport != nil {
 		go pm.quicTransport.AcceptUniStreams(conn)
@@ -1208,8 +1219,8 @@ func (pm *PeerManager) dispatchConnStreams(conn *quic.Conn) {
 
 // newPeerConnection wires the same connection lifecycle for initial peers
 // and topology updates. Callbacks run after dialing, outside pm.mu.
-func (pm *PeerManager) newPeerConnection(peer NodeConfig, selfRegion string) *PeerConn {
-	return newPeerConn(peer.ID, peer.Address, peer.Region, selfRegion, pm.clientTLS, func(conn *quic.Conn) {
+func (pm *PeerManager) newPeerConnection(peer NodeConfig) *PeerConn {
+	return newPeerConn(peer.ID, peer.Address, pm.replicator, pm.clientTLS, func(conn *quic.Conn) {
 		pm.dispatchConnStreams(conn)
 
 		if pm.heartbeat != nil {

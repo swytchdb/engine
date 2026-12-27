@@ -34,7 +34,7 @@ import (
 )
 
 // handleStream dispatches an incoming QUIC bidirectional stream based on its type prefix.
-func handleStream(stream *quic.Stream, logReader LogReader, forwardHandler ForwardHandler) {
+func handleStream(stream *quic.Stream, logReader LogReader, handler EffectHandler, forwardHandler ForwardHandler) {
 	defer func() {
 		if err := stream.Close(); err != nil {
 			slog.Debug("failed to close QUIC stream", "error", err)
@@ -53,7 +53,7 @@ func handleStream(stream *quic.Stream, logReader LogReader, forwardHandler Forwa
 	case streamTypeFetch:
 		handleFetchStream(stream, logReader)
 	case streamTypeAncestry:
-		handleAncestryStream(stream, logReader)
+		handleAncestryStream(stream, logReader, handler)
 	case streamTypeForward:
 		handleForwardStream(stream, forwardHandler)
 	default:
@@ -154,14 +154,14 @@ func handleForwardStream(stream *quic.Stream, handler ForwardHandler) {
 }
 
 // acceptStreams accepts incoming QUIC bidirectional streams on a connection and dispatches them.
-func acceptStreams(conn *quic.Conn, logReader LogReader, forwardHandler ForwardHandler) {
+func acceptStreams(conn *quic.Conn, logReader LogReader, handler EffectHandler, forwardHandler ForwardHandler) {
 	for {
 		stream, err := conn.AcceptStream(conn.Context())
 		if err != nil {
 			return // connection closed
 		}
 
-		go handleStream(stream, logReader, forwardHandler)
+		go handleStream(stream, logReader, handler, forwardHandler)
 	}
 }
 

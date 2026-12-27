@@ -45,6 +45,7 @@ type snapshotReadView struct {
 	verdicts     verdictMap
 	lost         map[string]struct{}
 	walked       map[string]int
+	subscription subscriptionMode
 	historical   bool // report reconstruction uses recorded ancestry only
 }
 
@@ -70,7 +71,7 @@ func (v *snapshotReadView) capture(key string) ([]Tip, error) {
 	frontier, ok := v.frontiers[key]
 	if !ok {
 		if !v.engine.freeMissEligible(key) {
-			if err := v.engine.ensureSubscribed(key); err != nil {
+			if err := v.engine.ensureSubscribedMode(key, v.subscription); err != nil {
 				return nil, err
 			}
 		}

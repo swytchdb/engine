@@ -125,10 +125,13 @@ func TestJoinExchangesCachedMembershipAndAttemptsDiscoveredPeers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	start := func(id pb.NodeID) (*effects.Engine, *cluster.PeerManager) {
+	start := func(dataDir string) (*effects.Engine, *cluster.PeerManager) {
 		t.Helper()
 
-		e := effects.NewEngine(effects.EngineConfig{NodeID: id})
+		e, err := effects.OpenEngine(ctx, effects.EngineConfig{DataDir: dataDir})
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		t.Cleanup(func() {
 			if err := e.Close(); err != nil {
@@ -159,8 +162,10 @@ func TestJoinExchangesCachedMembershipAndAttemptsDiscoveredPeers(t *testing.T) {
 		return e, pm
 	}
 
-	seed, seedPeers := start(100)
-	reader, readerPeers := start(200)
+	// The joiner disconnects first. The durable seed must retain enough
+	// history to close without fetching dependencies from the departed node.
+	seed, seedPeers := start(t.TempDir())
+	reader, readerPeers := start("")
 
 	// Give the reader an old roster containing the seed. This is already
 	// enough to satisfy the old count-based gate, but says nothing about
@@ -185,12 +190,7 @@ func TestJoinExchangesCachedMembershipAndAttemptsDiscoveredPeers(t *testing.T) {
 
 	// The seed learns a member after that cached view. Its address fails
 	// dialing immediately; join must attempt it, not require it to be online.
-	write := seed.NewContext()
-	if err := write.Emit(buildMemberInsert(300, "invalid-address")); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := write.Flush(); err != nil {
+	if err := seedBeacon.publishMember(300, NewMember().SetAddr("invalid-address")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -219,12 +219,18 @@ func TestJoinExchangesCachedMembershipAndAttemptsDiscoveredPeers(t *testing.T) {
 
 	// The exchange is bidirectional: the seed must receive our registration
 	// before join returns, even though registration's normal broadcast is async.
-	state, _, err := seed.NewReadOnlyContext().GetSnapshot(MembershipKey)
+	if roster := testRoster(t, seed); len(roster) != 3 {
+		t.Fatalf("seed did not learn joining member: %v", roster)
+	}
+
+	// The seed still has only the joiner's inbound connection. It needs the
+	// member record to learn the address at which it can dial back.
+	members, _, err := seedBeacon.readMembership()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if len(parseMembership(state)) != 3 {
-		t.Fatalf("seed did not learn joining member: %v", parseMembership(state))
+	if got := members[uint64(reader.NodeID())].Addr; got != readerPeers.ListenAddr() {
+		t.Fatalf("seed learned joiner address %q, want %q", got, readerPeers.ListenAddr())
 	}
 }

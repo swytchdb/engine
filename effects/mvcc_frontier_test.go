@@ -13,6 +13,55 @@ import (
 	"github.com/swytchdb/engine/stn"
 )
 
+func TestMVCCViewOption(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts ContextOptions
+		want string
+	}{
+		{"enabled", ContextWith(MysqlRepeatableRead...), "old"},
+		{"disabled", ContextWith(MvccViewOff), "new"},
+		{"disabled-with-observations", ContextWith(MvccViewOff, EmitReadObservations), "new"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewEngine(EngineConfig{DefaultMode: SafeMode, BuildVersion: "dev"})
+			t.Cleanup(func() {
+				if err := e.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			historicalTestWrite(t, e, map[string]string{"a": "old", "b": "old"}, false)
+			tx := e.NewContext()
+			tx.SetTxnOpts(tc.opts)
+			tx.BeginTx()
+			defer tx.Abort()
+
+			for _, key := range []string{"a", "b"} {
+				if key == "b" {
+					tx.RefreshMvccView()
+				}
+				historicalTestWrite(t, e, map[string]string{key: "new"}, false)
+				got, _, err := tx.GetSnapshot(key)
+				if err != nil || string(got.GetScalar().GetRaw()) != tc.want {
+					t.Fatalf("read %s = %v, %v, want %q", key, got, err, tc.want)
+				}
+				if !tc.opts.HasMvccView() && (tx.txSnapshot != nil || tx.history.progress != nil) {
+					t.Fatal("disabled MVCC retained a historical view")
+				}
+				if slices.Contains(tx.PendingKeys(), key) != tc.opts.HasReadObservations() {
+					t.Fatalf("unexpected read observations: %v", tx.PendingKeys())
+				}
+			}
+			if err := tx.Emit(scalarSet("result", "written")); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestMVCCBlindWriteDefersReadViewAndConflictCheck(t *testing.T) {
 	e := NewEngine(EngineConfig{DefaultMode: SafeMode, BuildVersion: "dev"})
 

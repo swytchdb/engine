@@ -135,6 +135,41 @@ func (send notificationTransportFunc) SendDirect(peerID NodeId, packet []byte) e
 	return err
 }
 
+func TestReplicatePreservesSharedNotification(t *testing.T) {
+	health := NewPeerHealthTable(ClockConfig{})
+	peer := health.GetOrCreate(2)
+	peer.alive.Store(true)
+	peer.symmetric.Store(true)
+
+	r := NewReplicator(1, "local", health, nil, nil, time.Second)
+	r.AddPeer(2, "local")
+	r.transport = notificationTransportFunc(func(id NodeId, packet []byte) (int, error) {
+		request, message, err := parseNotifyPacket(packet)
+		if err != nil {
+			t.Error(err)
+
+			return 0, err
+		}
+
+		if got := string(message.GetEffectData()); got != "wire" {
+			t.Errorf("sent payload %q, want wire", got)
+		}
+
+		r.HandleNotifyACK(id, request, 0, 0)
+
+		return len(packet), nil
+	})
+
+	shared := &pb.OffsetNotify{Key: []byte("key"), EffectData: []byte("original")}
+	if err := r.Replicate(shared, []byte("wire")).Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := string(shared.GetEffectData()); got != "original" {
+		t.Fatalf("replication changed shared payload to %q", got)
+	}
+}
+
 func TestReplicationImmediateResponses(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

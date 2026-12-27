@@ -51,8 +51,13 @@ type EngineConfig struct {
 	// DataDir enables a disk tier for retained per-key history. Empty keeps memory-only behavior.
 	DataDir string
 	// ForceStart skips only the clean shutdown check for an existing participant.
-	ForceStart    bool
-	NodeID        pb.NodeID
+	ForceStart bool
+	NodeID     pb.NodeID
+	// Capabilities are opaque names supplied by the frontend.
+	Capabilities []string
+	// Location is the startup path from region to the most specific domain.
+	// A nil path defaults to ["earth"].
+	Location      []string
 	Broadcaster   Broadcaster     // nil for standalone
 	RTTProvider   PeerRTTProvider // nil disables RTT-based leader selection
 	DefaultMode   SafetyMode

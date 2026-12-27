@@ -41,7 +41,6 @@ import (
 // inferred time inequality; later evidence cannot reverse that choice.
 // Nothing in this type decides whether a transaction is admissible to commit.
 type transactionSnapshot struct {
-	compact        map[string]bool             // keys due for compaction at commit
 	checkpoints    map[string]*pendingSnapshot // latest materialization of each pending write chain
 	history        *historyOverlay
 	engine         *Engine
@@ -183,6 +182,7 @@ func (s *transactionSnapshot) prepare(ctx context.Context, requested []string) e
 
 	s.clocks = s.engine.clockEvidence()
 	view := newSnapshotReadView(s.engine, ctx)
+	view.subscription = subscriptionBlocking
 
 	var frozen map[string]snapshotFrontier
 

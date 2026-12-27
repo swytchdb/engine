@@ -27,6 +27,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -43,6 +45,10 @@ type Config struct {
 	NodeID        pb.NodeID // stable for a durable data directory
 	Passphrase    string    // shared mTLS passphrase
 
+	// Nil fields inherit the local engine's startup declaration.
+	Capabilities []string // free-form frontend names
+	Location     []string // ordered from region to the most specific domain
+
 	// Cloud, when set, replaces DNS peer discovery: candidate addresses come
 	// from the cloud's membership roster instead of resolving JoinAddr.
 	Cloud *cluster.CloudSync
@@ -54,7 +60,8 @@ type Beacon struct {
 	engine *effects.Engine
 	pm     *cluster.PeerManager
 
-	members       map[uint64]string
+	members       map[uint64]MemberInfo
+	memberTips    []effects.Tip
 	expectedPeers int // DNS-discovered non-self candidate count, set during bootstrap
 	mu            sync.RWMutex
 
@@ -84,6 +91,18 @@ type Beacon struct {
 
 // New creates a beacon. Call Start to begin discovery and membership.
 func New(cfg Config, engine *effects.Engine, pm *cluster.PeerManager) *Beacon {
+	if cfg.Capabilities == nil {
+		cfg.Capabilities = engine.Capabilities()
+	} else {
+		cfg.Capabilities = slices.Clone(cfg.Capabilities)
+	}
+
+	if cfg.Location == nil {
+		cfg.Location = engine.Location()
+	} else {
+		cfg.Location = slices.Clone(cfg.Location)
+	}
+
 	b := &Beacon{
 		cfg:          cfg,
 		engine:       engine,
@@ -166,7 +185,7 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 	}
 
 	// A returning member must observe an explicit removal instead of
-	// overwriting it with a new INSERT before the roster exchange.
+	// overwriting it with a new registration before the roster exchange.
 	resume, err := b.engine.Registration()
 	if err != nil {
 		return err
@@ -186,15 +205,22 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 
 	if resume {
 		b.mu.RLock()
-		addr, ok := b.members[uint64(b.cfg.NodeID)]
+		self, ok := b.members[uint64(b.cfg.NodeID)]
 		b.mu.RUnlock()
 
 		if !ok {
 			return fmt.Errorf("durable member %d absent from exchanged membership", b.cfg.NodeID)
 		}
 
-		if addr != b.cfg.AdvertiseAddr {
+		if self.Addr != b.cfg.AdvertiseAddr || !slices.Equal(self.Capabilities, b.cfg.Capabilities) ||
+			!slices.Equal(self.Location, b.cfg.Location) {
 			if err := b.registerSelf(); err != nil {
+				return err
+			}
+
+			// The join projected the previous record. Expose the replacement
+			// to Members callers before a blocking startup returns.
+			if err := b.projectJoinMembership(b.ctx); err != nil {
 				return err
 			}
 		}
@@ -298,19 +324,12 @@ func (b *Beacon) registerSelf() error {
 		return nil
 	}
 
-	ctx := b.engine.NewContext()
-	if err := ctx.Emit(buildMemberInsert(uint64(b.cfg.NodeID), b.cfg.AdvertiseAddr)); err != nil {
-		return err
-	}
+	member := NewMember()
+	member.Capabilities().Append(b.cfg.Capabilities...)
+	member.Location().Append(b.cfg.Location...)
+	member.SetAddr(b.cfg.AdvertiseAddr)
 
-	if err := ctx.Emit(&pb.Effect{
-		Key:  []byte(MembershipKey),
-		Kind: &pb.Effect_Meta{Meta: &pb.MetaEffect{TypeTag: pb.ValueType_TYPE_HASH}},
-	}); err != nil {
-		return err
-	}
-
-	if err := ctx.Flush(); err != nil {
+	if err := b.publishMember(uint64(b.cfg.NodeID), member); err != nil {
 		return err
 	}
 
@@ -329,16 +348,10 @@ func (b *Beacon) unregisterSelf(wait bool) error {
 
 	// A failure here means peers keep our entry and redial us until an operator
 	// intervenes, so it must be loud.
-	ctx := b.engine.NewContext()
-	if err := ctx.Emit(buildMemberRemove(uint64(b.cfg.NodeID))); err != nil {
-		return err
-	}
+	changes := NewMembership()
+	changes.Members().Remove(strconv.FormatUint(uint64(b.cfg.NodeID), 10))
 
-	flush := ctx.Flush
-	if wait {
-		flush = ctx.FlushBeforeLeave
-	}
-	if err := flush(); err != nil {
+	if err := b.publish(MembershipKey, changes, nil, wait); err != nil {
 		return err
 	}
 

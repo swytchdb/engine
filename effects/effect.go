@@ -75,11 +75,18 @@ func (e *Engine) putIngested(tip Tip, eff *pb.Effect, pins *[]Tip) error {
 	return nil
 }
 
-// bootstrapCollector collects NACKs during subscription bootstrapping.
-// ensureSubscribed registers one per key and waits for NACKs from peers.
+// bootstrapCollector correlates replies to a discovery request. Background
+// probes consume nacks. Subscription callers join the same in-flight work at
+// either causal readiness or full completion.
 type bootstrapCollector struct {
 	key   string // canonical address of the request; replies carry its wire name
 	nacks chan *pb.NackNotify
+
+	published chan struct{} // coalesced wakeup for outstanding metadata
+	causal    chan struct{} // a holder's post-enrollment history passed checked closure
+	done      chan struct{} // all replies processed, err and repair are final
+	repair    chan struct{} // only when unreachable tips require background recovery
+	err       error
 }
 
 // Engine is the central coordinator for the causal effect log.
@@ -98,6 +105,8 @@ type Engine struct {
 	ancestryLoads sync.Map    // Tip -> *ancestryLoad, only while a producer is active
 
 	nodeID       pb.NodeID
+	capabilities []string
+	location     []string
 	buildVersion string
 	clock        *crdt.HLC
 	temporal     temporalEvidence
@@ -243,7 +252,9 @@ type Engine struct {
 // The ready channel is closed once bootstrapping completes.
 type subscriptionState struct {
 	bootstrapMu  sync.Mutex       // serializes setup and upgrade from an async announcement
-	announcement *pb.OffsetNotify // non-nil until a blocking caller starts discovery
+	announcement *pb.OffsetNotify // original announcement available for upgrade or recovery
+	discovery    atomic.Pointer[bootstrapCollector]
+	hasHistory   bool // a holder was installed before a later discovery failure
 	ownedKey     bool
 	ready        chan struct{}
 	incomplete   atomic.Bool // true if bootstrap saw unreachable effects
@@ -384,6 +395,8 @@ func newEngine(cfg EngineConfig) *Engine {
 		index:              keytrie.NewCritbit[leafState](),
 		broadcaster:        cfg.Broadcaster,
 		nodeID:             pb.NewNodeID(),
+		capabilities:       slices.Clone(cfg.Capabilities),
+		location:           slices.Clone(cfg.Location),
 		clock:              crdt.NewHLC(),
 		rttProvider:        cfg.RTTProvider,
 		serializationState: xsync.NewMap[string, *keySerializationState](),
@@ -395,6 +408,10 @@ func newEngine(cfg EngineConfig) *Engine {
 
 		compressValues: cfg.CompressValues,
 	}
+	if e.location == nil {
+		e.location = []string{"earth"}
+	}
+
 	e.configureIndexKeyOwnership()
 
 	// Creation refs are seeded at PutSized (one per tipset a vertex occupies) and
@@ -438,6 +455,21 @@ func newEngine(cfg EngineConfig) *Engine {
 
 func (e *Engine) NodeID() pb.NodeID {
 	return e.nodeID
+}
+
+// Capabilities returns a copy of the frontend's startup declaration.
+func (e *Engine) Capabilities() []string { return slices.Clone(e.capabilities) }
+
+// Location returns a copy of the ordered fault-domain path supplied at startup.
+func (e *Engine) Location() []string { return slices.Clone(e.location) }
+
+// Region is the first location component. An explicitly empty path is flat.
+func (e *Engine) Region() string {
+	if len(e.location) == 0 {
+		return ""
+	}
+
+	return e.location[0]
 }
 
 // PinKey adds a dynamic do-not-evict hold on key; UnpinKey releases it. The
@@ -551,7 +583,7 @@ func (e *Engine) SetBroadcaster(b Broadcaster) {
 	e.retireOwnCuckoo()
 }
 
-// SetRTTProvider sets the RTT provider for adaptive serialization leader selection.
+// SetRTTProvider supplies heartbeat measurements for subscription routing and leader selection.
 func (e *Engine) SetRTTProvider(p PeerRTTProvider) {
 	e.rttProvider = p
 }
@@ -1013,7 +1045,31 @@ func (e *Engine) applySnapshotVerdicts(eff *pb.Effect) {
 //
 // Returns all NACKs generated (one per diverged key) so the caller can
 // send them synchronously as the ReplicateTo response.
-func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, retErr error) {
+func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error) {
+	return e.handleRemote(notify, "")
+}
+
+// HandleSubscriptionInternal enrolls a peer through normal ingestion. A
+// successful reply covers the frontier captured after membership took effect.
+// The stream must carry an ordinary subscription for this exact trie address.
+func (e *Engine) HandleSubscriptionInternal(key string, notify *pb.OffsetNotify) (*pb.NackNotify, error) {
+	if key == "" || notify.GetOrigin() == nil || len(notify.GetEffectData()) == 0 {
+		return nil, fmt.Errorf("incomplete subscription request")
+	}
+
+	nacks, err := e.handleRemote(notify, key)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(nacks) == 0 {
+		return &pb.NackNotify{Key: notify.GetKey(), Conflicting: notify.GetOrigin(), NotSubscribed: true}, nil
+	}
+
+	return nacks[0], nil
+}
+
+func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) (reply []*pb.NackNotify, retErr error) {
 	if err := e.subscriptionErr(); err != nil {
 		return nil, err
 	}
@@ -1076,6 +1132,15 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 	eff := &pb.Effect{}
 	if err := UnmarshalEffect(protoData, eff); err != nil {
 		return nil, err
+	}
+
+	if handoffKey != "" {
+		sub := eff.GetSubscription()
+		if !emptySubscription(eff) || transactionRecord(eff) || sub.GetDiscovery() || sub.GetEphemeral() || sub.GetUnsubscribe() ||
+			string(eff.GetIKey()) != handoffKey || !bytes.Equal(eff.GetKey(), notify.GetKey()) ||
+			eff.GetNodeId() != notify.GetOrigin().GetNodeId() || eff.GetNodeId() != sub.GetSubscriberNodeId() || eff.GetNodeId() == uint64(e.nodeID) {
+			return nil, fmt.Errorf("invalid subscription for %q", handoffKey)
+		}
 	}
 
 	// Discovery probes (anti-entropy) are ephemeral wire-only messages —
@@ -1243,8 +1308,16 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 		"deps", eff.GetDeps())
 
 	var subscriptionTips []Tip
+
+	var storedTips *keytrie.TipSet
+
 	if eff.GetSubscription() != nil {
-		subscriptionTips = e.index.ContainsInternal(key).Tips()
+		// Adding the announcement invalidates the checkpoint for the
+		// whole frontier, but the records it covered remain available.
+		storedTips = e.storedSubscriptionTips(key)
+		if handoffKey == "" {
+			subscriptionTips = e.index.ContainsInternal(key).Tips()
+		}
 	}
 
 	var nacks []*pb.NackNotify
@@ -1364,11 +1437,8 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 		prior = e.priorityPredecessors(prior, r(notify.GetOrigin()), eff)
 	}
 
-	// Subscription bootstrapping: when a remote SubscriptionEffect arrives,
-	// always NACK back with our current tips so the subscriber can fetch state.
-	// Send pre-update tips (excluding the subscription itself).
-	//
-	// Record peer membership before replying.
+	// A handoff captures the frontier only after recording the subscriber.
+	// Existing notifications retain their pre-update reply semantics.
 	if sub := eff.GetSubscription(); sub != nil && eff.GetNodeId() != uint64(e.nodeID) {
 		if err := e.changePeer(key, pb.NodeID(eff.GetNodeId()), !sub.GetUnsubscribe()); err != nil {
 			return nil, err
@@ -1377,7 +1447,33 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) (reply []*pb.NackNotify, 
 		slog.Debug("HandleRemote: remote subscription, bootstrap NACK",
 			"key", key, "from_node", eff.GetNodeId(), "unsubscribe", sub.GetUnsubscribe())
 
-		nacks = append(nacks, e.buildSubscriptionNack(key, notify.GetOrigin(), subscriptionTips))
+		if handoffKey != "" {
+			// Include the announcement if it is still live. The whole
+			// frontier is also a processing witness for storage policy.
+			if !indexed || !slices.Contains(e.PeerSubscribersInternal(key), pb.NodeID(eff.GetNodeId())) {
+				return nil, ErrBootstrapIncomplete
+			}
+
+			subscriptionTips = e.index.ContainsInternal(key).Tips()
+		}
+
+		nack := e.subscriptionReply(key, notify.GetOrigin(), subscriptionTips, storedTips)
+		if e.tier != nil && len(nack.GetTips()) != len(subscriptionTips) {
+			// A concurrent enrollment can already have invalidated the
+			// checkpoint before this request. Resolve any remaining cold
+			// tips locally before claiming a complete response.
+			if err := e.loadColdGraph(key); err != nil {
+				return nil, err
+			}
+
+			nack = e.buildSubscriptionNack(key, notify.GetOrigin(), subscriptionTips)
+		}
+
+		if handoffKey != "" && len(nack.GetTips()) != len(subscriptionTips) {
+			return nil, ErrBootstrapIncomplete
+		}
+
+		nacks = append(nacks, nack)
 	}
 
 	if len(prior) > 0 {
@@ -1640,18 +1736,24 @@ func (e *Engine) handleNack(nack *pb.NackNotify, peer *pb.NodeID) error {
 // reads classification and dependencies from the fetched effects. Expanding a
 // shared bind here would repeat its entire write set for each subscribed key.
 func (e *Engine) buildSubscriptionNack(key string, conflicting *pb.EffectRef, tips []Tip) *pb.NackNotify {
-	nack := &pb.NackNotify{Key: e.nackWireKey(key, conflicting), Conflicting: conflicting}
-	if e.effectCache == nil {
-		return nack
-	}
+	return e.subscriptionReply(key, conflicting, tips, e.storedSubscriptionTips(key))
+}
 
-	var available *keytrie.TipSet
-
+func (e *Engine) storedSubscriptionTips(key string) *keytrie.TipSet {
 	// A writer error leaves previously published packages readable.
 	if e.tier != nil {
 		if ls := e.index.LoadDataInternal(key); ls != nil {
-			available = ls.covered.Load()
+			return ls.covered.Load()
 		}
+	}
+
+	return nil
+}
+
+func (e *Engine) subscriptionReply(key string, conflicting *pb.EffectRef, tips []Tip, available *keytrie.TipSet) *pb.NackNotify {
+	nack := &pb.NackNotify{Key: e.nackWireKey(key, conflicting), Conflicting: conflicting}
+	if e.effectCache == nil {
+		return nack
 	}
 
 	for _, tip := range tips {
@@ -1963,6 +2065,20 @@ func (e *Engine) CloseWithDisconnect(disconnect func()) error {
 		close(e.memGovStop)
 		e.memGovWg.Wait()
 	}
+
+	// A causal caller may already have returned. Let outstanding enrollment
+	// finish publication before saving the participant or closing transport.
+	e.pendingBootstraps.Range(func(_ Tip, b *bootstrapCollector) bool {
+		if b.done != nil {
+			<-b.done
+
+			if b.repair != nil {
+				<-b.repair
+			}
+		}
+
+		return true
+	})
 
 	var err error
 	if e.tier != nil && e.tier.store != nil && e.tier.checkpointDir != "" {

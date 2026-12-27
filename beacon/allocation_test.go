@@ -20,24 +20,19 @@ func BenchmarkMembershipRefresh(b *testing.B) {
 				}
 			})
 
-			ctx := e.NewContext()
-			for id := range count {
-				if err := ctx.Emit(buildMemberInsert(uint64(id+1), "127.0.0.1:7380")); err != nil {
+			beacon := New(Config{NodeID: e.NodeID()}, e, nil)
+			for i := range count {
+				if err := beacon.publishMember(uint64(i+1), NewMember().SetAddr("127.0.0.1:7380")); err != nil {
 					b.Fatal(err)
 				}
 			}
 
-			if err := ctx.Flush(); err != nil {
-				b.Fatal(err)
-			}
+			var err error
 
-			snapshot, _, err := e.NewReadOnlyContext().GetSnapshot(MembershipKey)
+			beacon.members, beacon.memberTips, err = beacon.readMembership()
 			if err != nil {
 				b.Fatal(err)
 			}
-
-			beacon := New(Config{NodeID: e.NodeID()}, e, nil)
-			beacon.members = parseMembership(snapshot)
 
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -52,17 +47,21 @@ func BenchmarkMembershipRefresh(b *testing.B) {
 }
 
 func BenchmarkParseMembership(b *testing.B) {
-	snapshot := &pb.ReducedEffect{NetAdds: make(map[string]*pb.ReducedElement, 256)}
-
-	for id := range 256 {
-		data := buildMemberInsert(uint64(id+1), "127.0.0.1:7380").GetData()
-		snapshot.NetAdds[string(data.GetId())] = &pb.ReducedElement{Data: data}
+	roster := NewMembership()
+	for i := 1; i <= 256; i++ {
+		roster.Members().Set(fmt.Sprint(i), fmt.Sprintf("__swytch:member:%d-1", i))
 	}
+
+	snapshot := roster.Snapshot()
+	member := NewMember().SetAddr("127.0.0.1:7380").Snapshot()
+	read := func(uint64, string) (*pb.ReducedEffect, error) { return member, nil }
 
 	b.ReportAllocs()
 
 	for b.Loop() {
-		parseMembership(snapshot)
+		if _, err := resolveMembership(snapshot, nil, 0, read); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

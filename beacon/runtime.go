@@ -91,6 +91,12 @@ type RuntimeConfig struct {
 	// peers. Empty triggers auto-detection via DetectAdvertiseAddr.
 	AdvertiseAddr string
 
+	// Capabilities are frontend-defined names advertised by this member.
+	Capabilities []string
+	// Location is the ordered fault-domain path. Its first component is the
+	// replication region. Nil defaults to ["earth"].
+	Location []string
+
 	// AsyncJoin makes NewRuntime return as soon as the local engine and
 	// peer manager (QUIC listener) are up, running the beacon's blocking
 	// join — DNS discovery, symmetric-peer wait, membership convergence —
@@ -166,6 +172,8 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		DataDir:            cfg.DataDir,
 		ForceStart:         cfg.ForceStart,
 		NodeID:             pb.NewNodeID(),
+		Capabilities:       cfg.Capabilities,
+		Location:           cfg.Location,
 		DefaultMode:        effects.SafeMode,
 		MemoryLimit:        cfg.MemoryLimit,
 		MemoryLimitPercent: cfg.MemoryLimitPercent,
@@ -260,8 +268,11 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		NodeID: engine.NodeID(),
 		Nodes: []cluster.NodeConfig{
 			{
-				ID:      engine.NodeID(),
-				Address: advertise,
+				ID:           engine.NodeID(),
+				Address:      advertise,
+				Region:       engine.Region(),
+				Capabilities: engine.Capabilities(),
+				Location:     engine.Location(),
 			},
 		},
 		TLSPassphrase: passphrase,

@@ -81,7 +81,7 @@ func TestRuntimeSSIAbsentKeyWriteSkew(t *testing.T) {
 						rt.Engine.NodeID(), rt.Beacon.Members(), pm.PeerIDs(), pm.HealthTable().AlivePeerIDs(),
 						pm.InMajorityPartition(), pm.AllRegionPeersReachable())
 					membership, tips, membershipErr := rt.Engine.NewReadOnlyContext().GetSnapshot(MembershipKey)
-					t.Logf("node=%d membership=%v tips=%v error=%v", rt.Engine.NodeID(), parseMembership(membership), tips, membershipErr)
+					t.Logf("node=%d membership=%v tips=%v error=%v", rt.Engine.NodeID(), membership, tips, membershipErr)
 				}
 
 				t.Fatalf("key %s never converged to %q: result=%v err=%v", key, want, result, err)

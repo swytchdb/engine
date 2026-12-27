@@ -1,6 +1,6 @@
 # Released local effect format
 
-This package reads the released resident-effect mirror during one-time migration. Current engines configured with `EngineConfig.DataDir` store retained per-key history in the disk tier. An empty setting selects memory-only operation. [Disk tier and recovery](../docs/tiered-storage/implementation.md)
+This package reads the released resident-effect mirror during one-time migration. Current engines configured with `EngineConfig.DataDir` store retained per-key history in the disk tier. An empty setting selects memory-only operation.
 
 ## Released representation
 

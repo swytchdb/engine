@@ -4,12 +4,60 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 )
+
+func TestStandaloneStartupDeclaration(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		location []string
+		want     []string
+		region   string
+	}{
+		{"default", nil, []string{"earth"}, "earth"},
+		{"ordered", []string{"eu", "fin", "DC2"}, []string{"eu", "fin", "DC2"}, "eu"},
+		{"flat", []string{}, []string{}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := RuntimeConfig{Capabilities: []string{"fuse", "mine"}, Location: tt.location}
+
+			rt, err := NewRuntime(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			t.Cleanup(func() {
+				if err := rt.Stop(); err != nil {
+					t.Error(err)
+				}
+			})
+
+			cfg.Capabilities[0] = "changed"
+			rt.Engine.Capabilities()[0] = "changed"
+
+			if len(cfg.Location) > 0 {
+				cfg.Location[0] = "changed"
+			}
+
+			if path := rt.Engine.Location(); len(path) > 0 {
+				path[0] = "changed"
+			}
+
+			if got := rt.Engine.Capabilities(); !slices.Equal(got, []string{"fuse", "mine"}) {
+				t.Errorf("capabilities = %v", got)
+			}
+
+			if got := rt.Engine.Location(); !slices.Equal(got, tt.want) || rt.Engine.Region() != tt.region {
+				t.Errorf("location = %v, region = %q", got, rt.Engine.Region())
+			}
+		})
+	}
+}
 
 func TestRuntimeFailedJoinReleasesResources(t *testing.T) {
 	listener, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -33,8 +81,8 @@ func TestRuntimeFailedJoinReleasesResources(t *testing.T) {
 
 	rt, err := NewRuntime(ctx, RuntimeConfig{
 		ClusterPassphrase: t.Name(), ClusterPort: port, AdvertiseAddr: address,
-		// Registration publishes a metadata head over the insert. Cancel
-		// on the data notification, then count actual published removals.
+		// Cancel when the roster points to the new member record, then
+		// count actual published removals.
 		OnKeyDataAdded: func(key string) {
 			if key == MembershipKey && !registered {
 				registered = true

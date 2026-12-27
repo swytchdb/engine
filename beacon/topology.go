@@ -24,23 +24,35 @@
 package beacon
 
 import (
-	"errors"
 	"log/slog"
+	"maps"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/swytchdb/engine/cluster"
-	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 )
 
-// Members returns the current known membership.
-func (b *Beacon) Members() []Member {
+// MemberInfo is the local, materialized view of an immutable Member at Key.
+type MemberInfo struct {
+	NodeID       uint64
+	Key          string
+	Addr         string
+	Capabilities []string
+	Location     []string
+}
+
+// Members returns a copy of the last complete projection without doing I/O.
+func (b *Beacon) Members() []MemberInfo {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
-	out := make([]Member, 0, len(b.members))
-	for id, addr := range b.members {
-		out = append(out, Member{NodeID: id, Addr: addr})
+	out := make([]MemberInfo, 0, len(b.members))
+	for _, member := range b.members {
+		member.Capabilities = slices.Clone(member.Capabilities)
+		member.Location = slices.Clone(member.Location)
+		out = append(out, member)
 	}
 
 	return out
@@ -104,78 +116,125 @@ func signal(ch chan<- struct{}) {
 	}
 }
 
+// readMembership resolves one observed roster without ever holding the
+// projection lock during a member read. Observation must not compact the
+// roster, which would retrigger this observer on every subscribed peer.
+func (b *Beacon) readMembership() (map[uint64]MemberInfo, []effects.Tip, error) {
+	b.mu.RLock()
+	previous, previousTips := b.members, b.memberTips
+	b.mu.RUnlock()
+
+	ctx := b.engine.NewReadOnlyContext()
+	// Member records are immutable. If the roster has the same frontier
+	// as the last complete projection, its references still resolve identically.
+	if previous != nil {
+		current, err := ctx.Observe(MembershipKey)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		if slices.Equal(previousTips, current) {
+			return previous, previousTips, nil
+		}
+	}
+
+	snapshot, tips, err := ctx.GetSnapshot(MembershipKey)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	members, err := resolveMembership(snapshot, previous, 0, b.readMember)
+
+	return members, tips, err
+}
+
 // refreshTopology projects membership and removes predecessors at our address.
 // A different ID at our bound host:port belongs to a dead incarnation. Check
 // on every change because bootstrap or backfill may reveal it after startup.
-// Once removal commits, the entry disappears and the sweep becomes a no-op.
 func (b *Beacon) refreshTopology() error {
-	// Observation must not emit compaction snapshots: their arrival triggers
-	// the same observer on every peer and can create a refresh feedback loop.
-	snapshot, _, err := b.engine.NewReadOnlyContext().GetSnapshot(MembershipKey)
+	members, tips, err := b.readMembership()
 	if err != nil {
 		return err
 	}
 
-	var (
-		ctx  *effects.Context
-		errs []error
-	)
+	var removals *Membership
 
-	selfID := uint64(b.cfg.NodeID)
-	for id, addr := range membershipEntries(snapshot) {
-		if string(addr) != b.cfg.AdvertiseAddr || id == selfID {
+	for id, member := range members {
+		if member.Addr != b.cfg.AdvertiseAddr || id == uint64(b.cfg.NodeID) {
 			continue
 		}
 
 		slog.Info("beacon: evicting dead predecessor at our address", "old_node_id", id, "addr", b.cfg.AdvertiseAddr)
 
-		if ctx == nil {
-			ctx = b.engine.NewContext()
+		if removals == nil {
+			removals = NewMembership()
 		}
 
-		if err := ctx.Emit(buildMemberRemove(id)); err != nil {
-			slog.Error("beacon: predecessor eviction emit failed", "old_node_id", id, "error", err)
-			errs = append(errs, err)
+		removals.Members().Remove(strconv.FormatUint(id, 10))
+	}
+
+	if removals != nil {
+		if err = b.publish(MembershipKey, removals, tips, false); err != nil {
+			slog.Error("beacon: predecessor eviction failed", "error", err)
 		}
 	}
 
-	if ctx != nil {
-		if err := ctx.Flush(); err != nil {
-			slog.Error("beacon: topology refresh flush failed", "error", err)
-			errs = append(errs, err)
-		}
-	}
+	b.syncMembership(members, tips)
 
-	b.syncMembership(snapshot)
-
-	return errors.Join(errs...)
+	return err
 }
 
-// syncMembership copies the roster and updates the PeerManager only when
-// membership changes. Unchanged observations need no map or address copies.
-func (b *Beacon) syncMembership(snapshot *pb.ReducedEffect) {
+// syncMembership publishes complete projections. A change to the roster's
+// history alone does not require updating any connections.
+func (b *Beacon) syncMembership(members map[uint64]MemberInfo, tips []effects.Tip) {
 	b.mu.Lock()
-	if matchesMembership(snapshot, b.members) {
+	if b.members != nil && slices.Equal(b.memberTips, tips) {
 		b.mu.Unlock()
 
 		return
 	}
 
-	members := parseMembership(snapshot)
-	b.members = members
+	// Copy-on-write makes the record key sufficient to compare all fields.
+	unchanged := maps.EqualFunc(b.members, members, func(a, b MemberInfo) bool {
+		return a.Key == b.Key
+	})
+	b.members, b.memberTips = members, tips
 	b.mu.Unlock()
 
+	if unchanged {
+		return
+	}
+
 	nodes := make([]cluster.NodeConfig, 0, len(members))
-	for id, addr := range members {
+	for id, member := range members {
+		if id == uint64(b.cfg.NodeID) {
+			// A durable restart can observe its previous declaration before
+			// it has published the new one. Keep the startup settings locally.
+			nodes = append(nodes, b.localNode())
+
+			continue
+		}
+
 		nodes = append(nodes, cluster.NodeConfig{
-			ID:      cluster.NodeId(id),
-			Address: addr,
+			ID:           cluster.NodeId(id),
+			Address:      member.Addr,
+			Capabilities: member.Capabilities,
+			Location:     member.Location,
 		})
 	}
 
 	b.updateTopology(nodes)
 
 	slog.Info("beacon: topology updated", "members", len(members))
+}
+
+func (b *Beacon) localNode() cluster.NodeConfig {
+	return cluster.NodeConfig{
+		ID:           b.cfg.NodeID,
+		Address:      b.cfg.AdvertiseAddr,
+		Capabilities: b.cfg.Capabilities,
+		Location:     b.cfg.Location,
+	}
 }
 
 // updateTopology applies either discovered candidates or authoritative members.

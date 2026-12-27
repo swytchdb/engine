@@ -39,6 +39,7 @@ import (
 	"unsafe"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/durability"
 	"github.com/swytchdb/engine/keytrie"
 	"github.com/swytchdb/engine/memsize"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -541,53 +542,86 @@ func (e *Engine) GetSnapshotInternal(key string) (*pb.ReducedEffect, []Tip, int,
 	return result, tips, chainLen, nil
 }
 
-// awaitSubscription resolves an ensureSubscribed call that found an existing
-// subscription record. UnsafeMode proceeds on whatever state is local (the
-// background retry keeps healing unreachable tips); SafeMode waits for the
-// bootstrap and re-checks after the wait, because ready may have been closed
-// by a failure path (markFailed) rather than a successful bootstrap — the
-// closeOnce + Store-before-close in markFailed ensures the re-load sees the
-// up-to-date value.
-func (e *Engine) awaitSubscription(key string, existing *subscriptionState, unsafe, allowAsync bool) error {
-	if existing.incomplete.Load() {
-		if unsafe {
-			return nil
-		}
+func (b *bootstrapCollector) hasHistory() bool {
+	select {
+	case <-b.causal:
+		return true
+	default:
+		return false
+	}
+}
 
-		return ErrBootstrapIncomplete
+func (b *bootstrapCollector) wait(mode subscriptionMode) error {
+	if mode == subscriptionBlocking {
+		<-b.done
+
+		return b.err
 	}
 
 	select {
-	case <-existing.ready:
-	default:
-		// An async announcement installs local authority, but does not prove
-		// discovery complete. Upgrade it once when a transaction needs peers.
-		existing.bootstrapMu.Lock()
-		if notify := existing.announcement; notify != nil {
-			if allowAsync {
-				existing.bootstrapMu.Unlock()
-
-				return nil
-			}
-
-			existing.announcement = nil
-			existing.bootstrapMu.Unlock()
-			// Retry work may outlive this caller's borrowed key buffer.
-			return e.bootstrapSubscription(strings.Clone(key), existing, notify, unsafe)
+	case <-b.causal:
+		return nil
+	case <-b.done:
+		// If both milestones fired, a later peer failure cannot invalidate
+		// the history already acquired for a causal operation.
+		if b.hasHistory() {
+			return nil
 		}
-		existing.bootstrapMu.Unlock()
-		<-existing.ready
+
+		return b.err
+	}
+}
+
+func (e *Engine) awaitSubscription(key string, state *subscriptionState, unsafe bool, mode subscriptionMode) error {
+	select {
+	case <-state.ready:
+		if state.incomplete.Load() && !unsafe {
+			return ErrBootstrapIncomplete
+		}
+
+		return nil
+	default:
 	}
 
-	if existing.incomplete.Load() {
+	// Joining an active discovery requires no setup lock, even if the
+	// original caller has left and another holder is still streaming.
+	if b := state.discovery.Load(); b != nil {
+		return b.wait(mode)
+	}
+
+	state.bootstrapMu.Lock()
+
+	b := state.discovery.Load()
+	switch {
+	case mode != subscriptionBlocking && state.hasHistory:
+		state.bootstrapMu.Unlock()
+
+		return nil
+	case b != nil:
+		state.bootstrapMu.Unlock()
+
+		return b.wait(mode)
+	case state.incomplete.Load():
+		state.bootstrapMu.Unlock()
+
 		if unsafe {
 			return nil
 		}
 
 		return ErrBootstrapIncomplete
-	}
+	case state.announcement != nil && mode != subscriptionOrdinary:
+		// Upgrade the original announcement once, owning the caller's
+		// potentially borrowed key until all late replies have arrived.
+		e.effectCache.holdAdmission(key)
 
-	return nil
+		return e.startBootstrap(strings.Clone(key), state, state.announcement, unsafe, mode)
+	default:
+		// Either the announcement was asynchronous on a known miss or
+		// discovery completed while we were acquiring bootstrapMu.
+		state.bootstrapMu.Unlock()
+
+		return nil
+	}
 }
 
 // freeMissEligible reports whether a read of key can be answered "absent"
@@ -714,28 +748,13 @@ func (e *Engine) reconstructLocal(key string) (*pb.ReducedEffect, []Tip, int, er
 	return result, effective, chainLen, nil
 }
 
-// ensureSubscribed records local subscription and emits a SubscriptionEffect.
-// On first access, broadcasts to ALL nodes and waits for NACKs with Tip sets
-// so we can fetch remote state before GetSnapshot proceeds — UNLESS no peer
-// holds the key (authoritative in the majority partition), in which case it
-// announces the subscription fire-and-forget and returns without blocking
-// (there is no remote state to fetch). Used by reads and non-tx writes.
-//
-// Returns ErrRegionPartitioned if the node is in a minority partition and
-// cannot announce the subscription cluster-wide. Per the whitepaper (§3.3),
-// a node must be subscribed to a key before any read or write.
-//
-// In UnsafeMode neither error is possible: there is no majority to gate on.
-// Unreachable peers are skipped without retry, the bootstrap proceeds with
-// whatever peers respond, and the branches merge later via anti-entropy.
+// Ordinary reads and writes can announce asynchronously on a known miss.
+// Otherwise they need one checked history and its handoff to replication.
 func (e *Engine) ensureSubscribed(key string) error {
 	return e.ensureSubscribedMode(key, subscriptionOrdinary)
 }
 
-// ensureSubscribedBlocking forces the synchronous bootstrap even when no peer
-// currently holds the key. The transactional commit path uses this: its
-// fork-choice base-sharing depends on the round-2 tip collection completing
-// before the bind is emitted, so it must never take the async-announce path.
+// Explicit subscriptions and bind admission require completed discovery.
 func (e *Engine) ensureSubscribedBlocking(key string) error {
 	return e.ensureSubscribedMode(key, subscriptionBlocking)
 }
@@ -743,27 +762,15 @@ func (e *Engine) ensureSubscribedBlocking(key string) error {
 type subscriptionMode uint8
 
 const (
-	subscriptionOrdinary subscriptionMode = iota
-	subscriptionBlocking
+	subscriptionOrdinary subscriptionMode = iota // allow asynchronous announcement on a known miss
+	subscriptionCausal                           // require discovery, wait for the first usable history
+	subscriptionBlocking                         // require all applicable discovery evidence
 )
 
 func (e *Engine) failBootstrap(key string, state *subscriptionState) {
 	// Allow a later call to retry discovery.
 	e.releaseBootstrap(key)
 	state.markFailed()
-}
-
-func (e *Engine) completeBootstrap(key string, state *subscriptionState) error {
-	if err := e.subscriptionErr(); err != nil {
-		e.failBootstrap(key, state)
-
-		return err
-	}
-
-	state.incomplete.Store(false)
-	state.markReady()
-
-	return nil
 }
 
 func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
@@ -786,13 +793,19 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	}
 
 	if present {
-		return e.awaitSubscription(key, record.state, isUnsafe, mode == subscriptionOrdinary)
+		return e.awaitSubscription(key, record.state, isUnsafe, mode)
 	}
 	// Callers on the Redis hot path may borrow key from a pooled command
 	// buffer. A new subscription outlives that command, so own the map/trie key
 	// before publishing any state.
 	e.effectCache.holdAdmission(key)
-	defer e.effectCache.finishPublication(key)
+
+	transferred := false
+	defer func() {
+		if !transferred {
+			e.effectCache.finishPublication(key)
+		}
+	}()
 
 	ownedKey := e.retainKey(key)
 
@@ -802,7 +815,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 		state.bootstrapMu.Unlock()
 		e.releaseKey(ownedKey)
 
-		return e.awaitSubscription(key, existing, isUnsafe, mode == subscriptionOrdinary)
+		return e.awaitSubscription(key, existing, isUnsafe, mode)
 	}
 
 	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
@@ -880,164 +893,193 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 		return nil
 	}
 
+	transferred = true
+
+	return e.startBootstrap(ownedKey, state, notify, isUnsafe, mode)
+}
+
+// startBootstrap takes over the key's admission and bootstrapMu from the
+// creator or the caller upgrading an announcement. No network work holds
+// that lock. The admission keeps eviction out until the last publication.
+func (e *Engine) startBootstrap(key string, state *subscriptionState, notify *pb.OffsetNotify, unsafe bool, mode subscriptionMode) error {
+	_, streaming := e.broadcaster.(SubscriptionFetcher)
+
+	b := &bootstrapCollector{key: key, done: make(chan struct{})}
+	if streaming {
+		b.published = make(chan struct{}, 1)
+
+		b.causal = make(chan struct{})
+		if state.hasHistory {
+			close(b.causal)
+		}
+	}
+
+	state.discovery.Store(b)
+	state.announcement = nil
+
+	// Register before checking for shutdown so Close can drain this work.
+	origin := r(notify.GetOrigin())
+	e.pendingBootstraps.Store(origin, b)
 	state.bootstrapMu.Unlock()
 
-	return e.bootstrapSubscription(ownedKey, state, notify, isUnsafe)
+	// On a failed transfer the caller learns the result immediately. The
+	// same key, announcement and admission stay with its outstanding repair.
+	finish := func(err error) {
+		state.bootstrapMu.Lock()
+		defer state.bootstrapMu.Unlock()
+
+		state.discovery.Store(nil)
+		state.hasHistory = state.hasHistory || b.hasHistory()
+
+		switch {
+		case err == nil:
+			state.incomplete.Store(false)
+			state.markReady()
+		case state.hasHistory:
+			// A later admission attempt can resume this very announcement.
+			// Preserve the responsibility already used by causal callers.
+			state.incomplete.Store(false)
+			state.announcement = notify
+		default:
+			e.failBootstrap(key, state)
+		}
+
+		e.effectCache.finishPublication(key)
+		e.pendingBootstraps.Delete(origin)
+	}
+
+	run := func() {
+		var retry []Tip
+
+		if e.closed.Load() {
+			b.err = durability.ErrClosed
+		} else {
+			retry, b.err = e.bootstrapSubscription(key, notify, b, unsafe)
+		}
+
+		if err := e.subscriptionErr(); err != nil {
+			b.err = err
+			retry = nil
+		}
+
+		if len(retry) == 0 {
+			finish(b.err)
+			close(b.done)
+
+			return
+		}
+
+		state.incomplete.Store(true)
+
+		b.repair = make(chan struct{})
+		close(b.done)
+
+		go func() {
+			finish(e.retryBootstrap(key, retry, unsafe))
+			close(b.repair)
+		}()
+	}
+
+	if mode == subscriptionBlocking || !streaming {
+		run()
+	} else {
+		go run()
+	}
+
+	return b.wait(mode)
 }
 
-// bootstrapSubscription runs the same discovery for a new blocking subscription
-// and an upgrade from an async announcement. Other callers wait on state.ready;
-// no subscription lock is held during network or ancestry work.
-func (e *Engine) bootstrapSubscription(ownedKey string, state *subscriptionState, notify *pb.OffsetNotify, isUnsafe bool) (result error) {
-	succeeded := false
-	defer func() {
-		if succeeded {
-			result = e.completeBootstrap(ownedKey, state)
-		}
-	}()
-
-	// Register bootstrap collector before broadcasting so NACKs aren't missed
-	collector := &bootstrapCollector{
-		key:   ownedKey,
-		nacks: make(chan *pb.NackNotify, 64),
+// bootstrapSubscription owns the entire round, including responses arriving
+// after the first usable history. It returns only the tips still needing repair.
+func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *bootstrapCollector, unsafe bool) ([]Tip, error) {
+	peers := e.broadcaster.PeerIDs()
+	if len(peers) == 0 {
+		return nil, nil
 	}
 
-	e.pendingBootstraps.Store(r(notify.GetOrigin()), collector)
-	defer e.pendingBootstraps.Delete(r(notify.GetOrigin()))
+	round := subscriptionRound{discovery: b, unsafe: unsafe, history: subscriptionHistory{key: key}}
+	defer func() { e.effectCache.releaseEvidence(round.history.pins) }()
 
-	// Send to each peer individually and wait for ACKs. Retry if no peers
-	// responded (e.g. noise sessions not yet established after restart).
-	peerIDs := e.broadcaster.PeerIDs()
-	if len(peerIDs) == 0 {
-		succeeded = true
-
-		return nil
-	}
-
-	var allTipOffsets []Tip
-	var missing []pb.NodeID
-
-	bootstrapDeadline := time.After(30 * time.Second)
-
+	deadline := time.Now().Add(30 * time.Second)
 	for attempt := 0; ; attempt++ {
-		allTipOffsets, missing = e.collectPeerTips(ownedKey, notify, peerIDs, allTipOffsets)
+		round.missing = round.missing[:0]
+		round.reprobe = round.reprobe[:0]
+		e.collectSubscription(key, notify, peers, &round)
 		if err := e.subscriptionErr(); err != nil {
-			e.failBootstrap(ownedKey, state)
-
-			return err
+			return nil, err
 		}
 
-		if len(missing) == len(peerIDs) {
-			// UnsafeMode: unreachable peers never block. Proceed with local
-			// state; the subscription announce reaches recovering peers via
-			// the peer-recovery re-announce, and branches merge later.
-			if isUnsafe {
-				succeeded = true
-
-				return nil
-			}
-			// No peers responded — noise sessions likely not ready yet. Retry.
-			select {
-			case <-bootstrapDeadline:
-				slog.Warn("subscription bootstrap: no peers responded after retries",
-					"key", ownedKey, "attempts", attempt+1)
-
-				goto done
-			case <-time.After(500 * time.Millisecond):
-				slog.Debug("subscription bootstrap: retrying, no peers ACK'd",
-					"key", ownedKey, "attempt", attempt+1)
-
-				continue
-			}
+		if len(round.missing) != len(peers) {
+			break
 		}
 
-		break
+		if unsafe {
+			return nil, nil
+		}
+
+		if e.closed.Load() {
+			return nil, durability.ErrClosed
+		}
+
+		if time.Now().After(deadline) {
+			slog.Warn("subscription bootstrap: no peers responded after retries", "key", key, "attempts", attempt+1)
+
+			break
+		}
+		// Sessions may still be opening after a restart. Discard any
+		// incomplete transfer before the next attempt.
+		e.effectCache.releaseEvidence(round.history.pins)
+		round.history.pins = nil
+
+		time.Sleep(500 * time.Millisecond)
 	}
 
-done:
-
-	// Minority partition check: if we couldn't reach a majority of peers,
-	// the subscription wasn't announced cluster-wide. Transactions on
-	// this key must not proceed. Delete the state so a later call
-	// re-bootstraps once the partition resolves; mark failed so any
-	// concurrent waiters re-check incomplete after their <-ready and
-	// also surface ErrBootstrapIncomplete. UnsafeMode skips the gate:
-	// there is no majority to protect, only branches to merge.
-	if !isUnsafe && !e.broadcaster.InMajorityPartition() {
-		e.failBootstrap(ownedKey, state)
-
-		return ErrRegionPartitioned
+	if !unsafe && !e.inMajorityPartition() {
+		return nil, ErrRegionPartitioned
 	}
 
-	// Second round: re-probe all peers to collect tips that arrived during
-	// the first round. When multiple nodes subscribe concurrently, the
-	// first round only gets each peer's pre-subscription tips. By now,
-	// peers have received our subscription AND may have emitted their own.
-	// A second probe collects those updated tips so all nodes converge on
-	// the same tip set — critical for fork-choice conflict detection
-	// (bindsShareBase requires shared consumed tips).
-	allTipOffsets, missedAgain := e.collectPeerTips(ownedKey, notify, peerIDs, allTipOffsets)
+	// Legacy pre-enrollment frontiers still need a second check. Modern
+	// responses captured after enrollment already cover that interval.
+	var missedAgain []pb.NodeID
+	if len(round.reprobe) != 0 {
+		round.tips, missedAgain = e.collectPeerTips(key, notify, round.reprobe, round.tips)
+	}
 
 	// A regional majority cannot vouch for a missing holder's frontier.
-	// As in ancestryPeers, only a known negative filter can rule out a
-	// non-subscriber. A missing filter leaves ownership unknown.
-	if !isUnsafe && (len(missing) != 0 || len(missedAgain) != 0) {
-		subscribers := e.PeerSubscribersInternal(ownedKey)
+	// Only a known negative filter can rule out a non-subscriber.
+	if !unsafe && (len(round.missing) != 0 || len(missedAgain) != 0) {
+		subscribers := e.PeerSubscribersInternal(key)
 		filters := e.peerFilters.Load()
-		key := wireKey(ownedKey)
-		h := hashKey(key)
-		for _, peer := range append(missing, missedAgain...) {
+		wire := wireKey(key)
+		h := hashKey(wire)
+
+		for _, peer := range append(round.missing, missedAgain...) {
 			pf := filters.find(peer)
-			if slices.Contains(subscribers, peer) || pf == nil || !pf.hasBulk() || pf.maybeContains(h, key) {
-				e.failBootstrap(ownedKey, state)
-				return ErrBootstrapIncomplete
+			if slices.Contains(subscribers, peer) || pf == nil || !pf.hasBulk() || pf.maybeContains(h, wire) {
+				return nil, ErrBootstrapIncomplete
 			}
 		}
 	}
 
-	if len(allTipOffsets) == 0 {
-		succeeded = true
+	// Legacy replies may overlap frontiers already published during handoff.
+	round.install(e, key, round.tips)
 
-		return nil
+	if round.installed > 0 {
+		e.seedSubscribersFromDag(key)
 	}
 
-	unique := compactTips(allTipOffsets)
-
-	installed, skipped := e.walkAndInstall(ownedKey, unique)
-
-	if skipped == 0 || (isUnsafe && installed > 0) {
-		if skipped > 0 {
-			slog.Debug("ensureSubscribed: bootstrap completed with partial reachability",
-				"key", ownedKey, "installed", installed, "skipped", skipped)
-		}
-		// Recover subscribers that have been compacted into snapshots. The
-		// NACK-response seeding above only learns peers that are live and
-		// authoritative right now; a peer subscribed before the last compaction
-		// (or one currently partitioned away) survives only in snapshot state.
-		e.seedSubscribersFromDag(ownedKey)
-
-		succeeded = true
-
-		return nil
+	if len(round.retry) == 0 || (unsafe && round.installed > 0) {
+		return nil, nil
 	}
 
-	// Keep the subscription incomplete until every advertised tip is
-	// reachable in SafeMode. UnsafeMode can proceed with a partial view.
-	slog.Debug("ensureSubscribed: incomplete bootstrap, retrying in background",
-		"key", ownedKey, "unreachable_tips", skipped)
-
-	state.incomplete.Store(true)
-	go e.retryBootstrap(ownedKey, state, unique, isUnsafe)
-
-	if isUnsafe {
-		return nil
+	if unsafe {
+		return round.retry, nil
 	}
 
-	return ErrBootstrapIncomplete
+	return round.retry, ErrBootstrapIncomplete
 }
 
-// seedSubscribersFromDag derives the net subscriber set for key from its DAG
-// and merges it into the subscription store, augmenting the NACK-response seeding done
+// seedSubscribersFromDag merges retained membership with the NACK-response seeding done
 // during the bootstrap probe. This recovers subscribers compacted into
 // snapshots whose raw SubscriptionEffects are no longer in the chain.
 //
@@ -1101,80 +1143,84 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 	}
 }
 
-// Bootstrap admits each reconstructible advertised tip independently. Ingestion
-// merges it and its associated bind projections with the current frontiers.
+// A registered discovery owns these pins through checked publication.
+// Peers may omit overlapping transfers only for this key's projection.
+type subscriptionHistory struct {
+	key  string
+	pins []Tip
+}
+
+// Admit each reconstructible advertised tip independently. Ingestion merges
+// it and its associated bind projections with the current frontiers.
+func (e *Engine) installBootstrapTip(key string, tip Tip, history *subscriptionHistory) bool {
+	op := newClosureOperation(e, make(map[Tip]error))
+	defer op.release()
+
+	op.bootstrap = history
+	// Closure can finish at an absent history boundary. The advertised
+	// root itself must be available before bootstrap publishes it.
+	op.validateArrival = func() error {
+		v := e.effectCache.getVertex(tip)
+		if v != nil && transactionRecord(v.eff) {
+			return fmt.Errorf("bootstrap tip %v is an unbound transaction record", tip)
+		}
+
+		if _, ok := op.reserveForPublication(key, tip, v); !ok {
+			return fmt.Errorf("bootstrap tip %v: %w", tip, errEffectNotResident)
+		}
+
+		return nil
+	}
+
+	if _, _, err := op.publish(key, []Tip{tip}, true); err != nil {
+		slog.Debug("bootstrap: skipping unreachable tip", "key", key, "tip", tip, "error", err)
+
+		return false
+	}
+
+	return true
+}
+
 func (e *Engine) walkAndInstall(key string, tips []Tip) (installed, skipped int) {
-	for _, tipOff := range tips {
-		op := newClosureOperation(e, make(map[Tip]error))
-		// Closure can finish at an absent history boundary. The advertised
-		// root itself must be available before bootstrap publishes it.
-		op.validateArrival = func() error {
-			v := e.effectCache.getVertex(tipOff)
-			if v != nil && transactionRecord(v.eff) {
-				return fmt.Errorf("bootstrap tip %v is an unbound transaction record", tipOff)
-			}
-			if _, ok := op.reserveForPublication(key, tipOff, v); !ok {
-				return fmt.Errorf("bootstrap tip %v: %w", tipOff, errEffectNotResident)
-			}
-
-			return nil
-		}
-		_, _, err := op.publish(key, []Tip{tipOff}, true)
-		op.release()
-
-		if err != nil {
-			slog.Debug("walkAndInstall: skipping unreachable tip", "key", key, "tip", tipOff, "error", err)
-
+	for _, tip := range tips {
+		if e.installBootstrapTip(key, tip, nil) {
+			installed++
+		} else {
 			skipped++
-
-			continue
 		}
-
-		installed++
 	}
 
 	return
 }
 
-// retryBootstrap re-attempts an incomplete bootstrap on a fixed
-// cadence until the required advertised tips become
-// reachable or the engine closes. On engine shutdown, fails the
-// subscription state so any caller parked on <-state.ready unblocks
-// and re-checks incomplete (returning ErrBootstrapIncomplete) rather
-// than waiting until process exit.
-func (e *Engine) retryBootstrap(key string, state *subscriptionState, nackTips []Tip, isUnsafe bool) {
+// Recovery reuses the advertised tips without repeating enrollment. Close
+// waits for an active fetch, but no new attempt starts after shutdown.
+func (e *Engine) retryBootstrap(key string, stateTips []Tip, unsafe bool) error {
 	const maxRetries = 10
 	for attempt := range maxRetries {
 		if e.closed.Load() {
-			break
+			return durability.ErrClosed
 		}
 
 		time.Sleep(500 * time.Millisecond)
-
 		if e.closed.Load() {
-			break
+			return durability.ErrClosed
 		}
 
-		installed, skipped := e.walkAndInstall(key, nackTips)
-		if skipped == 0 || (isUnsafe && installed > 0) {
-			slog.Debug("retryBootstrap: complete",
-				"key", key, "installed", installed, "of", len(nackTips))
-
+		installed, skipped := e.walkAndInstall(key, stateTips)
+		if skipped == 0 || (unsafe && installed > 0) {
 			e.seedSubscribersFromDag(key)
-			if err := e.completeBootstrap(key, state); err != nil {
-				slog.Error("finish subscription retry", "error", err)
-			}
 
-			return
+			return e.subscriptionErr()
 		}
 
 		slog.Debug("retryBootstrap: still incomplete",
-			"key", key, "tips", len(nackTips), "attempt", attempt+1)
+			"key", key, "tips", len(stateTips), "attempt", attempt+1)
 	}
 
-	slog.Warn("retryBootstrap: giving up, clearing subscription for re-bootstrap",
-		"key", key, "tips", len(nackTips))
-	e.failBootstrap(key, state)
+	slog.Warn("subscription history still unavailable after retries", "key", key, "tips", len(stateTips))
+
+	return ErrBootstrapIncomplete
 }
 
 // effectiveReadTips preserves the visible history observed by the read.

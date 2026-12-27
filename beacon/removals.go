@@ -23,7 +23,10 @@
 
 package beacon
 
-import "log/slog"
+import (
+	"log/slog"
+	"strconv"
+)
 
 // removeMember queues a cloud-pushed "delete this server" command for
 // memberRemoveLoop. Applying it here would run inside the cloud stream's
@@ -66,47 +69,55 @@ func (b *Beacon) applyQueuedRemovals() {
 	// Cloud repeats removals until their TTL expires. Already-absent members
 	// must be a no-op. If the roster read fails, apply unfiltered: redundant
 	// removals are safer than dropping a requested removal.
-	roster, _, err := b.engine.NewReadOnlyContext().GetSnapshot(MembershipKey)
-	if err != nil {
-		slog.Warn("beacon: roster read before removals failed, applying unfiltered", "error", err)
+	snapshot, tips, err := b.engine.NewReadOnlyContext().GetSnapshot(MembershipKey)
+
+	var roster *Membership
+
+	if err == nil {
+		roster, err = MembershipFromSnap(snapshot)
 	}
 
-	offered := len(batch)
+	if err != nil {
+		slog.Warn("beacon: roster read before removals failed, applying unfiltered", "error", err)
 
-	toApply := batch
-	if err == nil {
-		// The drained batch is exclusively ours. Filter it in place and look
-		// up only the offered IDs instead of decoding the entire roster.
-		toApply = batch[:0]
-		for _, nodeID := range batch {
-			elem := roster.GetNetAdds()[string(nodeIDBytes(nodeID))]
-			if nodeID != 0 && len(elem.GetData().Decompress()) > 0 {
-				toApply = append(toApply, nodeID)
+		tips = nil
+	}
+
+	// Keep pending removals separate so each lookup reads the same snapshot
+	// without reducing the growing batch of edits.
+	removals := NewMembership()
+	count := 0
+
+	for _, id := range batch {
+		if id == 0 {
+			continue
+		}
+
+		field := strconv.FormatUint(id, 10)
+		if roster != nil {
+			if key, ok := roster.Members().Get(field); !ok || !validMemberKey(field, key) {
+				continue
 			}
 		}
 
-		if len(toApply) == 0 {
-			slog.Debug("beacon: member removals already absent", "offered", offered)
+		removals.Members().Remove(field)
 
-			return
-		}
+		count++
 	}
 
-	ctx := b.engine.NewContext()
-	for _, nodeID := range toApply {
-		if err := ctx.Emit(buildMemberRemove(nodeID)); err != nil {
-			slog.Error("beacon: member remove emit failed", "node_id", nodeID, "error", err)
-		}
-	}
-
-	if err := ctx.Flush(); err != nil {
-		slog.Error("beacon: member remove flush failed", "batch", len(toApply), "error", err)
+	if count == 0 {
+		slog.Debug("beacon: member removals already absent", "offered", len(batch))
 
 		return
 	}
 
-	slog.Info("beacon: applied member removals",
-		"batch", len(toApply), "skipped_absent", offered-len(toApply))
+	if err := b.publish(MembershipKey, removals, tips, false); err != nil {
+		slog.Error("beacon: member removal failed", "batch", count, "error", err)
+
+		return
+	}
+
+	slog.Info("beacon: applied member removals", "batch", count, "skipped_absent", len(batch)-count)
 
 	cctx := b.engine.NewContext()
 	if _, _, err := cctx.GetSnapshot(MembershipKey); err != nil {

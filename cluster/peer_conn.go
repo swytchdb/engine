@@ -50,11 +50,10 @@ const (
 // PeerConn manages a single QUIC connection to a peer node.
 // Used for fetch, forward, and notification transport.
 type PeerConn struct {
-	nodeID      NodeId
-	addr        string
-	region      string // peer's region
-	localRegion string // this node's region
-	tlsConfig   *tls.Config
+	nodeID    NodeId
+	addr      string
+	regions   *Replicator
+	tlsConfig *tls.Config
 
 	quicConn atomic.Pointer[quic.Conn]
 
@@ -80,15 +79,14 @@ type PeerConn struct {
 func newPeerConn(
 	nodeID NodeId,
 	addr string,
-	peerRegion, localRegion string,
+	regions *Replicator,
 	tlsConfig *tls.Config,
 	onConnected func(*quic.Conn),
 ) *PeerConn {
 	return &PeerConn{
 		nodeID:       nodeID,
 		addr:         addr,
-		region:       peerRegion,
-		localRegion:  localRegion,
+		regions:      regions,
 		tlsConfig:    tlsConfig,
 		onConnected:  onConnected,
 		firstAttempt: make(chan struct{}),
@@ -100,9 +98,16 @@ func (pc *PeerConn) GetQuicConn() *quic.Conn {
 	return pc.quicConn.Load()
 }
 
-// IsSameRegion returns true if the peer is in the same region as the local node.
+// IsSameRegion uses the current replication topology. A peer can announce a
+// new region over the same connection.
 func (pc *PeerConn) IsSameRegion() bool {
-	return pc.region != "" && pc.region == pc.localRegion
+	if pc.regions == nil {
+		return false
+	}
+
+	region, known := pc.regions.regionsSnapshot()[pc.nodeID]
+
+	return known && region == pc.regions.localRegion
 }
 
 // Start dials the peer and begins the connection loop in a goroutine.

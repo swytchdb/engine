@@ -143,8 +143,8 @@ the base the deltas apply to; take it away and you double-count on every re-conv
 the element stays additive: a `LAST_WRITE_WINS` write to the same key resets the base and flips the fold non-commutative,
 so whether it lands before or after the increments is settled by causal order (fork-choice on a tie), not by addition. A
 `KEYED` collection with an element `Id` gives you named-field and set-membership writes; an `ORDERED`
-collection with `PLACE_TAIL` gives you an append. Same struct, different axes — which is exactly how membership rides on
-it (`beacon` writes `__swytch:members` as a plain `KEYED` collection).
+collection with `PLACE_TAIL` gives you an append. Beacon uses the graph library's generated map to write one
+`KEYED` entry per node in the membership roster.
 
 Reads run the mutation backwards: `GetSnapshot` walks a key's DAG down to the last common ancestor and folds the
 effects back together by their merge rules into one materialised value. Build the effect right, and reconciliation is
@@ -260,22 +260,23 @@ peer or the CDN before it asks.
 
 Cluster gives you a wire between nodes. Beacon is what gets a node *onto* that wire and keeps it there.
 
-Membership isn't a separate subsystem. The roster lives at the reserved key `__swytch:members`, held as an ordinary
-`KEYED` collection — one element per node, keyed by node id, valued by its `host:port`, merged `LAST_WRITE_WINS`. A node
-joins by emitting an `INSERT_OP` for itself; it leaves by emitting a `REMOVE_OP`. The live connection table is just a
-reactive projection of that key, rebuilt whenever it changes — no polling, no write-back to "fix" a stale read. Because
-it's a normal key, once a Swytch front-end is in front of the engine you can watch the whole cluster form with a Redis
-client you already have:
+Beacon stores two [generated graph types](beacon/membership.effects). The `Membership` at `__swytch:members`
+maps decimal node IDs to keys such as `__swytch:member:42-<version>`. Each key holds an immutable `Member`
+with the node's advertised `host:port`, capabilities and location. Regenerate the types with `go generate ./beacon`.
 
-```bash
-redis-cli HGETALL __swytch:members
-```
+The frontend supplies free-form capability names and an ordered location path at startup.
+The first component determines the replication region. A nil location defaults to `["earth"]`.
+An explicitly empty path selects a flat topology. The engine exposes copies through `Capabilities()`
+and `Location()`, including in single-node mode.
 
-Joining is a phased handshake, and the ordering matters. A node discovers peers (DNS via `--join`, or the cloud roster),
-waits for at least one peer to come alive and symmetric, primes its subscription so peers' membership tips arrive first,
-*then* registers itself — and only starts serving once the membership key has converged across every candidate. That
-last step is why a fresh node doesn't answer with half a cluster's view. Graceful shutdown emits the `REMOVE_OP` so
-peers stop dialling a node that's gone; a crash leaves the entry for an operator or the cloud to reap.
+When a member restarts with a changed address, capabilities or location, Beacon writes a new record
+before replacing that node's roster entry. A region change preserves the member's subscriptions.
+Earlier roster versions can still resolve their records. Explicit departure removes the entry. Stopping a
+durable node preserves its entry for restart. This layout replaces the pre-1.8 Redis hash representation.
+
+A joining node discovers peers through DNS or Cloud and exchanges roster tips with reachable peers.
+The connection table follows the resolved roster. If a reference arrives before its record, Beacon keeps
+the last complete topology and retries. `rt.Beacon.Members()` reads that local projection without network I/O.
 
 Most of the time you don't touch `Beacon` directly — you build a `Runtime`, which is the one call that assembles the
 whole engine:
@@ -285,6 +286,8 @@ rt, err := beacon.NewRuntime(context.Background(), beacon.RuntimeConfig{
     ClusterPassphrase: passphrase, // empty → single-node, no peers, no beacon
     ClusterPort:       7000,
     JoinAddr:          "my-cache.local", // DNS name every peer resolves to
+    Capabilities:      []string{"redis", "dashboard"},
+    Location:          []string{"eu", "fin", "DC2", "row12", "rack5"},
     MemoryLimit:       64 << 20,
 })
 defer rt.Stop()

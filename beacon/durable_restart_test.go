@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,20 +20,6 @@ func TestDurableRestartMembership(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	start := func(cfg RuntimeConfig) *Runtime {
-		r, err := NewRuntime(ctx, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		t.Cleanup(func() {
-			if err := r.Stop(); err != nil {
-				t.Error(err)
-			}
-		})
-
-		return r
-	}
 	wait := func(why string, f func() bool) {
 		t.Helper()
 
@@ -45,10 +32,10 @@ func TestDurableRestartMembership(t *testing.T) {
 		}
 	}
 	a := durableRuntimeConfig(t)
-	first := start(a)
+	first := startDurableRuntime(t, ctx, a)
 	b := durableRuntimeConfig(t)
 	b.JoinAddr = a.AdvertiseAddr
-	second := start(b)
+	second := startDurableRuntime(t, ctx, b)
 	id := second.Engine.NodeID()
 	write := func(v string) {
 		c := first.Engine.NewContext()
@@ -87,7 +74,7 @@ func TestDurableRestartMembership(t *testing.T) {
 		t.Fatal("offline member forgotten")
 	}
 
-	second = start(b)
+	second = startDurableRuntime(t, ctx, b)
 	if second.Engine.NodeID() != id {
 		t.Fatal("new identity")
 	}
@@ -117,7 +104,7 @@ func TestDurableRestartMembership(t *testing.T) {
 
 	wait("seed offline", func() bool { return !second.PeerManager.AllRegionPeersReachable() })
 
-	first = start(a)
+	first = startDurableRuntime(t, ctx, a)
 	if first.Engine.NodeID() != firstID || !slices.Contains(first.Engine.PeerSubscribers("restart"), id) {
 		t.Fatal("seed lost subscriber obligations")
 	}
@@ -143,6 +130,23 @@ func TestDurableRestartMembership(t *testing.T) {
 	}
 }
 
+func startDurableRuntime(t *testing.T, ctx context.Context, cfg RuntimeConfig) *Runtime {
+	t.Helper()
+
+	r, err := NewRuntime(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := r.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	return r
+}
+
 func durableRuntimeConfig(t *testing.T) RuntimeConfig {
 	t.Helper()
 	l, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -158,6 +162,156 @@ func durableRuntimeConfig(t *testing.T) RuntimeConfig {
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 
 	return RuntimeConfig{DataDir: t.TempDir(), ClusterPassphrase: t.Name(), ClusterPort: port, AdvertiseAddr: addr, JoinAddr: addr}
+}
+
+func hasMember(b *Beacon, want MemberInfo) bool {
+	return slices.ContainsFunc(b.Members(), func(m MemberInfo) bool {
+		return m.NodeID == want.NodeID && m.Key == want.Key && m.Addr == want.Addr &&
+			slices.Equal(m.Capabilities, want.Capabilities) && slices.Equal(m.Location, want.Location)
+	})
+}
+
+func waitForMember(t *testing.T, ctx context.Context, b *Beacon, want MemberInfo) {
+	t.Helper()
+
+	for !hasMember(b, want) {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("membership %+v never included %+v", b.Members(), want)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+func TestDurableMemberAddressChangePublishesNewVersion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	seedConfig := durableRuntimeConfig(t)
+	seed := startDurableRuntime(t, ctx, seedConfig)
+	first := durableRuntimeConfig(t)
+	first.JoinAddr = seedConfig.AdvertiseAddr
+	rt := startDurableRuntime(t, ctx, first)
+	nodeID := uint64(rt.Engine.NodeID())
+	id := strconv.FormatUint(nodeID, 10)
+
+	checkSeed := func(key, addr string) {
+		t.Helper()
+
+		waitForMember(t, ctx, seed.Beacon, MemberInfo{NodeID: nodeID, Key: key, Addr: addr, Location: []string{"earth"}})
+	}
+
+	original := testRoster(t, rt.Engine)[id]
+	checkSeed(original, first.AdvertiseAddr)
+
+	updated := durableRuntimeConfig(t)
+	updated.DataDir, updated.JoinAddr = first.DataDir, first.JoinAddr
+
+	if err := rt.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := startDurableRuntime(t, ctx, updated)
+
+	current := testRoster(t, restarted.Engine)[id]
+	if original == "" || current == "" || current == original {
+		t.Fatalf("member %s changed address without replacing its record: %q -> %q", id, original, current)
+	}
+
+	checkSeed(current, updated.AdvertiseAddr)
+
+	for key, want := range map[string]string{original: first.AdvertiseAddr, current: updated.AdvertiseAddr} {
+		state, _, err := restarted.Engine.NewReadOnlyContext().GetSnapshot(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		member, err := MemberFromSnap(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got := member.Addr(); got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+	}
+}
+
+func TestDurableMemberDeclarationChangesAtSameAddress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	seedConfig := durableRuntimeConfig(t)
+	seedConfig.Location = []string{"eu", "nl"}
+	seed := startDurableRuntime(t, ctx, seedConfig)
+	cfg := durableRuntimeConfig(t)
+	cfg.JoinAddr = seedConfig.AdvertiseAddr
+	cfg.Capabilities = []string{"fuse", "custom"}
+	cfg.Location = []string{"eu", "fin", "DC2", "row12", "rack5"}
+
+	rt := startDurableRuntime(t, ctx, cfg)
+	id := rt.Engine.NodeID()
+	field := strconv.FormatUint(uint64(id), 10)
+	key := testRoster(t, rt.Engine)[field]
+
+	check := func() {
+		t.Helper()
+
+		want := MemberInfo{
+			NodeID: uint64(id), Key: key, Addr: cfg.AdvertiseAddr,
+			Location: cfg.Location, Capabilities: cfg.Capabilities,
+		}
+		if !hasMember(rt.Beacon, want) {
+			t.Fatalf("local membership at startup = %+v, want %+v", rt.Beacon.Members(), want)
+		}
+
+		waitForMember(t, ctx, seed.Beacon, want)
+	}
+	check()
+
+	// This key is idle throughout the restarts. A region change must not
+	// cause the seed to retire the member's existing subscription.
+	const watched = "durable-member-watch"
+	if err := seed.Engine.Subscribe(watched); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := rt.Engine.Subscribe(watched); err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Contains(seed.Engine.PeerSubscribers(watched), id) {
+		t.Fatal("seed did not learn the subscription")
+	}
+
+	for _, change := range []string{"unchanged", "capabilities", "rack", "region"} {
+		if err := rt.Stop(); err != nil {
+			t.Fatal(err)
+		}
+
+		switch change {
+		case "capabilities":
+			cfg.Capabilities = []string{"mysql", "dashboard"}
+		case "rack":
+			cfg.Location = []string{"eu", "fin", "DC2", "row12", "rack6"}
+		case "region":
+			cfg.Location = []string{"us", "east"}
+		}
+
+		rt = startDurableRuntime(t, ctx, cfg)
+		before := key
+
+		key = testRoster(t, rt.Engine)[field]
+		if key == "" || (key == before) != (change == "unchanged") {
+			t.Fatalf("%s restart changed record %q to %q", change, before, key)
+		}
+
+		check()
+
+		if !slices.Contains(seed.Engine.PeerSubscribers(watched), id) {
+			t.Fatalf("%s restart dropped the subscription", change)
+		}
+	}
 }
 
 // A missing predecessor must still be fetchable after the caller cancels

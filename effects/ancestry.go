@@ -18,6 +18,21 @@ type AncestryFetcher interface {
 	FetchAncestry(ctx context.Context, key string, root Tip, peers []pb.NodeID, have func(Tip) bool, receive func(Tip, []byte, bool) error) error
 }
 
+// Only bootstrap has evidence from a previous holder in the same operation.
+// Peers without this extension still serve an ordinary ancestry stream.
+type incrementalAncestryFetcher interface {
+	FetchMissingAncestry(ctx context.Context, key string, root Tip, peers []pb.NodeID, acquired []Tip,
+		have func(Tip) bool, receive func(Tip, []byte, bool) error) error
+}
+
+// SubscriptionFetcher enrolls a subscriber before capturing a peer's
+// frontier. Only one peer is asked for history. A nil error certifies receipt
+// of the complete response, including an explicit refusal by a non-holder.
+type SubscriptionFetcher interface {
+	SubscribeAncestry(key string, notify *pb.OffsetNotify, peer pb.NodeID, history bool,
+		have func(Tip) bool, receive func(Tip, []byte, bool) error) (*pb.NackNotify, error)
+}
+
 // VisitAncestry visits resident dependencies for a logical key, including
 // missing boundaries.
 // The consumer bounds the transfer by returning false. It never fetches, adds
@@ -29,7 +44,7 @@ func (p *VertexPool) VisitAncestry(key string, root Tip, visit func(Tip, *pb.Eff
 
 // VisitAncestryInternal visits resident dependencies for a complete trie address.
 func (p *VertexPool) VisitAncestryInternal(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool) {
-	_ = p.visitAncestry(key, root, visit, nil) // resident-only traversal has no fallible load
+	_ = p.visitAncestry(key, []Tip{root}, nil, visit, nil) // resident-only traversal has no fallible load
 }
 
 // GetStoredInternal returns the exact requested effect. A complete trie
@@ -49,15 +64,23 @@ func (p *VertexPool) GetStoredInternal(key string, tip Tip) (*pb.Effect, error) 
 
 // VisitStoredAncestryInternal resolves the first missing boundary locally.
 func (p *VertexPool) VisitStoredAncestryInternal(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool) error {
-	return p.visitAncestry(key, root, visit, p.loadGraph)
+	return p.visitAncestry(key, []Tip{root}, nil, visit, p.loadGraph)
 }
 
-func (p *VertexPool) visitAncestry(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool, load func(string) error) error {
+// VisitStoredFrontierInternal visits shared ancestry once across all roots
+// of one captured frontier. The caller transfers ownership of the work slice.
+func (p *VertexPool) VisitStoredFrontierInternal(key string, roots, acquired []Tip, visit func(Tip, *pb.Effect, bool) bool) error {
+	return p.visitAncestry(key, roots, acquired, visit, p.loadGraph)
+}
+
+func (p *VertexPool) visitAncestry(key string, stack, acquired []Tip, visit func(Tip, *pb.Effect, bool) bool, load func(string) error) error {
 	var err error
 
-	seen := make(map[Tip]struct{})
+	seen := make(map[Tip]struct{}, len(acquired))
+	for _, tip := range acquired {
+		seen[tip] = struct{}{}
+	}
 
-	stack := []Tip{root}
 	for len(stack) > 0 {
 		tip := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -226,7 +249,7 @@ func (e *Engine) localFrontierRecord(key string, tip Tip, pins *[]Tip) (*pb.Effe
 	return e.effectCache.getWithPins(tip, pins), nil
 }
 
-func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip) ([]Tip, error) {
+func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip, bootstrap *subscriptionHistory) ([]Tip, error) {
 	if e.tier != nil {
 		if eff, err := e.localFrontierRecord(key, root, pins); eff != nil || err != nil {
 			return nil, err
@@ -240,8 +263,15 @@ func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip) ([]Tip
 		return nil, err
 	}
 
+	var acquired []Tip
+	if bootstrap != nil && bootstrap.key == key {
+		acquired = bootstrap.pins
+	}
+
 	for e.effectCache.getVertex(root) == nil {
-		if e.closed.Load() {
+		// CloseWithDisconnect drains registered discovery before saving
+		// the participant. It still owns the transport for this work.
+		if e.closed.Load() && bootstrap == nil {
 			return nil, fmt.Errorf("ancestry download: engine closed")
 		}
 
@@ -257,7 +287,7 @@ func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip) ([]Tip
 			continue
 		}
 
-		missing, err := e.downloadAncestry(fetcher, load, key, root, pins)
+		missing, err := e.downloadAncestry(fetcher, load, key, root, pins, acquired)
 		e.endAncestry(root, load, err)
 
 		return missing, err
@@ -266,7 +296,7 @@ func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip) ([]Tip
 	return nil, nil
 }
 
-func (e *Engine) downloadAncestry(fetcher AncestryFetcher, load *ancestryLoad, key string, root Tip, pins *[]Tip) ([]Tip, error) {
+func (e *Engine) downloadAncestry(fetcher AncestryFetcher, load *ancestryLoad, key string, root Tip, pins *[]Tip, acquired []Tip) ([]Tip, error) {
 	peers := e.ancestryPeers(key, root)
 	// Receipt may have won the race with registration or peer selection.
 	if e.effectCache.getVertex(root) != nil {
@@ -275,24 +305,21 @@ func (e *Engine) downloadAncestry(fetcher AncestryFetcher, load *ancestryLoad, k
 
 	var missing []Tip
 
-	err := fetcher.FetchAncestry(load.ctx, key, root, peers,
-		func(tip Tip) bool { return e.effectCache.getVertex(tip) != nil }, func(tip Tip, data []byte, isRoot bool) error {
-			if len(data) > 0 {
-				if err := e.storeWireData(tip, data, pins); err != nil {
-					return err
-				}
-			} else if !isRoot {
-				missing = append(missing, tip)
-			}
+	have := func(tip Tip) bool { return e.effectCache.getVertex(tip) != nil }
+	receive := func(tip Tip, data []byte, isRoot bool) error {
+		if len(data) == 0 && !isRoot {
+			missing = append(missing, tip)
+		}
 
-			if isRoot {
-				if v := e.effectCache.getVertex(tip); v != nil {
-					v.markRoot()
-				}
-			}
+		return e.receiveAncestry(tip, data, isRoot, pins)
+	}
 
-			return nil
-		})
+	var err error
+	if incremental, ok := fetcher.(incrementalAncestryFetcher); ok && len(acquired) != 0 {
+		err = incremental.FetchMissingAncestry(load.ctx, key, root, peers, acquired, have, receive)
+	} else {
+		err = fetcher.FetchAncestry(load.ctx, key, root, peers, have, receive)
+	}
 
 	// Ordinary replication can satisfy the root before the stream replies.
 	// Only a complete ancestry stream may report missing boundaries.
@@ -301,4 +328,22 @@ func (e *Engine) downloadAncestry(fetcher AncestryFetcher, load *ancestryLoad, k
 	}
 
 	return missing, err
+}
+
+// receiveAncestry makes an acquired record available to closure. Only a
+// provider's actual history boundary can mark a vertex as a root.
+func (e *Engine) receiveAncestry(tip Tip, data []byte, isRoot bool, pins *[]Tip) error {
+	if len(data) > 0 {
+		if err := e.storeWireData(tip, data, pins); err != nil {
+			return err
+		}
+	}
+
+	if isRoot {
+		if v := e.effectCache.getVertex(tip); v != nil {
+			v.markRoot()
+		}
+	}
+
+	return nil
 }

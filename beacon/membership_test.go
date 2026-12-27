@@ -24,231 +24,203 @@
 package beacon
 
 import (
-	"encoding/binary"
 	"maps"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 )
 
-func TestNodeIDBytes_Roundtrip(t *testing.T) {
-	ids := []uint64{0, 1, 42, 1<<32 | 0xDEADBEEF, ^uint64(0)}
-	for _, id := range ids {
-		b := nodeIDBytes(id)
-		if len(b) != 8 {
-			t.Fatalf("expected 8 bytes, got %d", len(b))
-		}
+func testRoster(t testing.TB, e *effects.Engine) map[string]string {
+	t.Helper()
 
-		got := nodeIDFromBytes(b)
-		if got != id {
-			t.Fatalf("roundtrip failed: %d -> %d", id, got)
-		}
+	snapshot, _, err := e.NewReadOnlyContext().GetSnapshot(MembershipKey)
+	if err != nil {
+		t.Fatal(err)
 	}
+
+	roster, err := MembershipFromSnap(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return roster.Members().Values()
 }
 
-func TestNodeIDFromBytes_InvalidLength(t *testing.T) {
-	if nodeIDFromBytes(nil) != 0 {
-		t.Fatal("expected 0 for nil")
-	}
-
-	if nodeIDFromBytes([]byte{1, 2, 3}) != 0 {
-		t.Fatal("expected 0 for wrong length")
-	}
-}
-
-func TestBuildMemberInsert(t *testing.T) {
-	eff := buildMemberInsert(12345, "10.0.0.1:7379")
-	if string(eff.GetKey()) != MembershipKey {
-		t.Fatalf("expected key %q, got %q", MembershipKey, eff.GetKey())
-	}
-
-	data := eff.GetData()
-	if data == nil {
-		t.Fatal("expected DataEffect")
-	}
-
-	if data.GetOp() != pb.EffectOp_INSERT_OP {
-		t.Fatalf("expected INSERT_OP, got %v", data.GetOp())
-	}
-
-	if data.GetMerge() != pb.MergeRule_LAST_WRITE_WINS {
-		t.Fatalf("expected LAST_WRITE_WINS, got %v", data.GetMerge())
-	}
-
-	if data.GetCollection() != pb.CollectionKind_KEYED {
-		t.Fatalf("expected KEYED, got %v", data.GetCollection())
-	}
-
-	gotID := binary.LittleEndian.Uint64(data.GetId())
-	if gotID != 12345 {
-		t.Fatalf("expected nodeID 12345, got %d", gotID)
-	}
-
-	raw := data.GetRaw()
-	if string(raw) != "10.0.0.1:7379" {
-		t.Fatalf("expected addr 10.0.0.1:7379, got %q", raw)
-	}
-}
-
-func TestBuildMemberRemove(t *testing.T) {
-	eff := buildMemberRemove(999)
-
-	data := eff.GetData()
-	if data == nil {
-		t.Fatal("expected DataEffect")
-	}
-
-	if data.GetOp() != pb.EffectOp_REMOVE_OP {
-		t.Fatalf("expected REMOVE_OP, got %v", data.GetOp())
-	}
-
-	if data.GetCollection() != pb.CollectionKind_KEYED {
-		t.Fatalf("expected KEYED, got %v", data.GetCollection())
-	}
-
-	gotID := binary.LittleEndian.Uint64(data.GetId())
-	if gotID != 999 {
-		t.Fatalf("expected nodeID 999, got %d", gotID)
-	}
-}
-
-func TestParseMembership_Nil(t *testing.T) {
-	members := parseMembership(nil)
-	if len(members) != 0 {
-		t.Fatalf("expected empty, got %d members", len(members))
-	}
-}
-
-func TestParseMembership_Empty(t *testing.T) {
-	reduced := &pb.ReducedEffect{
-		NetAdds: map[string]*pb.ReducedElement{},
-	}
-
-	members := parseMembership(reduced)
-	if len(members) != 0 {
-		t.Fatalf("expected empty, got %d members", len(members))
-	}
-}
-
-func TestParseMembership(t *testing.T) {
-	// Build a ReducedEffect matching what the engine would produce
-	// for two HSET-like entries on __swytch:members.
-	node1ID := nodeIDBytes(100)
-	node2ID := nodeIDBytes(200)
-
-	reduced := &pb.ReducedEffect{
-		Collection: pb.CollectionKind_KEYED,
-		NetAdds: map[string]*pb.ReducedElement{
-			string(node1ID): {
-				Data: &pb.DataEffect{
-					Op:         pb.EffectOp_INSERT_OP,
-					Merge:      pb.MergeRule_LAST_WRITE_WINS,
-					Collection: pb.CollectionKind_KEYED,
-					Id:         node1ID,
-					Value:      &pb.DataEffect_Raw{Raw: []byte("10.0.0.1:7379")},
-				},
-			},
-			string(node2ID): {
-				Data: &pb.DataEffect{
-					Op:         pb.EffectOp_INSERT_OP,
-					Merge:      pb.MergeRule_LAST_WRITE_WINS,
-					Collection: pb.CollectionKind_KEYED,
-					Id:         node2ID,
-					Value:      &pb.DataEffect_Raw{Raw: []byte("10.0.0.2:7379")},
-				},
-			},
-		},
-	}
-
-	members := parseMembership(reduced)
-	if len(members) != 2 {
-		t.Fatalf("expected 2 members, got %d", len(members))
-	}
-
-	if members[100] != "10.0.0.1:7379" {
-		t.Fatalf("expected node 100 at 10.0.0.1:7379, got %q", members[100])
-	}
-
-	if members[200] != "10.0.0.2:7379" {
-		t.Fatalf("expected node 200 at 10.0.0.2:7379, got %q", members[200])
-	}
-}
-
-func TestParseMembershipIgnoresInvalidEntries(t *testing.T) {
-	snapshot := &pb.ReducedEffect{NetAdds: map[string]*pb.ReducedElement{
-		"invalid":                    {Data: buildMemberInsert(99, "invalid-id").GetData()},
-		string(nodeIDBytes(0)):       {Data: buildMemberInsert(0, "zero-id").GetData()},
-		string(nodeIDBytes(3)):       nil,
-		string(nodeIDBytes(4)):       {Data: buildMemberInsert(4, "").GetData()},
-		string(nodeIDBytes(2)):       {Data: buildMemberInsert(2, "b").GetData()},
-		string(nodeIDBytes(1)):       {Data: buildMemberInsert(1, "a").GetData()},
-		string(nodeIDBytes(1 << 63)): {Data: buildMemberInsert(1<<63, "c").GetData()},
-	}}
-	want := map[uint64]string{1: "a", 2: "b", 1 << 63: "c"}
-
-	for range 20 {
-		if got := parseMembership(snapshot); !maps.Equal(got, want) {
-			t.Fatalf("membership = %v, want %v", got, want)
-		}
-	}
-}
-
-func TestMatchesMembership(t *testing.T) {
+func TestMembershipCopyOnWrite(t *testing.T) {
 	for _, compressed := range []bool{false, true} {
-		data := buildMemberInsert(1, "peer:7380").GetData()
-		if compressed {
-			data.Value = &pb.DataEffect_Compressed{Compressed: &pb.CompressedValue{
-				Codec: pb.Compression_COMPRESSION_ZSTD,
-				Data:  effects.Compress(data.GetRaw()),
-			}}
-		}
+		t.Run(map[bool]string{false: "raw", true: "compressed"}[compressed], func(t *testing.T) {
+			e := effects.NewEngine(effects.EngineConfig{CompressValues: compressed})
 
-		snapshot := &pb.ReducedEffect{NetAdds: map[string]*pb.ReducedElement{
-			string(nodeIDBytes(1)): {Data: data},
-			string(nodeIDBytes(0)): {Data: buildMemberInsert(0, "zero").GetData()},
-			string(nodeIDBytes(2)): nil,
-			string(nodeIDBytes(3)): {Data: buildMemberInsert(3, "").GetData()},
-			"invalid":              {Data: data},
-		}}
+			t.Cleanup(func() {
+				if err := e.Close(); err != nil {
+					t.Error(err)
+				}
+			})
 
-		for _, tc := range []struct {
-			name    string
-			members map[uint64]string
-			match   bool
-		}{
-			{name: "unchanged", members: map[uint64]string{1: "peer:7380"}, match: true},
-			{name: "added", members: nil},
-			{name: "removed", members: map[uint64]string{1: "peer:7380", 2: "removed:7380"}},
-			{name: "changed address", members: map[uint64]string{1: "other:7380"}},
-			{name: "replaced id", members: map[uint64]string{4: "peer:7380"}},
-		} {
-			if got := matchesMembership(snapshot, tc.members); got != tc.match {
-				t.Errorf("%s (compressed=%v): got %v, want %v", tc.name, compressed, got, tc.match)
+			const (
+				other   = ^uint64(0)
+				address = "10.0.0.1:7379"
+				changed = "10.0.0.1:7380"
+			)
+
+			b := New(Config{NodeID: e.NodeID(), AdvertiseAddr: address}, e, nil)
+			if err := b.publishMember(other, NewMember().SetAddr("peer:7379")); err != nil {
+				t.Fatal(err)
 			}
+
+			before := testRoster(t, e)
+			if len(before) != 1 || !strings.HasPrefix(before["18446744073709551615"], "__swytch:member:18446744073709551615-") {
+				t.Fatalf("unexpected roster %v", before)
+			}
+
+			if err := b.registerSelf(); err != nil {
+				t.Fatal(err)
+			}
+
+			id := strconv.FormatUint(uint64(e.NodeID()), 10)
+			first := testRoster(t, e)[id]
+
+			if err := b.publishMember(uint64(e.NodeID()), NewMember().SetAddr(changed)); err != nil {
+				t.Fatal(err)
+			}
+
+			second := testRoster(t, e)[id]
+			if first == second {
+				t.Fatalf("update reused %q", first)
+			}
+
+			members, _, err := b.readMembership()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if len(members) != 2 || members[other].Addr != "peer:7379" || members[uint64(e.NodeID())].Addr != changed {
+				t.Fatalf("unexpected projection %v", members)
+			}
+
+			if err := b.unregisterSelf(false); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := testRoster(t, e); !maps.Equal(got, before) {
+				t.Fatalf("departure changed other entries: %v, want %v", got, before)
+			}
+
+			// Even after departure, both roster versions remain readable.
+			for key, want := range map[string]string{first: address, second: changed} {
+				if !strings.HasPrefix(key, "__swytch:member:"+id+"-") {
+					t.Fatalf("unexpected member key %q", key)
+				}
+
+				state, err := b.readMember(uint64(e.NodeID()), key)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				member, err := MemberFromSnap(state)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if got := member.Addr(); got != want {
+					t.Errorf("%s = %q, want %q", key, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestResolveMembership(t *testing.T) {
+	roster := NewMembership()
+	roster.Members().
+		Set("bad", "__swytch:member:bad-1").
+		Set("0", "__swytch:member:0-1").
+		Set("01", "__swytch:member:01-1").
+		Set("1", "__swytch:member:1-old").
+		Set("2", "__swytch:member:2-new").
+		Set("3", "__swytch:member:4-new").
+		Set("4", "unrelated-key").
+		Set("5", "__swytch:member:5-self").
+		Set("6", "__swytch:member:6-")
+
+	previous := map[uint64]MemberInfo{
+		1: {NodeID: 1, Key: "__swytch:member:1-old", Addr: "peer:1"},
+		2: {NodeID: 2, Key: "__swytch:member:2-old", Addr: "peer:2"},
+	}
+	read := func(_ uint64, key string) (*pb.ReducedEffect, error) {
+		if key != "__swytch:member:2-new" {
+			t.Fatalf("unexpected member read %q", key)
 		}
 
-		if got := parseMembership(snapshot); !maps.Equal(got, map[uint64]string{1: "peer:7380"}) {
-			t.Errorf("parsed compressed=%v: %v", compressed, got)
-		}
+		return NewMember().SetAddr("changed:2").Snapshot(), nil
 	}
 
-	if !matchesMembership(nil, nil) || matchesMembership(nil, map[uint64]string{1: "gone"}) {
-		t.Fatal("empty snapshot did not match empty membership only")
+	got, err := resolveMembership(roster.Snapshot(), previous, 5, read)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(got) != 2 || got[1].Key != previous[1].Key || got[1].Addr != previous[1].Addr || got[2].Addr != "changed:2" {
+		t.Fatalf("unexpected resolution: %v", got)
+	}
+
+	empty, err := resolveMembership(nil, previous, 0, read)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty roster: %v, %v", empty, err)
+	}
+}
+
+func TestBeaconMemberDeclaration(t *testing.T) {
+	e := effects.NewEngine(effects.EngineConfig{CompressValues: true})
+
+	t.Cleanup(func() {
+		if err := e.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	capabilities := []string{"redis", "custom.plugin/v2", "dashboard"}
+	location := []string{"eu", "fin", "DC2", "row12", "rack5"}
+	cfg := Config{
+		NodeID: e.NodeID(), AdvertiseAddr: "peer:7380",
+		Capabilities: slices.Clone(capabilities), Location: slices.Clone(location),
+	}
+	b := New(cfg, e, nil)
+	cfg.Capabilities[0], cfg.Location[1] = "changed", "changed"
+
+	if err := b.registerSelf(); err != nil {
+		t.Fatal(err)
+	}
+
+	var err error
+
+	b.members, b.memberTips, err = b.readMembership()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		members := b.Members()
+		if len(members) != 1 || !slices.Equal(members[0].Capabilities, capabilities) || !slices.Equal(members[0].Location, location) {
+			t.Fatalf("unexpected member declaration: %+v", members)
+		}
+
+		members[0].Capabilities[0], members[0].Location[0] = "changed", "changed"
 	}
 }
 
 func TestUnchangedMembershipDoesNotCopy(t *testing.T) {
-	snapshot := &pb.ReducedEffect{NetAdds: make(map[string]*pb.ReducedElement, 256)}
-
-	for id := range 256 {
-		data := buildMemberInsert(uint64(id+1), "peer:7380").GetData()
-		snapshot.NetAdds[string(data.GetId())] = &pb.ReducedElement{Data: data}
+	b := &Beacon{members: make(map[uint64]MemberInfo), memberTips: []effects.Tip{{1, 2}}}
+	for id := range uint64(256) {
+		b.members[id] = MemberInfo{NodeID: id, Addr: "peer:7380"}
 	}
 
-	b := &Beacon{members: parseMembership(snapshot)}
 	// No peer manager: unchanged membership must not rebuild its connections.
-	if allocs := testing.AllocsPerRun(100, func() { b.syncMembership(snapshot) }); allocs != 0 {
+	if allocs := testing.AllocsPerRun(100, func() { b.syncMembership(b.members, b.memberTips) }); allocs != 0 {
 		t.Fatalf("unchanged membership allocated %g times", allocs)
 	}
 }

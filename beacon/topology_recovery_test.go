@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"maps"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,10 +14,70 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/durability"
 	"github.com/swytchdb/engine/effects"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 var errMembershipFetch = errors.New("temporary membership fetch failure")
+
+func TestMembershipWaitsForReferencedRecord(t *testing.T) {
+	e := effects.NewEngine(effects.EngineConfig{})
+
+	t.Cleanup(func() {
+		if err := e.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	const address = "127.0.0.1:7380"
+
+	pm, err := cluster.NewPeerManager(&cluster.ClusterConfig{
+		NodeID: e.NodeID(), Nodes: []cluster.NodeConfig{{ID: e.NodeID(), Address: address}},
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b := New(Config{NodeID: e.NodeID(), AdvertiseAddr: address}, e, pm)
+	if err := b.registerSelf(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.refreshTopology(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deliver the two keys in reverse order. A successful read of the
+	// roster alone cannot replace the last complete projection.
+	id := strconv.FormatUint(uint64(e.NodeID()), 10)
+	key := memberPrefix + id + "-next"
+	changes := NewMembership()
+	changes.Members().Set(id, key)
+
+	if err := b.publish(MembershipKey, changes, nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.refreshTopology(); err == nil {
+		t.Fatal("accepted a roster without its referenced member")
+	}
+
+	if got := b.Members(); len(got) != 1 || got[0].Addr != address || got[0].Key == key {
+		t.Fatalf("incomplete update changed topology: %v", got)
+	}
+
+	// The roster frontier does not change again. Retrying must read the
+	// newly available record instead of treating the failed view as cached.
+	if err := b.publish(key, NewMember().SetAddr("127.0.0.1:7381"), nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.refreshTopology(); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := b.Members(); len(got) != 1 || got[0].Addr != "127.0.0.1:7381" || got[0].Key != key {
+		t.Fatalf("retry failed to project the new record: %v", got)
+	}
+}
 
 func TestPredecessorEvictionFailureReturnsErrorAfterProjection(t *testing.T) {
 	e, err := effects.OpenEngine(t.Context(), effects.EngineConfig{DataDir: t.TempDir()})
@@ -34,17 +95,6 @@ func TestPredecessorEvictionFailureReturnsErrorAfterProjection(t *testing.T) {
 
 	nodes := []cluster.NodeConfig{{ID: e.NodeID(), Address: address}, {ID: 2, Address: address}, {ID: 3, Address: address}}
 
-	write := e.NewContext()
-	for _, node := range nodes {
-		if err := write.Emit(buildMemberInsert(uint64(node.ID), node.Address)); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	if err := write.Flush(); err != nil {
-		t.Fatal(err)
-	}
-
 	// Match the existing roster so projection needs no live peer connections.
 	pm, err := cluster.NewPeerManager(&cluster.ClusterConfig{NodeID: e.NodeID(), Nodes: nodes}, nil, nil)
 	if err != nil {
@@ -52,6 +102,13 @@ func TestPredecessorEvictionFailureReturnsErrorAfterProjection(t *testing.T) {
 	}
 
 	b := New(Config{NodeID: e.NodeID(), AdvertiseAddr: address}, e, pm)
+	for _, node := range nodes {
+		if err := b.publishMember(uint64(node.ID), NewMember().SetAddr(node.Address)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	before := testRoster(t, e)
 
 	// Cached membership remains readable, but writes fail at the closed mirror.
 	if err := e.Close(); err != nil {
@@ -62,17 +119,17 @@ func TestPredecessorEvictionFailureReturnsErrorAfterProjection(t *testing.T) {
 		t.Fatalf("predecessor eviction error was swallowed: %v", err)
 	}
 
-	want := map[uint64]string{uint64(e.NodeID()): address, 2: address, 3: address}
-	if !maps.Equal(b.members, want) {
+	if len(b.members) != len(nodes) {
 		t.Fatalf("failed eviction did not project readable membership: %v", b.members)
 	}
 
-	snapshot, _, err := e.NewReadOnlyContext().GetSnapshot(MembershipKey)
-	if err != nil {
-		t.Fatal(err)
+	for _, node := range nodes {
+		if member := b.members[uint64(node.ID)]; member.Addr != node.Address {
+			t.Fatalf("expected node %v, got %v", node, member)
+		}
 	}
 
-	if got := parseMembership(snapshot); !maps.Equal(got, want) {
+	if got := testRoster(t, e); !maps.Equal(got, before) {
 		t.Fatalf("failed removals changed membership: %v", got)
 	}
 }
@@ -136,18 +193,41 @@ func membershipWithMissingDependency(t *testing.T) (*Beacon, *membershipFetchFau
 		t.Fatalf("initial tips=%v error=%v", tips, err)
 	}
 
-	const peer = pb.NodeID(42)
+	// The new record is already available. Deliver the roster update from
+	// another engine while withholding its own subscription dependency.
+	id := strconv.FormatUint(uint64(e.NodeID()), 10)
+	key := memberPrefix + id + "-updated"
 
-	stamp := timestamppb.Now()
-	missing := buildMemberInsert(uint64(e.NodeID()), "127.0.0.1:7381")
-	missing.NodeId, missing.Hlc = uint64(peer), stamp
-	missing.ForkChoiceHash = effects.ComputeForkChoiceHash(peer, stamp)
-	missing.Deps = []*pb.EffectRef{{NodeId: tips[0][0], Offset: tips[0][1]}}
-	remote := &pb.Effect{
-		Key: []byte(MembershipKey), NodeId: uint64(peer), Hlc: stamp,
-		ForkChoiceHash: effects.ComputeForkChoiceHash(peer, stamp),
-		Deps:           []*pb.EffectRef{{NodeId: uint64(peer), Offset: 1}},
-		Kind:           &pb.Effect_Meta{Meta: &pb.MetaEffect{TypeTag: pb.ValueType_TYPE_HASH}},
+	if err := b.publish(key, NewMember().SetAddr("127.0.0.1:7381"), nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	sender := effects.NewEngine(effects.EngineConfig{})
+
+	t.Cleanup(func() {
+		if err := sender.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	var (
+		missing, remote *pb.Effect
+		offset          effects.Tip
+	)
+
+	sender.SetOnLocalEffect(func(tip effects.Tip, eff *pb.Effect) {
+		if eff.GetSubscription() != nil {
+			missing = eff
+		} else {
+			remote, offset = eff, tip
+		}
+	})
+
+	changes := NewMembership()
+	changes.Members().Set(id, key)
+
+	if err := New(Config{}, sender, nil).publish(MembershipKey, changes, tips, false); err != nil {
+		t.Fatal(err)
 	}
 
 	wire, err := effects.MarshalEffect(remote)
@@ -155,7 +235,7 @@ func membershipWithMissingDependency(t *testing.T) (*Beacon, *membershipFetchFau
 		t.Fatal(err)
 	}
 
-	if _, err := e.HandleRemote(effects.BuildOffsetNotify(peer, effects.Tip{uint64(peer), 2}, remote, wire, t.Context())); err != nil {
+	if _, err := e.HandleRemote(effects.BuildOffsetNotify(sender.NodeID(), offset, remote, wire, t.Context())); err != nil {
 		t.Fatal(err)
 	}
 
@@ -207,12 +287,7 @@ func TestMembershipIncompleteReadPreservesTopology(t *testing.T) {
 
 	// An actual empty roster must still clear topology. Skipping every nil
 	// snapshot would hide failures but also ignore legitimate departures.
-	ctx := b.engine.NewContext()
-	if err := ctx.Emit(buildMemberRemove(uint64(b.cfg.NodeID))); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := ctx.Flush(); err != nil {
+	if err := b.unregisterSelf(false); err != nil {
 		t.Fatal(err)
 	}
 

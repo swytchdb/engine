@@ -24,8 +24,9 @@
 package effects
 
 import (
+	"fmt"
 	"slices"
-	"sync"
+	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/memsize"
@@ -48,47 +49,324 @@ func (e *Engine) setSubscribers(key string, ls *leafState, ids []pb.NodeID) {
 	}
 }
 
-// collectPeerTips announces a subscription concurrently, then folds the replies
-// on the caller. Each worker owns one slot; Wait publishes those slots without
-// a result mutex or atomic counter. Both bootstrap rounds use this same path.
-func (e *Engine) collectPeerTips(key string, notify *pb.OffsetNotify, peers []pb.NodeID, tips []Tip) ([]Tip, []pb.NodeID) {
-	replies := make([]struct {
-		nacks []*pb.NackNotify
-		err   error
-	}, len(peers))
+// Route the single history request using the best available ownership
+// evidence, then measured RTT. A slow or unreachable peer still enrolls.
+func (e *Engine) subscriptionProvider(key string, peers []pb.NodeID) int {
+	subscribers := e.PeerSubscribersInternal(key)
+	filters := e.peerFilters.Load()
+	wire := wireKey(key)
+	h := hashKey(wire)
 
-	var wg sync.WaitGroup
+	var bestRTT time.Duration
+
+	best, priority := -1, -1
 	for i, peer := range peers {
-		wg.Go(func() {
-			replies[i].nacks, replies[i].err = e.broadcaster.ReplicateTo(notify, notify.GetEffectData(), peer)
-		})
+		pf := filters.find(peer)
+		rank := 0
+
+		switch {
+		case slices.Contains(subscribers, peer):
+			rank = 3
+		case pf != nil && pf.maybeContains(h, wire):
+			rank = 2
+		case pf == nil || !pf.hasBulk():
+			rank = 1
+		}
+
+		var rtt time.Duration
+
+		if e.rttProvider != nil {
+			if e.rttProvider.DeclaredDead(peer) {
+				rank = -1
+			}
+
+			rtt = e.rttProvider.GetRTT(peer)
+		}
+
+		if best < 0 || rank > priority || (rank == priority && rtt > 0 && (bestRTT == 0 || rtt < bestRTT)) {
+			best, priority, bestRTT = i, rank, rtt
+		}
 	}
 
-	wg.Wait()
+	return best
+}
 
-	var missing []pb.NodeID
+type subscriptionReply struct {
+	peer     pb.NodeID
+	nacks    []*pb.NackNotify
+	err      error
+	handoff  bool
+	provider bool
+	pins     []Tip
+}
 
-	for i, reply := range replies {
-		if reply.err != nil {
-			missing = append(missing, peers[i])
+// RefreshSubscriptionFrom resends an existing local subscription tip to a
+// provider outside the configured topology. This lets a seed learn a joining
+// peer's address over its inbound connection using checked history.
+func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
+	key = logicalAddress(key)
+	if _, ok := e.subscription(key); !ok {
+		return ErrAuthorityDropped
+	}
+
+	if _, ok := e.broadcaster.(SubscriptionFetcher); !ok {
+		return ErrBootstrapIncomplete
+	}
+
+	for _, tip := range e.index.ContainsInternal(key).Tips() {
+		if tip[0] != uint64(e.nodeID) {
 			continue
 		}
 
-		// A NACK means this peer holds authoritative state for the key.
-		if len(reply.nacks) > 0 {
-			e.addPeerSubscriber(key, peers[i])
+		sub, err := e.effectCache.GetStoredInternal(key, tip)
+		if err != nil {
+			return err
 		}
 
-		for _, nack := range reply.nacks {
-			e.storagePeerFrontier(key, peers[i], nack)
+		if sub.GetSubscription() == nil || sub.GetSubscription().GetUnsubscribe() {
+			continue
+		}
 
-			for _, ref := range nack.GetTips() {
-				tips = append(tips, r(ref))
+		data, err := e.effectCache.MarshalEffect(sub)
+		if err != nil {
+			return err
+		}
+
+		notify := BuildOffsetNotify(e.nodeID, tip, sub, data, nil)
+
+		round := subscriptionRound{
+			discovery: &bootstrapCollector{key: key, causal: make(chan struct{})},
+			history:   subscriptionHistory{key: key},
+			unsafe:    e.modeForKey(key) == UnsafeMode,
+		}
+		defer func() { e.effectCache.releaseEvidence(round.history.pins) }()
+
+		e.collectSubscription(key, notify, []pb.NodeID{peer}, &round)
+
+		if len(round.missing) != 0 || len(round.reprobe) != 0 || len(round.retry) != 0 {
+			return ErrBootstrapIncomplete
+		}
+
+		if round.installed > 0 {
+			e.seedSubscribersFromDag(key)
+		}
+
+		return e.subscriptionErr()
+	}
+
+	return nil
+}
+
+func (e *Engine) enrollPeer(key string, notify *pb.OffsetNotify, peer pb.NodeID, source SubscriptionFetcher, provider bool) subscriptionReply {
+	reply := subscriptionReply{peer: peer, provider: provider}
+	if source != nil {
+		nack, err := source.SubscribeAncestry(key, notify, peer, provider,
+			func(tip Tip) bool { return e.effectCache.getVertex(tip) != nil },
+			func(tip Tip, data []byte, root bool) error {
+				if !provider {
+					return fmt.Errorf("unsolicited ancestry from peer %d", peer)
+				}
+
+				return e.receiveAncestry(tip, data, root, &reply.pins)
+			})
+		if err == nil && nack != nil {
+			reply.handoff = true
+			if !nack.GetNotSubscribed() {
+				reply.nacks = []*pb.NackNotify{nack}
+			}
+
+			return reply
+		}
+		// Old peer or interrupted stream. Retry the ordinary announcement
+		// and retain the second probe for this round.
+	}
+
+	reply.nacks, reply.err = e.broadcaster.ReplicateTo(notify, notify.GetEffectData(), peer)
+
+	return reply
+}
+
+func (e *Engine) collectPeerTips(key string, notify *pb.OffsetNotify, peers []pb.NodeID, tips []Tip) ([]Tip, []pb.NodeID) {
+	round := subscriptionRound{tips: tips}
+	e.collectSubscription(key, notify, peers, &round)
+
+	return round.tips, round.missing
+}
+
+// A round has a single consumer. Each peer sends one terminal reply, and
+// only the chosen provider transfers ownership of streamed evidence pins.
+type subscriptionRound struct {
+	discovery *bootstrapCollector // nil for a legacy probe
+	unsafe    bool
+	reprobe   []pb.NodeID
+	missing   []pb.NodeID
+	history   subscriptionHistory
+	tips      []Tip // legacy replies awaiting the second probe
+	checked   map[Tip]bool
+	installed int
+	retry     []Tip
+}
+
+// Check each distinct tip once per round, including failures. A later
+// holder often advertises exactly the history already published here.
+func (s *subscriptionRound) install(e *Engine, key string, tips []Tip) bool {
+	if len(tips) > 0 && s.checked == nil {
+		s.checked = make(map[Tip]bool, len(tips))
+	}
+
+	complete := true
+
+	for _, tip := range tips {
+		success, seen := s.checked[tip]
+		if !seen {
+			success = e.installBootstrapTip(key, tip, &s.history)
+
+			s.checked[tip] = success
+			if success {
+				s.installed++
+			} else {
+				s.retry = append(s.retry, tip)
+			}
+		}
+
+		complete = complete && success
+	}
+
+	return complete
+}
+
+func (s *subscriptionRound) handoff(e *Engine, key string, tips []Tip) {
+	if !s.install(e, key, tips) || s.discovery.hasHistory() {
+		return
+	}
+
+	// Two first-time subscribers can exchange announcements before either
+	// has heard from an existing holder. Those replies establish membership
+	// but cannot by themselves supply an initial value or prove absence.
+	if !e.subscriptionOnlyTips(tips) && e.subscriptionErr() == nil && (s.unsafe || e.inMajorityPartition()) {
+		close(s.discovery.causal)
+	}
+}
+
+// A publisher never waits for a subscriber. One pending wakeup covers
+// every change because the receiver rechecks the published history.
+func (e *Engine) notifySubscriptionProgress(key string) {
+	if state, ok := e.subscriptions.Load(key); ok {
+		if b := state.discovery.Load(); b != nil {
+			select {
+			case b.published <- struct{}{}:
+			default:
 			}
 		}
 	}
+}
 
-	return tips, missing
+// A concurrent delivery may already have published the advertised history.
+// Use exploration only to decide whether to try now. The usual checked
+// installation still has to verify coverage of this projection.
+func (e *Engine) subscriptionHistoryAvailable(tips []Tip) bool {
+	for _, tip := range tips {
+		v := e.effectCache.getVertex(tip)
+		if v == nil || !v.explored.Load() {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (e *Engine) collectSubscription(key string, notify *pb.OffsetNotify, peers []pb.NodeID, round *subscriptionRound) {
+	var source SubscriptionFetcher
+	if round.discovery != nil {
+		source, _ = e.broadcaster.(SubscriptionFetcher)
+	}
+
+	provider := -1
+	if source != nil {
+		provider = e.subscriptionProvider(key, peers)
+	}
+
+	replies := make(chan subscriptionReply, len(peers))
+	for i, peer := range peers {
+		go func() {
+			replies <- e.enrollPeer(key, notify, peer, source, i == provider)
+		}()
+	}
+
+	// Metadata can arrive before its history. Do not start a duplicate fetch
+	// while the designated provider is still streaming the same frontier.
+	var pending [][]Tip
+
+	waiting := provider >= 0
+
+	for left := len(peers); left > 0; {
+		var progress <-chan struct{}
+		if len(pending) > 0 && !round.discovery.hasHistory() {
+			progress = round.discovery.published
+		}
+
+		var reply subscriptionReply
+		select {
+		case <-progress:
+			pending = slices.DeleteFunc(pending, func(tips []Tip) bool {
+				if !e.subscriptionHistoryAvailable(tips) {
+					return false
+				}
+
+				round.handoff(e, key, tips)
+
+				return true
+			})
+
+			continue
+		case reply = <-replies:
+			left--
+		}
+
+		if !reply.handoff && round.discovery != nil {
+			round.reprobe = append(round.reprobe, reply.peer)
+		}
+
+		if reply.provider {
+			round.history.pins = reply.pins
+			waiting = false
+		}
+
+		if reply.err != nil {
+			round.missing = append(round.missing, reply.peer)
+		} else if len(reply.nacks) > 0 {
+			e.addPeerSubscriber(key, reply.peer)
+
+			var tips []Tip
+
+			for _, nack := range reply.nacks {
+				e.storagePeerFrontier(key, reply.peer, nack)
+
+				for _, ref := range nack.GetTips() {
+					if !reply.handoff || r(ref) != r(notify.GetOrigin()) {
+						tips = append(tips, r(ref))
+					}
+				}
+			}
+
+			switch {
+			case !reply.handoff:
+				round.tips = append(round.tips, tips...)
+			case waiting && !e.subscriptionHistoryAvailable(tips):
+				pending = append(pending, tips)
+			default:
+				round.handoff(e, key, tips)
+			}
+		}
+
+		if reply.provider {
+			for _, tips := range pending {
+				round.handoff(e, key, tips)
+			}
+
+			pending = nil
+		}
+	}
 }
 
 func (e *Engine) addPeerSubscriber(key string, peer pb.NodeID) {

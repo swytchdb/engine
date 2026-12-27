@@ -171,6 +171,7 @@ type closureOperation struct {
 	admitted         ingestedFrontiers // explicit candidates in this publication batch
 	evictionEpoch    uint64
 	engine           *Engine
+	bootstrap        *subscriptionHistory
 	validateArrival  func() error // bootstrap requires a reconstructible arrival before publication
 	readOnly         bool         // do not reserve vertices for frontier publication
 	recordProgress   bool         // strict bind publication still records successful receipt; cloud does not
@@ -618,6 +619,9 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		if changed {
 			if complete && !op.subscriptionOnly {
 				op.published = append(op.published, key)
+				if op.bootstrap == nil {
+					e.notifySubscriptionProgress(key)
+				}
 			}
 			e.notifyKeyChanged(key)
 		}
@@ -1156,7 +1160,7 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 			}
 		}
 
-		missing, err := e.fetchFrontierAncestry(key, w.visits[best].tip, &op.pins)
+		missing, err := e.fetchFrontierAncestry(key, w.visits[best].tip, &op.pins, op.bootstrap)
 		for _, tip := range missing {
 			attempted[tip] = ErrEffectNotFound
 		}

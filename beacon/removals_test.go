@@ -2,7 +2,6 @@ package beacon
 
 import (
 	"maps"
-	"slices"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -20,47 +19,48 @@ func TestQueuedRemovalsSkipAbsentAndInvalidMembers(t *testing.T) {
 				}
 			})
 
-			ctx := e.NewContext()
-			for id, addr := range map[uint64]string{0: "invalid", 1: "remove", 2: "keep", 3: ""} {
-				if err := ctx.Emit(buildMemberInsert(id, addr)); err != nil {
+			b := New(Config{}, e, nil)
+			if err := b.publishMember(2, NewMember().SetAddr("keep")); err != nil {
+				t.Fatal(err)
+			}
+
+			changes := NewMembership()
+			changes.Members().Set("0", "invalid").Set("3", "")
+
+			if err := b.publish(MembershipKey, changes, nil, false); err != nil {
+				t.Fatal(err)
+			}
+
+			before := testRoster(t, e)
+
+			for _, id := range []uint64{1, 4} {
+				if err := b.publishMember(id, NewMember().SetAddr("remove")); err != nil {
 					t.Fatal(err)
 				}
 			}
 
-			if err := ctx.Flush(); err != nil {
-				t.Fatal(err)
-			}
-
-			var removed []uint64
+			removed := 0
 
 			e.SetOnLocalMint(func(_ effects.Tip, eff *pb.Effect) {
 				if eff.GetData().GetOp() == pb.EffectOp_REMOVE_OP {
-					removed = append(removed, nodeIDFromBytes(eff.GetData().GetId()))
+					removed++
 				}
 			})
 
-			b := New(Config{}, e, nil)
-
 			for range 2 {
-				// An absent entry before a present one exercises in-place filtering.
-				for _, id := range []uint64{99, 1, 0, 3} {
+				for _, id := range []uint64{99, 1, 0, 3, 4} {
 					b.removeMember(id)
 				}
 
 				b.applyQueuedRemovals()
 			}
 
-			if !slices.Equal(removed, []uint64{1}) {
-				t.Fatalf("removed %v, want only member 1 once", removed)
+			if removed != 2 {
+				t.Fatalf("got %d removals, want one per present member", removed)
 			}
 
-			snapshot, _, err := e.NewReadOnlyContext().GetSnapshot(MembershipKey)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			if got := parseMembership(snapshot); !maps.Equal(got, map[uint64]string{2: "keep"}) {
-				t.Fatalf("remaining membership = %v", got)
+			if got := testRoster(t, e); !maps.Equal(got, before) {
+				t.Fatalf("remaining membership = %v, want %v", got, before)
 			}
 		})
 	}

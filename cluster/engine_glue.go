@@ -110,6 +110,21 @@ func (h *EngineEffectHandler) HandleOffsetNotify(notify *pb.OffsetNotify) ([]*pb
 	return nacks, nil
 }
 
+// HandleSubscriptionInternal participates in the same shutdown drain as
+// notifications. The caller streams the reply outside the ingress lock.
+func (h *EngineEffectHandler) HandleSubscriptionInternal(key string, notify *pb.OffsetNotify) (*pb.NackNotify, error) {
+	if !h.accept() {
+		return nil, errQuiesced
+	}
+	defer h.ingress.RUnlock()
+
+	if h.engine == nil {
+		return nil, fmt.Errorf("subscription engine unavailable")
+	}
+
+	return h.engine.HandleSubscriptionInternal(key, notify)
+}
+
 // HandleReplicationNacks retains the originating request for fan-out replies.
 func (h *EngineEffectHandler) HandleReplicationNacks(sent *pb.OffsetNotify, nacks []*pb.NackNotify) error {
 	if !h.accept() {

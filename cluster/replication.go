@@ -24,6 +24,7 @@
 package cluster
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -233,10 +234,6 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify, wireData []byte) *Replic
 
 	regions := r.regionsSnapshot()
 
-	// Attach effect data inline. Safe to mutate: callers pass a
-	// per-effect notify that isn't read after this call.
-	notify.EffectData = wireData
-
 	// Find alive+symmetric same-region peers for tracked replication
 	targets := r.healthTable.AliveSymmetricPeers(r.localRegion, regions)
 
@@ -252,6 +249,14 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify, wireData []byte) *Replic
 
 	if len(targets) == 0 && !crossRegion {
 		return rejectedFuture(ErrNoPeers)
+	}
+
+	// Discovery can reuse an announcement while its broadcast is in flight.
+	// The usual caller already attached the frame. Only an override needs
+	// a private message.
+	if !bytes.Equal(notify.GetEffectData(), wireData) {
+		notify = proto.CloneOf(notify)
+		notify.EffectData = wireData
 	}
 
 	// Marshal the notify body once: it is byte-identical for every peer

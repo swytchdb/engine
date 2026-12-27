@@ -114,6 +114,7 @@ type Context struct {
 	reads       map[string]*contextChange // transaction-owned first-read markers
 	watchedKeys map[string][]Tip          // live frontier at the first WATCH of each key
 	txSnapshot  *transactionSnapshot      // compact boundary and lazily captured causal history
+	compact     map[string]bool           // keys due for compaction at commit
 	history     historyOverlay
 	readErr     error // failed transactional reads must not flush queued writes
 
@@ -182,6 +183,9 @@ func (e *Engine) NewReadOnlyContext() *Context {
 
 func (c *Context) SetTxnOpts(opts ContextOptions) {
 	c.txnOpts = opts
+	if c.inTx && opts.HasMvccView() != (c.txSnapshot != nil) {
+		c.RefreshMvccView()
+	}
 }
 
 func (c *Context) TxnOpts() ContextOptions {
@@ -241,9 +245,8 @@ func (c *Context) TraceCtx() context.Context {
 // see each other's writes.
 // The returned ReducedEffect is immutable and may be shared by later reads.
 //
-// When a txSnapshot is active (MULTI/EXEC with SSI), reads for keys not
-// yet in the context use the snapshot instead of the live index, and a
-// NOOP is emitted to record the read in the causal structure.
+// MvccViewOff reads the live index. EmitReadObservations independently
+// controls whether transactional reads record a NOOP for certification.
 func (c *Context) GetSnapshot(key string) (*pb.ReducedEffect, []Tip, error) {
 	return c.GetSnapshotInternal(logicalAddress(key))
 }
@@ -280,14 +283,14 @@ func (c *Context) ReadCausalInternal(key string) (*pb.ReducedEffect, []Tip, erro
 
 	state, tips, chainLen, err := c.engine.GetSnapshotInternal(key)
 	if err != nil {
-		if c.txSnapshot != nil {
+		if c.inTx {
 			c.readErr = err
 		}
 
 		return nil, nil, err
 	}
 
-	if c.txSnapshot != nil {
+	if c.inTx {
 		c.markForCompaction(key, state, chainLen)
 	}
 
@@ -309,7 +312,7 @@ func (c *Context) readSnapshot(key string, recordRead bool) (*pb.ReducedEffect, 
 	}
 
 	result, tips, err := c.getSnapshot(key, recordRead)
-	if err != nil && c != nil && c.txSnapshot != nil {
+	if err != nil && c != nil && c.inTx {
 		c.readErr = err
 	}
 
@@ -340,7 +343,6 @@ func (c *Context) getSnapshot(key string, recordRead bool) (*pb.ReducedEffect, [
 	}
 
 	if !hasPending {
-		// SSI: if we have a snapshot, read from it instead of the live index
 		if c.txSnapshot != nil {
 			return c.getSnapshotFromTx(key, recordRead)
 		}
@@ -352,6 +354,10 @@ func (c *Context) getSnapshot(key string, recordRead bool) (*pb.ReducedEffect, [
 		result, tips, chainLen, err := c.engine.GetSnapshotInternal(key)
 		if err != nil {
 			return nil, nil, err
+		}
+
+		if c.inTx {
+			return c.finishTxRead(key, recordRead, result, tips, chainLen)
 		}
 
 		if c.shouldSnapshot(result, chainLen) {
@@ -377,7 +383,7 @@ func (c *Context) getSnapshot(key string, recordRead bool) (*pb.ReducedEffect, [
 		view = c.txSnapshot.views[key]
 		c.engine.retainReadTips(&c.history, key, reconTips)
 	} else {
-		// Nontransactional pending reads also observe concurrent live writes.
+		// Live reads include both pending effects and concurrent publications.
 		for _, tip := range c.engine.index.ContainsInternal(key).Tips() {
 			if tip != ck.lastOffset {
 				reconTips = append(reconTips, tip)
@@ -418,8 +424,8 @@ func (c *Context) getSnapshot(key string, recordRead bool) (*pb.ReducedEffect, [
 }
 
 // GetSnapshots reads an ordinary batch from a shared reconstruction view.
-// Transactional and pending-effect contexts retain their SSI/read-your-writes
-// path, including read-set NOOPs; they must not switch to a live read view.
+// Transactional and pending-effect contexts also include their private writes
+// and record reads according to the transaction options.
 func (c *Context) GetSnapshots(keys []string) ([]*pb.ReducedEffect, error) {
 	internalKeys := make([]string, len(keys))
 	for i, key := range keys {
@@ -483,11 +489,11 @@ func (c *Context) GetSnapshotsInternal(keys []string) ([]*pb.ReducedEffect, erro
 
 func (c *Context) markForCompaction(key string, result *pb.ReducedEffect, chainLen int) {
 	if c.shouldSnapshot(result, chainLen) {
-		if c.txSnapshot.compact == nil {
-			c.txSnapshot.compact = make(map[string]bool)
+		if c.compact == nil {
+			c.compact = make(map[string]bool)
 		}
 
-		c.txSnapshot.compact[key] = true
+		c.compact[key] = true
 	}
 }
 
@@ -562,22 +568,25 @@ func (c *Context) getSnapshotFromTx(key string, recordRead bool) (*pb.ReducedEff
 		c.engine.retainReadTips(&c.history, key, frontier.resolved)
 	}
 
-	snapshotTips := slices.Clone(frontier.resolved)
+	return c.finishTxRead(key, recordRead, result, frontier.resolved, chainLen)
+}
 
-	// Keep the observation on its original frontier. A winning bind can
-	// compact this key in its verdict, including any subsequent writes.
+func (c *Context) finishTxRead(key string, recordRead bool, result *pb.ReducedEffect, tips []Tip, chainLen int) (*pb.ReducedEffect, []Tip, error) {
 	c.markForCompaction(key, result, chainLen)
 
-	result = filterSnapshotAt(result, c.txSnapshot.expiryAt)
+	if c.txSnapshot != nil {
+		result = filterSnapshotAt(result, c.txSnapshot.expiryAt)
+	} else {
+		result = filterSnapshot(result)
+	}
 
+	// A non-nil empty frontier tells Emit that the read observed absence.
+	snapshotTips := append([]Tip{}, tips...)
 	if !recordRead || !c.TxnOpts().HasReadObservations() {
 		return result, snapshotTips, nil
 	}
 
-	// Serializable reads include absence. An empty historical
-	// frontier is still a dependency: omitting it from c.keys would omit it
-	// from SSI validation and the Bind, allowing absent-key write skew.
-	// Emit retains the frozen data frontier, adding only subscription metadata.
+	// Emit retains the observed data frontier, adding only subscription metadata.
 	address := []byte(key)
 	if err := c.Emit(&pb.Effect{
 		Key: keytrie.WireKeyBytes(address), IKey: address,
@@ -604,7 +613,7 @@ func (c *Context) ObserveInternal(key string) ([]Tip, error) {
 		return nil, durability.ErrClosed
 	}
 
-	if err := c.engine.ensureSubscribedBlocking(key); err != nil {
+	if err := c.engine.ensureSubscribedMode(key, subscriptionCausal); err != nil {
 		return nil, err
 	}
 
@@ -654,25 +663,26 @@ func (c *Context) BeginTx() {
 		return // nested transaction inherits outer
 	}
 
-	c.engine.pinHistory(&c.history)
-
 	c.inTx = true
 	if c.txnID == "" {
 		c.txnID = c.engine.generateTxnID()
 	}
-	// O(1) with respect to indexed keys: capture only the temporal boundary.
-	// Histories and bind closures are selected when a key is accessed.
-	if c.txSnapshot == nil {
-		c.txSnapshot = c.engine.newTransactionSnapshot()
-		c.txSnapshot.history = &c.history
-	}
+	c.RefreshMvccView()
 }
 
 func (c *Context) RefreshMvccView() {
-	if c.inTx {
-		c.txSnapshot = c.engine.newTransactionSnapshot()
-		c.txSnapshot.history = &c.history // todo: this needed?
+	if !c.inTx {
+		return
 	}
+	if !c.TxnOpts().HasMvccView() {
+		c.txSnapshot = nil
+		c.engine.unpinHistory(&c.history)
+		return
+	}
+
+	c.engine.pinHistory(&c.history)
+	c.txSnapshot = c.engine.newTransactionSnapshot()
+	c.txSnapshot.history = &c.history
 }
 
 // CheckWatches validates every WATCH before emitting NOOPs on the saved tips.
@@ -792,9 +802,8 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	// Allocation-free no-op when already subscribed.
 	var subscribeErr error
 	if c.inTx {
-		// A fresh transactional key must discover its peer subscribers before
-		// commit; an async announcement can leave both origins believing solo.
-		subscribeErr = c.engine.ensureSubscribedBlocking(key)
+		// Staging is private. Join the same discovery for membership at commit.
+		subscribeErr = c.engine.ensureSubscribedMode(key, subscriptionCausal)
 	} else {
 		subscribeErr = c.engine.ensureSubscribed(key)
 	}
@@ -1360,7 +1369,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 	c.releaseReadMarkers()
 
-	compact := c.txSnapshot.compact
+	compact := c.compact
 
 	c.txSnapshot = nil
 	if len(c.keys) == 0 {
@@ -1381,16 +1390,11 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		}
 	}
 
-	// Step 0.5: Ensure subscription for every key in the transaction.
-	// Per whitepaper §3.3, a node must subscribe before any read or write.
-	// If we're in a minority partition, ensureSubscribed returns an error
-	// and the transaction must abort. Force the blocking bootstrap: the
-	// commit protocol's fork-choice base-sharing requires the round-2 tip
-	// collection to finish before the bind is emitted, so the txn path must
-	// not take the async-announce shortcut even for a key held nowhere.
+	// Finish discovery before checking for competing writes and freezing
+	// the bind's subscribers. Staging may have used just one holder's history.
 	for key := range c.keys {
 		if err := c.engine.ensureSubscribedBlocking(key); err != nil {
-			return ErrRegionPartitioned
+			return err
 		}
 	}
 
@@ -1959,6 +1963,7 @@ func (c *Context) reset() {
 	c.inTx = false
 	c.txnID = ""
 	c.txSnapshot = nil
+	c.compact = nil
 	c.readErr = nil
 }
 
