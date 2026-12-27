@@ -198,7 +198,7 @@ func TestBeaconMemberDeclaration(t *testing.T) {
 
 	var err error
 
-	b.members, b.memberTips, err = b.readMembership()
+	b.members, _, err = b.readMembership()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,17 +210,5 @@ func TestBeaconMemberDeclaration(t *testing.T) {
 		}
 
 		members[0].Capabilities[0], members[0].Location[0] = "changed", "changed"
-	}
-}
-
-func TestUnchangedMembershipDoesNotCopy(t *testing.T) {
-	b := &Beacon{members: make(map[uint64]MemberInfo), memberTips: []effects.Tip{{1, 2}}}
-	for id := range uint64(256) {
-		b.members[id] = MemberInfo{NodeID: id, Addr: "peer:7380"}
-	}
-
-	// No peer manager: unchanged membership must not rebuild its connections.
-	if allocs := testing.AllocsPerRun(100, func() { b.syncMembership(b.members, b.memberTips) }); allocs != 0 {
-		t.Fatalf("unchanged membership allocated %g times", allocs)
 	}
 }

@@ -58,33 +58,28 @@ func (b *Beacon) Members() []MemberInfo {
 	return out
 }
 
-// topologyLoop projects membership at startup and after index changes.
-// Reads run outside the synchronous engine callback to avoid reentering the
-// index. Missing self-membership must not cause re-registration: writing back
-// to compensate for a stale read can create a re-registration storm.
+// A local change wakes the observer immediately. Also read the roster
+// during quiet periods: a change elsewhere might not have arrived here.
+// Reads run outside the synchronous engine callback.
 func (b *Beacon) topologyLoop() {
-	// Initial projection: don't wait for the first signal, or the topology
-	// stays pinned to the DNS-synthetic view until something writes the key.
+	const interval = time.Second
+
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+
 	backoff := 100 * time.Millisecond
-
 	for b.ctx.Err() == nil {
+		select {
+		case <-b.ctx.Done():
+			return
+		case <-b.topoRefresh:
+		case <-timer.C:
+		}
+
 		if err := b.refreshTopology(); err != nil {
-			// A transport handover can briefly make membership ancestry
-			// unavailable. Retain the last topology and retry even if no new
-			// tip arrives: duplicate notifications don't change the index.
+			// Keep the last applied routes until every member resolves.
 			slog.Debug("beacon: membership projection failed; retrying", "error", err, "backoff", backoff)
-			timer := time.NewTimer(backoff)
-
-			select {
-			case <-b.ctx.Done():
-				timer.Stop()
-
-				return
-			case <-b.topoRefresh:
-				timer.Stop()
-			case <-timer.C:
-			}
-
+			timer.Reset(backoff)
 			backoff = min(2*backoff, 3*time.Second)
 
 			continue
@@ -92,11 +87,7 @@ func (b *Beacon) topologyLoop() {
 
 		backoff = 100 * time.Millisecond
 
-		select {
-		case <-b.ctx.Done():
-			return
-		case <-b.topoRefresh:
-		}
+		timer.Reset(interval)
 	}
 }
 
@@ -116,34 +107,20 @@ func signal(ch chan<- struct{}) {
 	}
 }
 
-// readMembership resolves one observed roster without ever holding the
-// projection lock during a member read. Observation must not compact the
-// roster, which would retrigger this observer on every subscribed peer.
+// Observation must not compact the roster and retrigger the observer.
 func (b *Beacon) readMembership() (map[uint64]MemberInfo, []effects.Tip, error) {
-	b.mu.RLock()
-	previous, previousTips := b.members, b.memberTips
-	b.mu.RUnlock()
-
-	ctx := b.engine.NewReadOnlyContext()
-	// Member records are immutable. If the roster has the same frontier
-	// as the last complete projection, its references still resolve identically.
-	if previous != nil {
-		current, err := ctx.Observe(MembershipKey)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		if slices.Equal(previousTips, current) {
-			return previous, previousTips, nil
-		}
-	}
-
-	snapshot, tips, err := ctx.GetSnapshot(MembershipKey)
+	snapshot, tips, err := b.engine.NewReadOnlyContext().GetSnapshot(MembershipKey)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	members, err := resolveMembership(snapshot, previous, 0, b.readMember)
+	// Applied declarations are immutable. Never hold the routing lock
+	// across a read of a new or changed member.
+	b.mu.RLock()
+	applied := b.members
+	b.mu.RUnlock()
+
+	members, err := resolveMembership(snapshot, applied, 0, b.readMember)
 
 	return members, tips, err
 }
@@ -179,31 +156,23 @@ func (b *Beacon) refreshTopology() error {
 		}
 	}
 
-	b.syncMembership(members, tips)
+	b.syncMembership(members)
 
 	return err
 }
 
-// syncMembership publishes complete projections. A change to the roster's
-// history alone does not require updating any connections.
-func (b *Beacon) syncMembership(members map[uint64]MemberInfo, tips []effects.Tip) {
+// A new roster frontier need not change any route. Member records are
+// immutable, so the record key identifies the entire startup declaration.
+func (b *Beacon) syncMembership(members map[uint64]MemberInfo) {
 	b.mu.Lock()
-	if b.members != nil && slices.Equal(b.memberTips, tips) {
+	if maps.EqualFunc(b.members, members, func(a, b MemberInfo) bool { return a.Key == b.Key }) {
 		b.mu.Unlock()
 
 		return
 	}
 
-	// Copy-on-write makes the record key sufficient to compare all fields.
-	unchanged := maps.EqualFunc(b.members, members, func(a, b MemberInfo) bool {
-		return a.Key == b.Key
-	})
-	b.members, b.memberTips = members, tips
+	b.members = members
 	b.mu.Unlock()
-
-	if unchanged {
-		return
-	}
 
 	nodes := make([]cluster.NodeConfig, 0, len(members))
 	for id, member := range members {

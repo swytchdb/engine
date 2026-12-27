@@ -1615,10 +1615,14 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 	// Step 5: Replicate to the frozen bind-time subscribers.
 	decision := txnStateCommitted
-	var abortErr error
 	responded := map[uint64]bool{uint64(c.engine.nodeID): true}
 
-	var defeatedSet map[string]Tip
+	var (
+		abortErr    error
+		defeatedSet map[string]Tip
+		outcomes    map[string]pb.Verdict
+		outstanding *pb.SubscriberSet
+	)
 
 	if broadcaster != nil {
 		c.engine.recordHistoryTargets(bindOffset, subscribers)
@@ -1707,28 +1711,30 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 			}
 
 			groups := c.engine.groupNacks(ptxn.responses)
-			verdicts, verdictErr := c.engine.receiveFrontiers(advertisedFrontiers(groups))
 
-			decision = txnStateAmbiguous
-
-			if c.engine.canCertify(subscribers, responded) {
-				err := verdictErr
-				if err == nil {
-					defeatedSet, err = c.engine.evaluateNacksWithVerdicts(ptxn, groups, verdicts)
-				}
-
-				switch {
-				case errors.Is(err, ErrTxnAborted):
-					abortErr = err
-					decision = txnStateAborted
-				case err != nil:
-					decision = txnStateAmbiguous
-				default:
-					decision = txnStateCommitted
-				}
-
-				slog.Debug("flushTx: priority evaluation", "bind_offset", bindOffset, "state", decision, "error", err)
+			known, certErr := c.engine.receiveFrontiers(advertisedFrontiers(groups))
+			if certErr == nil {
+				defeatedSet, certErr = c.engine.evaluateNacksWithVerdicts(ptxn, groups, known)
 			}
+
+			// Missing replies can prevent a win. They cannot undo a known loss.
+			if loss, ok := errors.AsType[*TxnAbortError](certErr); ok {
+				abortErr = certErr
+				decision = txnStateAborted
+
+				// A recorded loss already covers our bind. If we learned
+				// only the other bind's win, publish our own loss as well.
+				if winner := loss.CompetingTxn; winner != "" && known[winner].verdict == pb.Verdict_WON {
+					outcomes = map[string]pb.Verdict{winner: pb.Verdict_WON, c.txnID: pb.Verdict_LOST}
+					outstanding = c.engine.outstandingAfterLoss(known[winner].snapshotTip)
+				}
+			} else if certErr == nil && c.engine.canCertify(subscribers, responded) {
+				decision = txnStateCommitted
+			} else {
+				decision = txnStateAmbiguous
+			}
+
+			slog.Debug("flushTx: priority evaluation", "bind_offset", bindOffset, "state", decision, "error", certErr)
 
 			if certification != nil {
 				certification.End()
@@ -1751,20 +1757,19 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		}
 	}
 
-	var outstanding *pb.SubscriberSet
 	if decision == txnStateCommitted {
 		outstanding = c.engine.verdictOutstanding(bindOffset, defeatedSet, ptxn.proofSources, responded)
 		// The origin is included in responded. Missing replies require
 		// an explicit record of the remaining competition.
 		if len(responded) < len(subscribers)+1 && outstanding == nil {
 			decision = txnStateAmbiguous
+		} else {
+			outcomes = make(map[string]pb.Verdict, 1+len(defeatedSet))
+			outcomes[c.txnID] = pb.Verdict_WON
 		}
 	}
 
-	if decision == txnStateCommitted {
-		verdicts := make(map[string]pb.Verdict, 1+len(defeatedSet))
-		verdicts[c.txnID] = pb.Verdict_WON
-
+	if outcomes != nil {
 		// Cache the computed outcomes on our keys and the defeated
 		// binds' keys. Readers and deferred responses can reuse this
 		// evidence without rediscovering cross-key competitors.
@@ -1772,13 +1777,14 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		// Keep the bind for each key in case we have no local frontier.
 		// A defeated transaction may touch keys we never subscribed to.
 		emitKeys := make(map[string][]Tip, len(bind.GetKeys()))
-		winner := []Tip{bindOffset}
+
+		ours := []Tip{bindOffset}
 		for _, kb := range bind.GetKeys() {
-			emitKeys[bindKeyString(kb)] = winner
+			emitKeys[bindKeyString(kb)] = ours
 		}
 
 		for beatenTxn, beatenOffset := range defeatedSet {
-			verdicts[beatenTxn] = pb.Verdict_LOST
+			outcomes[beatenTxn] = pb.Verdict_LOST
 
 			loserEff, err := c.engine.getEffect("", beatenOffset)
 			if err != nil {
@@ -1817,7 +1823,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 			}
 		}
 
-		view := c.engine.verdictView(roots, &pb.SnapshotEffect{TxnVerdicts: verdicts, OutstandingSubscribers: outstanding}, nil)
+		view := c.engine.verdictView(roots, &pb.SnapshotEffect{TxnVerdicts: outcomes, OutstandingSubscribers: outstanding}, nil)
 
 		for key, binds := range emitKeys {
 			var stateView *snapshotReadView
@@ -1825,7 +1831,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 				stateView = view
 			}
 
-			if err := c.engine.publishVerdict(key, verdicts, proof, outstanding, stateView, binds); err != nil {
+			if err := c.engine.publishVerdict(key, outcomes, proof, outstanding, stateView, binds); err != nil {
 				decision = txnStateAmbiguous
 
 				slog.Warn("flushTx: emitSnapshot for verdict failed",

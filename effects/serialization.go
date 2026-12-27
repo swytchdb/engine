@@ -66,30 +66,27 @@ const serializationReleaseCheckInterval = 2 * time.Second
 
 // startSerializationRelease launches a background goroutine that
 // periodically checks for quiet serialized keys and releases them.
-// Only the leader emits release effects. Must be called after
-// antiEntropyStop is initialized.
+// Only the leader emits release effects.
 func (e *Engine) startSerializationRelease() {
 	if !adaptiveSerializationEnabled {
 		return
 	}
 
-	if e.serializationState == nil || e.antiEntropyStop == nil {
-		return
-	}
+	e.serializationStop = make(chan struct{})
 
-	e.antiEntropyWg.Add(1)
+	e.serializationWg.Add(1)
 	go e.serializationReleaseLoop()
 }
 
 func (e *Engine) serializationReleaseLoop() {
-	defer e.antiEntropyWg.Done()
+	defer e.serializationWg.Done()
 
 	ticker := time.NewTicker(serializationReleaseCheckInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-e.antiEntropyStop:
+		case <-e.serializationStop:
 			return
 		case <-ticker.C:
 			if e.closed.Load() {

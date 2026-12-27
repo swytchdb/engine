@@ -105,14 +105,14 @@ func (b *Beacon) projectJoinMembership(ctx context.Context) error {
 			return fmt.Errorf("initial membership projection: %w", errors.Join(err, lastErr))
 		}
 
-		members, tips, err := b.readMembership()
+		members, _, err := b.readMembership()
 		// A read that completes after the deadline must not open the gate.
 		if ctx.Err() != nil {
 			return fmt.Errorf("initial membership projection: %w", errors.Join(ctx.Err(), err, lastErr))
 		}
 
 		if err == nil {
-			b.syncMembership(members, tips)
+			b.syncMembership(members)
 
 			return nil
 		}

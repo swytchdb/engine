@@ -172,8 +172,10 @@ gets shuffled in between. Contiguous, never interleaved — which is almost alwa
 place.
 
 A `Context` is where a command's reads and writes accumulate. `Watch`, `BeginTx`, `CheckWatches`, `Abort`,
-`TakeSavepoint` — the transaction primitives live here. When transactions race against the same causal base,
-fork-choice picks a winner deterministically: each commit computes `H = hash(NodeID || HLC)`, lowest H wins.
+`TakeSavepoint` — the transaction primitives live here. When two undecided transactions compete against the
+same causal base, fork-choice compares their bind priorities. Each bind computes `H = hash(NodeID || HLC)`
+and the lowest H wins. If an origin learns of an incompatible win while certifying its bind, it records its
+own loss even if its priority is better. Wins issued independently can still meet during reconciliation.
 
 The reason that's *valid* is straight relativity: events that are spacelike-separated in the causal graph have no true
 order, so any deterministic function over the DAG is as correct as any other. Hash is just the function we picked
@@ -295,9 +297,9 @@ defer rt.Stop()
 // rt.Engine, rt.PeerManager, rt.Beacon, rt.CloudSync are all wired and live.
 ```
 
-`NewRuntime` builds the engine, stands up the `PeerManager`, wires the broadcaster, starts anti-entropy, optionally
-connects Swytch Cloud, and runs the beacon's join — in that order, with the teardown ordered in reverse so nothing races
-a close. Set `ClusterPassphrase` empty, and you get a single-node engine and nothing else. Set `AsyncJoin` and it returns
+`NewRuntime` builds the engine, starts the `PeerManager`, connects the broadcaster and peer health table, optionally
+connects Swytch Cloud, and runs Beacon's join. The engine checks for missed updates when a key is next acquired.
+Set `ClusterPassphrase` empty, and you get a single-node engine and nothing else. Set `AsyncJoin` and it returns
 the moment the local engine is up, converging with peers in the background — for callers that must serve immediately and
 can accept a solo writer or two before the cluster is whole.
 

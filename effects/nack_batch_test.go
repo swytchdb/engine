@@ -14,26 +14,155 @@ import (
 
 type discoveryReplyPeer struct {
 	*mockBroadcaster
-	engine  *Engine
-	origins []Tip
+	version atomic.Uint64
+	probe   func(*pb.OffsetNotify) ([]*pb.NackNotify, error)
 }
 
-func (p *discoveryReplyPeer) ReplicateTo(n *pb.OffsetNotify, _ []byte, peer pb.NodeID) ([]*pb.NackNotify, error) {
-	p.origins = append(p.origins, r(n.GetOrigin()))
-	return nil, p.engine.HandlePeerNack(peer, &pb.NackNotify{Conflicting: n.GetOrigin(), Key: n.GetKey()})
+func (*discoveryReplyPeer) GetRTT(pb.NodeID) time.Duration { return time.Millisecond }
+func (*discoveryReplyPeer) DeclaredDead(pb.NodeID) bool    { return false }
+func (p *discoveryReplyPeer) RecoveryVersion() uint64      { return p.version.Load() }
+func (p *discoveryReplyPeer) RecoveredSince(since uint64) []pb.NodeID {
+	if since >= p.version.Load() {
+		return nil
+	}
+
+	return slices.Clone(p.peerIDs)
+}
+
+func (p *discoveryReplyPeer) ReplicateTo(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
+	return p.probe(n)
+}
+
+func newDiscoveryReader(t *testing.T, probe func(*pb.OffsetNotify) ([]*pb.NackNotify, error)) (*Engine, *discoveryReplyPeer) {
+	t.Helper()
+
+	e := NewEngine(EngineConfig{})
+
+	t.Cleanup(func() { closeTestEngine(t, e) })
+
+	for _, key := range []string{"leaf-a", "leaf-b"} {
+		if err := e.Subscribe(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	p := &discoveryReplyPeer{mockBroadcaster: &mockBroadcaster{peerIDs: []pb.NodeID{7}}, probe: probe}
+	e.SetBroadcaster(p)
+	e.SetRTTProvider(p)
+	p.version.Add(1)
+
+	return e, p
 }
 
 func TestDiscoveryDistinctProbeOrigins(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := &discoveryReplyPeer{mockBroadcaster: &mockBroadcaster{peerIDs: []pb.NodeID{7}}}
-		e := newTestEngine(p)
-		p.engine = e
-		e.probeAndFetchKey(logicalAddress("leaf-a"))
-		e.probeAndFetchKey(logicalAddress("leaf-b"))
-		if len(p.origins) != 2 || p.origins[0] == p.origins[1] {
-			t.Fatalf("consecutive discovery probes at the same instant: %v", p.origins)
+		var origins []Tip
+
+		e, _ := newDiscoveryReader(t, func(n *pb.OffsetNotify) ([]*pb.NackNotify, error) {
+			origins = append(origins, r(n.GetOrigin()))
+
+			return []*pb.NackNotify{{Conflicting: n.GetOrigin(), Key: n.GetKey()}}, nil
+		})
+
+		for _, key := range []string{"leaf-a", "leaf-b"} {
+			if _, _, _, err := e.GetSnapshot(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if len(origins) != 2 || origins[0] == origins[1] {
+			t.Fatalf("consecutive discovery probes at the same instant: %v", origins)
 		}
 	})
+}
+
+func TestDiscoverySharesWorkWithoutCoveringALaterReturn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var probes atomic.Int32
+
+		release := make(chan struct{})
+		e, peer := newDiscoveryReader(t, func(n *pb.OffsetNotify) ([]*pb.NackNotify, error) {
+			if string(n.GetKey()) == "leaf-a" && probes.Add(1) == 1 {
+				<-release
+			}
+
+			return []*pb.NackNotify{{Conflicting: n.GetOrigin(), Key: n.GetKey()}}, nil
+		})
+		read := func() {
+			if _, _, _, err := e.GetSnapshot("leaf-a"); err != nil {
+				t.Error(err)
+			}
+		}
+
+		for range 16 {
+			go read()
+		}
+
+		synctest.Wait()
+
+		if _, _, _, err := e.GetSnapshot("leaf-b"); err != nil {
+			t.Fatal(err)
+		}
+
+		// A new reader arrives after the peer dropped out and returned
+		// again. The delayed answer covers only the first interruption.
+		peer.version.Add(1)
+
+		go read()
+
+		synctest.Wait()
+
+		if got := probes.Load(); got != 1 {
+			t.Errorf("same-key readers started %d concurrent probes", got)
+		}
+
+		close(release)
+		synctest.Wait()
+
+		if got := probes.Load(); got != 2 {
+			t.Fatalf("second return did not get its own evidence: %d probes", got)
+		}
+
+		read()
+
+		if got := probes.Load(); got != 2 {
+			t.Fatalf("warm read started another probe: %d", got)
+		}
+	})
+}
+
+func TestDiscoveryRequiresMatchingFrontier(t *testing.T) {
+	var calls int
+
+	e, _ := newDiscoveryReader(t, func(n *pb.OffsetNotify) ([]*pb.NackNotify, error) {
+		calls++
+		switch calls {
+		case 1:
+			return nil, nil
+		case 2:
+			return []*pb.NackNotify{{Conflicting: n.GetOrigin(), Key: []byte("leaf-b")}}, nil
+		case 3:
+			return []*pb.NackNotify{{Conflicting: toPbRef(Tip{7, 42}), Key: n.GetKey()}}, nil
+		default:
+			return []*pb.NackNotify{{Conflicting: n.GetOrigin(), Key: n.GetKey()}}, nil
+		}
+	})
+
+	for range 3 {
+		if _, _, _, err := e.GetSnapshot("leaf-a"); !errors.Is(err, ErrBootstrapIncomplete) {
+			t.Fatalf("unmatched response completed discovery: %v", err)
+		}
+	}
+
+	for range 2 {
+		if _, _, _, err := e.GetSnapshot("leaf-a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if calls != 4 {
+		t.Fatalf("matching empty frontier should cover the return: %d calls", calls)
+	}
 }
 
 func TestDiscoveryNackCannotCrossKeys(t *testing.T) {
@@ -43,13 +172,15 @@ func TestDiscoveryNackCannotCrossKeys(t *testing.T) {
 	if err := e.effectCache.Put(tip, residentScalarSet("leaf-a", "a")); err != nil {
 		t.Fatal(err)
 	}
-	bc := &bootstrapCollector{key: logicalAddress("leaf-b"), nacks: make(chan *pb.NackNotify, 1)}
+
+	bc := &bootstrapCollector{key: logicalAddress("leaf-b")}
 	e.pendingBootstraps.Store(origin, bc)
 	reply := e.buildSubscriptionNack(logicalAddress("leaf-a"), toPbRef(origin), []Tip{tip})
 	if err := e.HandlePeerNack(7, reply); err == nil {
 		t.Fatal("accepted another leaf's discovery response")
 	}
-	if len(bc.nacks) != 0 || e.index.ContainsInternal(bc.key).Contains(tip) {
+
+	if e.index.ContainsInternal(bc.key).Contains(tip) {
 		t.Fatal("another leaf's tip reached the collector or frontier")
 	}
 }

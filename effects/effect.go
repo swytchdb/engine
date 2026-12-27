@@ -75,12 +75,10 @@ func (e *Engine) putIngested(tip Tip, eff *pb.Effect, pins *[]Tip) error {
 	return nil
 }
 
-// bootstrapCollector correlates replies to a discovery request. Background
-// probes consume nacks. Subscription callers join the same in-flight work at
-// either causal readiness or full completion.
+// bootstrapCollector correlates replies to the same in-flight acquisition.
+// Subscription callers join at either causal readiness or full completion.
 type bootstrapCollector struct {
-	key   string // canonical address of the request; replies carry its wire name
-	nacks chan *pb.NackNotify
+	key string // canonical address of the request; replies carry its wire name
 
 	published chan struct{} // coalesced wakeup for outstanding metadata
 	causal    chan struct{} // a holder's post-enrollment history passed checked closure
@@ -239,13 +237,8 @@ type Engine struct {
 
 	nodeMu sync.Mutex // bind publication / response ordering; see takeNodeLock
 
-	// Anti-entropy
-	antiEntropyStop chan struct{}
-	antiEntropyWg   sync.WaitGroup
-
-	// Debounced reconvergence — coalesces multiple peer recovery events
-	// into a single background anti-entropy pass.
-	reconvergeTrigger chan struct{}
+	serializationStop chan struct{}
+	serializationWg   sync.WaitGroup
 }
 
 // subscriptionState tracks a subscription's readiness.
@@ -254,7 +247,8 @@ type subscriptionState struct {
 	bootstrapMu  sync.Mutex       // serializes setup and upgrade from an async announcement
 	announcement *pb.OffsetNotify // original announcement available for upgrade or recovery
 	discovery    atomic.Pointer[bootstrapCollector]
-	hasHistory   bool // a holder was installed before a later discovery failure
+	covered      atomic.Uint64 // peer returns covered by checked acquisition
+	hasHistory   bool          // a holder was installed before a later discovery failure
 	ownedKey     bool
 	ready        chan struct{}
 	incomplete   atomic.Bool // true if bootstrap saw unreachable effects
@@ -449,6 +443,7 @@ func newEngine(cfg EngineConfig) *Engine {
 	}
 
 	e.retireOwnCuckoo()
+	e.startSerializationRelease()
 
 	return e
 }
@@ -1014,13 +1009,9 @@ func (e *Engine) publishVerdict(key string, verdicts map[string]pb.Verdict, evid
 	return nil
 }
 
-// applySnapshotVerdicts promotes every txn named in a SnapshotEffect's
-// verdict map out of horizon. The verdict snapshot is emitted by the
-// originator only after finishing the pending transaction (every subscriber
-// responded, isRealConflict cleared), so its arrival is strictly stronger
-// evidence than the 1×RTT timer that any concurrent competitor has had
-// its chance. MakeVisible is idempotent — txns not in horizon are a
-// no-op, and the timer-driven path remains as a crash fallback.
+// applySnapshotVerdicts ends the horizon wait for each decided bind, even
+// when subscribers are still outstanding. Reconstruction applies the
+// outcomes and reconciles independently issued wins.
 func (e *Engine) applySnapshotVerdicts(eff *pb.Effect) {
 	if e.horizon == nil {
 		return
@@ -1143,27 +1134,22 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) (reply
 		}
 	}
 
-	// Discovery probes (anti-entropy) are ephemeral wire-only messages —
-	// handle them before fork_choice_hash validation and log storage since
-	// they are never persisted and only need to trigger a NACK response.
+	// Discovery is a wire-only request. Return the frontier on the request
+	// itself so each holder's response is attributable even for an empty key.
 	if sub := eff.GetSubscription(); sub != nil && sub.GetDiscovery() {
 		key := immutableKeyString(eff.GetIKey())
-		slog.Debug("HandleRemote: discovery probe, sending NACK only",
-			"key", key, "from_node", eff.GetNodeId())
+		tips := e.index.ContainsInternal(key).Tips()
 
-		if e.broadcaster != nil {
-			initialTips := e.index.ContainsInternal(key)
-
-			var tipOffsets []keytrie.EffectRef
-			if initialTips != nil {
-				tipOffsets = initialTips.Tips()
-			}
-
-			nack := e.buildSubscriptionNack(key, notify.GetOrigin(), tipOffsets)
-			e.broadcaster.SendNack(nack, pb.NodeID(notify.GetOrigin().GetNodeId()))
+		nack, err := e.subscriptionFrontier(key, notify.GetOrigin(), tips, e.storedSubscriptionTips(key))
+		if err != nil {
+			return nil, err
 		}
 
-		return nil, nil
+		if len(nack.GetTips()) != len(tips) {
+			return nil, ErrBootstrapIncomplete
+		}
+
+		return []*pb.NackNotify{nack}, nil
 	}
 
 	// Ephemeral pub/sub subscription announce — wire-only, never stored.
@@ -1457,16 +1443,9 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) (reply
 			subscriptionTips = e.index.ContainsInternal(key).Tips()
 		}
 
-		nack := e.subscriptionReply(key, notify.GetOrigin(), subscriptionTips, storedTips)
-		if e.tier != nil && len(nack.GetTips()) != len(subscriptionTips) {
-			// A concurrent enrollment can already have invalidated the
-			// checkpoint before this request. Resolve any remaining cold
-			// tips locally before claiming a complete response.
-			if err := e.loadColdGraph(key); err != nil {
-				return nil, err
-			}
-
-			nack = e.buildSubscriptionNack(key, notify.GetOrigin(), subscriptionTips)
+		nack, err := e.subscriptionFrontier(key, notify.GetOrigin(), subscriptionTips, storedTips)
+		if err != nil {
+			return nil, err
 		}
 
 		if handoffKey != "" && len(nack.GetTips()) != len(subscriptionTips) {
@@ -1713,11 +1692,6 @@ func (e *Engine) handleNack(nack *pb.NackNotify, peer *pb.NodeID) error {
 		if peer != nil {
 			e.storagePeerFrontier(key, *peer, nack)
 		}
-
-		select {
-		case bc.nacks <- nack:
-		default: // channel full, drop
-		}
 	} else {
 		key = e.nackKey(nack)
 	}
@@ -1748,6 +1722,21 @@ func (e *Engine) storedSubscriptionTips(key string) *keytrie.TipSet {
 	}
 
 	return nil
+}
+
+// A concurrent enrollment can invalidate the checkpoint before this request.
+// Resolve any remaining cold tips locally before claiming a complete reply.
+func (e *Engine) subscriptionFrontier(key string, origin *pb.EffectRef, tips []Tip, stored *keytrie.TipSet) (*pb.NackNotify, error) {
+	nack := e.subscriptionReply(key, origin, tips, stored)
+	if e.tier != nil && len(nack.GetTips()) != len(tips) {
+		if err := e.loadColdGraph(key); err != nil {
+			return nil, err
+		}
+
+		nack = e.buildSubscriptionNack(key, origin, tips)
+	}
+
+	return nack, nil
 }
 
 func (e *Engine) subscriptionReply(key string, conflicting *pb.EffectRef, tips []Tip, available *keytrie.TipSet) *pb.NackNotify {
@@ -2056,9 +2045,9 @@ func (e *Engine) CloseWithDisconnect(disconnect func()) error {
 		return nil
 	}
 
-	if e.antiEntropyStop != nil {
-		close(e.antiEntropyStop)
-		e.antiEntropyWg.Wait()
+	if e.serializationStop != nil {
+		close(e.serializationStop)
+		e.serializationWg.Wait()
 	}
 
 	if e.memGovStop != nil {
@@ -2100,237 +2089,6 @@ func (e *Engine) CloseWithDisconnect(disconnect func()) error {
 		return e.tier.close(err)
 	}
 	return err
-}
-
-// ReconvergeAllKeys triggers a debounced background anti-entropy pass
-// to fetch any effects missed during the partition. Multiple calls
-// within the debounce window are coalesced into a single pass.
-// This replaces the previous approach of deleting all subscriptions,
-// which caused a thundering herd of blocking re-bootstraps on the
-// read path and cascading peer timeouts.
-func (e *Engine) ReconvergeAllKeys() {
-	if e.reconvergeTrigger == nil {
-		return
-	}
-	// Non-blocking send — if a trigger is already pending, skip.
-	select {
-	case e.reconvergeTrigger <- struct{}{}:
-	default:
-	}
-}
-
-// StartAntiEntropy launches a background goroutine that periodically
-// exchanges tips with peers and fetches missing effect chains.
-// This ensures effects missed during partitions are eventually discovered
-// without polluting the log with redundant subscription effects.
-// Also starts the reconvergence debounce loop that coalesces peer
-// recovery events into background anti-entropy passes.
-func (e *Engine) StartAntiEntropy(interval time.Duration) {
-	if e.broadcaster == nil {
-		return
-	}
-
-	e.antiEntropyStop = make(chan struct{})
-	e.reconvergeTrigger = make(chan struct{}, 1)
-	e.antiEntropyWg.Add(1)
-	// Periodic anti-entropy disabled: the reconvergence-on-peer-recovery
-	// path handles partition recovery, and normal replication NACKs handle
-	// divergence. The periodic sweep over all keys generates excessive
-	// traffic and contributes to ACK timeout flapping.
-	go e.reconvergeLoop()
-
-	e.startSerializationRelease()
-}
-
-// reconvergeLoop waits for peer recovery triggers, debounces them over
-// a 2-second window, then runs a single anti-entropy pass. This prevents
-// cascading timeouts caused by the old approach of resetting all
-// subscriptions on every peer recovery.
-func (e *Engine) reconvergeLoop() {
-	defer e.antiEntropyWg.Done()
-
-	for {
-		select {
-		case <-e.antiEntropyStop:
-			return
-		case <-e.reconvergeTrigger:
-		}
-
-		// Debounce: wait 2s for additional recovery events to coalesce.
-		debounce := time.NewTimer(2 * time.Second)
-
-		draining := true
-		for draining {
-			select {
-			case <-e.antiEntropyStop:
-				debounce.Stop()
-
-				return
-			case <-e.reconvergeTrigger:
-				// Another peer recovered — restart the debounce window.
-				debounce.Reset(2 * time.Second)
-			case <-debounce.C:
-				draining = false
-			}
-		}
-
-		if e.closed.Load() {
-			return
-		}
-
-		slog.Info("reconverge: running anti-entropy after peer recovery")
-		e.runAntiEntropy()
-	}
-}
-
-// runAntiEntropy picks a random peer, asks for its tips on all keys
-// we know about, and fetches any chains we're missing.
-func (e *Engine) runAntiEntropy() {
-	peers := e.broadcaster.PeerIDs()
-	if len(peers) == 0 {
-		return
-	}
-
-	keys := e.index.KeysInternal()
-
-	local, err := e.subscriptionStore().keys()
-	if err != nil {
-		slog.Error("list subscriptions", "error", err)
-
-		return
-	}
-
-	for _, key := range local {
-		if e.index.ContainsInternal(key) == nil {
-			keys = append(keys, key)
-		}
-	}
-
-	for _, key := range keys {
-		e.probeAndFetchKey(key)
-	}
-}
-
-// probeAndFetchKey sends a subscription probe to all peers for a single key,
-// collects their tips via NACKs, and fetches any missing effect chains.
-// The probe is NOT persisted to the log — it's a lightweight wire-only message.
-func (e *Engine) probeAndFetchKey(key string) {
-	hlc := timestamppb.Now()
-	address := []byte(key)
-	eff := &pb.Effect{
-		Key: keytrie.WireKeyBytes(address), IKey: address,
-		Hlc:            hlc,
-		NodeId:         uint64(e.nodeID),
-		ForkChoiceHash: ComputeForkChoiceHash(e.nodeID, hlc),
-		Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{
-			SubscriberNodeId: uint64(e.nodeID),
-			Discovery:        true,
-		}},
-	}
-
-	data, err := e.effectCache.MarshalEffect(eff)
-	if err != nil {
-		return
-	}
-
-	// Probes share the reply namespace with subscription effects. Reserve
-	// a unique origin even though the probe itself is never persisted.
-	origin := e.nextOffset()
-	notify := BuildOffsetNotify(e.nodeID, origin, eff, data, nil)
-
-	collector := &bootstrapCollector{
-		key:   key,
-		nacks: make(chan *pb.NackNotify, 64),
-	}
-
-	e.pendingBootstraps.Store(origin, collector)
-	defer e.pendingBootstraps.Delete(origin)
-
-	var alivePeers []pb.NodeID
-	if e.rttProvider != nil {
-		alivePeers = e.rttProvider.AlivePeerIDs()
-	} else {
-		alivePeers = e.broadcaster.PeerIDs()
-	}
-
-	if len(alivePeers) == 0 {
-		return
-	}
-
-	var (
-		ackCount atomic.Int32
-		wg       sync.WaitGroup
-	)
-	for _, pid := range alivePeers {
-		wg.Add(1)
-		go func(pid pb.NodeID) {
-			defer wg.Done()
-
-			if replies, err := e.broadcaster.ReplicateTo(notify, notify.GetEffectData(), pid); err == nil {
-				for _, reply := range replies {
-					e.storagePeerFrontier(key, pid, reply)
-				}
-
-				ackCount.Add(1)
-			}
-		}(pid)
-	}
-
-	wg.Wait()
-
-	expected := int(ackCount.Load())
-	if expected == 0 {
-		return
-	}
-
-	// Collect tips from NACKs
-	var allTipOffsets []Tip
-
-	nackDeadline := time.After(5 * time.Second)
-
-	received := 0
-	for received < expected {
-		select {
-		case nack := <-collector.nacks:
-			received++
-
-			for _, tp := range nack.GetTips() {
-				allTipOffsets = append(allTipOffsets, r(tp))
-			}
-		case <-nackDeadline:
-			received = expected
-		}
-	}
-
-	if len(allTipOffsets) == 0 {
-		return
-	}
-
-	unique := compactTips(allTipOffsets)
-
-	// Filter out tips we already have locally
-	localTips := e.index.ContainsInternal(key)
-
-	var missing []Tip
-
-	for _, off := range unique {
-		if localTips == nil || !localTips.Contains(off) {
-			missing = append(missing, off)
-		}
-	}
-
-	if len(missing) == 0 {
-		return
-	}
-
-	slog.Debug("anti-entropy: found missing tips", "key", key, "missing", len(missing))
-
-	frontiers := make(ingestedFrontiers)
-	frontiers.add(key, missing...)
-
-	if _, err := e.receiveFrontiers(frontiers); err != nil {
-		slog.Debug("anti-entropy: tip recovery failed", "key", key, "error", err)
-	}
 }
 
 // storeWireData parses wire-format bytes and caches the deserialized effect.

@@ -311,7 +311,7 @@ func TestBoundaryAuditAncestryKeepsAdvertisedOrigin(t *testing.T) {
 			e.SetBroadcaster(&mockBroadcaster{peerIDs: []pb.NodeID{2, 3, 4, 5}})
 
 			for range 64 {
-				peers := e.ancestryPeers(addresses[0], Tip{5, 1})
+				peers := e.ancestryPeers(addresses[0], Tip{5, 1}, 0)
 				if len(peers) != 2 || peers[0] != 5 {
 					t.Fatalf("origin excluded from bounded fetch candidates: %v", peers)
 				}

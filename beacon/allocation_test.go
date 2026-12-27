@@ -8,32 +8,70 @@ import (
 	"github.com/swytchdb/engine/effects"
 )
 
+func unchangedRoster(t testing.TB, count int) *Beacon {
+	t.Helper()
+
+	e := effects.NewEngine(effects.EngineConfig{})
+
+	t.Cleanup(func() {
+		if err := e.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	b := New(Config{NodeID: e.NodeID()}, e, nil)
+	for i := range count {
+		if err := b.publishMember(uint64(i+1), NewMember().SetAddr("127.0.0.1:7380")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var err error
+
+	b.members, _, err = b.readMembership()
+	if err != nil || len(b.members) != count {
+		t.Fatalf("initial roster: %d members, want %d, err=%v", len(b.members), count, err)
+	}
+
+	return b
+}
+
+// Compare the whole refresh with the work required to acquire its references.
+// The engine's reconstruction cost depends on history length. An unchanged
+// roster should add no per-member allocations for declarations or routes.
+func TestUnchangedMembershipRefreshAllocations(t *testing.T) {
+	const count = 32
+
+	b := unchangedRoster(t, count)
+	refs := testing.AllocsPerRun(50, func() {
+		snapshot, _, err := b.engine.NewReadOnlyContext().GetSnapshot(MembershipKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		roster, err := MembershipFromSnap(snapshot)
+		if err != nil || len(roster.Members().Values()) != count {
+			t.Fatalf("invalid roster: %v", err)
+		}
+	})
+	refresh := testing.AllocsPerRun(50, func() {
+		if err := b.refreshTopology(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// AllocsPerRun counts process-wide allocations. Allow small variations
+	// between samples, but even one extra allocation per member is a regression.
+	if refresh-refs >= count {
+		t.Fatalf("unchanged refresh = %g allocations, acquiring references = %g", refresh, refs)
+	}
+}
+
 // Measure the whole unchanged-projection path, including snapshot reads.
 func BenchmarkMembershipRefresh(b *testing.B) {
 	for _, count := range []int{1, 32, 256} {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
-			e := effects.NewEngine(effects.EngineConfig{})
-
-			b.Cleanup(func() {
-				if err := e.Close(); err != nil {
-					b.Error(err)
-				}
-			})
-
-			beacon := New(Config{NodeID: e.NodeID()}, e, nil)
-			for i := range count {
-				if err := beacon.publishMember(uint64(i+1), NewMember().SetAddr("127.0.0.1:7380")); err != nil {
-					b.Fatal(err)
-				}
-			}
-
-			var err error
-
-			beacon.members, beacon.memberTips, err = beacon.readMembership()
-			if err != nil {
-				b.Fatal(err)
-			}
-
+			beacon := unchangedRoster(b, count)
 			b.ReportAllocs()
 			b.ResetTimer()
 

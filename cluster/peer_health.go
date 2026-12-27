@@ -39,6 +39,10 @@ type PeerHealth struct {
 	// symmetric indicates bidirectional path verification.
 	symmetric atomic.Bool
 
+	// Most recent return after an expired heartbeat. Zero while offline
+	// and for peers whose replication path has never been interrupted.
+	returned atomic.Uint64
+
 	// clock holds the per-peer measurement windows (offsets, inter-arrival)
 	// and derives RTT_min / skew / inter-arrival statistics from them.
 	clock *peerClockStats
@@ -70,9 +74,28 @@ func (ph *PeerHealth) IsReplicationTarget() bool {
 
 // PeerHealthTable maps peer node IDs to their health state.
 type PeerHealthTable struct {
-	peers           *xsync.Map[NodeId, *PeerHealth]
-	cfg             ClockConfig
-	OnPeerRecovered func(peerID NodeId) // called when a peer transitions from dead to alive
+	peers   *xsync.Map[NodeId, *PeerHealth]
+	cfg     ClockConfig
+	returns atomic.Uint64
+}
+
+// RecoveryVersion lets an acquired key skip peer selection until a path returns.
+func (t *PeerHealthTable) RecoveryVersion() uint64 { return t.returns.Load() }
+
+// RecoveredSince lists the independently interrupted paths now available.
+// Acquisition records only the version it sampled before asking for peers.
+func (t *PeerHealthTable) RecoveredSince(version uint64) []NodeId {
+	var peers []NodeId
+
+	t.peers.Range(func(id NodeId, ph *PeerHealth) bool {
+		if ph.returned.Load() > version {
+			peers = append(peers, id)
+		}
+
+		return true
+	})
+
+	return peers
 }
 
 // NewPeerHealthTable creates an empty health table. Zero-valued cfg fields
@@ -279,6 +302,7 @@ func (t *PeerHealthTable) CheckLiveness() {
 		RecordPeerLivenessTimeout(nodeID, int64(timeout))
 
 		if elapsed > timeout {
+			ph.returned.Store(0)
 			ph.alive.Store(false)
 			RecordPeerAlive(nodeID, false)
 		}

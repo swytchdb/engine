@@ -288,9 +288,6 @@ func (hm *HeartbeatManager) ProcessInboundTick(peerID NodeId, tick *ClockTick) {
 		RecordPeerClockJump(peerID)
 	}
 
-	// Detect dead→alive transition before updating state
-	wasAlive := ph.alive.Load()
-
 	ph.clock.observeTick(tick, now)
 	// An ordinary echo proves liveness only. Delayed or expired history
 	// echoes cannot advance the boundary without a matching local send.
@@ -306,20 +303,6 @@ func (hm *HeartbeatManager) ProcessInboundTick(peerID NodeId, tick *ClockTick) {
 			}
 			ph.clock.mu.Unlock()
 		}
-	}
-
-	ph.alive.Store(true)
-	RecordPeerAlive(peerID, true)
-
-	// If we receive ticks, the path is working — mark as symmetric.
-	// Hash chain based detection proved unreliable over lossy UDP with Noise.
-	ph.symmetric.Store(true)
-	RecordPeerSymmetric(peerID, true)
-
-	// Fire recovery callback on dead→alive transition
-	if !wasAlive && hm.healthTable.OnPeerRecovered != nil {
-		slog.Info("peer recovered, triggering reconvergence", "peer", peerID)
-		go hm.healthTable.OnPeerRecovered(peerID)
 	}
 
 	// Match echoes of our own ticks: the peer's observation time minus our
@@ -344,6 +327,22 @@ func (hm *HeartbeatManager) ProcessInboundTick(peerID NodeId, tick *ClockTick) {
 	// at O(peers) without cap/drop bookkeeping.
 	hm.mu.Lock()
 
+	// Publish the returning peer before its version and before announcing
+	// reachability. Otherwise a reader could cover two simultaneous returns
+	// while only one of the peers is identifiable. First contact has no gap.
+	if !ph.alive.Load() {
+		if ph.symmetric.Load() {
+			next := hm.healthTable.returns.Load() + 1
+			ph.returned.Store(next)
+			hm.healthTable.returns.Store(next)
+		}
+
+		// A tick that found the peer alive must not overwrite an expiry
+		// racing this observation without also recording the interruption.
+		ph.alive.Store(true)
+		ph.symmetric.Store(true)
+	}
+
 	obs := ObservedTick{NodeID: peerID, Seq: tick.Seq, ObservedAt: now.UnixNano()}
 	if i, found := slices.BinarySearchFunc(hm.pendingObs, peerID, compareObservedNode); found {
 		hm.pendingObs[i] = obs
@@ -351,6 +350,9 @@ func (hm *HeartbeatManager) ProcessInboundTick(peerID NodeId, tick *ClockTick) {
 		hm.pendingObs = slices.Insert(hm.pendingObs, i, obs)
 	}
 	hm.mu.Unlock()
+
+	RecordPeerAlive(peerID, true)
+	RecordPeerSymmetric(peerID, true)
 
 	st := ph.clock.snapshot()
 	if st.Primed {

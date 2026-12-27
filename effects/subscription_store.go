@@ -34,18 +34,6 @@ func (m memorySubscriptions) remove(key string) error {
 	return nil
 }
 
-func (m memorySubscriptions) keys() ([]string, error) {
-	var keys []string
-
-	m.e.subscriptions.Range(func(k string, _ *subscriptionState) bool {
-		keys = append(keys, k)
-
-		return true
-	})
-
-	return keys, nil
-}
-
 func (m memorySubscriptions) peers(_ string, ls *leafState) ([]pb.NodeID, error) {
 	if ls == nil {
 		return nil, nil

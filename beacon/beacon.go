@@ -54,15 +54,23 @@ type Config struct {
 	Cloud *cluster.CloudSync
 }
 
+type membershipPeers interface {
+	HealthTable() *cluster.PeerHealthTable
+	PeerIDs() []cluster.NodeId
+	WaitForAnyPeer(context.Context) error
+	WaitForInitialConnections(context.Context) error
+	ReplicateTo(*pb.OffsetNotify, []byte, cluster.NodeId) ([]*pb.NackNotify, error)
+	UpdateTopology(*cluster.ClusterConfig)
+}
+
 // Beacon manages cluster discovery and dynamic membership via effects.
 type Beacon struct {
 	cfg    Config
 	engine *effects.Engine
-	pm     *cluster.PeerManager
+	pm     membershipPeers
 
-	members       map[uint64]MemberInfo
-	memberTips    []effects.Tip
-	expectedPeers int // DNS-discovered non-self candidate count, set during bootstrap
+	members       map[uint64]MemberInfo // last complete routing table
+	expectedPeers int                   // DNS-discovered non-self candidate count, set during bootstrap
 	mu            sync.RWMutex
 
 	// topoRefresh coalesces "membership key changed" signals. Capacity 1: a
@@ -90,7 +98,7 @@ type Beacon struct {
 }
 
 // New creates a beacon. Call Start to begin discovery and membership.
-func New(cfg Config, engine *effects.Engine, pm *cluster.PeerManager) *Beacon {
+func New(cfg Config, engine *effects.Engine, pm membershipPeers) *Beacon {
 	if cfg.Capabilities == nil {
 		cfg.Capabilities = engine.Capabilities()
 	} else {
@@ -232,12 +240,8 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 		return err
 	}
 
-	// Phase 4: Reactive topology projection. The membership key is a normal
-	// key; the connection table is just a projection of it, rebuilt whenever
-	// the index changes (signalled via SetOnKeyChanged → NotifyMembershipChanged).
-	// No polling, and crucially no write-back: we never re-register to "fix" a
-	// stale read — a stale read is a coherence problem to solve in the engine,
-	// not paper over here.
+	// Phase 4: Maintain the connection table from ordinary membership reads.
+	// An absent local entry must never cause automatic re-registration.
 	b.wg.Go(b.topologyLoop)
 
 	// Draining only after convergence leaves bootstrap the sole membership

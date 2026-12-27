@@ -283,8 +283,8 @@ func (h *HorizonSet) makeGroupVisible(group *horizonGroup, txnID string) {
 
 // Abort removes a single entry from the horizon set without promoting it.
 // Used by flushTx when the originator decides to abort after NACK
-// processing. The bind effect is still in the local DAG and at peers;
-// reconstruct's cross-key reachability is what skips it on read.
+// processing. The bind remains in the DAG. Reconstruction uses the
+// recorded loss or the competing binds to exclude it from reads.
 //
 // Other entries in the same group are unaffected — they continue waiting
 // on their own visibility trigger (timer or explicit MakeVisible).

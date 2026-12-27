@@ -106,15 +106,18 @@ func (b *Beacon) readMember(id uint64, key string) (*pb.ReducedEffect, error) {
 }
 
 // resolveMembership also serves Cloud discovery, where the engine has no peers
-// yet. Reuse a declaration only while its immutable record key is unchanged.
-func resolveMembership(snapshot *pb.ReducedEffect, previous map[uint64]MemberInfo, exclude uint64, read func(uint64, string) (*pb.ReducedEffect, error)) (map[uint64]MemberInfo, error) {
+// yet. Only the exact immutable record referenced by the roster can be reused.
+func resolveMembership(snapshot *pb.ReducedEffect, applied map[uint64]MemberInfo, exclude uint64, read func(uint64, string) (*pb.ReducedEffect, error)) (map[uint64]MemberInfo, error) {
 	roster, err := MembershipFromSnap(snapshot)
 	if err != nil {
 		return nil, err
 	}
 
 	refs := roster.Members().Values()
-	members := make(map[uint64]MemberInfo, len(refs))
+
+	var members map[uint64]MemberInfo
+
+	unchanged := 0
 
 	for field, key := range refs {
 		id, err := strconv.ParseUint(field, 10, 64)
@@ -122,8 +125,8 @@ func resolveMembership(snapshot *pb.ReducedEffect, previous map[uint64]MemberInf
 			continue
 		}
 
-		if cached := previous[id]; cached.Key == key {
-			members[id] = cached
+		if applied[id].Key == key {
+			unchanged++
 
 			continue
 		}
@@ -145,6 +148,10 @@ func resolveMembership(snapshot *pb.ReducedEffect, previous map[uint64]MemberInf
 		}
 
 		if addr := member.Addr(); addr != "" {
+			if members == nil {
+				members = make(map[uint64]MemberInfo, len(refs))
+			}
+
 			members[id] = MemberInfo{
 				NodeID:       id,
 				Key:          key,
@@ -152,6 +159,22 @@ func resolveMembership(snapshot *pb.ReducedEffect, previous map[uint64]MemberInf
 				Capabilities: member.Capabilities().Values(),
 				Location:     member.Location().Values(),
 			}
+		}
+	}
+
+	if members == nil {
+		if unchanged == len(applied) {
+			return applied, nil
+		}
+
+		members = make(map[uint64]MemberInfo, unchanged)
+	}
+
+	// Copy unchanged declarations only when the routing table actually
+	// changes. Removed references must not survive the new snapshot.
+	for id, member := range applied {
+		if id != exclude && refs[strconv.FormatUint(id, 10)] == member.Key {
+			members[id] = member
 		}
 	}
 

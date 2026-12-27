@@ -418,8 +418,9 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 		return nil, &TxnAbortError{Stage: "certification", Reason: "recorded_loss", TxnID: ptxn.txnID, Evidence: verdicts[ptxn.txnID].snapshotTip}
 	}
 
-	// Establish priority before evaluating competing candidates. Predicate-
-	// disjoint binds can coexist regardless of the other transaction's outcome.
+	// A conflicting decision is sufficient to lose, even if another
+	// contender is still undecided. Check all verdicts before waiting on
+	// priority. Predicate-disjoint binds can coexist with either outcome.
 	for i := range candidates {
 		c := &candidates[i]
 		if c.detail.GetIsBind() {
@@ -440,8 +441,13 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 			return nil, err
 		}
 
-		if c.conflict && verdicts[c.txn].verdict == pb.Verdict_VERDICT_UNSPECIFIED {
-			return nil, ErrTxnAmbiguous
+		if c.conflict && verdicts[c.txn].verdict == pb.Verdict_WON {
+			reason := "recorded_winner"
+			if verdicts[c.txn].settledWin() {
+				reason = "settled_winner"
+			}
+
+			return nil, &TxnAbortError{Stage: "certification", Reason: reason, TxnID: ptxn.txnID, CompetingTxn: c.txn, Evidence: r(c.detail.GetRef())}
 		}
 	}
 
@@ -450,11 +456,7 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 
 	for _, c := range candidates {
 		if c.conflict {
-			reason := "fork_choice_loss"
-			if verdicts[c.txn].settledWin() {
-				reason = "settled_winner"
-			}
-			return nil, &TxnAbortError{Stage: "certification", Reason: reason, TxnID: ptxn.txnID, CompetingTxn: c.txn, Evidence: r(c.detail.GetRef())}
+			return nil, ErrTxnAmbiguous
 		}
 
 		if verdicts.adjudicated(c.txn) {
@@ -644,8 +646,9 @@ func (e *Engine) classifyNackWithOrder(order *nackOrder, ptxn *pendingTxn, key s
 			return false, "", nil // disjoint predicates — can coexist
 		}
 
-		// A settled winner defeats a conflicting newcomer regardless of hash.
-		if verdicts[theirTxnID].settledWin() {
+		// We are deciding our first outcome. Even an open win has passed
+		// its horizon. Only an independently decided branch can challenge it.
+		if verdicts[theirTxnID].verdict == pb.Verdict_WON {
 			return true, "", nil
 		}
 

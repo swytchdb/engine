@@ -197,7 +197,7 @@ func TestAncestryPeersUseKeyEvidenceAndMembership(t *testing.T) {
 	e.addPeerSubscriber(logicalAddress("k"), 11)
 	e.addPeerSubscriber(logicalAddress("k"), 14) // removed member, stale leaf subscriber
 
-	got := e.ancestryPeers(logicalAddress("k"), Tip{15, 1})
+	got := e.ancestryPeers(logicalAddress("k"), Tip{15, 1}, 0)
 	if len(got) != 2 || got[0] == got[1] || !slices.Contains([]pb.NodeID{15, 11, 12, 13}, got[0]) || !slices.Contains([]pb.NodeID{15, 11, 12, 13}, got[1]) {
 		t.Fatalf("holders = %v", got)
 	}

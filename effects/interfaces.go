@@ -156,13 +156,15 @@ type CloudReader interface {
 	MarkPending(key string)
 }
 
-// PeerRTTProvider supplies RTT estimates for subscription routing and leader selection.
+// PeerRTTProvider supplies heartbeat evidence for acquisition and routing.
 type PeerRTTProvider interface {
 	// GetRTT returns the estimated round-trip time to the given peer.
 	// Returns 0 if the peer is unknown or RTT has not been measured.
 	GetRTT(nodeID pb.NodeID) time.Duration
-	// AlivePeerIDs returns the IDs of all peers that are currently alive.
-	AlivePeerIDs() []pb.NodeID
+	// RecoveryVersion advances whenever a previously unreachable peer returns.
+	RecoveryVersion() uint64
+	// RecoveredSince reports currently available peers that returned since version.
+	RecoveredSince(version uint64) []pb.NodeID
 	// DeclaredDead requires a heartbeat expiry. Unknown peers do not qualify.
 	DeclaredDead(nodeID pb.NodeID) bool
 }

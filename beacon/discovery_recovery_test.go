@@ -11,13 +11,26 @@ import (
 
 // Reproduce the missed-write recovery path seen during the safety late-join
 // test, without depending on a scheduling race: emit while the actual engines
-// are disconnected, connect their QUIC transports, and trigger anti-entropy.
+// are disconnected, then read immediately after their QUIC path returns.
 func TestDiscoveryRecoversMissedPolicyWrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
 	source, sourcePeers := startDiscoveryPeer(t, ctx, effects.NewEngine(effects.EngineConfig{}))
 	reader, readerPeers := startDiscoveryPeer(t, ctx, effects.NewEngine(effects.EngineConfig{}))
+
+	// Deliver a last heartbeat, then let normal liveness detection expire it.
+	health := readerPeers.HealthTable()
+	readerPeers.HandleClockTick(source.NodeID(), &cluster.ClockTick{NodeID: source.NodeID(), Seq: 1, WallClock: time.Now().UnixNano()})
+
+	for !health.DeclaredDead(source.NodeID()) {
+		if ctx.Err() != nil {
+			t.Fatal("reader did not observe the interruption")
+		}
+
+		time.Sleep(time.Millisecond)
+		health.CheckLiveness()
+	}
 
 	emitSafetyTest(t, source, effects.ClusterSafetyKey, "", "unsafe", false)
 
@@ -28,29 +41,18 @@ func TestDiscoveryRecoversMissedPolicyWrite(t *testing.T) {
 
 	connectDiscoveryPeers(t, ctx, source, sourcePeers, reader, readerPeers)
 
-	// The reader already subscribed before connecting, so reads cannot trigger
-	// subscription bootstrap. No writes are emitted after connection: only the
-	// discovery reply and history fetch can make the missing value visible.
-	reader.StartAntiEntropy(3 * time.Second)
-	reader.ReconvergeAllKeys()
-
-	deadline := time.Now().Add(5 * time.Second)
-
-	for {
-		value, _, _, err = reader.GetSnapshot(effects.ClusterSafetyKey)
-		if err != nil {
-			t.Fatal(err)
+	for health.DeclaredDead(source.NodeID()) {
+		if ctx.Err() != nil {
+			t.Fatal("source did not return")
 		}
-
-		if string(value.GetScalar().GetRaw()) == "unsafe" {
-			return
-		}
-
-		if time.Now().After(deadline) {
-			t.Fatalf("discovery did not recover missed policy: got %v", value)
-		}
-
 		time.Sleep(time.Millisecond)
+	}
+
+	// No second write or polling reads. The very first acquisition must
+	// obtain the missed evidence despite the existing subscription.
+	value, _, _, err = reader.GetSnapshot(effects.ClusterSafetyKey)
+	if err != nil || string(value.GetScalar().GetRaw()) != "unsafe" {
+		t.Fatalf("first read after return: got %v, err=%v", value, err)
 	}
 }
 
@@ -65,6 +67,7 @@ func startDiscoveryPeer(t *testing.T, ctx context.Context, e *effects.Engine) (*
 
 	pm, err := cluster.NewPeerManager(&cluster.ClusterConfig{
 		NodeID: e.NodeID(), TLSPassphrase: t.Name(),
+		Clock: cluster.ClockConfig{Interval: 50 * time.Millisecond, MinTimeout: 250 * time.Millisecond},
 		Nodes: []cluster.NodeConfig{{ID: e.NodeID(), Address: "127.0.0.1:0"}},
 	}, cluster.NewEngineEffectHandler(e), cluster.NewEngineLogReader(e.EffectCache()))
 	if err != nil {
@@ -80,6 +83,8 @@ func startDiscoveryPeer(t *testing.T, ctx context.Context, e *effects.Engine) (*
 	if err := pm.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
+
+	e.SetRTTProvider(pm.HealthTable())
 
 	if err := e.Subscribe(effects.ClusterSafetyKey); err != nil {
 		t.Fatal(err)

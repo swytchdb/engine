@@ -154,7 +154,7 @@ type Runtime struct {
 // NewRuntime builds and starts the engine. If cfg.ClusterPassphrase
 // is empty the returned Runtime is single-node: just the engine,
 // ready to serve local reads/writes. If it's set, the method
-// additionally stands up the PeerManager, wires anti-entropy, and
+// additionally starts the PeerManager, supplies peer health to the engine, and
 // starts the beacon for DNS-based peer discovery.
 //
 // Callers should Stop the Runtime on shutdown. Transport code that
@@ -319,17 +319,10 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		pm.SetCDNFetcher(cfg.CDNFetcher)
 	}
 
-	// When a peer rejoins, all subscribed keys need a fresh bootstrap.
-	// Engine also uses the peer-health RTT data to pick serialization
-	// mode, so wire that alongside.
+	// Acquisition consults the heartbeat table on demand after interruptions.
 	if ht := pm.HealthTable(); ht != nil {
-		ht.OnPeerRecovered = func(peerID cluster.NodeId) {
-			engine.ReconvergeAllKeys()
-		}
 		engine.SetRTTProvider(ht)
 	}
-
-	engine.StartAntiEntropy(3 * time.Second)
 
 	// Beacon: peer discovery (DNS or cloud) + dynamic membership.
 	b := New(Config{

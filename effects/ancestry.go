@@ -130,7 +130,7 @@ func (p *VertexPool) visitAncestry(key string, stack, acquired []Tip, visit func
 // ancestryPeers uses existing subscription/filter evidence. Unknown filters
 // remain candidates. Subscription knowledge and the effect's origin override
 // negative filters; filters describe keys, not a complete history inventory.
-func (e *Engine) ancestryPeers(key string, root Tip) []pb.NodeID {
+func (e *Engine) ancestryPeers(key string, root Tip, source pb.NodeID) []pb.NodeID {
 	peers := slices.Clone(e.broadcaster.PeerIDs())
 
 	subscribers := e.PeerSubscribersInternal(key)
@@ -154,7 +154,7 @@ func (e *Engine) ancestryPeers(key string, root Tip) []pb.NodeID {
 			return true
 		}
 
-		if uint64(peer) == root[0] || slices.Contains(subscribers, peer) {
+		if peer == source || uint64(peer) == root[0] || slices.Contains(subscribers, peer) {
 			return false
 		}
 
@@ -164,15 +164,31 @@ func (e *Engine) ancestryPeers(key string, root Tip) []pb.NodeID {
 	})
 
 	rand.Shuffle(len(peers), func(i, j int) { peers[i], peers[j] = peers[j], peers[i] })
-	// A subscriber may hold no history yet. Keep the advertised effect origin
-	// in the bounded candidate set instead of randomly excluding its source.
-	if i := slices.Index(peers, pb.NodeID(root[0])); i >= 0 {
-		peers[0], peers[i] = peers[i], peers[0]
+	// Prefer a holder that just advertised this branch, then its origin.
+	// A partition can leave the origin unreachable while the holder is live.
+	for _, id := range [...]pb.NodeID{pb.NodeID(root[0]), source} {
+		if i := slices.Index(peers, id); i > 0 {
+			copy(peers[1:i+1], peers[:i])
+			peers[0] = id
+		}
 	}
 
-	peers = peers[:min(2, len(peers))]
+	if e.rttProvider != nil {
+		live := 0
 
-	return peers
+		for i, peer := range peers {
+			if !e.rttProvider.DeclaredDead(peer) {
+				peers[live], peers[i] = peers[i], peers[live]
+
+				live++
+				if live == 2 {
+					break
+				}
+			}
+		}
+	}
+
+	return peers[:min(2, len(peers))]
 }
 
 // A load only promises to make one effect resident. The stream follows the
@@ -263,11 +279,6 @@ func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip, bootst
 		return nil, err
 	}
 
-	var acquired []Tip
-	if bootstrap != nil && bootstrap.key == key {
-		acquired = bootstrap.pins
-	}
-
 	for e.effectCache.getVertex(root) == nil {
 		// CloseWithDisconnect drains registered discovery before saving
 		// the participant. It still owns the transport for this work.
@@ -287,7 +298,7 @@ func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip, bootst
 			continue
 		}
 
-		missing, err := e.downloadAncestry(fetcher, load, key, root, pins, acquired)
+		missing, err := e.downloadAncestry(fetcher, load, key, root, pins, bootstrap)
 		e.endAncestry(root, load, err)
 
 		return missing, err
@@ -296,8 +307,16 @@ func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip, bootst
 	return nil, nil
 }
 
-func (e *Engine) downloadAncestry(fetcher AncestryFetcher, load *ancestryLoad, key string, root Tip, pins *[]Tip, acquired []Tip) ([]Tip, error) {
-	peers := e.ancestryPeers(key, root)
+func (e *Engine) downloadAncestry(fetcher AncestryFetcher, load *ancestryLoad, key string, root Tip, pins *[]Tip, bootstrap *subscriptionHistory) ([]Tip, error) {
+	var acquired []Tip
+
+	var source pb.NodeID
+
+	if bootstrap != nil && bootstrap.key == key {
+		acquired, source = bootstrap.pins, bootstrap.source
+	}
+
+	peers := e.ancestryPeers(key, root, source)
 	// Receipt may have won the race with registration or peer selection.
 	if e.effectCache.getVertex(root) != nil {
 		return nil, nil

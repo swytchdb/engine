@@ -572,6 +572,31 @@ func (e *Engine) competitionOutstanding(proof *pb.BindEvidence, responded map[ui
 	return outstanding
 }
 
+// The losing origin answers for itself on the earlier win. Replies to its
+// own bind neither discharge other subscribers nor reopen the winner's wait.
+func (e *Engine) outstandingAfterLoss(source Tip) *pb.SubscriberSet {
+	eff, err := e.getEffect("", source)
+	if err != nil {
+		// The outcome is known, but we cannot attest to closure.
+		return nil
+	}
+
+	prior := eff.GetSnapshot().GetOutstandingSubscribers()
+	if prior == nil {
+		return nil
+	}
+
+	remaining := &pb.SubscriberSet{}
+
+	for _, id := range prior.GetNodeIds() {
+		if id != uint64(e.nodeID) {
+			remaining.NodeIds = append(remaining.NodeIds, id)
+		}
+	}
+
+	return remaining
+}
+
 // verdictOutstanding accounts for closure independently of retained evidence.
 // Predecessor snapshots already record their unanswered participants; carry
 // those forward even when the predecessor intentionally has no proof package.

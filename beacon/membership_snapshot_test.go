@@ -147,7 +147,7 @@ func TestMembershipObservationDoesNotCompact(t *testing.T) {
 	// history still must not make observation emit more membership effects.
 	var err error
 
-	b.members, b.memberTips, err = b.readMembership()
+	b.members, _, err = b.readMembership()
 	if err != nil {
 		t.Fatal(err)
 	}

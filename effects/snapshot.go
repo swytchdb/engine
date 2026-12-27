@@ -573,6 +573,14 @@ func (b *bootstrapCollector) wait(mode subscriptionMode) error {
 }
 
 func (e *Engine) awaitSubscription(key string, state *subscriptionState, unsafe bool, mode subscriptionMode) error {
+	if e.rttProvider != nil && e.broadcaster != nil {
+		if through := e.rttProvider.RecoveryVersion(); state.covered.Load() < through {
+			if err := e.acquireInterrupted(key, state, through); err != nil {
+				return err
+			}
+		}
+	}
+
 	select {
 	case <-state.ready:
 		if state.incomplete.Load() && !unsafe {
@@ -810,6 +818,12 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	ownedKey := e.retainKey(key)
 
 	state := &subscriptionState{ready: make(chan struct{}), ownedKey: true}
+	// Cold enrollment already contacts the holders available at its start.
+	// A return during enrollment must still be visible on the next access.
+	if e.rttProvider != nil {
+		state.covered.Store(e.rttProvider.RecoveryVersion())
+	}
+
 	state.bootstrapMu.Lock()
 	if existing, loaded := e.subscriptions.LoadOrStore(ownedKey, state); loaded {
 		state.bootstrapMu.Unlock()
@@ -1146,8 +1160,9 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 // A registered discovery owns these pins through checked publication.
 // Peers may omit overlapping transfers only for this key's projection.
 type subscriptionHistory struct {
-	key  string
-	pins []Tip
+	key    string
+	pins   []Tip
+	source pb.NodeID // holder that just advertised this frontier
 }
 
 // Admit each reconstructible advertised tip independently. Ingestion merges
