@@ -34,85 +34,15 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 )
 
-func TestHorizonDuplicatePreservesWaiters(t *testing.T) {
-	e := newHorizonTestEngine()
+func TestHorizonDuplicateAbortsOnce(t *testing.T) {
+	h := newHorizonTestEngine().horizon
 	bind := testBind([]*pb.EffectRef{{NodeId: 1, Offset: 10}}, &pb.EffectRef{NodeId: 1, Offset: 20})
-	e.horizon.Add("txn", Tip{1, 30}, bind)
-	original, _ := e.horizon.entries.Load("txn")
-	e.horizon.Add("txn", Tip{1, 30}, bind)
+	h.Add("txn", Tip{1, 30}, bind)
+	h.Add("txn", Tip{1, 30}, bind)
+	h.Abort("txn")
 
-	current, _ := e.horizon.entries.Load("txn")
-	if current != original {
-		t.Fatal("duplicate bind replaced the entry on which readers wait")
-	}
-
-	done := make(chan struct{})
-
-	go func() {
-		<-original.ready
-		close(done)
-	}()
-
-	e.horizon.MakeVisible("txn")
-
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("reader remained blocked after promotion")
-	}
-}
-
-func TestHorizonResolutionWakesAllWaiters(t *testing.T) {
-	for _, abort := range []bool{false, true} {
-		t.Run(fmt.Sprintf("abort=%t", abort), func(t *testing.T) {
-			e := newHorizonTestEngine()
-			bind := testBind([]*pb.EffectRef{{NodeId: 1, Offset: 10}}, &pb.EffectRef{NodeId: 1, Offset: 20})
-			e.horizon.Add("txn", Tip{1, 30}, bind)
-			entry, _ := e.horizon.entries.Load("txn")
-			done := make(chan struct{}, 16)
-
-			for range cap(done) {
-				go func() {
-					<-entry.ready
-
-					done <- struct{}{}
-				}()
-			}
-
-			select {
-			case <-done:
-				t.Fatal("reader passed an unresolved horizon")
-			default:
-			}
-
-			if abort {
-				e.horizon.Abort("txn")
-			} else {
-				e.horizon.MakeVisible("txn")
-			}
-
-			deadline := time.After(time.Second)
-
-			for range cap(done) {
-				select {
-				case <-done:
-				case <-deadline:
-					t.Fatal("resolution did not wake every reader")
-				}
-			}
-
-			// A redelivery gets a new wait, independent of the resolved entry.
-			e.horizon.Add("txn", Tip{1, 30}, bind)
-
-			next, _ := e.horizon.entries.Load("txn")
-			select {
-			case <-next.ready:
-				t.Fatal("new entry reused a resolved notification")
-			default:
-			}
-
-			e.horizon.Abort("txn")
-		})
+	if !h.Empty() || len(h.groups) != 0 {
+		t.Fatal("aborting a redelivered bind left a duplicate group member")
 	}
 }
 
@@ -136,7 +66,6 @@ func TestHorizonConcurrentLifecycle(t *testing.T) {
 			func() { e.horizon.MakeVisible("a") },
 			func() { e.horizon.Abort("b") },
 			func() { e.horizon.Abort("b") },
-			func() { e.horizon.WaitForClear("a").Release() },
 		} {
 			wg.Go(func() {
 				<-start

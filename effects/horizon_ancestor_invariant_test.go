@@ -26,12 +26,8 @@ package effects
 import (
 	"sort"
 	"testing"
-	"time"
 
-	"github.com/puzpuzpuz/xsync/v4"
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/crdt"
-	"github.com/swytchdb/engine/keytrie"
 )
 
 // TestReconstructIncludesDescendantBindWithInvisibleAncestor reproduces the
@@ -84,7 +80,8 @@ import (
 // refusing to include bindB (because its ancestor isn't yet visible).
 func TestReconstructIncludesDescendantBindWithInvisibleAncestor(t *testing.T) {
 	log := newSnapshotLog()
-	e := newSnapshotEngineWithHorizon(log)
+	e := newSnapshotEngine(log)
+	e.horizon = newHorizonSet(e)
 
 	const key = "el-4"
 
@@ -253,38 +250,4 @@ func bindA_pbBind(key string, consumed []Tip, newTip Tip) *pb.TransactionalBindE
 			NewTip:       toPbRef(newTip),
 		}},
 	}
-}
-
-// newSnapshotEngineWithHorizon mirrors newSnapshotEngine but also attaches a
-// HorizonSet (using fake timers so visibility decisions are explicit, not
-// timer-driven).
-func newSnapshotEngineWithHorizon(log *snapshotLog) *Engine {
-	var ec *VertexPool
-	if log != nil {
-		ec = log.effectCache
-	} else {
-		ec = newVertexPool()
-	}
-
-	e := &Engine{
-		index:             keytrie.NewCritbit[leafState](),
-		effectCache:       ec,
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-	}
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
-	e.horizon = newHorizonSet(e)
-	// Replace timer creation with a no-op so invisible binds stay invisible
-	// for the duration of the test (no fire from time.AfterFunc).
-	e.horizon.afterFunc = func(d time.Duration, f func()) *time.Timer {
-		_ = f
-		_ = d
-
-		return time.NewTimer(time.Hour)
-	}
-
-	return e
 }

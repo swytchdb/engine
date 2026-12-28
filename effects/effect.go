@@ -317,46 +317,13 @@ func (e *Engine) nextOffset() Tip {
 
 // GetLock returns a striped lock for the given key using FNV-1a hashing.
 func (e *Engine) GetLock(key string) *sync.Mutex {
-	return &e.locks[e.lockStripe(key)]
-}
-
-func (e *Engine) lockStripe(key string) uint32 {
 	hash := uint32(2166136261)
 	for i := 0; i < len(key); i++ {
 		hash ^= uint32(key[i])
 		hash *= 16777619
 	}
 
-	return hash % uint32(len(e.locks))
-}
-
-// LockKeys holds the same stripes as GetLock until the returned function
-// runs. Order by stripe, since different names can alias a mutex and even
-// lexically sorted key sets can request the same two stripes in reverse.
-func (e *Engine) LockKeys(keys []string) func() {
-	if len(keys) == 0 {
-		return func() {}
-	}
-
-	stripes := make([]uint32, len(keys))
-	for i, key := range keys {
-		stripes[i] = e.lockStripe(key)
-	}
-
-	slices.Sort(stripes)
-
-	stripes = slices.Compact(stripes)
-	for _, stripe := range stripes {
-		e.locks[stripe].Lock()
-	}
-
-	return func() {
-		for _, stripe := range slices.Backward(stripes) {
-			e.locks[stripe].Unlock()
-		}
-
-		stripes = nil
-	}
+	return &e.locks[hash%uint32(len(e.locks))]
 }
 
 type safetyMap struct {

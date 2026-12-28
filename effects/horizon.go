@@ -38,7 +38,6 @@ type horizonEntry struct {
 	group *horizonGroup
 	txnID string
 	bind  *pb.TransactionalBindEffect // immutable; owns keys and new tips
-	ready chan struct{}               // closed once under HorizonSet.mu
 }
 
 // horizonGroup tracks a group of competing Binds that share at least one
@@ -70,9 +69,6 @@ type HorizonSet struct {
 	mu      sync.Mutex                        // owns groups, entry.group, and all lifecycle mutations
 	groups  []*horizonGroup                   // all active groups
 	engine  *Engine
-
-	// Test hook: if non-nil, called instead of time.AfterFunc.
-	afterFunc func(d time.Duration, f func()) *time.Timer
 }
 
 func newHorizonSet(engine *Engine) *HorizonSet {
@@ -98,7 +94,7 @@ func (h *HorizonSet) Add(txnID string, bindOffset Tip, bind *pb.TransactionalBin
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	// A redelivered bind must not replace an entry with blocked readers.
+	// Redelivery must not add another group member for the same transaction.
 	if _, exists := h.entries.Load(txnID); exists {
 		return
 	}
@@ -149,7 +145,7 @@ func (h *HorizonSet) Add(txnID string, bindOffset Tip, bind *pb.TransactionalBin
 		h.pruneGroups()
 	}
 
-	entry := &horizonEntry{group: target, txnID: txnID, bind: bind, ready: make(chan struct{})}
+	entry := &horizonEntry{group: target, txnID: txnID, bind: bind}
 	target.entries = append(target.entries, entry)
 
 	target.bases = append(target.bases, bind)
@@ -159,28 +155,6 @@ func (h *HorizonSet) Add(txnID string, bindOffset Tip, bind *pb.TransactionalBin
 	slog.Debug("HorizonSet.Add", "txnID", txnID, "bindOffset", bindOffset,
 		"group_size", len(target.entries))
 }
-
-// HorizonWait records that WaitForClear observed a pending bind. Resolution is
-// permanent for that entry, so a waiter needs no lock or resource after waking.
-type HorizonWait struct{}
-
-// WaitForClear blocks until the bind for txnID has been resolved
-// (MakeVisible or Abort closes the entry's ready channel). Returns nil if
-// the bind is not in the invisible set — the caller may proceed without
-// waiting. The returned handle is retained for API compatibility.
-func (h *HorizonSet) WaitForClear(txnID string) *HorizonWait {
-	if entry, ok := h.entries.Load(txnID); ok {
-		<-entry.ready
-
-		return &HorizonWait{}
-	}
-
-	return nil
-}
-
-// Release is a no-op, including on nil. Kept for callers of the former lock API.
-// Deprecated: WaitForClear no longer holds a lock after returning.
-func (w *HorizonWait) Release() {}
 
 // ScheduleMakeVisible schedules visibility for txnID's group after `wait`.
 // Used by handleRemoteBind as a crash-fallback for the remote-arrival
@@ -207,7 +181,7 @@ func (h *HorizonSet) ScheduleMakeVisible(txnID string, wait time.Duration) {
 	timer := &horizonTimer{group: group}
 	group.timer = timer
 
-	fn := func() {
+	timer.Timer = time.AfterFunc(wait, func() {
 		h.mu.Lock()
 
 		// Stop may race with a callback already waiting for the lock.
@@ -218,12 +192,7 @@ func (h *HorizonSet) ScheduleMakeVisible(txnID string, wait time.Duration) {
 		}
 
 		h.makeGroupVisible(timer.group, txnID)
-	}
-	if h.afterFunc != nil {
-		timer.Timer = h.afterFunc(wait, fn)
-	} else {
-		timer.Timer = time.AfterFunc(wait, fn)
-	}
+	})
 }
 
 // MakeVisible promotes an entire group: removes all txnIDs from the invisible
@@ -253,11 +222,6 @@ func (h *HorizonSet) makeGroupVisible(group *horizonGroup, txnID string) {
 		}
 
 		h.entries.Delete(member.txnID)
-	}
-
-	// A reader waking on any member must see every competitor past horizon wait.
-	for _, member := range group.entries {
-		close(member.ready)
 	}
 
 	group.entries = nil
@@ -302,7 +266,6 @@ func (h *HorizonSet) Abort(txnID string) {
 	group.entries = shrinkSlice(slices.Delete(group.entries, i, i+1))
 
 	h.entries.Delete(entry.txnID)
-	close(entry.ready)
 	h.pruneGroups()
 
 	slog.Debug("HorizonSet.Abort", "txnID", txnID)

@@ -24,7 +24,6 @@
 package effects
 
 import (
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -50,34 +49,6 @@ func newHorizonTestEngine() *Engine {
 	e.horizon = newHorizonSet(e)
 
 	return e
-}
-
-// installFakeTimers replaces timer creation with a controllable fire function.
-func installFakeTimers(h *HorizonSet) func() {
-	var (
-		mu  sync.Mutex
-		fns []func()
-	)
-
-	h.afterFunc = func(d time.Duration, f func()) *time.Timer {
-		mu.Lock()
-
-		fns = append(fns, f)
-		mu.Unlock()
-
-		return time.NewTimer(time.Hour) // never fires
-	}
-
-	return func() {
-		mu.Lock()
-		defer mu.Unlock()
-
-		for _, f := range fns {
-			f()
-		}
-
-		fns = nil
-	}
 }
 
 func TestHorizonSet_StandaloneEngineNilHorizon(t *testing.T) {
@@ -163,7 +134,6 @@ func TestHorizonSet_AbortRemovesEntryWithoutPromotion(t *testing.T) {
 // without waiting for the crash-fallback timer.
 func TestHorizonSet_VerdictSnapshotEndsWaitEarly(t *testing.T) {
 	e := newHorizonTestEngine()
-	installFakeTimers(e.horizon) // fake timer never fires
 
 	winnerBind := testBind(
 		[]*pb.EffectRef{{NodeId: 1, Offset: 10}},
@@ -215,30 +185,6 @@ func TestHorizonSet_VerdictSnapshotIsIdempotent(t *testing.T) {
 	e.applySnapshotVerdicts(verdictEff) // must not panic
 }
 
-// ScheduleMakeVisible's timer fires MakeVisible (remote-arrival path).
-func TestHorizonSet_ScheduledTimerFiresMakesVisible(t *testing.T) {
-	e := newHorizonTestEngine()
-	fireTimer := installFakeTimers(e.horizon)
-
-	bind := testBind(
-		[]*pb.EffectRef{{NodeId: 1, Offset: 10}},
-		&pb.EffectRef{NodeId: 1, Offset: 20},
-	)
-
-	e.horizon.Add("tx1", Tip{1, 30}, bind)
-	e.horizon.ScheduleMakeVisible("tx1", 100*time.Millisecond)
-
-	if !e.horizon.IsInvisible("tx1") {
-		t.Fatal("tx1 should be invisible before timer fires")
-	}
-
-	fireTimer()
-
-	if e.horizon.IsInvisible("tx1") {
-		t.Fatal("tx1 should be visible after timer fires")
-	}
-}
-
 func TestHorizonSet_FallbackSurvivesMergeAndAbort(t *testing.T) {
 	for _, abort := range []bool{false, true} {
 		name := "merge"
@@ -264,15 +210,6 @@ func TestHorizonSet_FallbackSurvivesMergeAndAbort(t *testing.T) {
 					h.Abort("remote")
 				}
 
-				done := make(chan struct{})
-
-				go func() {
-					h.WaitForClear("local")
-					close(done)
-				}()
-
-				synctest.Wait()
-
 				if !h.IsInvisible("local") || !h.IsInvisible("bridge") {
 					t.Fatal("merged entries became visible before the fallback deadline")
 				}
@@ -281,15 +218,7 @@ func TestHorizonSet_FallbackSurvivesMergeAndAbort(t *testing.T) {
 				synctest.Wait()
 
 				if !h.Empty() {
-					// Release the waiter even when testing a broken implementation.
-					h.MakeVisible("local")
 					t.Fatal("merged group remained invisible after the original fallback deadline")
-				}
-
-				select {
-				case <-done:
-				default:
-					t.Fatal("fallback did not release the merged group's waiter")
 				}
 			})
 		})
@@ -297,55 +226,57 @@ func TestHorizonSet_FallbackSurvivesMergeAndAbort(t *testing.T) {
 }
 
 func TestHorizonSet_FallbackSurvivesSchedulingEntryAbort(t *testing.T) {
-	e := newHorizonTestEngine()
-	fireTimer := installFakeTimers(e.horizon)
-	bind := testBind([]*pb.EffectRef{{NodeId: 1, Offset: 10}}, &pb.EffectRef{NodeId: 1, Offset: 20})
-	e.horizon.Add("remote", Tip{1, 30}, bind)
-	e.horizon.Add("local", Tip{1, 40}, bind)
-	e.horizon.ScheduleMakeVisible("remote", time.Second)
-	e.horizon.Abort("remote")
-	fireTimer()
+	synctest.Test(t, func(t *testing.T) {
+		h := newHorizonTestEngine().horizon
+		bind := testBind([]*pb.EffectRef{{NodeId: 1, Offset: 10}}, &pb.EffectRef{NodeId: 1, Offset: 20})
+		h.Add("remote", Tip{1, 30}, bind)
+		h.Add("local", Tip{1, 40}, bind)
+		h.ScheduleMakeVisible("remote", time.Second)
+		h.Abort("remote")
+		time.Sleep(time.Second)
+		synctest.Wait()
 
-	if !e.horizon.Empty() {
-		t.Fatal("aborting the scheduling entry disabled the group's fallback")
-	}
+		if !h.Empty() {
+			t.Fatal("aborting the scheduling entry disabled the group's fallback")
+		}
+	})
 }
 
 func TestHorizonSet_FallbackIgnoresStoppedCallbacks(t *testing.T) {
-	e := newHorizonTestEngine()
-	h := e.horizon
+	synctest.Test(t, func(t *testing.T) {
+		h := newHorizonTestEngine().horizon
+		bind := testBind([]*pb.EffectRef{{NodeId: 1, Offset: 10}}, &pb.EffectRef{NodeId: 1, Offset: 20})
+		h.Add("remote", Tip{1, 30}, bind)
+		h.ScheduleMakeVisible("remote", time.Second)
+		first := h.groups[0].timer
+		h.ScheduleMakeVisible("remote", 2*time.Second)
+		second := h.groups[0].timer
 
-	var callbacks []func()
+		// Run the old callback as if it were already pending when Stop ran.
+		first.Reset(time.Second)
+		time.Sleep(time.Second)
+		synctest.Wait()
 
-	h.afterFunc = func(_ time.Duration, f func()) *time.Timer {
-		callbacks = append(callbacks, f)
+		if !h.IsInvisible("remote") {
+			t.Fatal("replaced timer made the group visible before the extended deadline")
+		}
 
-		return time.NewTimer(time.Hour)
-	}
-	bind := testBind([]*pb.EffectRef{{NodeId: 1, Offset: 10}}, &pb.EffectRef{NodeId: 1, Offset: 20})
-	h.Add("remote", Tip{1, 30}, bind)
-	h.ScheduleMakeVisible("remote", time.Second)
-	h.ScheduleMakeVisible("remote", 2*time.Second)
+		time.Sleep(time.Second)
+		synctest.Wait()
 
-	// A stopped timer's callback may already be waiting for the lifecycle lock.
-	callbacks[0]()
+		if !h.Empty() {
+			t.Fatal("replacement timer did not make the group visible")
+		}
 
-	if !h.IsInvisible("remote") {
-		t.Fatal("replaced timer made the group visible before the extended deadline")
-	}
+		h.Add("remote", Tip{1, 30}, bind)
+		second.Reset(time.Second)
+		time.Sleep(time.Second)
+		synctest.Wait()
 
-	callbacks[1]()
+		if !h.IsInvisible("remote") {
+			t.Fatal("completed group's timer made a redelivered transaction visible")
+		}
 
-	if !h.Empty() {
-		t.Fatal("replacement timer did not make the group visible")
-	}
-
-	h.Add("remote", Tip{1, 30}, bind)
-	callbacks[1]()
-
-	if !h.IsInvisible("remote") {
-		t.Fatal("completed group's timer made a redelivered transaction visible")
-	}
-
-	h.Abort("remote")
+		h.Abort("remote")
+	})
 }

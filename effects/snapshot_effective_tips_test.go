@@ -9,15 +9,14 @@ import (
 )
 
 func TestGetSnapshotReturnsEffectiveBindTips(t *testing.T) {
-	// TODO: Revisit during Jepsen testing when checking snapshot visibility across horizon promotion.
-	t.Skip("The snapshot read returns before horizon promotion")
-
 	synctest.Test(t, func(t *testing.T) {
-		e := newInBindReadReplayEngine(t)
+		e := newHorizonTestEngine()
+
+		e.broadcaster = &mockBroadcaster{}
 		defer closeTestEngine(t, e)
 
 		key := "k"
-		markInBindReadSubscribed(e, key)
+		preSubscribe(e, key)
 
 		base := Tip{7, 1}
 		makeEff := func(tip Tip, txn string, ts int64, deps ...Tip) *pb.Effect {
@@ -26,8 +25,11 @@ func TestGetSnapshotReturnsEffectiveBindTips(t *testing.T) {
 			return &pb.Effect{Key: []byte(key), IKey: []byte(logicalAddress(key)), NodeId: tip[0], Hlc: h, TxnId: txn, ForkChoiceHash: ComputeForkChoiceHash(pb.NodeID(tip[0]), h), Deps: toPbRefs(deps)}
 		}
 		root := makeEff(base, "", 1)
+
 		root.Kind = &pb.Effect_Data{Data: scalarInsertInt(pb.MergeRule_ADDITIVE_INT, 10)}
-		pushInBindEffect(t, e, 7, 1, root)
+		if _, err := e.HandleRemote(notifyWithFrame(base, root, wireEffect(root), nil)); err != nil {
+			t.Fatal(err)
+		}
 
 		put := func(n uint64, id string, delta int64) Tip {
 			d := makeEff(Tip{n, 2}, id, int64(20+n), base)
@@ -46,32 +48,18 @@ func TestGetSnapshotReturnsEffectiveBindTips(t *testing.T) {
 			return Tip{n, 3}
 		}
 
-		put(2, "A", 1)
-
-		type read struct {
-			value int64
-			tips  []Tip
-			err   error
-		}
-
-		get := func(ctx *Context) read {
-			state, tips, err := ctx.GetSnapshot(key)
-
-			return read{state.GetScalar().GetIntVal(), tips, err}
-		}
+		loser := put(2, "A", 1)
 
 		early := e.NewContext()
 		defer early.Abort()
 
-		result := make(chan read, 1)
-		go func() { result <- get(early) }()
+		before, earlyTips, err := early.GetSnapshot(key)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-		synctest.Wait()
-
-		select {
-		case <-result:
-			t.Fatal("read returned before horizon promotion")
-		default:
+		if value := before.GetScalar().GetIntVal(); value != 10 || !slices.Equal(earlyTips, []Tip{base}) {
+			t.Fatalf("read before promotion = %d at %v, want 10 at %v", value, earlyTips, base)
 		}
 
 		winner := put(3, "B", 2)
@@ -81,18 +69,18 @@ func TestGetSnapshotReturnsEffectiveBindTips(t *testing.T) {
 		fresh := e.NewContext()
 		defer fresh.Abort()
 
-		blocked := <-result
-		if blocked.err != nil || blocked.value != 10 || !slices.Equal(blocked.tips, []Tip{base}) {
-			t.Fatalf("blocked read = %+v, want 10 at %v", blocked, base)
+		// Promotion exposes both competitors. Only the winner contributes value.
+		current, tips, err := fresh.GetSnapshot(key)
+		if err != nil {
+			t.Fatal(err)
 		}
 
-		current := get(fresh)
-		if current.err != nil || current.value != 12 || !slices.Equal(current.tips, []Tip{winner}) {
-			t.Fatalf("fresh read = %+v, want 12 at %v", current, winner)
+		if value := current.GetScalar().GetIntVal(); value != 12 || !tipsEqual([]Tip{winner, loser}, tips) {
+			t.Fatalf("fresh read = %d at %v, want 12 at %v and %v", value, tips, winner, loser)
 		}
 
 		write := &pb.Effect{Key: []byte(key), Kind: &pb.Effect_Data{Data: scalarInsertInt(pb.MergeRule_ADDITIVE_INT, 100)}}
-		if err := early.Emit(write, blocked.tips); err != nil {
+		if err := early.Emit(write, earlyTips); err != nil {
 			t.Fatal(err)
 		}
 
