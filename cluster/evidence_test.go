@@ -1,11 +1,7 @@
 package cluster
 
 import (
-	"bytes"
-	"context"
 	"encoding/binary"
-	"io"
-	"net/http"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -78,34 +74,5 @@ func TestSnapshotEvidencePeerAndCloudTransport(t *testing.T) {
 		if err != nil || count != 1 {
 			t.Fatalf("stream walked proof ancestry: count=%d error=%v", count, err)
 		}
-	})
-	t.Run("cloud", func(t *testing.T) {
-		enc, err := effects.NewEncryptorFromIKM([]byte("snapshot-proof-test"))
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		uploader := &CloudSync{engine: source, enc: enc, keyNameKey: DeriveKeyNameKey("snapshot-proof-test")}
-
-		env, err := uploader.buildEnvelope(owner, snapshot)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		data, err := proto.Marshal(env)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		downloader := &CloudSync{enc: enc, httpClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(data))}, nil
-		})}}
-
-		wire, err := downloader.FetchFromCDN(context.Background(), ref(owner))
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		verify(t, wire)
 	})
 }

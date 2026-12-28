@@ -21,7 +21,7 @@
  * for the current set of additional permissions.
  */
 
-package cluster
+package cloud
 
 import (
 	"context"
@@ -79,7 +79,7 @@ const (
 	// key melted down for real: a proxy request-per-connection budget was
 	// spent on reconcile churn, GOAWAYing everything else on the connection.
 	cloudReconcileBatch = 256
-	// cloudBackstopTimeout caps any single cloud round-trip: GetTips (read
+	// BackstopTimeout caps any single cloud round-trip: GetTips (read
 	// consult and reconcile batches) and CDN blob fetches. Liveness is
 	// keepalive's job — both cloud connections ping, so a dead or half-open
 	// path errors out of the RPC on its own. This exists only for the case
@@ -88,7 +88,7 @@ const (
 	// treats slow as down — a cold dataplane rebuilding its store legitimately
 	// answers in seconds, and failing at 5s manufactured errors for reads that
 	// were about to succeed.
-	cloudBackstopTimeout = 60 * time.Second
+	BackstopTimeout = 60 * time.Second
 	// discoverWalkProgressInterval paces the membership-walk progress line.
 	// The walk has no overall deadline (see DiscoverMembers), and it runs
 	// before the metrics listener is up, so this log is the ONLY way to tell a
@@ -125,6 +125,7 @@ const (
 // correct reply for an effect we no longer hold.
 type CloudSync struct {
 	engine     *effects.Engine
+	version    string
 	enc        *effects.Encryptor
 	keyNameKey []byte
 	authKey    []byte
@@ -201,10 +202,10 @@ type CloudSync struct {
 	wg     sync.WaitGroup
 }
 
-// NewCloudSync derives the cloud key material from the connection secret and
+// New derives the cloud key material from the connection secret and
 // drops the secret: only the auth key (wire identity), the key-name PRF key,
 // and the payload encryption key are retained.
-func NewCloudSync(engine *effects.Engine, connectionSecret string) (*CloudSync, error) {
+func New(engine *effects.Engine, connectionSecret, version string) (*CloudSync, error) {
 	enc, err := effects.NewEncryptorFromIKM(DeriveEncryptionKey(connectionSecret))
 	if err != nil {
 		return nil, fmt.Errorf("cloud sync: derive encryption keypair: %w", err)
@@ -213,12 +214,13 @@ func NewCloudSync(engine *effects.Engine, connectionSecret string) (*CloudSync, 
 	authKey := DeriveAuthKeyBytes(DeriveCloudSecret(connectionSecret))
 	cs := &CloudSync{
 		engine:     engine,
+		version:    version,
 		enc:        enc,
 		keyNameKey: DeriveKeyNameKey(connectionSecret),
 		authKey:    authKey,
 		target:     CloudEndpoint,
 		folder:     CloudFolder(authKey),
-		httpClient: &http.Client{Timeout: cloudBackstopTimeout},
+		httpClient: &http.Client{Timeout: BackstopTimeout},
 		wake:       make(chan struct{}, 1),
 	}
 	creds := credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS13})
@@ -395,7 +397,7 @@ func (cs *CloudSync) runStream() error {
 	// inside an effect.
 	ctx := metadata.AppendToOutgoingContext(cs.ctx,
 		nodeIDMetadataKey, strconv.FormatUint(uint64(cs.engine.NodeID()), 10),
-		nodeVersionMetadataKey, Version,
+		nodeVersionMetadataKey, cs.version,
 	)
 
 	stream, err := cs.streamClient.WriteEffects(ctx)

@@ -31,7 +31,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"fmt"
 	"math/big"
 	"net"
@@ -206,12 +205,7 @@ func (s *leafSource) current() (*tls.Certificate, error) {
 // for use with DeriveCAFromPassphrase. The result is 32 random bytes encoded
 // as base64 RawURL (43 characters, no padding).
 func GeneratePassphrase() (string, error) {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return "", fmt.Errorf("failed to generate random bytes: %w", err)
-	}
-
-	return base64.RawURLEncoding.EncodeToString(b), nil
+	return GenerateConnectionSecret()
 }
 
 // deterministicReader is an io.Reader that always returns zeros.

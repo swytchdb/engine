@@ -21,7 +21,7 @@
  * for the current set of additional permissions.
  */
 
-package cluster
+package cloud
 
 import (
 	"context"
@@ -54,7 +54,7 @@ func (cs *CloudSync) FetchFromCDN(ctx context.Context, ref *pb.EffectRef) ([]byt
 		pool = cs.engine.EffectCache()
 	}
 
-	return MarshalEffectWire(eff, pool)
+	return pool.MarshalEffectWire(eff)
 }
 
 // MayHold implements effects.CloudReader: the free, no-RPC filter gate the
@@ -84,7 +84,7 @@ func (cs *CloudSync) CloudTipsInternal(ctx context.Context, key string) ([]effec
 
 	tips := cs.pendingTipsFor(key)
 
-	ctx, cancel := context.WithTimeout(ctx, cloudBackstopTimeout)
+	ctx, cancel := context.WithTimeout(ctx, BackstopTimeout)
 	defer cancel()
 
 	resp, err := cs.client.GetTips(ctx, &dp.GetTipsRequest{
@@ -224,7 +224,7 @@ func (cs *CloudSync) reconcileBatch(keys []string) {
 		byName[string(name)] = key
 	}
 
-	ctx, cancel := context.WithTimeout(cs.ctx, cloudBackstopTimeout)
+	ctx, cancel := context.WithTimeout(cs.ctx, BackstopTimeout)
 	defer cancel()
 
 	resp, err := cs.client.GetTips(ctx, &dp.GetTipsRequest{AuthKey: cs.authKey, Keys: names})

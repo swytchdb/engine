@@ -21,7 +21,7 @@
  * for the current set of additional permissions.
  */
 
-package cluster
+package cloud
 
 import (
 	"context"
@@ -61,7 +61,7 @@ func discoverySkipsTip(eff *pb.Effect) bool {
 // merely far away — an answer the caller cannot distinguish from "no members"
 // and would act on by starting solo.
 func (cs *CloudSync) DiscoverMembers(ctx context.Context, membershipKey string) (*pb.ReducedEffect, error) {
-	tipsCtx, cancel := context.WithTimeout(ctx, cloudBackstopTimeout)
+	tipsCtx, cancel := context.WithTimeout(ctx, BackstopTimeout)
 	resp, err := cs.client.GetTips(tipsCtx, &dp.GetTipsRequest{
 		AuthKey: cs.authKey,
 		Keys:    [][]byte{CloudKeyName(cs.keyNameKey, []byte(membershipKey))},

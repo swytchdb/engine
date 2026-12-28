@@ -21,10 +21,11 @@
  * for the current set of additional permissions.
  */
 
-package cluster
+package cloud
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -57,7 +58,12 @@ func deriveCloud(ikm []byte, info string) []byte {
 // as base64 RawURL (43 chars, no padding). It is the single secret a customer
 // keeps; every other cloud value derives from it and it never leaves the client.
 func GenerateConnectionSecret() (string, error) {
-	return GeneratePassphrase()
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("failed to generate random bytes: %w", err)
+	}
+
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
 // DeriveCloudSecret derives the cloud secret from the connection secret. It is a

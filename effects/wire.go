@@ -24,6 +24,7 @@
 package effects
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -152,4 +153,21 @@ func desanitizeReducedKeys(r *pb.ReducedEffect) {
 
 		r.NetRemoves = out
 	}
+}
+
+// MarshalEffectWire encodes a key-prefixed effect frame including any retained evidence.
+func (pool *VertexPool) MarshalEffectWire(eff *pb.Effect) ([]byte, error) {
+	protoData, err := pool.MarshalEffect(eff)
+	if err != nil {
+		return nil, err
+	}
+
+	key := eff.GetKey()
+	keyLen := uint32(len(key))
+	buf := make([]byte, 4+len(key)+len(protoData))
+	binary.LittleEndian.PutUint32(buf[:4], keyLen)
+	copy(buf[4:4+keyLen], key)
+	copy(buf[4+keyLen:], protoData)
+
+	return buf, nil
 }

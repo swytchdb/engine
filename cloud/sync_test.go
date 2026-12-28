@@ -21,7 +21,7 @@
  * for the current set of additional permissions.
  */
 
-package cluster
+package cloud
 
 import (
 	"bytes"
@@ -1194,6 +1194,8 @@ func TestTipGenSetRotation(t *testing.T) {
 }
 
 func TestCloudOutboxPublishesOnlyBoundProjections(t *testing.T) {
+	effects.Hooks.Reset()
+	t.Cleanup(effects.Hooks.Reset)
 	engine := effects.NewEngine(effects.EngineConfig{NodeID: 1})
 	defer func() {
 		if err := engine.Close(); err != nil {
@@ -1209,8 +1211,7 @@ func TestCloudOutboxPublishesOnlyBoundProjections(t *testing.T) {
 
 	cs := &CloudSync{engine: engine, keyNameKey: DeriveKeyNameKey("bind-outbox"), wake: make(chan struct{}, 1)}
 
-	engine.SetOnLocalEffect(cs.handleLocalEffect)
-	defer engine.SetOnLocalEffect(nil)
+	Module{engine: cs}.Register()
 
 	for _, commit := range []bool{false, true} {
 		tx := engine.NewContext()

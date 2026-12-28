@@ -1,0 +1,38 @@
+package effects
+
+import (
+	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/hooks"
+)
+
+// EffectFilter receives the requested key and tip and the previous provider's
+// result. A provider with no answer returns current unchanged.
+type EffectFilter func(engine *Engine, key string, tip Tip, current *pb.Effect) *pb.Effect
+
+// EngineHooks are shared by all engines. Register handlers before starting
+// engines. Each handler receives the engine executing the hook.
+type EngineHooks struct {
+	GetEffect            hooks.Filter[EffectFilter]
+	OnKeyAdded           hooks.Filter[func(engine *Engine, key string)]
+	OnKeyDeleted         hooks.Filter[func(engine *Engine, key string)]
+	OnKeyChanged         hooks.Filter[func(engine *Engine, key string)]
+	OnLocalEffect        hooks.Filter[func(engine *Engine, offset Tip, eff *pb.Effect)]
+	OnLocalMint          hooks.Filter[func(engine *Engine, offset Tip, eff *pb.Effect)]
+	OnPubSub             hooks.Filter[func(engine *Engine, channel, payload []byte)]
+	OnEphemeralSubscribe hooks.Filter[func(engine *Engine, subscriberNodeID uint64, routingKey []byte, unsubscribe bool)]
+}
+
+var Hooks = &EngineHooks{}
+
+// Reset clears the shared registry for tests. Call only while no engines
+// are dispatching hooks and before registering the modules under test.
+func (h *EngineHooks) Reset() {
+	*h = EngineHooks{}
+}
+
+// ApplyGetEffect asks the registered providers for a missing effect.
+func (h *EngineHooks) ApplyGetEffect(engine *Engine, key string, tip Tip) *pb.Effect {
+	return h.GetEffect.Apply(nil, func(filter EffectFilter, current *pb.Effect) *pb.Effect {
+		return filter(engine, key, tip, current)
+	})
+}

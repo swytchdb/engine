@@ -84,6 +84,24 @@ type bootstrapCollector struct {
 	err       error
 }
 
+func (e *Engine) notifyKeyAdded(key string) {
+	Hooks.OnKeyAdded.Run(func(cb func(*Engine, string)) {
+		cb(e, wireKey(key))
+	})
+	if e.OnKeyDataAdded != nil {
+		e.OnKeyDataAdded(wireKey(key))
+	}
+}
+
+func (e *Engine) notifyKeyDeleted(key string) {
+	Hooks.OnKeyDeleted.Run(func(cb func(*Engine, string)) {
+		cb(e, wireKey(key))
+	})
+	if e.OnKeyDeleted != nil {
+		e.OnKeyDeleted(wireKey(key))
+	}
+}
+
 // Engine is the central coordinator for the causal effect log.
 // The index and vertex pool synchronize their own state. Engine locks protect
 // lifecycle transitions and shared bookkeeping; Context owns command-local state.
@@ -703,6 +721,9 @@ func (e *Engine) fireLocalEffect(offset Tip, eff *pb.Effect) {
 
 func (e *Engine) fireLocalMint(offset Tip, eff *pb.Effect) {
 	e.observeTemporal(offset, eff, false)
+	Hooks.OnLocalMint.Run(func(cb func(*Engine, Tip, *pb.Effect)) {
+		cb(e, offset, eff)
+	})
 
 	e.localEffectMu.RLock()
 	defer e.localEffectMu.RUnlock()
@@ -724,6 +745,9 @@ func (e *Engine) SetOnLocalMint(hook func(Tip, *pb.Effect)) {
 
 func (e *Engine) fireLocalPublication(offset Tip, eff *pb.Effect) {
 	e.recordHistorySent(offset, eff)
+	Hooks.OnLocalEffect.Run(func(cb func(*Engine, Tip, *pb.Effect)) {
+		cb(e, offset, eff)
+	})
 
 	e.localEffectMu.RLock()
 	defer e.localEffectMu.RUnlock()
@@ -1037,6 +1061,9 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 	// one source of truth and prevents a malformed payload from claiming
 	// a different subscriber than its own origin.
 	if sub := eff.GetSubscription(); sub != nil && sub.GetEphemeral() {
+		Hooks.OnEphemeralSubscribe.Run(func(cb func(*Engine, uint64, []byte, bool)) {
+			cb(e, notify.GetOrigin().GetNodeId(), eff.GetKey(), sub.GetUnsubscribe())
+		})
 		if e.OnEphemeralSubscribe != nil {
 			e.OnEphemeralSubscribe(notify.GetOrigin().GetNodeId(), eff.GetKey(), sub.GetUnsubscribe())
 		}
@@ -1048,6 +1075,9 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 	// directly to local subscribers. Never stored, never indexed, never
 	// re-broadcast.
 	if msg := eff.GetPubsubMessage(); msg != nil {
+		Hooks.OnPubSub.Run(func(cb func(*Engine, []byte, []byte)) {
+			cb(e, msg.GetChannel(), msg.GetPayload())
+		})
 		if e.OnPubSubMessage != nil {
 			e.OnPubSubMessage(msg.GetChannel(), msg.GetPayload())
 		}
@@ -1332,9 +1362,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 			for _, kb := range bind.GetKeys() {
 				e.ownFilterAdd(string(kb.GetKey()))
 
-				if e.OnKeyDataAdded != nil {
-					e.OnKeyDataAdded(wireKey(bindKeyString(kb)))
-				}
+				e.notifyKeyAdded(bindKeyString(kb))
 			}
 		}
 	} else if data := eff.GetData(); data != nil {
@@ -1345,21 +1373,15 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 		case pb.EffectOp_INSERT_OP:
 			e.ownFilterAdd(key)
 
-			if e.OnKeyDataAdded != nil {
-				e.OnKeyDataAdded(wireKey(key))
-			}
+			e.notifyKeyAdded(key)
 		case pb.EffectOp_REMOVE_OP:
 			if len(data.GetId()) == 0 {
-				if e.OnKeyDeleted != nil {
-					e.OnKeyDeleted(wireKey(key))
-				}
+				e.notifyKeyDeleted(key)
 			} else if data.GetCollection() == pb.CollectionKind_ORDERED || data.GetCollection() == pb.CollectionKind_KEYED {
 				// Element remove on ordered/keyed collection — chain-wake
 				e.ownFilterAdd(key)
 
-				if e.OnKeyDataAdded != nil {
-					e.OnKeyDataAdded(wireKey(key))
-				}
+				e.notifyKeyAdded(key)
 			}
 		}
 	}

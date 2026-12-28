@@ -1,4 +1,4 @@
-package cluster
+package cloud
 
 import (
 	"testing"
@@ -9,7 +9,7 @@ import (
 )
 
 func TestBoundaryAuditCloudOutboxIdentity(t *testing.T) {
-	e := ancestryTestEngine(t)
+	e := cloudTestEngine(t)
 	internal := keytrie.InternalKey("main", "a")
 	application := keytrie.LogicalAddress(internal)
 	keyNameKey := DeriveKeyNameKey("boundary-audit")

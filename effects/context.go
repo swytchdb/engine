@@ -1257,14 +1257,11 @@ func (c *Context) flushNonTx(leaving bool) error {
 		// Notify after publication and any replication wait.
 		if ck.shouldNotifyData {
 			c.engine.ownFilterAdd(key)
-
-			if c.engine.OnKeyDataAdded != nil {
-				c.engine.OnKeyDataAdded(wireKey(key))
-			}
+			c.engine.notifyKeyAdded(key)
 		}
 
-		if ck.shouldNotifyDelete && c.engine.OnKeyDeleted != nil {
-			c.engine.OnKeyDeleted(wireKey(key))
+		if ck.shouldNotifyDelete {
+			c.engine.notifyKeyDeleted(key)
 		}
 
 		if t := c.engine.tier; t != nil && t.policy.requires(key) {
@@ -1769,14 +1766,11 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	for key, ck := range c.keys {
 		if ck.shouldNotifyData {
 			c.engine.ownFilterAdd(key)
-
-			if c.engine.OnKeyDataAdded != nil {
-				c.engine.OnKeyDataAdded(wireKey(key))
-			}
+			c.engine.notifyKeyAdded(key)
 		}
 
-		if ck.shouldNotifyDelete && c.engine.OnKeyDeleted != nil {
-			c.engine.OnKeyDeleted(wireKey(key))
+		if ck.shouldNotifyDelete {
+			c.engine.notifyKeyDeleted(key)
 		}
 	}
 

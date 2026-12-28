@@ -21,7 +21,7 @@
  * for the current set of additional permissions.
  */
 
-package cluster
+package cloud
 
 import (
 	"fmt"

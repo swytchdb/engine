@@ -236,9 +236,7 @@ func (h *HorizonSet) makeGroupVisible(group *horizonGroup, txnID string) {
 	for _, k := range keys {
 		h.engine.ownFilterAdd(k)
 
-		if h.engine.OnKeyDataAdded != nil {
-			h.engine.OnKeyDataAdded(wireKey(k))
-		}
+		h.engine.notifyKeyAdded(k)
 	}
 
 	slog.Debug("HorizonSet.MakeVisible", "txnID", txnID,

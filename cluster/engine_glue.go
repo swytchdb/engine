@@ -24,7 +24,6 @@
 package cluster
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -183,17 +182,5 @@ func MarshalEffectWire(eff *pb.Effect, pools ...*effects.VertexPool) ([]byte, er
 		pool = pools[0]
 	}
 
-	protoData, err := pool.MarshalEffect(eff)
-	if err != nil {
-		return nil, err
-	}
-
-	key := eff.GetKey()
-	keyLen := uint32(len(key))
-	buf := make([]byte, 4+len(key)+len(protoData))
-	binary.LittleEndian.PutUint32(buf[:4], keyLen)
-	copy(buf[4:4+keyLen], key)
-	copy(buf[4+keyLen:], protoData)
-
-	return buf, nil
+	return pool.MarshalEffectWire(eff)
 }
