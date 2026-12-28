@@ -243,7 +243,7 @@ func TestObservingNoopDoesNotOrderBinds(t *testing.T) {
 		t.Errorf("observing reader's NOOP excused its competing bind: %q", check.competingTxn)
 	}
 
-	ptxn := &pendingTxn{txnID: "reader", bindOffset: readerBind, forkChoiceHash: reader.GetForkChoiceHash(), keys: []pendingTxnKey{{key: logicalAddress("k"), newTip: observation, readOnly: true}}}
+	ptxn := &pendingTxn{txnID: "reader", bindOffset: readerBind, forkChoiceHash: reader.GetForkChoiceHash(), keys: []pendingTxnKey{{key: logicalAddress("k"), newTip: observation}}}
 	detail := nackTipDetail(writerBind, writer)
 
 	detail.BindForkChoiceHash = writer.GetForkChoiceHash()

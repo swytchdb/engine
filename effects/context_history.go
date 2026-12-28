@@ -218,7 +218,6 @@ func (c *Context) restoreKey(key string, state *contextKey) {
 
 	copyState := *state
 	copyState.notifies = slices.Clip(state.notifies)
-	copyState.elementIDs = slices.Clip(state.elementIDs)
 	copyState.subOps = slices.Clip(state.subOps)
 
 	if c.keys == nil {
@@ -349,7 +348,6 @@ func clearContextAppends(previous, after *contextKey) {
 	}
 
 	clear(after.notifies[len(before.notifies):])
-	clear(after.elementIDs[len(before.elementIDs):])
 	clear(after.subOps[len(before.subOps):])
 }
 

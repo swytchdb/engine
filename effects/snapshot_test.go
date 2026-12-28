@@ -3212,12 +3212,10 @@ func TestIsRealConflict_TransitiveReachMakesSequential(t *testing.T) {
 
 	ptxn := &pendingTxn{
 		txnID:          "txn-X",
-		txnHLC:         time.Unix(0, 70),
-		originNode:     pb.NodeID(nodeX),
 		forkChoiceHash: xHash,
 		bindOffset:     xBind,
 		keys: []pendingTxnKey{
-			{key: logicalAddress("el-1"), newTip: xData, collection: pb.CollectionKind_ORDERED},
+			{key: logicalAddress("el-1"), newTip: xData},
 		},
 	}
 

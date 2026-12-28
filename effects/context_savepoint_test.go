@@ -463,7 +463,7 @@ func TestSavepointClearsDiscardedSliceStorage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Three entries leave spare capacity in the append-backed slices.
+	// Three entries leave spare capacity in the notification slice.
 	for _, id := range []string{"a", "b", "c"} {
 		emit(id)
 	}
@@ -474,27 +474,27 @@ func TestSavepointClearsDiscardedSliceStorage(t *testing.T) {
 	emit("discarded")
 
 	notices := state.notifies[:cap(state.notifies)]
-
-	ids := state.elementIDs[:cap(state.elementIDs)]
-	if notices[3] == nil || ids[3] == nil {
+	if notices[3] == nil {
 		t.Fatal("fixture did not share append storage")
 	}
 
 	c.RestoreSavepoint(saved)
 
-	if notices[3] != nil || ids[3] != nil {
+	if notices[3] != nil {
 		t.Fatal("retained prefix still holds discarded payloads beyond its length")
 	}
 
 	emit("replacement")
+
+	replacement := c.keys[logicalAddress("key")].notifies[3]
 
 	later := c.TakeSavepoint()
 	c.RestoreSavepoint(saved)
 	emit("other")
 	c.RestoreSavepoint(later)
 
-	if got := c.keys[logicalAddress("key")].elementIDs; string(got[3]) != "replacement" {
-		t.Fatalf("later savepoint was overwritten: %q", got)
+	if got := c.keys[logicalAddress("key")].notifies[3]; got != replacement {
+		t.Fatal("later savepoint notification was overwritten")
 	}
 
 	c.Abort()

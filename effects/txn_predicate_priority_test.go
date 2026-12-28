@@ -192,7 +192,7 @@ func TestPredicateDisjointBindDoesNotRequirePriorityVerdict(t *testing.T) {
 
 				ours := &pendingTxn{txnID: binds[weak].GetTxnId(), bindOffset: r(ns[weak].GetOrigin()), forkChoiceHash: binds[weak].GetForkChoiceHash()}
 				for _, kb := range binds[weak].GetTxnBind().GetKeys() {
-					ours.keys = append(ours.keys, pendingTxnKey{key: string(kb.GetKey()), newTip: r(kb.GetNewTip()), consumedTips: fromPbRefs(kb.GetConsumedTips())})
+					ours.keys = append(ours.keys, pendingTxnKey{key: string(kb.GetKey()), newTip: r(kb.GetNewTip())})
 				}
 
 				rival := r(ns[strong].GetOrigin())

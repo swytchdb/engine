@@ -143,7 +143,7 @@ func testSnapshotConflict(t *testing.T, relation string, ourWins bool, depth int
 
 	ptxn := &pendingTxn{
 		txnID: "ours", bindOffset: ours, forkChoiceHash: ComputeForkChoiceHash(ourNode, ourHLC),
-		keys: []pendingTxnKey{{key: logicalAddress("k"), newTip: ourData, collection: pb.CollectionKind_SCALAR}},
+		keys: []pendingTxnKey{{key: logicalAddress("k"), newTip: ourData}},
 	}
 	nack := e.buildEnrichedNack(logicalAddress("k"), toPbRef(ours), []Tip{peer})
 
@@ -338,7 +338,7 @@ func TestIsRealConflictWrappedData(t *testing.T) {
 				Key: []byte("k"), NodeId: 1, Hlc: sTs(1), TxnId: tc.txn,
 				Kind: &pb.Effect_Data{Data: &pb.DataEffect{Collection: pb.CollectionKind_KEYED, Id: []byte(tc.element)}},
 			})
-			ptxn := newTestPendingTxn(pendingTxnKey{key: logicalAddress("k"), collection: pb.CollectionKind_KEYED, elementIDs: [][]byte{[]byte("a")}})
+			ptxn := newTestPendingTxn(pendingTxnKey{key: logicalAddress("k")})
 
 			for depth := range 3 {
 				nack := e.buildEnrichedNack(logicalAddress("k"), nil, []Tip{tip})

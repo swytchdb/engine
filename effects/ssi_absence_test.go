@@ -56,8 +56,8 @@ func TestSSIAbsentReadRecordsDependency(t *testing.T) {
 			}
 
 			ck := tx.keys[logicalAddress("x")]
-			if ck == nil || !ck.readOnly {
-				t.Fatalf("absent read must record a read-only dependency, got %+v", ck)
+			if ck == nil {
+				t.Fatal("absent read did not record a dependency")
 			}
 
 			noop, err := e.getEffect("x", ck.lastOffset)

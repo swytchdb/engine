@@ -27,7 +27,7 @@ func TestNackVerdictsPrecedeCandidateAncestry(t *testing.T) {
 					log := newSnapshotLog()
 					e := newSnapshotEngine(log)
 					base := log.putEffect(scalarSet("k", "base"))
-					ours := newTestPendingTxn(pendingTxnKey{key: logicalAddress("k"), newTip: base, collection: pb.CollectionKind_SCALAR})
+					ours := newTestPendingTxn(pendingTxnKey{key: logicalAddress("k"), newTip: base})
 					ours.txnID = "ours"
 					ours.bindOffset = log.putEffect(&pb.Effect{
 						Key: []byte("k"), TxnId: "ours", Deps: toPbRefs([]Tip{base}),

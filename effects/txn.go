@@ -75,9 +75,7 @@ var ErrAuthorityDropped = errors.New("authority dropped: not subscribed to this 
 // Only the flushing context decides the transaction's outcome.
 type pendingTxn struct {
 	txnID          string // transaction ID (matches TxnId on emitted effects)
-	txnHLC         time.Time
-	originNode     pb.NodeID
-	forkChoiceHash []byte           // precomputed ForkChoiceHash(originNode, txnHLC)
+	forkChoiceHash []byte
 	bindOffset     Tip              // offset of the TransactionalBindEffect
 	keys           []pendingTxnKey  // read-only after creation
 	resolved       chan struct{}    // closed after evaluation and evidence publication
@@ -86,12 +84,8 @@ type pendingTxn struct {
 }
 
 type pendingTxnKey struct {
-	key          string
-	consumedTips []Tip
-	newTip       Tip
-	readOnly     bool              // only NoopEffect on this key (phantom write detection)
-	collection   pb.CollectionKind // collection kind
-	elementIDs   [][]byte          // element IDs our tx touches on this key
+	key    string
+	newTip Tip
 }
 
 // hasWritesSince validates an observation against the current key history.

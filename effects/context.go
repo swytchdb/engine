@@ -138,12 +138,7 @@ type contextKey struct {
 	lastOffset  Tip                // most recently written effect (nodeID + offset)
 	notifies    []*pb.OffsetNotify // all notifies in emit order — every effect must be broadcast for durability
 
-	// Transaction metadata (only populated when inTx)
-	readOnly   bool              // no data or row writes on this key
-	watched    bool              // true if this key was added via WATCH (SSI fork detection in flushTx)
-	collection pb.CollectionKind // collection kind
-	elementIDs [][]byte          // element IDs touched
-	hasData    bool              // at least one DataEffect emitted
+	watched bool // replay WATCH dependencies when restoring a transaction
 
 	// Notification intent — tracks whether this key should wake blocked clients
 	shouldNotifyData   bool // an INSERT_OP was the last data-modifying op on this key
@@ -899,7 +894,6 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 		}
 
 		ck.initialTips = tips
-		ck.readOnly = c.inTx
 		// A read can stage a snapshot before BeginTx. Its dependencies
 		// remain the consumed frontier of any later bind on this key.
 		ck.consumed = consumed
@@ -941,27 +935,6 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 		}
 	}
 
-	// Track tx metadata
-	if c.inTx {
-		if data := eff.GetData(); data != nil {
-			ck.readOnly = false
-			ck.hasData = true
-
-			ck.collection = data.GetCollection()
-			if len(data.GetId()) > 0 {
-				ck.elementIDs = append(ck.elementIDs, bytes.Clone(data.GetId()))
-			}
-		}
-		// A RowWriteEffect is semantic evidence of a row-level write
-		// on this key — flip readOnly so SSI's "any concurrent write
-		// aborts" doesn't fire on write-carrying txs. The refined
-		// predicate check in admission / classifyNackTip
-		// handles conflict detection for these txs.
-		if eff.GetRowWrite() != nil {
-			ck.readOnly = false
-		}
-	}
-
 	// Value compression (--compress): swap raw values for their compressed
 	// form before the effect is owned, marshaled, cached, and broadcast —
 	// the compressed form IS the effect everywhere downstream, and readers
@@ -980,8 +953,6 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 
 	offset, notify, err := c.rawEmit(eff)
 	if err != nil {
-		clearContextAppends(before, ck)
-
 		return err
 	}
 
@@ -1431,18 +1402,13 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	pendingKeys := make([]pendingTxnKey, 0, len(c.keys))
 	for key, ck := range c.keys {
 		// Preserve the original observation even if the horizon has changed.
-		consumedTips := ck.consumed.Tips()
-
 		kb := &pb.TransactionalBindEffect_KeyBind{
 			Key:          ck.address,
-			ConsumedTips: toPbRefs(consumedTips),
+			ConsumedTips: toPbRefs(ck.consumed.Tips()),
 			NewTip:       toPbRef(ck.lastOffset),
 		}
 		bind.Keys = append(bind.Keys, kb)
-		pendingKeys = append(pendingKeys, pendingTxnKey{
-			key: key, consumedTips: consumedTips, newTip: ck.lastOffset,
-			readOnly: ck.readOnly, collection: ck.collection, elementIDs: slices.Clone(ck.elementIDs),
-		})
+		pendingKeys = append(pendingKeys, pendingTxnKey{key: key, newTip: ck.lastOffset})
 	}
 	// Sort bind.Keys by key bytes so the canonical key (bind.Keys[0])
 	// and every observer's iteration order are deterministic — c.keys
@@ -1510,8 +1476,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 	ptxn = &pendingTxn{
 		txnID:          c.txnID,
-		txnHLC:         txnHLC,
-		originNode:     c.engine.nodeID,
 		forkChoiceHash: bindHash,
 		keys:           pendingKeys,
 		resolved:       make(chan struct{}),

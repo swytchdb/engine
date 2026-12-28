@@ -52,12 +52,8 @@ func testIsRealConflict(t *testing.T, ptxn *pendingTxn, detail *pb.NackTipDetail
 }
 
 func newTestPendingTxn(keys ...pendingTxnKey) *pendingTxn {
-	txnHLC := time.Unix(0, 100)
-
 	return &pendingTxn{
-		txnHLC:         txnHLC,
-		originNode:     1,
-		forkChoiceHash: ComputeForkChoiceHash(1, timestamppb.New(txnHLC)),
+		forkChoiceHash: ComputeForkChoiceHash(1, tTs(100)),
 		bindOffset:     Tip{1, 9999},
 		keys:           keys,
 	}
@@ -65,9 +61,8 @@ func newTestPendingTxn(keys ...pendingTxnKey) *pendingTxn {
 
 func TestIsRealConflict_MetaEffect_NotConflict(t *testing.T) {
 	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:        logicalAddress("k"),
-		newTip:     Tip{1, 500},
-		collection: pb.CollectionKind_SCALAR,
+		key:    logicalAddress("k"),
+		newTip: Tip{1, 500},
 	})
 
 	detail := &pb.NackTipDetail{
@@ -85,10 +80,8 @@ func TestIsRealConflict_MetaEffect_NotConflict(t *testing.T) {
 
 func TestIsRealConflict_NonTxSameElementID_NotConflict(t *testing.T) {
 	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:        logicalAddress("k"),
-		newTip:     Tip{1, 500},
-		collection: pb.CollectionKind_KEYED,
-		elementIDs: [][]byte{[]byte("field1")},
+		key:    logicalAddress("k"),
+		newTip: Tip{1, 500},
 	})
 
 	detail := &pb.NackTipDetail{
@@ -106,10 +99,8 @@ func TestIsRealConflict_NonTxSameElementID_NotConflict(t *testing.T) {
 
 func TestIsRealConflict_DifferentElementID_NotConflict(t *testing.T) {
 	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:        logicalAddress("k"),
-		newTip:     Tip{1, 500},
-		collection: pb.CollectionKind_KEYED,
-		elementIDs: [][]byte{[]byte("field1")},
+		key:    logicalAddress("k"),
+		newTip: Tip{1, 500},
 	})
 
 	detail := &pb.NackTipDetail{
@@ -127,10 +118,8 @@ func TestIsRealConflict_DifferentElementID_NotConflict(t *testing.T) {
 
 func TestIsRealConflict_NoopKey_NonTxWriteNotConflict(t *testing.T) {
 	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:        logicalAddress("k"),
-		newTip:     Tip{1, 500},
-		readOnly:   true,
-		collection: pb.CollectionKind_SCALAR,
+		key:    logicalAddress("k"),
+		newTip: Tip{1, 500},
 	})
 
 	detail := &pb.NackTipDetail{
@@ -147,9 +136,8 @@ func TestIsRealConflict_NoopKey_NonTxWriteNotConflict(t *testing.T) {
 
 func TestIsRealConflict_NonTxDependsOnUnboundEffect_NotConflict(t *testing.T) {
 	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:        logicalAddress("k"),
-		newTip:     Tip{1, 500},
-		collection: pb.CollectionKind_SCALAR,
+		key:    logicalAddress("k"),
+		newTip: Tip{1, 500},
 	})
 
 	// Observing a pre-bind effect does not observe our commit, but an ordinary
@@ -172,10 +160,8 @@ func TestIsRealConflict_NonTxDependsOnUnboundEffect_NotConflict(t *testing.T) {
 // hash is lower than ours; otherwise we win and continue.
 func TestIsRealConflict_CompetingBind_TheirHashLower_WeAbort(t *testing.T) {
 	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:          logicalAddress("k"),
-		newTip:       Tip{1, 500},
-		consumedTips: []Tip{{1, 300}},
-		collection:   pb.CollectionKind_SCALAR,
+		key:    logicalAddress("k"),
+		newTip: Tip{1, 500},
 	})
 	// Find a (nodeID, hlc) pair whose hash sorts below ours.
 	theirNode := pb.NodeID(2)
@@ -204,10 +190,8 @@ func TestIsRealConflict_CompetingBind_TheirHashLower_WeAbort(t *testing.T) {
 
 func TestIsRealConflict_CompetingBind_OurHashLower_WeWin(t *testing.T) {
 	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:          logicalAddress("k"),
-		newTip:       Tip{1, 500},
-		consumedTips: []Tip{{1, 300}},
-		collection:   pb.CollectionKind_SCALAR,
+		key:    logicalAddress("k"),
+		newTip: Tip{1, 500},
 	})
 	// Find a (nodeID, hlc) pair whose hash sorts above ours.
 	theirNode := pb.NodeID(2)
@@ -246,9 +230,8 @@ func TestIsRealConflict_CompetingBind_OurHashLower_WeWin(t *testing.T) {
 
 func TestIsRealConflict_NonTxCompetitor_NotConflict(t *testing.T) {
 	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:        logicalAddress("k"),
-		newTip:     Tip{1, 500},
-		collection: pb.CollectionKind_SCALAR,
+		key:    logicalAddress("k"),
+		newTip: Tip{1, 500},
 	})
 
 	// Non-transactional data effect on same key
@@ -267,9 +250,8 @@ func TestIsRealConflict_NonTxCompetitor_NotConflict(t *testing.T) {
 
 func TestIsRealConflict_InProgressTx_NotConflict(t *testing.T) {
 	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:        logicalAddress("k"),
-		newTip:     Tip{1, 500},
-		collection: pb.CollectionKind_SCALAR,
+		key:    logicalAddress("k"),
+		newTip: Tip{1, 500},
 	})
 
 	// Transactional effect without a bind → in-progress, not competing yet
@@ -289,9 +271,8 @@ func TestIsRealConflict_InProgressTx_NotConflict(t *testing.T) {
 
 func TestIsRealConflict_SubscriptionEffect_NotConflict(t *testing.T) {
 	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:        logicalAddress("k"),
-		newTip:     Tip{1, 500},
-		collection: pb.CollectionKind_SCALAR,
+		key:    logicalAddress("k"),
+		newTip: Tip{1, 500},
 	})
 
 	// SubscriptionEffect: not data, not bind
@@ -309,9 +290,8 @@ func TestIsRealConflict_SubscriptionEffect_NotConflict(t *testing.T) {
 
 func TestIsRealConflict_DependsOnBindOffset_NotConflict(t *testing.T) {
 	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:        logicalAddress("k"),
-		newTip:     Tip{1, 500},
-		collection: pb.CollectionKind_SCALAR,
+		key:    logicalAddress("k"),
+		newTip: Tip{1, 500},
 	})
 
 	// Effect that depends on our bind offset → sequential

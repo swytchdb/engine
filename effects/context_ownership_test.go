@@ -65,6 +65,8 @@ func TestTransactionOwnsBorrowedElementIDs(t *testing.T) {
 
 	defer c.Abort()
 
+	var tips []Tip
+
 	id := []byte("field1")
 	for _, field := range []string{"field1", "field2"} {
 		copy(id, field)
@@ -75,12 +77,19 @@ func TestTransactionOwnsBorrowedElementIDs(t *testing.T) {
 		if err := c.Emit(eff); err != nil {
 			t.Fatal(err)
 		}
+
+		tips = append(tips, c.keys[logicalAddress("k")].lastOffset)
 	}
 
 	clear(id)
 
 	for i, want := range []string{"field1", "field2"} {
-		if got := string(c.keys[logicalAddress("k")].elementIDs[i]); got != want {
+		eff, ok := e.effectCache.Get(tips[i])
+		if !ok {
+			t.Fatalf("missing staged effect %v", tips[i])
+		}
+
+		if got := string(eff.GetData().GetId()); got != want {
 			t.Fatalf("retained element ID %d = %q, want %q after buffer reuse", i, got, want)
 		}
 	}

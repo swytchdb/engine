@@ -1268,7 +1268,7 @@ func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
 			remote, remoteBind, _ := makeBind("remote", 2, remoteStamp)
 			ptxn := &pendingTxn{
 				txnID: "local", bindOffset: localBind, forkChoiceHash: local.GetForkChoiceHash(),
-				keys:     []pendingTxnKey{{key: logicalAddress("k"), newTip: localTip, consumedTips: []Tip{base}}},
+				keys:     []pendingTxnKey{{key: logicalAddress("k"), newTip: localTip}},
 				resolved: make(chan struct{}),
 			}
 			e.pendingTxns.Store(localBind, ptxn)
@@ -1364,11 +1364,9 @@ func TestHandleNack_TransactionalKey_DefersEvaluation(t *testing.T) {
 	e := newTxnTestEngine(nil)
 
 	ptxn := &pendingTxn{
-		txnHLC:     time.Unix(0, 100),
-		originNode: 42,
 		bindOffset: Tip{42, 9999},
 		keys: []pendingTxnKey{
-			{key: logicalAddress("k"), newTip: Tip{42, 500}, collection: pb.CollectionKind_SCALAR},
+			{key: logicalAddress("k"), newTip: Tip{42, 500}},
 		},
 		resolved: make(chan struct{}),
 	}
