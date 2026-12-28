@@ -12,6 +12,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// Both the ancestry stream and the single-record fallback use load.
+// A successful stream costs one call. An unresolved boundary costs one
+// attempt via each path, even when publication has to retry.
 type cutBroadcaster struct {
 	mockBroadcaster
 
@@ -111,7 +114,7 @@ func TestFrontierCutDominanceStillResolvesBoundary(t *testing.T) {
 				t.Fatalf("boundary %v: complete=%t error=%v", failure, complete, err)
 			}
 
-			if loads != 1 {
+			if loads != 2 {
 				t.Fatalf("new history boundary %v fetched %d times", failure, loads)
 			}
 		}
@@ -203,8 +206,13 @@ func TestFrontierCutDiscoversUnrelatedRemoteHistories(t *testing.T) {
 
 	for _, node := range []uint64{7, 8} {
 		for id := range uint64(3) {
-			if got := fetched[Tip{node, id}]; got != 1 {
-				t.Fatalf("boundary %v fetched %d times, want once", Tip{node, id}, got)
+			want := 1
+			if id == 0 {
+				want++
+			} // The exhausted boundary also reaches GetEffect.
+
+			if got := fetched[Tip{node, id}]; got != want {
+				t.Fatalf("boundary %v fetched %d times, want %d", Tip{node, id}, got, want)
 			}
 		}
 	}
@@ -426,7 +434,7 @@ func TestFrontierCutAbsenceClosesBoundaryButTransportDoesNot(t *testing.T) {
 				t.Fatalf("complete=%t error=%v for %v", complete, err, failure)
 			}
 
-			if errors.Is(err, ErrCDNBlobMissing) || loads[shared] != 1 || loads[other] != 1 {
+			if errors.Is(err, ErrCDNBlobMissing) || loads[shared] != 2 || loads[other] != 2 {
 				t.Fatalf("boundary outcomes not preserved: error=%v loads=%v", err, loads)
 			}
 		})
@@ -462,8 +470,8 @@ func TestFrontierCutRetryResolvesUnavailableConnection(t *testing.T) {
 	e.installIngestedTips(logicalAddress("k"), b)
 	requireFrontier(t, e, b)
 
-	if calls != 2 {
-		t.Fatalf("loads=%d, want one in each closure attempt", calls)
+	if calls != 3 {
+		t.Fatalf("loads=%d, want failed stream, fallback and successful retry", calls)
 	}
 }
 
@@ -545,7 +553,7 @@ func TestFrontierCutSharedHistoryWorkRemainsLinear(t *testing.T) {
 			limit = 32
 		}
 
-		if after-before > limit || loads != 1 {
+		if after-before > limit || loads != 2 {
 			t.Fatalf("attempt=%d lookups=%d loads=%d", attempt, after-before, loads)
 		}
 	}
@@ -682,7 +690,7 @@ func TestFrontierCutReclaimedWhileOpening(t *testing.T) {
 			loads := 0
 			e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 				loads++
-				if tip != middle || loads > 1 {
+				if tip != middle || loads > 2 {
 					t.Fatalf("unexpected fetch %v (attempt %d)", tip, loads)
 				}
 
@@ -695,7 +703,12 @@ func TestFrontierCutReclaimedWhileOpening(t *testing.T) {
 
 			live, complete, err := op.publish(key, []Tip{separate}, true)
 
-			if !reclaimed || loads != 1 {
+			want := 1
+			if tc.reply != nil {
+				want++
+			}
+
+			if !reclaimed || loads != want {
 				t.Fatalf("reclaimed=%v fetches=%d", reclaimed, loads)
 			}
 

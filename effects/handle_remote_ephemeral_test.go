@@ -49,7 +49,7 @@ func newTestEngineForEphemeral(t *testing.T) *Engine {
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	SetTestPolicy(e, false)
 
 	return e
 }

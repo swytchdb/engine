@@ -18,7 +18,7 @@ func TestUnboundedEngineReclaimsCompactedHistory(t *testing.T) {
 	for _, key := range []string{"key", "__swytch:members"} {
 		t.Run(key, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+				e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 				defer func() { _ = e.Close() }()
 
 				for i := range 40 {

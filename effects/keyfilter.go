@@ -318,3 +318,21 @@ func (e *Engine) fetchHint(key string) FetchHint {
 
 	return PreferCDN
 }
+
+// MajorityFact supplies the executing transport's reachability view.
+func (e *Engine) MajorityFact(current bool) bool {
+	if e == nil || e.broadcaster == nil {
+		return current
+	}
+
+	return e.broadcaster.InMajorityPartition()
+}
+
+// KeyHolderFact queries peer filters for a canonical trie address.
+func (e *Engine) KeyHolderFact(key string, current bool) bool {
+	if e == nil {
+		return current
+	}
+
+	return e.clusterMaybeHasKey(key)
+}

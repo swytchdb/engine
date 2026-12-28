@@ -74,7 +74,7 @@ func TestCollectSubscriptionReportsMissingPeersAndDiscardsFailedReplies(t *testi
 	for range 2 {
 		b.started.Add(len(peers))
 
-		round := subscriptionRound{discovery: &bootstrapCollector{causal: make(chan struct{})}, unsafe: true, history: subscriptionHistory{key: key}}
+		round := subscriptionRound{discovery: &bootstrapCollector{causal: make(chan struct{})}, history: subscriptionHistory{key: key}}
 		e.collectSubscription(key, &pb.OffsetNotify{}, peers, &round)
 		e.effectCache.ReleaseEvidence(round.history.pins)
 
@@ -125,7 +125,7 @@ func TestBootstrapMissingSequenceHolder(t *testing.T) {
 				b.nackTips = toPbRefs([]Tip{older})
 			}
 
-			e, err := OpenEngine(t.Context(), EngineConfig{DataDir: t.TempDir(), NodeID: 42, DefaultMode: SafeMode, Broadcaster: b})
+			e, err := OpenEngine(t.Context(), EngineConfig{DataDir: t.TempDir(), NodeID: 42, Broadcaster: b})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -158,6 +158,54 @@ func TestBootstrapMissingSequenceHolder(t *testing.T) {
 
 			if !slices.Contains(e.index.Contains(key).Tips(), tip) {
 				t.Fatal("missing recovered holder's tip")
+			}
+		})
+	}
+}
+
+func TestSubscriptionHistoryAndEnrollment(t *testing.T) {
+	key, tip := logicalAddress("k"), Tip{7, 1}
+	for _, tc := range []struct {
+		name      string
+		history   bool
+		missing   []pb.NodeID
+		wantErr   error
+		wantRetry []Tip
+	}{
+		{"complete", true, nil, nil, nil},
+		{"missing enrollment", true, []pb.NodeID{8}, ErrBootstrapIncomplete, nil},
+		{"missing history", false, nil, ErrBootstrapIncomplete, []Tip{tip}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(restoreStorageHooks)
+
+			e := newEngineBase()
+			preSubscribe(e, "k")
+
+			var requests int
+
+			Hooks.GetEffect.Add(1, func(engine *Engine, address string, id Tip, current *pb.Effect) *pb.Effect {
+				if engine != e || address != key || id != tip {
+					t.Fatalf("unexpected request %p %q %v", engine, address, id)
+				}
+
+				requests++
+
+				if tc.history {
+					return residentCutEffect(id)
+				}
+
+				return current
+			})
+
+			round := subscriptionRound{missing: tc.missing, history: subscriptionHistory{key: key}}
+			defer func() { e.effectCache.ReleaseEvidence(round.history.pins) }()
+
+			installed := round.install(e, key, []Tip{tip})
+
+			retry, err := round.finish(e, key)
+			if requests != 1 || installed != tc.history || !errors.Is(err, tc.wantErr) || !slices.Equal(retry, tc.wantRetry) {
+				t.Fatalf("requests=%d installed=%t retry=%v err=%v", requests, installed, retry, err)
 			}
 		})
 	}

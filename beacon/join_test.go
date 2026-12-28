@@ -44,14 +44,14 @@ func TestStartWaitsForMembershipReadRecovery(t *testing.T) {
 
 func TestStartMembershipReadRetryExpires(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		b, _ := membershipWithMissingDependency(t)
+		b, probe := membershipWithMissingDependency(t)
 		defer b.Stop()
 
 		start := time.Now()
 
 		err := b.Start(t.Context())
-		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, errMembershipFetch) {
-			t.Fatalf("expected retry deadline and last fetch error, got %v", err)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errMembershipFetch) || len(probe.failed) == 0 {
+			t.Fatalf("expected retry deadline after missing membership history, got %v", err)
 		}
 
 		if elapsed := time.Since(start); elapsed != 30*time.Second {

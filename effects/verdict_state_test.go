@@ -21,7 +21,7 @@ func TestStateBearingVerdictPublication(t *testing.T) {
 	b.peerIDs = []pb.NodeID{77}
 	b.allRegionPeersReachable = true
 	e.SetBroadcaster(b)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 
 	key := logicalAddress("k")
 	e.addPeerSubscriber(key, 77)

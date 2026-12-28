@@ -51,7 +51,7 @@ func TestStateSnapshotsFollowHistoryCount(t *testing.T) {
 }
 
 func TestSnapshotThresholdIgnoresOtherBindKeys(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: SafeMode})
+	e := NewEngine(EngineConfig{})
 	defer func() { _ = e.Close() }()
 
 	keys := []string{"a", "b", "c", "d", "e", "f"}

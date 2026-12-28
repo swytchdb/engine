@@ -21,13 +21,14 @@
  * for the current set of additional permissions.
  */
 
-package effects
+package policy
 
 import (
 	"reflect"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/effects"
 )
 
 func TestSafetyGlobPrecedence(t *testing.T) {
@@ -51,21 +52,21 @@ func TestSafetyGlobPrecedence(t *testing.T) {
 		}
 	}
 
-	e := NewEngine(EngineConfig{})
+	e := effects.NewEngine(effects.EngineConfig{})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
 			t.Error(err)
 		}
 	})
-	e.UpdateSafetyRules(SafeMode, SafetyRules(modes))
+	UpdateSafetyRules(e, SafeMode, SafetyRules(modes))
 
 	for key, wantMode := range map[string]SafetyMode{
 		"sessions::a": SafeMode, "sessions::public1": UnsafeMode,
 		"sessions::public-admin": SafeMode, "literal*": SafeMode,
 		"other": UnsafeMode, ClusterSafetyKey: UnsafeMode, KeySafetyKey: UnsafeMode,
 	} {
-		if got := e.SafetyModeForKey(key); got != wantMode {
+		if got := SafetyModeForKey(e, key); got != wantMode {
 			t.Errorf("%s: %s want %s", key, got, wantMode)
 		}
 	}

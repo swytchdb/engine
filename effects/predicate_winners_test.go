@@ -162,7 +162,7 @@ func TestPredicateLocalWinners(t *testing.T) {
 
 				engines := make([]*Engine, 0, count)
 				for range count {
-					e := NewEngine(EngineConfig{DefaultMode: SafeMode})
+					e := NewEngine(EngineConfig{})
 					defer func() {
 						if err := e.Close(); err != nil {
 							t.Error(err)

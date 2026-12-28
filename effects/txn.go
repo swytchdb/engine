@@ -53,8 +53,7 @@ func (*TxnAbortError) Unwrap() error { return ErrTxnAborted }
 // this as a definite abort or automatically retry the transaction.
 var ErrTxnAmbiguous = errors.New("transaction outcome unknown; commit may have occurred")
 
-// ErrRegionPartitioned is returned by Flush in SafeMode when not all
-// same-region peers are reachable.
+// ErrRegionPartitioned indicates insufficient regional connectivity.
 var ErrRegionPartitioned = errors.New("region partitioned: not all same-region peers are reachable")
 
 // ErrBootstrapIncomplete is returned by ensureSubscribed when the bootstrap

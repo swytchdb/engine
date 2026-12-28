@@ -17,7 +17,7 @@ import (
 func testEngine(t testing.TB) *effects.Engine {
 	t.Helper()
 
-	e := effects.NewEngine(effects.EngineConfig{DefaultMode: effects.SafeMode})
+	e := effects.NewEngine(effects.EngineConfig{})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {

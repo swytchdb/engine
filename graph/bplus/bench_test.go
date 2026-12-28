@@ -104,7 +104,7 @@ func BenchmarkBPlusRead(b *testing.B) {
 func benchmarkReadFixture(t testing.TB, entries int, build string) (*effects.Engine, *Tree, [][]byte, []byte) {
 	t.Helper()
 
-	e := effects.NewEngine(effects.EngineConfig{DefaultMode: effects.SafeMode})
+	e := effects.NewEngine(effects.EngineConfig{})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {

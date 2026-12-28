@@ -8,10 +8,11 @@ import (
 	"time"
 
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/modules/policy"
 )
 
 func TestRuntimeRestartsWithInvalidSafetyConfiguration(t *testing.T) {
-	for _, key := range []string{effects.ClusterSafetyKey, effects.KeySafetyKey} {
+	for _, key := range []string{policy.ClusterSafetyKey, policy.KeySafetyKey} {
 		t.Run(key, func(t *testing.T) {
 			dir := t.TempDir()
 
@@ -25,11 +26,11 @@ func TestRuntimeRestartsWithInvalidSafetyConfiguration(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			emitSafetyTest(t, e, effects.ClusterSafetyKey, "", "unsafe", false)
-			emitSafetyTest(t, e, effects.KeySafetyKey, "sessions::*", "unsafe", false)
+			emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "unsafe", false)
+			emitSafetyTest(t, e, policy.KeySafetyKey, "sessions::*", "unsafe", false)
 
 			field := ""
-			if key == effects.KeySafetyKey {
+			if key == policy.KeySafetyKey {
 				field = "sessions::*"
 			}
 
@@ -51,32 +52,32 @@ func TestRuntimeRestartsWithInvalidSafetyConfiguration(t *testing.T) {
 			})
 
 			for _, applicationKey := range []string{"other", "sessions::a"} {
-				if got := rt.Engine.SafetyModeForKey(applicationKey); got != effects.SafeMode {
+				if got := policy.SafetyModeForKey(rt.Engine, applicationKey); got != policy.SafeMode {
 					t.Fatalf("startup policy for %s = %s, want safe", applicationKey, got)
 				}
 			}
 
 			// A correction to the restored key must resume normal policy updates.
 			emitSafetyTest(t, rt.Engine, key, field, "unsafe", false)
-			waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.UnsafeMode, "sessions::a": effects.UnsafeMode})
+			waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.UnsafeMode})
 		})
 	}
 }
 
 func TestRuntimeJoinsWithInvalidSafetyConfiguration(t *testing.T) {
 	for _, async := range []bool{false, true} {
-		for _, key := range []string{effects.ClusterSafetyKey, effects.KeySafetyKey} {
+		for _, key := range []string{policy.ClusterSafetyKey, policy.KeySafetyKey} {
 			t.Run(fmt.Sprintf("async=%t/%s", async, key), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 				defer cancel()
 
 				first, address := startInvalidSafetyRuntimeTest(t, ctx, "", false)
-				emitSafetyTest(t, first.Engine, effects.ClusterSafetyKey, "", "unsafe", false)
-				emitSafetyTest(t, first.Engine, effects.KeySafetyKey, "sessions::*", "unsafe", false)
-				waitSafetyTest(t, first.Engine, map[string]effects.SafetyMode{"other": effects.UnsafeMode, "sessions::a": effects.UnsafeMode})
+				emitSafetyTest(t, first.Engine, policy.ClusterSafetyKey, "", "unsafe", false)
+				emitSafetyTest(t, first.Engine, policy.KeySafetyKey, "sessions::*", "unsafe", false)
+				waitSafetyTest(t, first.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.UnsafeMode})
 
 				field := ""
-				if key == effects.KeySafetyKey {
+				if key == policy.KeySafetyKey {
 					field = "sessions::*"
 				}
 
@@ -96,7 +97,7 @@ func TestRuntimeJoinsWithInvalidSafetyConfiguration(t *testing.T) {
 				}
 
 				for _, rt := range []*Runtime{first, second} {
-					waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.SafeMode, "sessions::a": effects.SafeMode})
+					waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.SafeMode, "sessions::a": policy.SafeMode})
 				}
 
 				// Defaults alone cannot prove that an async join kept its watcher.
@@ -104,7 +105,7 @@ func TestRuntimeJoinsWithInvalidSafetyConfiguration(t *testing.T) {
 				emitSafetyTest(t, first.Engine, key, field, "unsafe", false)
 
 				for _, rt := range []*Runtime{first, second} {
-					waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.UnsafeMode, "sessions::a": effects.UnsafeMode})
+					waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.UnsafeMode})
 				}
 			})
 		}

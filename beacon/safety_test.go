@@ -10,6 +10,7 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/modules/policy"
 )
 
 func emitSafetyTest(t *testing.T, e *effects.Engine, key, field, value string, remove bool) {
@@ -36,17 +37,17 @@ func emitSafetyTest(t *testing.T, e *effects.Engine, key, field, value string, r
 	}
 }
 
-func waitSafetyTest(t *testing.T, e *effects.Engine, want map[string]effects.SafetyMode) {
+func waitSafetyTest(t *testing.T, e *effects.Engine, want map[string]policy.SafetyMode) {
 	t.Helper()
 
 	deadline := time.Now().Add(3 * time.Second)
 
 	for {
 		match := true
-		got := make(map[string]effects.SafetyMode, len(want))
+		got := make(map[string]policy.SafetyMode, len(want))
 
 		for key, mode := range want {
-			got[key] = e.SafetyModeForKey(key)
+			got[key] = policy.SafetyModeForKey(e, key)
 			if got[key] != mode {
 				match = false
 			}
@@ -72,8 +73,8 @@ func TestSafetyWatcherLoadsAndTracksOrdinaryEffects(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	emitSafetyTest(t, e, effects.ClusterSafetyKey, "", "unsafe", false)
-	emitSafetyTest(t, e, effects.KeySafetyKey, "sessions::*", "safe", false)
+	emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "unsafe", false)
+	emitSafetyTest(t, e, policy.KeySafetyKey, "sessions::*", "safe", false)
 
 	w := newSafetyWatcher(e)
 	if err := w.start(t.Context()); err != nil {
@@ -81,25 +82,25 @@ func TestSafetyWatcherLoadsAndTracksOrdinaryEffects(t *testing.T) {
 	}
 	defer w.stop()
 
-	waitSafetyTest(t, e, map[string]effects.SafetyMode{"other": effects.UnsafeMode, "sessions::a": effects.SafeMode})
-	emitSafetyTest(t, e, effects.KeySafetyKey, "sessions::a", "unsafe", false)
-	waitSafetyTest(t, e, map[string]effects.SafetyMode{"sessions::a": effects.UnsafeMode, "sessions::b": effects.SafeMode})
-	emitSafetyTest(t, e, effects.KeySafetyKey, "sessions::a", "", true)
-	waitSafetyTest(t, e, map[string]effects.SafetyMode{"sessions::a": effects.SafeMode})
-	emitSafetyTest(t, e, effects.KeySafetyKey, "", "", true)
-	waitSafetyTest(t, e, map[string]effects.SafetyMode{"sessions::a": effects.UnsafeMode})
-	emitSafetyTest(t, e, effects.ClusterSafetyKey, "", "", true)
-	waitSafetyTest(t, e, map[string]effects.SafetyMode{"other": effects.SafeMode, "sessions::a": effects.SafeMode})
+	waitSafetyTest(t, e, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.SafeMode})
+	emitSafetyTest(t, e, policy.KeySafetyKey, "sessions::a", "unsafe", false)
+	waitSafetyTest(t, e, map[string]policy.SafetyMode{"sessions::a": policy.UnsafeMode, "sessions::b": policy.SafeMode})
+	emitSafetyTest(t, e, policy.KeySafetyKey, "sessions::a", "", true)
+	waitSafetyTest(t, e, map[string]policy.SafetyMode{"sessions::a": policy.SafeMode})
+	emitSafetyTest(t, e, policy.KeySafetyKey, "", "", true)
+	waitSafetyTest(t, e, map[string]policy.SafetyMode{"sessions::a": policy.UnsafeMode})
+	emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "", true)
+	waitSafetyTest(t, e, map[string]policy.SafetyMode{"other": policy.SafeMode, "sessions::a": policy.SafeMode})
 }
 
 func TestSafetyWatcherInvalidConfigurationUsesDefaults(t *testing.T) {
 	for _, tc := range []struct {
 		name, key, field, value string
 	}{
-		{"cluster mode", effects.ClusterSafetyKey, "", "typo"},
-		{"cluster type", effects.ClusterSafetyKey, "mode", "unsafe"},
-		{"override mode", effects.KeySafetyKey, "bad:*", "typo"},
-		{"override type", effects.KeySafetyKey, "", "unsafe"},
+		{"cluster mode", policy.ClusterSafetyKey, "", "typo"},
+		{"cluster type", policy.ClusterSafetyKey, "mode", "unsafe"},
+		{"override mode", policy.KeySafetyKey, "bad:*", "typo"},
+		{"override type", policy.KeySafetyKey, "", "unsafe"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := effects.NewEngine(effects.EngineConfig{})
@@ -111,8 +112,8 @@ func TestSafetyWatcherInvalidConfigurationUsesDefaults(t *testing.T) {
 			})
 
 			w := newSafetyWatcher(e)
-			emitSafetyTest(t, e, effects.ClusterSafetyKey, "", "unsafe", false)
-			emitSafetyTest(t, e, effects.KeySafetyKey, "sessions::*", "unsafe", false)
+			emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "unsafe", false)
+			emitSafetyTest(t, e, policy.KeySafetyKey, "sessions::*", "unsafe", false)
 
 			if err := w.refresh(); err != nil {
 				t.Fatal(err)
@@ -127,13 +128,13 @@ func TestSafetyWatcherInvalidConfigurationUsesDefaults(t *testing.T) {
 
 			// Neither a previous policy nor the valid sibling key may leave
 			// application keys unsafe. Internal keys retain their exception.
-			want := map[string]effects.SafetyMode{
-				"other": effects.SafeMode, "sessions::a": effects.SafeMode,
-				"bad:a": effects.SafeMode, effects.ClusterSafetyKey: effects.UnsafeMode,
-				effects.KeySafetyKey: effects.UnsafeMode,
+			want := map[string]policy.SafetyMode{
+				"other": policy.SafeMode, "sessions::a": policy.SafeMode,
+				"bad:a": policy.SafeMode, policy.ClusterSafetyKey: policy.UnsafeMode,
+				policy.KeySafetyKey: policy.UnsafeMode,
 			}
 			for key, mode := range want {
-				if got := e.SafetyModeForKey(key); got != mode {
+				if got := policy.SafetyModeForKey(e, key); got != mode {
 					t.Fatalf("fallback policy for %s = %s, want %s", key, got, mode)
 				}
 			}
@@ -145,11 +146,11 @@ func TestSafetyWatcherInvalidConfigurationUsesDefaults(t *testing.T) {
 
 			// Repair both keys after startup. The subscription worker must
 			// still be alive and apply the repaired policy.
-			emitSafetyTest(t, e, effects.ClusterSafetyKey, "", "", true)
-			emitSafetyTest(t, e, effects.KeySafetyKey, "", "", true)
-			emitSafetyTest(t, e, effects.ClusterSafetyKey, "", "unsafe", false)
-			emitSafetyTest(t, e, effects.KeySafetyKey, "sessions::*", "safe", false)
-			waitSafetyTest(t, e, map[string]effects.SafetyMode{"other": effects.UnsafeMode, "sessions::a": effects.SafeMode})
+			emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "", true)
+			emitSafetyTest(t, e, policy.KeySafetyKey, "", "", true)
+			emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "unsafe", false)
+			emitSafetyTest(t, e, policy.KeySafetyKey, "sessions::*", "safe", false)
+			waitSafetyTest(t, e, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.SafeMode})
 		})
 	}
 }
@@ -165,16 +166,16 @@ func TestStandaloneRuntimeWatchesSafetyKeys(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	emitSafetyTest(t, rt.Engine, effects.ClusterSafetyKey, "", "unsafe", false)
-	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.UnsafeMode})
-	emitSafetyTest(t, rt.Engine, effects.ClusterSafetyKey, "", "typo", false)
-	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.SafeMode})
-	emitSafetyTest(t, rt.Engine, effects.ClusterSafetyKey, "", "unsafe", false)
-	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.UnsafeMode})
-	emitSafetyTest(t, rt.Engine, effects.KeySafetyKey, "sessions::*", "typo", false)
-	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.SafeMode, "sessions::a": effects.SafeMode})
-	emitSafetyTest(t, rt.Engine, effects.KeySafetyKey, "sessions::*", "safe", false)
-	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.UnsafeMode, "sessions::a": effects.SafeMode})
+	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "unsafe", false)
+	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode})
+	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "typo", false)
+	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.SafeMode})
+	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "unsafe", false)
+	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode})
+	emitSafetyTest(t, rt.Engine, policy.KeySafetyKey, "sessions::*", "typo", false)
+	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.SafeMode, "sessions::a": policy.SafeMode})
+	emitSafetyTest(t, rt.Engine, policy.KeySafetyKey, "sessions::*", "safe", false)
+	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.SafeMode})
 }
 
 func TestSafetyWatcherRefreshDoesNotEmitCompaction(t *testing.T) {
@@ -187,7 +188,7 @@ func TestSafetyWatcherRefreshDoesNotEmitCompaction(t *testing.T) {
 	})
 
 	for range 20 {
-		emitSafetyTest(t, e, effects.ClusterSafetyKey, "", "unsafe", false)
+		emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "unsafe", false)
 	}
 
 	w := newSafetyWatcher(e)
@@ -252,24 +253,24 @@ func TestRuntimeSafetySubscriptionsAndLateJoin(t *testing.T) {
 	second, _ := start(address)
 	// Both policies were absent when these nodes started. Only the watcher
 	// subscribes: do not read the backing keys to make propagation happen.
-	emitSafetyTest(t, second.Engine, effects.ClusterSafetyKey, "", "unsafe", false)
-	emitSafetyTest(t, second.Engine, effects.KeySafetyKey, "sessions::*", "safe", false)
+	emitSafetyTest(t, second.Engine, policy.ClusterSafetyKey, "", "unsafe", false)
+	emitSafetyTest(t, second.Engine, policy.KeySafetyKey, "sessions::*", "safe", false)
 
-	want := map[string]effects.SafetyMode{"other": effects.UnsafeMode, "sessions::a": effects.SafeMode}
+	want := map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.SafeMode}
 	waitSafetyTest(t, first.Engine, want)
 	waitSafetyTest(t, second.Engine, want)
 
 	third, _ := start(address)
 	for key, mode := range want {
-		if got := third.Engine.SafetyModeForKey(key); got != mode {
+		if got := policy.SafetyModeForKey(third.Engine, key); got != mode {
 			t.Fatalf("startup policy for %s = %s, want %s", key, got, mode)
 		}
 	}
 
-	emitSafetyTest(t, first.Engine, effects.ClusterSafetyKey, "", "safe", false)
-	emitSafetyTest(t, first.Engine, effects.KeySafetyKey, "sessions::*", "unsafe", false)
+	emitSafetyTest(t, first.Engine, policy.ClusterSafetyKey, "", "safe", false)
+	emitSafetyTest(t, first.Engine, policy.KeySafetyKey, "sessions::*", "unsafe", false)
 
 	for _, rt := range []*Runtime{first, second, third} {
-		waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.SafeMode, "sessions::a": effects.UnsafeMode})
+		waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.SafeMode, "sessions::a": policy.UnsafeMode})
 	}
 }

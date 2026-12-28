@@ -2,14 +2,13 @@
 package cluster
 
 import (
-	"errors"
 	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/modules/policy"
 )
 
 func TestHeartbeatTracksIndependentInterruptions(t *testing.T) {
@@ -71,7 +70,7 @@ func TestHeartbeatTracksIndependentInterruptions(t *testing.T) {
 // Separate heartbeat delivery from real QUIC requests so the first acquisition
 // sees two independent returns without relying on the transport's timing.
 func TestAcquisitionAfterIndependentReturns(t *testing.T) {
-	nodes := bootstrapNodes(t, 5, effects.UnsafeMode)
+	nodes := bootstrapNodes(t, 5, policy.UnsafeMode)
 	a, b, c, d, other := nodes[0], nodes[1], nodes[2], nodes[3], nodes[4]
 
 	const key = "counter"
@@ -134,10 +133,14 @@ func TestAcquisitionAfterIndependentReturns(t *testing.T) {
 		t.Fatalf("warm read started more work: %v -> %v", after, got)
 	}
 
+	// Discovery already supplied a valid frontier. A failed ancestry stream
+	// can be repaired from the single-effect provider in the same read.
+	beforeSingle := c.link.singleFetches.Load()
 	c.link.failNextFetch.Store(true)
+	c.assertValue(t, "later", 9)
 
-	if _, _, _, err := c.GetSnapshot("later"); !errors.Is(err, effects.ErrBootstrapIncomplete) {
-		t.Fatalf("interrupted ancestry fetch: %v", err)
+	if c.link.singleFetches.Load() <= beforeSingle {
+		t.Fatal("expected single-effect fallback")
 	}
 
 	if got := c.traffic(); got != [4]int64{0, 0, 3, 3} {
@@ -147,7 +150,7 @@ func TestAcquisitionAfterIndependentReturns(t *testing.T) {
 	c.assertValue(t, "later", 9)
 	c.assertValue(t, "later", 9)
 
-	if got := c.traffic(); got != [4]int64{0, 0, 4, 4} {
-		t.Fatalf("expected one retry on next access: %v", got)
+	if got := c.traffic(); got != [4]int64{0, 0, 3, 3} {
+		t.Fatalf("repeated discovery after successful fallback: %v", got)
 	}
 }

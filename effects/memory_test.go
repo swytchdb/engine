@@ -91,7 +91,7 @@ func TestMemoryPacing(t *testing.T) {
 
 func TestMemoryPacingAfterPublication(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+		e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 		stopMemoryGovernorForTest(e)
 
 		t.Cleanup(func() {
@@ -142,7 +142,7 @@ func TestMemoryPacingAfterPublication(t *testing.T) {
 }
 
 func TestMemoryEvictionStopsWithoutGC(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 	stopMemoryGovernorForTest(e)
 
 	t.Cleanup(func() {
@@ -226,7 +226,7 @@ func TestMemoryRuntimeFootprintDoesNotBlockWrites(t *testing.T) {
 		debug.SetGCPercent(previousGC)
 	})
 
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode, MemoryLimit: 32 << 20})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules(), MemoryLimit: 32 << 20})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -471,7 +471,7 @@ func TestMemoryDoesNotEvictBelowConfiguredBudget(t *testing.T) {
 
 	const budget = int64(32 << 20)
 
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode, MemoryLimit: budget})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules(), MemoryLimit: budget})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {

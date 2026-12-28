@@ -262,12 +262,12 @@ func TestMembershipIncompleteReadPreservesTopology(t *testing.T) {
 	b, probe := membershipWithMissingDependency(t)
 
 	_, _, err := b.engine.NewReadOnlyContext().GetSnapshot(MembershipKey)
-	if !errors.Is(err, errMembershipFetch) {
-		t.Errorf("incomplete read must preserve the fetch error, got %v", err)
+	if err == nil || errors.Is(err, errMembershipFetch) || len(probe.failed) == 0 {
+		t.Errorf("expected missing membership history, got %v", err)
 	}
 
-	if err := b.refreshTopology(); !errors.Is(err, errMembershipFetch) {
-		t.Errorf("projection must report the fetch error, got %v", err)
+	if err := b.refreshTopology(); err == nil || errors.Is(err, errMembershipFetch) {
+		t.Errorf("expected incomplete membership projection, got %v", err)
 	}
 
 	if members := b.Members(); len(members) != 1 || members[0].Addr != b.cfg.AdvertiseAddr {

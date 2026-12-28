@@ -37,8 +37,8 @@ import (
 func BenchmarkTemporalEngine(b *testing.B) {
 	for _, workload := range []string{"CachedLocal", "CachedRemote", "ContextSnapshot", "ContextWrite", "ContextWriteBind"} {
 		b.Run(workload, func(b *testing.B) {
-			e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
-			source := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+			e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
+			source := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 			b.Cleanup(func() {
 				if err := source.Close(); err != nil {

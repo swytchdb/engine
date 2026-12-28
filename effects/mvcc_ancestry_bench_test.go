@@ -13,7 +13,7 @@ import (
 func BenchmarkMVCCCompletedBindRead(b *testing.B) {
 	for _, width := range []int{1, 16, 64, 256, 1024} {
 		b.Run(fmt.Sprintf("Keys%d", width), func(b *testing.B) {
-			e := NewEngine(EngineConfig{DefaultMode: SafeMode})
+			e := NewEngine(EngineConfig{})
 
 			b.Cleanup(func() {
 				if err := e.Close(); err != nil {

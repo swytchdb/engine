@@ -43,7 +43,7 @@ func TestMemoryUnrelatedHeapDoesNotEvict(t *testing.T) {
 		debug.SetGCPercent(previousGC)
 	})
 
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode, MemoryLimit: 32 << 20})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules(), MemoryLimit: 32 << 20})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {

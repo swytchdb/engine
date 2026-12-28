@@ -342,7 +342,7 @@ func TestPendingHistoryReclaimsOnAbortAndFailedFlush(t *testing.T) {
 					t.Fatalf("flush: %v", err)
 				}
 			case "preflight":
-				e.safety.Store(&safetyMap{defaultMode: SafeMode})
+				SetTestPolicy(e, true)
 				e.broadcaster = &mockBroadcaster{}
 
 				if err := c.Flush(); !errors.Is(err, ErrRegionPartitioned) {

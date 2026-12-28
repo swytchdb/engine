@@ -262,7 +262,7 @@ func TestReplayDuringFailedAcquisition(t *testing.T) {
 			t.Run(fmt.Sprintf("bootstrap=%t/overlap=%t", bootstrap, overlap), func(t *testing.T) {
 				out := &replayPeer{sent: make(chan *pb.OffsetNotify, 8)}
 
-				a := NewEngine(EngineConfig{DefaultMode: UnsafeMode, Broadcaster: out})
+				a := NewEngine(EngineConfig{Modules: TestPermissiveModules(), Broadcaster: out})
 				defer closeTestEngine(t, a)
 
 				writer := a.NewContext()
@@ -292,7 +292,7 @@ func TestReplayDuringFailedAcquisition(t *testing.T) {
 				}
 				wire := &replayPeer{source: a, started: make(chan struct{}), release: make(chan struct{})}
 
-				b := NewEngine(EngineConfig{Broadcaster: wire, DefaultMode: SafeMode})
+				b := NewEngine(EngineConfig{Broadcaster: wire})
 				defer closeTestEngine(t, b)
 				defer func() {
 					select {

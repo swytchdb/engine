@@ -232,7 +232,7 @@ func TestReadOnlyHitSubscribes(t *testing.T) {
 func TestReadOnlyMinorityDoesNotFreeMiss(t *testing.T) {
 	bc := &mockBroadcaster{peerIDs: []pb.NodeID{2, 3}, allRegionPeersReachable: false}
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 
 	ctx := e.NewReadOnlyContext()
 

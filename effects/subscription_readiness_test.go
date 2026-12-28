@@ -57,7 +57,7 @@ func TestAsyncSubscriptionRequiresDiscoveryBeforeCommit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := &gatedBootstrapBroadcaster{peerIDs: []pb.NodeID{2}, allRegionPeersReachable: true, gate: make(chan struct{})}
 		e := newTestEngine(b)
-		e.safety.Store(&safetyMap{defaultMode: SafeMode})
+		SetTestPolicy(e, true)
 
 		c := e.NewContext()
 		if err := e.ensureSubscribed(logicalAddress("fresh")); err != nil {
@@ -131,7 +131,7 @@ func TestAsyncSubscriptionUpgradePropagatesPartition(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := &gatedBootstrapBroadcaster{peerIDs: []pb.NodeID{2}, allRegionPeersReachable: true, gate: make(chan struct{})}
 		e := newTestEngine(b)
-		e.safety.Store(&safetyMap{defaultMode: SafeMode})
+		SetTestPolicy(e, true)
 
 		if err := e.ensureSubscribed(logicalAddress("fresh")); err != nil {
 			t.Fatal(err)

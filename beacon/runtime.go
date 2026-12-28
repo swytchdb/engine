@@ -174,7 +174,6 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		NodeID:             pb.NewNodeID(),
 		Capabilities:       cfg.Capabilities,
 		Location:           cfg.Location,
-		DefaultMode:        effects.SafeMode,
 		MemoryLimit:        cfg.MemoryLimit,
 		MemoryLimitPercent: cfg.MemoryLimitPercent,
 		CompressValues:     cfg.CompressValues,

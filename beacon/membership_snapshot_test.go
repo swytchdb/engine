@@ -11,6 +11,7 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/modules/policy"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -121,8 +122,8 @@ func testMembershipSnapshotUpdatesTopology(t *testing.T, path string) {
 	}
 
 	// Membership and policy observers share the index-change hook.
-	emitSafetyTest(t, rt.Engine, effects.ClusterSafetyKey, "", "unsafe", false)
-	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"ordinary": effects.UnsafeMode})
+	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "unsafe", false)
+	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"ordinary": policy.UnsafeMode})
 }
 
 func TestMembershipObservationDoesNotCompact(t *testing.T) {

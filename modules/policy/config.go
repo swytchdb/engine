@@ -21,7 +21,7 @@
  * for the current set of additional permissions.
  */
 
-package effects
+package policy
 
 import (
 	"cmp"
@@ -30,6 +30,20 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
+
+// SafetyMode determines write behavior during network partitions.
+type SafetyMode int
+
+const (
+	SafeMode   SafetyMode = iota // requires a regional majority for transaction admission
+	UnsafeMode                   // permits partitioned operation
+)
+
+// KeyRangeRule maps a key pattern to a safety mode.
+type KeyRangeRule struct {
+	Pattern string
+	Mode    SafetyMode
+}
 
 const (
 	ClusterSafetyKey = "__swytch::dc"
@@ -152,41 +166,4 @@ func safetyPatternPrefix(pattern string) (int, bool) {
 	}
 
 	return length, true
-}
-
-// SafetyModeForKey reports the active projection, including pinned system keys.
-func (e *Engine) SafetyModeForKey(key string) SafetyMode {
-	return e.modeForKey(logicalAddress(key))
-}
-
-// Subscribe announces interest even in a currently absent key, and collects
-// existing peer tips before returning. Ordinary read misses may skip this.
-func (e *Engine) Subscribe(key string) error {
-	return e.SubscribeInternal(logicalAddress(key))
-}
-
-// SubscribeInternal discovers a complete canonical address without projecting it.
-func (e *Engine) SubscribeInternal(key string) error { return e.ensureSubscribedBlocking(key) }
-
-// SetOnKeyChanged installs an index-change observer. It includes metadata,
-// snapshots and backfill, unlike the data-insertion wakeup callback. The hook
-// must only signal work: it runs synchronously and must not reenter the engine.
-func (e *Engine) SetOnKeyChanged(hook func(string)) {
-	if hook == nil {
-		e.keyChanged.Store(nil)
-
-		return
-	}
-
-	e.keyChanged.Store(&hook)
-}
-
-func (e *Engine) notifyKeyChanged(key string) {
-	Hooks.OnKeyChanged.Run(func(cb func(*Engine, string)) {
-		cb(e, wireKey(key))
-	})
-
-	if hook := e.keyChanged.Load(); hook != nil {
-		(*hook)(wireKey(key))
-	}
 }

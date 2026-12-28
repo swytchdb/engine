@@ -99,7 +99,7 @@ func historicalTestRead(t *testing.T, e *Engine, at time.Time, keys ...string) [
 }
 
 func TestHistoricalSelectsEarlierValueAndAbsence(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 	defer func() {
 		if err := e.Close(); err != nil {
 			t.Error(err)
@@ -123,7 +123,7 @@ func TestHistoricalSelectsEarlierValueAndAbsence(t *testing.T) {
 }
 
 func TestHistoricalBindVisibilityAndCompaction(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 	defer func() {
 		if err := e.Close(); err != nil {
 			t.Error(err)

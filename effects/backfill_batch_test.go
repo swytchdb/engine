@@ -206,7 +206,7 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 	for batch := 1; batch <= 2; batch++ {
 		e.installIngestedFrontiers(frontiers, nil)
 
-		if loads != batch {
+		if loads != 2*batch { // One failed stream and one single-record fallback per batch.
 			t.Fatalf("missing history fetched %d times after %d batches", loads, batch)
 		}
 

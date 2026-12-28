@@ -179,7 +179,7 @@ func newTestEngine(bc Broadcaster) *Engine {
 		effectCache:       newVertexPool(),
 	}
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	SetTestPolicy(e, false)
 
 	return e
 }
@@ -318,7 +318,7 @@ func TestEmitForkResolution(t *testing.T) {
 func TestFlushSafeMode(t *testing.T) {
 	bc := &mockBroadcaster{allRegionPeersReachable: true}
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 	// A peer holds "k", so SafeMode has a durable-replication target and must
 	// take the synchronous first-ACK path (rather than the no-target downgrade).
 	e.peerFilterAdd(pb.NodeID(2), logicalAddress("k"))
@@ -349,7 +349,7 @@ func TestFlushSafeMode(t *testing.T) {
 func TestFlushSafeMode_DowngradesWhenKeyHeldNowhere(t *testing.T) {
 	bc := &mockBroadcaster{peerIDs: []pb.NodeID{2}, allRegionPeersReachable: true}
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 	// No peerFilterAdd: clusterMaybeHasKey("k") is false.
 
 	ctx := e.NewContext()
@@ -375,7 +375,7 @@ func TestFlushSafeModeError_ReplicateFailAfterPrecheck(t *testing.T) {
 	// (index updated). Flush should succeed — the pre-check is the safety gate.
 	bc := &mockBroadcaster{replicateErr: errors.New("quorum unreachable"), allRegionPeersReachable: true}
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 	e.peerFilterAdd(pb.NodeID(2), logicalAddress("k")) // a peer holds "k": exercises the Replicate-fails path
 
 	ctx := e.NewContext()
@@ -391,7 +391,7 @@ func TestFlushSafeModeError_ReplicateFailAfterPrecheck(t *testing.T) {
 func TestFlushSafeMode_AllowsWhenAllPeersReachable(t *testing.T) {
 	bc := &mockBroadcaster{allRegionPeersReachable: true}
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 	e.peerFilterAdd(pb.NodeID(2), logicalAddress("k")) // a peer holds "k": real replication target
 
 	ctx := e.NewContext()
@@ -427,7 +427,7 @@ func TestFlushUnsafeMode_AllowsWhenPeersUnreachable(t *testing.T) {
 func TestFlushTx_SafeMode_RejectsWhenPeersUnreachable(t *testing.T) {
 	bc := &mockBroadcaster{allRegionPeersReachable: false}
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 
 	ctx := e.NewContext()
 	ctx.BeginTx()
@@ -810,7 +810,7 @@ func newTxnTestEngine(bc Broadcaster) *Engine {
 		effectCache:       newVertexPool(),
 	}
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	SetTestPolicy(e, false)
 
 	return e
 }

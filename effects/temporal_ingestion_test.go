@@ -36,8 +36,8 @@ import (
 // its newest effect naturally discovers the child before its dependencies;
 // no effects, timestamps, DAG edges, or index frontiers are fabricated.
 func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
-	source := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
-	reader := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	source := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
+	reader := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := reader.Close(); err != nil {

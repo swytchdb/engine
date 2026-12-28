@@ -9,9 +9,15 @@ import (
 	"time"
 
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/modules/policy"
 )
 
-// safetyWatcher projects ordinary subscribed keys into the engine's immutable
+func init() {
+	policy.Hooks.InMajorityPartition.Add(100, (*effects.Engine).MajorityFact)
+	policy.Hooks.ClusterMaybeHasKey.Add(100, (*effects.Engine).KeyHolderFact)
+}
+
+// safetyWatcher projects ordinary subscribed keys into the policy module's immutable
 // safety configuration. Callbacks only enqueue; reconstruction runs off-path.
 type safetyWatcher struct {
 	engine  *effects.Engine
@@ -28,7 +34,7 @@ func newSafetyWatcher(engine *effects.Engine) *safetyWatcher {
 }
 
 func (w *safetyWatcher) notify(key string) {
-	if key != effects.ClusterSafetyKey && key != effects.KeySafetyKey {
+	if key != policy.ClusterSafetyKey && key != policy.KeySafetyKey {
 		return
 	}
 
@@ -38,7 +44,7 @@ func (w *safetyWatcher) notify(key string) {
 func (w *safetyWatcher) refresh() error {
 	// A normal read can answer a definite miss without subscribing. Policies
 	// must stay subscribed even when no node has written them yet.
-	for _, key := range []string{effects.ClusterSafetyKey, effects.KeySafetyKey} {
+	for _, key := range []string{policy.ClusterSafetyKey, policy.KeySafetyKey} {
 		if err := w.engine.Subscribe(key); err != nil {
 			return err
 		}
@@ -48,29 +54,29 @@ func (w *safetyWatcher) refresh() error {
 	// every node and can turn concurrent snapshots into a feedback loop.
 	ctx := w.engine.NewReadOnlyContext()
 
-	cluster, _, err := ctx.GetSnapshot(effects.ClusterSafetyKey)
+	cluster, _, err := ctx.GetSnapshot(policy.ClusterSafetyKey)
 	if err != nil {
 		return err
 	}
 
-	keys, _, err := ctx.GetSnapshot(effects.KeySafetyKey)
+	keys, _, err := ctx.GetSnapshot(policy.KeySafetyKey)
 	if err != nil {
 		return err
 	}
 
-	mode, clusterErr := effects.ClusterSafetyMode(cluster)
+	mode, clusterErr := policy.ClusterSafetyMode(cluster)
 
-	overrides, keysErr := effects.KeySafetyModes(keys)
+	overrides, keysErr := policy.KeySafetyModes(keys)
 	if err := errors.Join(clusterErr, keysErr); err != nil {
 		// Stored policy is untrusted input. Apply the same defaults on live
 		// updates and startup, and keep watching for a corrected value.
 		slog.Warn("beacon: invalid safety configuration; using defaults", "error", err)
 
-		mode = effects.SafeMode
+		mode = policy.SafeMode
 		overrides = nil
 	}
 
-	w.engine.UpdateSafetyRules(mode, effects.SafetyRules(overrides))
+	policy.UpdateSafetyRules(w.engine, mode, policy.SafetyRules(overrides))
 
 	return nil
 }

@@ -69,7 +69,7 @@ func TestStorageRecovery(t *testing.T) {
 			requireCutTips(t, peer.calls, []Tip{missing})
 
 			if mode == "unavailable" {
-				if !errors.Is(err, graphstore.ErrIncomplete) || !errors.Is(err, ErrEffectNotFound) {
+				if !errors.Is(err, graphstore.ErrIncomplete) || !errors.Is(err, errEffectNotResident) {
 					t.Fatalf("missing persistence or acquisition error: %v", err)
 				}
 

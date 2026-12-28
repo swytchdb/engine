@@ -58,7 +58,7 @@ func TestNonTransactionalWriteAtBindPublication(t *testing.T) {
 						links[i].allRegionPeersReachable = true
 						engines[i] = newTxnTestEngine(links[i])
 						engines[i].nodeID = pb.NodeID(i + 1)
-						engines[i].UpdateSafetyRules(SafeMode, nil)
+						SetTestPolicy(engines[i], true)
 
 						if withHorizon {
 							engines[i].horizon = newHorizonSet(engines[i])

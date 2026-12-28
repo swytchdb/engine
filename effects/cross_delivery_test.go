@@ -59,7 +59,7 @@ func TestCrossKeyVerdictDelivery(t *testing.T) {
 
 func checkCrossKeyDelivery(t *testing.T, delay bool) {
 	synctest.Test(t, func(t *testing.T) {
-		es := [2]*Engine{NewEngine(EngineConfig{DefaultMode: SafeMode}), NewEngine(EngineConfig{DefaultMode: SafeMode})}
+		es := [2]*Engine{NewEngine(EngineConfig{}), NewEngine(EngineConfig{})}
 
 		var links [2]*crossKeyDeliveryLink
 

@@ -551,17 +551,9 @@ func (e *Engine) recoverGraph(key string, peers bool) (map[Tip]*pb.Effect, error
 }
 
 func (e *Engine) readGraph(key string, ls *leafState) (map[Tip]*pb.Effect, error) {
-	// Retain answers from earlier providers for the duration of this read.
-	ids := make(map[Tip]*pb.Effect)
-
-	records, _, err := e.tier.store.ReadWithResident(e.tier.storageAddress(key), func(id Tip) bool {
-		eff := Hooks.getBefore(e, key, id, graphPriority)
-		if eff != nil {
-			ids[id] = eff
-		}
-
-		return eff != nil
-	})
+	// Read the complete package. Re-entering acquisition for shared records
+	// could wait on this very read.
+	records, _, err := e.tier.store.Read(e.tier.storageAddress(key))
 	if err != nil {
 		return nil, err
 	}
@@ -577,17 +569,14 @@ func (e *Engine) readGraph(key string, ls *leafState) (map[Tip]*pb.Effect, error
 	// bottom, even when another key still owns a shared dependency in the pool.
 	var losses recordedLosses
 
+	ids := make(map[Tip]*pb.Effect, len(records))
 	for _, rec := range records {
-		eff := ids[rec.ID]
-		if eff == nil {
-			eff = new(pb.Effect)
-			if err := UnmarshalEffect(rec.Data, eff); err != nil {
-				return nil, err
-			}
-
-			ids[rec.ID] = eff
+		eff := new(pb.Effect)
+		if err := UnmarshalEffect(rec.Data, eff); err != nil {
+			return nil, err
 		}
 
+		ids[rec.ID] = eff
 		losses.observe(eff)
 	}
 

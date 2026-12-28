@@ -40,8 +40,8 @@ func addressedValue(address, value string) *pb.Effect {
 }
 
 func TestInternalAddressTransport(t *testing.T) {
-	sender := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
-	receiver := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	sender := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
+	receiver := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := sender.Close(); err != nil {
@@ -109,7 +109,7 @@ func TestInternalAddressTransport(t *testing.T) {
 		t.Fatalf("application scan exposed graph node: %q", got)
 	}
 
-	uninterested := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	uninterested := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := uninterested.Close(); err != nil {
@@ -129,7 +129,7 @@ func TestInternalAddressTransport(t *testing.T) {
 
 func TestApplicationAddressWithImplicitAndExplicitKey(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
-		e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+		e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 		t.Cleanup(func() {
 			if err := e.Close(); err != nil {
@@ -196,7 +196,7 @@ func TestLogicalBindWireAddresses(t *testing.T) {
 }
 
 func TestGraphAddressMixedTransactionAndCompaction(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -282,7 +282,7 @@ func TestInternalAddressDurability(t *testing.T) {
 // Internal leaves share their owner's admission authority, but dropping one
 // leaf cannot remove the subscription that keeps its siblings current.
 func TestInternalAddressUnsubscribePreservesOwner(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {

@@ -62,11 +62,16 @@ func TestGetEffectHook(t *testing.T) {
 	var e *Engine
 
 	Hooks.GetEffect.Add(10, func(engine *Engine, address string, tip Tip, current *pb.Effect) *pb.Effect {
-		if engine != e || address != key || current != nil {
+		if engine != e || address != key {
 			t.Fatalf("unexpected request %p %q %v", engine, address, current)
 		}
 
 		calls[tip]++
+
+		if current != nil {
+			return current
+		}
+
 		eff := cutEffect(tip)
 		eff.Hlc = sTs(int64(tip[1]))
 		eff.ForkChoiceHash = ComputeForkChoiceHash(pb.NodeID(tip[0]), eff.GetHlc())
@@ -85,7 +90,7 @@ func TestGetEffectHook(t *testing.T) {
 	}
 	defer e.effectCache.Decref(tip)
 
-	if _, err := e.getEffect(key, tip); err != nil || calls[tip] != 1 {
+	if _, err := e.getEffect(key, tip); err != nil || calls[tip] != 2 {
 		t.Fatalf("cache hit: %v calls=%v", err, calls)
 	}
 
@@ -102,11 +107,13 @@ func TestGetEffectHook(t *testing.T) {
 	}
 }
 
-func TestGetEffectColdGraphBeforeHooks(t *testing.T) {
-	Hooks.GetEffect.Add(10, func(*Engine, string, Tip, *pb.Effect) *pb.Effect {
-		t.Fatal("external provider called for a local disk hit")
+func TestGetEffectColdGraphComposes(t *testing.T) {
+	var observed *pb.Effect
 
-		return nil
+	Hooks.GetEffect.Add(30, func(_ *Engine, _ string, _ Tip, current *pb.Effect) *pb.Effect {
+		observed = current
+
+		return current
 	})
 	t.Cleanup(restoreStorageHooks)
 	e := durableTestEngine(t, t.TempDir())
@@ -121,7 +128,7 @@ func TestGetEffectColdGraphBeforeHooks(t *testing.T) {
 		t.Fatal("expected cold tip")
 	}
 
-	if eff, err := e.getEffect(key, tip); err != nil || eff == nil {
+	if eff, err := e.getEffect(key, tip); err != nil || eff == nil || observed != eff {
 		t.Fatalf("disk lookup: %v %v", eff, err)
 	}
 }
@@ -130,6 +137,8 @@ func restoreStorageHooks() {
 	Hooks.Reset()
 	RegisterVertexPool()
 	RegisterGraphstore()
+	RegisterPeerAcquisition()
+	RegisterTestPolicy()
 }
 
 func TestGraphstoreHydratesHistoryWithoutPublication(t *testing.T) {
@@ -321,5 +330,49 @@ func TestGraphstoreWithoutHydrationConsumers(t *testing.T) {
 
 	if _, ok := reader.effectCache.Get(tip); ok {
 		t.Fatal("graphstore populated an unregistered pool")
+	}
+}
+
+func TestGetEffectPeerComposition(t *testing.T) {
+	t.Cleanup(restoreStorageHooks)
+
+	key := logicalAddress("k")
+	tip := Tip{7, 1}
+
+	var calls int
+
+	peer := &cutBroadcaster{load: func(id Tip) ([]byte, error) {
+		calls++
+
+		if id != tip {
+			return nil, ErrEffectNotFound
+		}
+
+		return wireEffect(cutEffect(id)), nil
+	}}
+	replacement := residentCutEffect(tip)
+
+	var seen []*pb.Effect
+
+	Hooks.GetEffect.Add(15, func(_ *Engine, _ string, _ Tip, current *pb.Effect) *pb.Effect {
+		seen = append(seen, current)
+
+		return replacement
+	})
+
+	e := NewEngine(EngineConfig{})
+	defer closeTestEngine(t, e)
+
+	e.broadcaster = peer
+	defer func() { e.broadcaster = nil }()
+
+	for _, id := range []Tip{tip, tip, {7, 2}} {
+		if got, err := e.getEffect(key, id); err != nil || got != replacement {
+			t.Fatalf("filter result %p, err %v", got, err)
+		}
+	}
+
+	if calls != 2 || len(seen) != 3 || seen[0] == nil || seen[0] == replacement || seen[1] != replacement || seen[2] != nil {
+		t.Fatalf("peer calls = %d, filter inputs = %v", calls, seen)
 	}
 }

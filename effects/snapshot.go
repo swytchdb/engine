@@ -486,7 +486,7 @@ func (e *Engine) GetSnapshotInternal(key string) (*pb.ReducedEffect, []Tip, int,
 	// success or a fabricated miss. A successful empty reduction is authoritative
 	// for this leaf's residency; subscriptions reconcile subsequent changes.
 	if result == nil && e.cloudReader != nil && e.subscriptionOnlyTips(tips) &&
-		(e.inMajorityPartition() || e.modeForKey(key) == UnsafeMode) {
+		Hooks.ApplyCanTrustNegativeLookup(e, key) {
 		ls, _ := e.index.LoadOrStoreDataInternal(key, &leafState{})
 		if ls == nil || !ls.cloudConsulted.Load() {
 			if ls != nil {
@@ -571,7 +571,7 @@ func (b *bootstrapCollector) wait(mode subscriptionMode) error {
 	}
 }
 
-func (e *Engine) awaitSubscription(key string, state *subscriptionState, unsafe bool, mode subscriptionMode) error {
+func (e *Engine) awaitSubscription(key string, state *subscriptionState, mode subscriptionMode) error {
 	if e.rttProvider != nil && e.broadcaster != nil {
 		if through := e.rttProvider.RecoveryVersion(); state.covered.Load() < through {
 			if err := e.acquireInterrupted(key, state, through); err != nil {
@@ -582,8 +582,8 @@ func (e *Engine) awaitSubscription(key string, state *subscriptionState, unsafe 
 
 	select {
 	case <-state.ready:
-		if state.incomplete.Load() && !unsafe {
-			return ErrBootstrapIncomplete
+		if state.incomplete.Load() {
+			return Hooks.ApplyMaySubscribe(e, key, SubscriptionIncomplete)
 		}
 
 		return nil
@@ -611,17 +611,13 @@ func (e *Engine) awaitSubscription(key string, state *subscriptionState, unsafe 
 	case state.incomplete.Load():
 		state.bootstrapMu.Unlock()
 
-		if unsafe {
-			return nil
-		}
-
-		return ErrBootstrapIncomplete
+		return Hooks.ApplyMaySubscribe(e, key, SubscriptionIncomplete)
 	case state.announcement != nil && mode != subscriptionOrdinary:
 		// Upgrade the original announcement once, owning the caller's
 		// potentially borrowed key until all late replies have arrived.
 		e.effectCache.HoldAdmission(key)
 
-		return e.startBootstrap(strings.Clone(key), state, state.announcement, unsafe, mode)
+		return e.startBootstrap(strings.Clone(key), state, state.announcement, mode)
 	default:
 		// Either the announcement was asynchronous on a known miss or
 		// discovery completed while we were acquiring bootstrapMu.
@@ -634,12 +630,7 @@ func (e *Engine) awaitSubscription(key string, state *subscriptionState, unsafe 
 // freeMissEligible reports whether a read of key can be answered "absent"
 // without announcing a subscription: this node holds nothing (no subscription
 // record, no index tips), no peer's key filter admits the key, and the
-// cluster view is trustworthy (majority, or UnsafeMode where there is no
-// majority to trust — a SafeMode minority falls through so ensureSubscribed
-// surfaces ErrRegionPartitioned instead of fabricating a miss). No key is
-// special-cased: whatever a key is for, holding nothing of it and hearing no
-// claim on it means there is nothing to announce — a later write (or a peer's
-// claim) puts it on the subscribe path like any other key.
+// configured policy allows trusting this negative lookup.
 func (e *Engine) freeMissEligible(key string) bool {
 	if e.index.ContainsInternal(key) != nil {
 		return false
@@ -659,7 +650,7 @@ func (e *Engine) freeMissEligible(key string) bool {
 		return false
 	}
 
-	return e.inMajorityPartition() || e.modeForKey(key) == UnsafeMode
+	return Hooks.ApplyCanTrustNegativeLookup(e, key)
 }
 
 // subscriptionOnlyTips reports whether tips carry no data history: every tip
@@ -784,10 +775,14 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 
 	e.tryHydrate(key)
 
-	isUnsafe := e.modeForKey(key) == UnsafeMode
 	if state, ok := e.subscriptions.Load(key); ok {
-		return e.awaitSubscription(key, state, isUnsafe, mode)
+		return e.awaitSubscription(key, state, mode)
 	}
+
+	if err := Hooks.ApplyMaySubscribe(e, key, SubscriptionEnrollment); err != nil {
+		return err
+	}
+
 	// Callers on the Redis hot path may borrow key from a pooled command
 	// buffer. A new subscription outlives that command, so own the map/trie key
 	// before publishing any state.
@@ -814,7 +809,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 		state.bootstrapMu.Unlock()
 		e.releaseKey(ownedKey)
 
-		return e.awaitSubscription(key, existing, isUnsafe, mode)
+		return e.awaitSubscription(key, existing, mode)
 	}
 
 	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
@@ -859,7 +854,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	}
 
 	async := notify != nil && mode == subscriptionOrdinary &&
-		(e.inMajorityPartition() || isUnsafe) && !e.clusterMaybeHasKey(ownedKey)
+		Hooks.ApplyCanTrustNegativeLookup(e, ownedKey) && !e.clusterMaybeHasKey(ownedKey)
 
 	e.updateIndex(ownedKey, nil, offset)
 	e.fireLocalEffect(offset, eff)
@@ -884,13 +879,13 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 
 	transferred = true
 
-	return e.startBootstrap(ownedKey, state, notify, isUnsafe, mode)
+	return e.startBootstrap(ownedKey, state, notify, mode)
 }
 
 // startBootstrap takes over the key's admission and bootstrapMu from the
 // creator or the caller upgrading an announcement. No network work holds
 // that lock. The admission keeps eviction out until the last publication.
-func (e *Engine) startBootstrap(key string, state *subscriptionState, notify *pb.OffsetNotify, unsafe bool, mode subscriptionMode) error {
+func (e *Engine) startBootstrap(key string, state *subscriptionState, notify *pb.OffsetNotify, mode subscriptionMode) error {
 	b := &bootstrapCollector{
 		done:      make(chan struct{}),
 		published: make(chan struct{}, 1),
@@ -940,7 +935,7 @@ func (e *Engine) startBootstrap(key string, state *subscriptionState, notify *pb
 		if e.closed.Load() {
 			b.err = ErrClosed
 		} else {
-			retry, b.err = e.bootstrapSubscription(key, notify, b, unsafe)
+			retry, b.err = e.bootstrapSubscription(key, notify, b)
 		}
 
 		if len(retry) == 0 {
@@ -956,7 +951,7 @@ func (e *Engine) startBootstrap(key string, state *subscriptionState, notify *pb
 		close(b.done)
 
 		go func() {
-			finish(e.retryBootstrap(key, retry, unsafe))
+			finish(e.retryBootstrap(key, retry))
 			close(b.repair)
 		}()
 	}
@@ -972,13 +967,13 @@ func (e *Engine) startBootstrap(key string, state *subscriptionState, notify *pb
 
 // bootstrapSubscription owns the entire round, including responses arriving
 // after the first usable history. It returns only the tips still needing repair.
-func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *bootstrapCollector, unsafe bool) ([]Tip, error) {
+func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *bootstrapCollector) ([]Tip, error) {
 	peers := e.broadcaster.PeerIDs()
 	if len(peers) == 0 {
 		return nil, nil
 	}
 
-	round := subscriptionRound{discovery: b, unsafe: unsafe, history: subscriptionHistory{key: key}}
+	round := subscriptionRound{discovery: b, history: subscriptionHistory{key: key}}
 	defer func() { e.effectCache.ReleaseEvidence(round.history.pins) }()
 
 	deadline := time.Now().Add(30 * time.Second)
@@ -991,7 +986,7 @@ func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *b
 			break
 		}
 
-		if unsafe {
+		if Hooks.ApplyMaySubscribe(e, key, SubscriptionIncomplete) == nil {
 			return nil, nil
 		}
 
@@ -1012,13 +1007,19 @@ func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *b
 		time.Sleep(500 * time.Millisecond)
 	}
 
-	if !unsafe && !e.inMajorityPartition() {
-		return nil, ErrRegionPartitioned
+	return round.finish(e, key)
+}
+
+// Evaluate enrollment replies independently of the history acquired for
+// advertised tips. Only unresolved tips can be retried by ID.
+func (round *subscriptionRound) finish(e *Engine, key string) ([]Tip, error) {
+	if err := Hooks.ApplyMaySubscribe(e, key, SubscriptionDiscovered); err != nil {
+		return nil, err
 	}
 
 	// A regional majority cannot vouch for a missing holder's frontier.
 	// Only a known negative filter can rule out a non-subscriber.
-	if !unsafe && len(round.missing) != 0 {
+	if len(round.missing) != 0 {
 		subscribers := e.PeerSubscribersInternal(key)
 		filters := e.peerFilters.Load()
 		wire := wireKey(key)
@@ -1027,7 +1028,11 @@ func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *b
 		for _, peer := range round.missing {
 			pf := filters.find(peer)
 			if slices.Contains(subscribers, peer) || pf == nil || !pf.hasBulk() || pf.maybeContains(h) {
-				return nil, ErrBootstrapIncomplete
+				if err := Hooks.ApplyMaySubscribe(e, key, SubscriptionIncomplete); err != nil {
+					return nil, err
+				}
+
+				break
 			}
 		}
 	}
@@ -1036,15 +1041,16 @@ func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *b
 		e.seedSubscribersFromDag(key)
 	}
 
-	if len(round.retry) == 0 || (unsafe && round.installed > 0) {
+	if len(round.retry) == 0 {
 		return nil, nil
 	}
 
-	if unsafe {
-		return round.retry, nil
+	err := Hooks.ApplyMaySubscribe(e, key, SubscriptionIncomplete)
+	if err == nil && round.installed > 0 {
+		return nil, nil
 	}
 
-	return round.retry, ErrBootstrapIncomplete
+	return round.retry, err
 }
 
 // seedSubscribersFromDag merges retained membership with the NACK-response seeding done
@@ -1164,7 +1170,7 @@ func (e *Engine) walkAndInstall(key string, tips []Tip) (installed, skipped int)
 
 // Recovery reuses the advertised tips without repeating enrollment. Close
 // waits for an active fetch, but no new attempt starts after shutdown.
-func (e *Engine) retryBootstrap(key string, stateTips []Tip, unsafe bool) error {
+func (e *Engine) retryBootstrap(key string, stateTips []Tip) error {
 	const maxRetries = 10
 	for attempt := range maxRetries {
 		if e.closed.Load() {
@@ -1178,7 +1184,7 @@ func (e *Engine) retryBootstrap(key string, stateTips []Tip, unsafe bool) error 
 		}
 
 		installed, skipped := e.walkAndInstall(key, stateTips)
-		if skipped == 0 || (unsafe && installed > 0) {
+		if skipped == 0 || (installed > 0 && Hooks.ApplyMaySubscribe(e, key, SubscriptionIncomplete) == nil) {
 			e.seedSubscribersFromDag(key)
 
 			return nil
@@ -2342,63 +2348,42 @@ func collectBindEffects(bindEff *pb.Effect, key string, load func(Tip) (*pb.Effe
 	return effects, nil
 }
 
-// getEffect returns the deserialized Effect at the given offset, fetching
-// from the effect cache, peers, or the cloud CDN as needed. key is the key
-// the walk runs on — it picks the fetch source order via fetchHint — and may
-// be "" when the caller has no single-key context (cross-key bind
-// adjudication), which defaults to peers-first.
+// getEffect asks the registered providers for an effect by canonical key and tip.
 func (e *Engine) getEffect(key string, offset Tip) (*pb.Effect, error) {
 	return e.getEffectWithPins(key, offset, nil)
 }
 
 func (e *Engine) getEffectWithPins(key string, offset Tip, pins *[]Tip) (*pb.Effect, error) {
-	if eff, err := e.localFrontierRecord(key, offset, pins); eff != nil || err != nil {
-		return eff, err
+	eff := Hooks.ApplyGetEffect(e, key, offset)
+	if eff == nil {
+		return nil, fmt.Errorf("effect %v: %w", offset, errEffectNotResident)
 	}
 
-	eff, err := e.fetchEffect(key, offset, e.fetchHint(key))
-	if err != nil {
-		return nil, fmt.Errorf("getEffect: offset %v fetch failed: %w", offset, err)
-	}
+	return e.retainEffect(offset, eff, pins)
+}
 
-	if err := e.putIngested(offset, eff, pins); err != nil {
-		return nil, fmt.Errorf("getEffect: failed to store fetched offset %v: %w", offset, err)
-	}
-
+// A resident result only needs a caller pin. Preserve the final filter
+// result even when a later filter replaced an already resident effect.
+func (e *Engine) retainEffect(tip Tip, eff *pb.Effect, pins *[]Tip) (*pb.Effect, error) {
 	if e.effectCache != nil {
-		if cached, ok := e.effectCache.Get(offset); ok {
-			return cached, nil
+		if v, ok := e.effectCache.Lookup(tip); ok && v.Effect() == eff {
+			if pins == nil {
+				return eff, nil
+			}
+
+			if e.effectCache.Incref(tip) {
+				*pins = append(*pins, tip)
+
+				return eff, nil
+			}
 		}
+	}
+
+	if err := e.putIngested(tip, eff, pins); err != nil {
+		return nil, fmt.Errorf("getEffect: failed to store fetched offset %v: %w", tip, err)
 	}
 
 	return eff, nil
-}
-
-// Keep the existing source preference. Consult the filter at most once,
-// including on standalone engines without a peer transport.
-func (e *Engine) fetchEffect(key string, tip Tip, hint FetchHint) (*pb.Effect, error) {
-	if hint == PreferCDN || e.broadcaster == nil {
-		if eff := Hooks.getAfterDisk(e, key, tip); eff != nil {
-			return eff, nil
-		}
-
-		if e.broadcaster == nil {
-			return nil, fmt.Errorf("no provider supplied effect %v", tip)
-		}
-	}
-
-	data, err := e.broadcaster.FetchFromAnyForKey(key, toPbRef(tip), hint)
-	if err == nil {
-		return parseWireEffect(data)
-	}
-
-	if hint == PreferPeers {
-		if eff := Hooks.getAfterDisk(e, key, tip); eff != nil {
-			return eff, nil
-		}
-	}
-
-	return nil, err
 }
 
 // parseWireEffect parses an effect from wire format bytes:

@@ -137,7 +137,6 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 		round := subscriptionRound{
 			discovery: &bootstrapCollector{causal: make(chan struct{})},
 			history:   subscriptionHistory{key: key},
-			unsafe:    e.modeForKey(key) == UnsafeMode,
 		}
 		defer func() { e.effectCache.ReleaseEvidence(round.history.pins) }()
 
@@ -180,7 +179,6 @@ func (e *Engine) enrollPeer(key string, notify *pb.OffsetNotify, peer pb.NodeID,
 // only the chosen provider transfers ownership of streamed evidence pins.
 type subscriptionRound struct {
 	discovery *bootstrapCollector
-	unsafe    bool
 	missing   []pb.NodeID
 	history   subscriptionHistory
 	checked   map[Tip]bool
@@ -224,7 +222,7 @@ func (s *subscriptionRound) handoff(e *Engine, key string, tips []Tip) {
 	// Two first-time subscribers can exchange announcements before either
 	// has heard from an existing holder. Those replies establish membership
 	// but cannot by themselves supply an initial value or prove absence.
-	if !e.subscriptionOnlyTips(tips) && (s.unsafe || e.inMajorityPartition()) {
+	if !e.subscriptionOnlyTips(tips) && Hooks.ApplyMaySubscribe(e, key, SubscriptionDiscovered) == nil {
 		close(s.discovery.causal)
 	}
 }

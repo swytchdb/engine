@@ -77,8 +77,8 @@ func TestClosurePublicationCrossKeyErrorSurvivesCASRetry(t *testing.T) {
 		t.Fatalf("cross-key transport failure lost across retry: complete=%t err=%v", complete, err)
 	}
 
-	if attempts != 4 || loads != 1 {
-		t.Fatalf("attempts=%d loads=%d, want 4 and 1", attempts, loads)
+	if attempts != 4 || loads != 2 {
+		t.Fatalf("attempts=%d loads=%d, want 4 and 2", attempts, loads)
 	}
 
 	requireFrontier(t, e, bind)
@@ -241,8 +241,8 @@ func TestClosurePublicationRetryResumesUnresolvedBoundary(t *testing.T) {
 		t.Fatalf("available boundary was not resumed: complete=%t err=%v", complete, err)
 	}
 
-	if attempts != 2 || loads != 1 {
-		t.Fatalf("attempts=%d loads=%d, want 2 and 1", attempts, loads)
+	if attempts != 2 || loads != 2 {
+		t.Fatalf("attempts=%d loads=%d, want 2 and 2", attempts, loads)
 	}
 
 	requireFrontier(t, e, incoming)

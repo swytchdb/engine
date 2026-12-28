@@ -7,6 +7,7 @@ import (
 
 	"github.com/swytchdb/engine/cluster"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/modules/policy"
 )
 
 // Reproduce the missed-write recovery path seen during the safety late-join
@@ -32,9 +33,9 @@ func TestDiscoveryRecoversMissedPolicyWrite(t *testing.T) {
 		health.CheckLiveness()
 	}
 
-	emitSafetyTest(t, source, effects.ClusterSafetyKey, "", "unsafe", false)
+	emitSafetyTest(t, source, policy.ClusterSafetyKey, "", "unsafe", false)
 
-	value, _, _, err := reader.GetSnapshot(effects.ClusterSafetyKey)
+	value, _, _, err := reader.GetSnapshot(policy.ClusterSafetyKey)
 	if err != nil || value != nil {
 		t.Fatalf("disconnected reader: value=%v, err=%v", value, err)
 	}
@@ -51,7 +52,7 @@ func TestDiscoveryRecoversMissedPolicyWrite(t *testing.T) {
 
 	// No second write or polling reads. The very first acquisition must
 	// obtain the missed evidence despite the existing subscription.
-	value, _, _, err = reader.GetSnapshot(effects.ClusterSafetyKey)
+	value, _, _, err = reader.GetSnapshot(policy.ClusterSafetyKey)
 	if err != nil || string(value.GetScalar().GetRaw()) != "unsafe" {
 		t.Fatalf("first read after return: got %v, err=%v", value, err)
 	}
@@ -87,7 +88,7 @@ func startDiscoveryPeer(t *testing.T, ctx context.Context, e *effects.Engine) (*
 
 	e.SetRTTProvider(pm.HealthTable())
 
-	if err := e.Subscribe(effects.ClusterSafetyKey); err != nil {
+	if err := e.Subscribe(policy.ClusterSafetyKey); err != nil {
 		t.Fatal(err)
 	}
 

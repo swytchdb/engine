@@ -298,7 +298,7 @@ func TestEnsureSubscribed_AllTipsUnreachable_RetriesBootstrap(t *testing.T) {
 
 	e := newTestEngine(bc)
 
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 	defer e.closed.Store(true) // stop retryBootstrap on test exit
 
 	// Blocking variant: exercises the "all tips unreachable → retry" path.
@@ -372,7 +372,7 @@ func TestEnsureSubscribed_Partition_FailsCleanly(t *testing.T) {
 	}
 
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 
 	err := e.ensureSubscribed(logicalAddress(key))
 	if !errors.Is(err, ErrRegionPartitioned) {
@@ -476,7 +476,7 @@ func TestRetryBootstrap_ShutdownUnblocksWaiters(t *testing.T) {
 	}
 
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 
 	if err := e.ensureSubscribedBlocking(logicalAddress(key)); !errors.Is(err, ErrBootstrapIncomplete) {
 		t.Fatalf("expected ErrBootstrapIncomplete, got %v", err)

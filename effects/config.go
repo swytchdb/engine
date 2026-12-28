@@ -23,24 +23,7 @@
 
 package effects
 
-import (
-	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/keytrie"
-)
-
-// SafetyMode determines write behavior during network partitions.
-type SafetyMode int
-
-const (
-	SafeMode   SafetyMode = iota // blocks writes when quorum is unreachable
-	UnsafeMode                   // allows writes during partitions, forming branches
-)
-
-// KeyRangeRule maps a key pattern to a safety mode.
-type KeyRangeRule struct {
-	Pattern string
-	Mode    SafetyMode
-}
+import pb "github.com/swytchdb/engine/cluster/proto"
 
 // EngineConfig holds configuration for creating an Engine.
 type EngineConfig struct {
@@ -57,10 +40,8 @@ type EngineConfig struct {
 	Capabilities []string
 	// Location is the startup path from region to the most specific domain.
 	// A nil path defaults to ["earth"].
-	Location      []string
-	Broadcaster   Broadcaster // nil for standalone
-	DefaultMode   SafetyMode
-	KeyRangeRules []KeyRangeRule
+	Location    []string
+	Broadcaster Broadcaster // nil for standalone
 	// MemoryLimit is the owned resident cache budget (0 = unbounded). It does
 	// not change GOMEMLIMIT; configure that separately with headroom for runtime
 	// memory and transient allocations outside the owned cache.
@@ -74,15 +55,4 @@ type EngineConfig struct {
 	// DAG per byte. Write-side only: the per-effect compression flag drives
 	// reading, so nodes with different settings share one DAG.
 	CompressValues bool
-}
-
-// ModeForKey returns the safety mode for a key. First matching rule wins.
-func (c *EngineConfig) ModeForKey(key string) SafetyMode {
-	for _, rule := range c.KeyRangeRules {
-		if keytrie.MatchGlob(key, rule.Pattern) {
-			return rule.Mode
-		}
-	}
-
-	return c.DefaultMode
 }

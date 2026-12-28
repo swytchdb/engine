@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	rand "math/rand/v2"
 	"slices"
 	"sort"
@@ -1163,8 +1164,6 @@ func (c *Context) flushNonTx(leaving bool) error {
 	flushed := make([]flushedKey, 0, len(c.keys))
 
 	for key, ck := range c.keys {
-		mode := c.engine.modeForKey(key)
-
 		var wait func() error
 
 		if tracing.Enabled() {
@@ -1183,13 +1182,15 @@ func (c *Context) flushNonTx(leaving bool) error {
 		c.applySubOps(key, ck)
 
 		if c.engine.broadcaster != nil {
+			awaitAck := !leaving && Hooks.ApplyShouldAwaitAcknowledgment(c.engine, key)
+
 			var bcastTrace []byte
 
 			if tracing.Enabled() {
 				bcastCtx, bcastSpan := tracing.Tracer().Start(c.TraceCtx(), "flush.broadcast",
 					trace.WithAttributes(
 						attribute.String("effect.key", tracing.Key(key)),
-						attribute.Int("flush.mode", int(mode)),
+						attribute.Bool("flush.await_ack", awaitAck),
 						attribute.Int("flush.notifies", len(ck.notifies)),
 					))
 				defer bcastSpan.End()
@@ -1200,27 +1201,12 @@ func (c *Context) flushNonTx(leaving bool) error {
 			for _, n := range ck.notifies {
 				n.TraceContext = bcastTrace
 			}
-			// SafeMode downgrade: if no other node in the cluster holds this
-			// key — and we're in the majority partition, so the filter view is
-			// authoritative — the first-ACK wait has no target. Every peer
-			// would NACK NotSubscribed and discard the write, so the wait is
-			// pure latency ending in a swallowed error. Broadcast async
-			// instead. This is the write-side mirror of the read-only
-			// fast-miss: a key that exists nowhere needs no synchronous
-			// handshake. Once any peer subscribes to the key,
-			// clusterMaybeHasKey turns true and SafeMode resumes waiting.
-			if mode == SafeMode &&
-				c.engine.inMajorityPartition() &&
-				!c.engine.clusterMaybeHasKey(key) {
-				mode = UnsafeMode
-			}
 
 			if leaving {
 				for _, n := range ck.notifies {
 					departureErr = errors.Join(departureErr, c.engine.sendBeforeLeave(n))
 				}
-			} else if mode == SafeMode {
-				// Pre-check already verified all peers are reachable.
+			} else if awaitAck {
 				// Index is updated, so the write is committed — replicate
 				// but don't fail the client if replication errors out.
 				// Submit intermediate effects in emission order. Only the
@@ -1247,9 +1233,9 @@ func (c *Context) flushNonTx(leaving bool) error {
 		if f.wait != nil {
 			if err := f.wait(); err != nil {
 				if len(c.engine.broadcaster.PeerIDs()) == 0 {
-					slog.Debug("SafeMode replication skipped: no peers", "key", key, "error", err)
+					slog.Debug("replication skipped: no peers", "key", key, "error", err)
 				} else {
-					slog.Warn("SafeMode replication failed after commit", "key", key, "error", err)
+					slog.Warn("replication failed after commit", "key", key, "error", err)
 				}
 			}
 		}
@@ -1327,18 +1313,8 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		return nil
 	}
 
-	// SafeMode pre-check: transactions block when in a minority partition.
-	// Commutative (non-tx) writes are allowed — they merge on reconnect.
-	if c.engine.broadcaster != nil {
-		for key := range c.keys {
-			if c.engine.modeForKey(key) == SafeMode {
-				if !c.engine.broadcaster.InMajorityPartition() {
-					return ErrRegionPartitioned
-				}
-
-				break // one check is enough — reachability is per-region, not per-key
-			}
-		}
+	if err := Hooks.ApplyMayTransactionContinue(c.engine, maps.Keys(c.keys)); err != nil {
+		return err
 	}
 
 	// Finish discovery before checking for competing writes and freezing

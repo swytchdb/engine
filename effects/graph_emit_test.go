@@ -45,7 +45,7 @@ func emitGraphNode(c *Context, value *pb.Effect) error {
 }
 
 func TestGraphEmissionIndependentFrontiers(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -168,8 +168,8 @@ func (b *graphSource) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHin
 }
 
 func TestGraphRemoteAndBackfillUseInternalIdentity(t *testing.T) {
-	sender := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
-	receiver := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	sender := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
+	receiver := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := sender.Close(); err != nil {
@@ -248,7 +248,7 @@ func TestGraphRemoteAndBackfillUseInternalIdentity(t *testing.T) {
 }
 
 func TestGraphTransactionBindsDistinctInternalNodes(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -293,7 +293,7 @@ func TestGraphTransactionBindsDistinctInternalNodes(t *testing.T) {
 }
 
 func TestGraphSharedDescriptorAndNodeBindRemainsANodeDependency(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -365,7 +365,7 @@ func TestGraphSharedDescriptorAndNodeBindRemainsANodeDependency(t *testing.T) {
 }
 
 func TestGraphCompactionUsesExactNodeSubscribers(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {

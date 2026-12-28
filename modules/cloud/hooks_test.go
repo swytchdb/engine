@@ -21,6 +21,7 @@ func resetHooks(t *testing.T) {
 		effects.Hooks.Reset()
 		effects.RegisterVertexPool()
 		effects.RegisterGraphstore()
+		effects.RegisterPeerAcquisition()
 		Register()
 	})
 }

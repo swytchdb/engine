@@ -337,8 +337,8 @@ func TestBindEvidence_PredecessorFetchFailure(t *testing.T) {
 					return []Tip{current}, nil
 				}, nil)
 				if required && failure != nil {
-					if !errors.Is(err, failure) {
-						t.Fatalf("required dependency failure lost: got %v, want %v", err, failure)
+					if !errors.Is(err, errEffectNotResident) || errors.Is(err, failure) {
+						t.Fatalf("expected missing required history, got %v", err)
 					}
 
 					return

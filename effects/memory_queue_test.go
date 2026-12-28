@@ -41,7 +41,7 @@ func TestMemoryMaintenanceQueuesCannotCausePrimaryEviction(t *testing.T) {
 	// primary budget. A small value and its indexes still fit in 1 MiB.
 	const budget = int64(1 << 20)
 
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode, MemoryLimit: budget})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules(), MemoryLimit: budget})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -82,7 +82,7 @@ func TestMemoryMaintenanceQueuesCannotCausePrimaryEviction(t *testing.T) {
 }
 
 func TestMemoryReleaseBufferCapacityExcludedButOwnedStateCharged(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {

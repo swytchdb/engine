@@ -13,8 +13,14 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/keytrie"
+	"github.com/swytchdb/engine/modules/policy"
 	"google.golang.org/protobuf/proto"
 )
+
+func init() {
+	policy.Hooks.InMajorityPartition.Add(100, (*effects.Engine).MajorityFact)
+	policy.Hooks.ClusterMaybeHasKey.Add(100, (*effects.Engine).KeyHolderFact)
+}
 
 // Count the payload at each holder including serialized
 // frontier replies and effect wire bytes, excluding transport framing.
@@ -83,6 +89,8 @@ type bootstrapLink struct {
 
 	offline                                 NodeId
 	failNextFetch                           atomic.Bool
+	failNextSingle                          atomic.Bool
+	singleFetches                           atomic.Int64
 	beforeFetch                             func()
 	beforeEnrollment                        func(NodeId, bool)
 	rtts                                    map[NodeId]time.Duration
@@ -137,6 +145,16 @@ func (b *bootstrapLink) SubscribeAncestry(key string, n *pb.OffsetNotify, peer N
 	return b.PeerManager.SubscribeAncestry(key, n, peer, history, have, receive)
 }
 
+func (b *bootstrapLink) FetchFromAnyForKey(key string, ref *pb.EffectRef, hint effects.FetchHint) ([]byte, error) {
+	b.singleFetches.Add(1)
+
+	if b.failNextSingle.Swap(false) {
+		return nil, ErrPeerUnavailable
+	}
+
+	return b.PeerManager.FetchFromAnyForKey(key, ref, hint)
+}
+
 func (b *bootstrapLink) FetchMissingAncestry(ctx context.Context, key string, root effects.Tip, peers []NodeId, acquired []effects.Tip,
 	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error,
 ) error {
@@ -165,12 +183,12 @@ type bootstrapNode struct {
 	link   *bootstrapLink
 }
 
-func bootstrapNodes(t testing.TB, count int, mode effects.SafetyMode) []*bootstrapNode {
+func bootstrapNodes(t testing.TB, count int, mode policy.SafetyMode) []*bootstrapNode {
 	t.Helper()
 
 	nodes := make([]*bootstrapNode, count)
 	for i := range nodes {
-		nodes[i] = newBootstrapNode(t, effects.EngineConfig{DefaultMode: mode})
+		nodes[i] = newBootstrapNode(t, effects.EngineConfig{Modules: []any{policy.Config{DefaultMode: mode}}})
 	}
 
 	return nodes
@@ -311,7 +329,7 @@ func (n *bootstrapNode) traffic() [4]int64 {
 }
 
 func TestSubscriptionOneProvider(t *testing.T) {
-	for _, mode := range []effects.SafetyMode{effects.SafeMode, effects.UnsafeMode} {
+	for _, mode := range []policy.SafetyMode{policy.SafeMode, policy.UnsafeMode} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			nodes := bootstrapNodes(t, 3, mode)
 			a, b, c := nodes[0], nodes[1], nodes[2]
@@ -374,7 +392,7 @@ func BenchmarkSubscriptionAsymmetric(b *testing.B) {
 }
 
 func benchmarkSubscription(b *testing.B, near, far time.Duration) {
-	nodes := bootstrapNodes(b, 3, effects.UnsafeMode)
+	nodes := bootstrapNodes(b, 3, policy.UnsafeMode)
 	a, other, c := nodes[0], nodes[1], nodes[2]
 	c.link.rtts = map[NodeId]time.Duration{a.NodeID(): near, other.NodeID(): far}
 
@@ -486,7 +504,7 @@ func (n *bootstrapNode) awaitValue(t *testing.T, key string, want int64) {
 func TestSubscriptionHandoffConcurrentWrite(t *testing.T) {
 	for _, txn := range []bool{false, true} {
 		t.Run(fmt.Sprintf("transaction=%t", txn), func(t *testing.T) {
-			nodes := bootstrapNodes(t, 3, effects.SafeMode)
+			nodes := bootstrapNodes(t, 3, policy.SafeMode)
 			a, b, c := nodes[0], nodes[1], nodes[2]
 			key := "during-enrollment"
 			seedBootstrapKey(t, a, b, key)
@@ -587,7 +605,7 @@ func TestSubscriptionHandoffConcurrentWrite(t *testing.T) {
 // An independent branch already existed at B before enrollment. This is
 // a missing branch at the provider, not a write in the enrollment interval.
 func TestSubscriptionIndependentHolderBranch(t *testing.T) {
-	nodes := bootstrapNodes(t, 3, effects.SafeMode)
+	nodes := bootstrapNodes(t, 3, policy.SafeMode)
 	a, b, c := nodes[0], nodes[1], nodes[2]
 	key := "independent"
 	seedBootstrapKey(t, a, b, key)
@@ -616,7 +634,7 @@ func (n *bootstrapNode) prefer(holder *bootstrapNode) {
 }
 
 func TestSubscriptionSimultaneousJoins(t *testing.T) {
-	nodes := bootstrapNodes(t, 4, effects.SafeMode)
+	nodes := bootstrapNodes(t, 4, policy.SafeMode)
 	a, b, c, d := nodes[0], nodes[1], nodes[2], nodes[3]
 	key := "shared"
 	seedBootstrapKey(t, a, b, key)
@@ -687,7 +705,7 @@ func TestSubscriptionSimultaneousJoins(t *testing.T) {
 }
 
 func TestSubscriptionInterruptedHistory(t *testing.T) {
-	nodes := bootstrapNodes(t, 2, effects.SafeMode)
+	nodes := bootstrapNodes(t, 2, policy.SafeMode)
 	a, c := nodes[0], nodes[1]
 	key := "interrupted"
 	a.increment(t, key, 1, false)
@@ -710,7 +728,7 @@ func TestSubscriptionInterruptedHistory(t *testing.T) {
 // A logical key can have the same wire name as an unrelated internal
 // child at B. Its honest positive filter is only a routing hint.
 func TestSubscriptionMistakenProvider(t *testing.T) {
-	nodes := bootstrapNodes(t, 3, effects.SafeMode)
+	nodes := bootstrapNodes(t, 3, policy.SafeMode)
 	a, b, c := nodes[0], nodes[1], nodes[2]
 	key := keytrie.InternalKey("mistaken", "child")
 	a.increment(t, key, 1, false)
@@ -795,7 +813,7 @@ func TestSubscriptionColdHolderAndRestart(t *testing.T) {
 }
 
 func TestSubscriptionUnavailableHolder(t *testing.T) {
-	for _, mode := range []effects.SafetyMode{effects.SafeMode, effects.UnsafeMode} {
+	for _, mode := range []policy.SafetyMode{policy.SafeMode, policy.UnsafeMode} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			nodes := bootstrapNodes(t, 3, mode)
 			a, b, c := nodes[0], nodes[1], nodes[2]
@@ -816,7 +834,7 @@ func TestSubscriptionUnavailableHolder(t *testing.T) {
 			connectBootstrapNodes(t, nodes)
 
 			err := c.Subscribe(key)
-			if mode == effects.UnsafeMode {
+			if mode == policy.UnsafeMode {
 				if err != nil {
 					t.Fatal(err)
 				}

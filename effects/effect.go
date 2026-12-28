@@ -134,8 +134,6 @@ type Engine struct {
 	subscriptions *xsync.Map[string, *subscriptionState]
 	rttProvider   PeerRTTProvider
 
-	safety atomic.Pointer[safetyMap]
-
 	// Transaction state
 	pendingTxns *xsync.Map[keytrie.EffectRef, *pendingTxn]
 
@@ -336,21 +334,6 @@ func (e *Engine) GetLock(key string) *sync.Mutex {
 	return &e.locks[hash%uint32(len(e.locks))]
 }
 
-type safetyMap struct {
-	defaultMode SafetyMode
-	rules       []KeyRangeRule
-}
-
-func (sm *safetyMap) modeForKey(key string) SafetyMode {
-	for _, rule := range sm.rules {
-		if keytrie.MatchGlob(key, rule.Pattern) {
-			return rule.Mode
-		}
-	}
-
-	return sm.defaultMode
-}
-
 func newEngineBase() *Engine {
 	return &Engine{
 		index:             keytrie.NewCritbit[leafState](),
@@ -392,17 +375,6 @@ func (e *Engine) configure(cfg EngineConfig) {
 
 	e.memTarget = memTarget
 	e.configureIndexEviction(memTarget)
-
-	// System keys ("__swytch:*": membership, flush, ...) are commutative
-	// protocol metadata and must never be quorum-gated — a node has to be able
-	// to register itself into a minority partition (you can't reach a majority
-	// until you've joined, and can't join if joining needs a majority). Pin it
-	// as the first rule so first-match-wins makes it an invariant no config can
-	// override; the anchored pattern won't match user keys like "_foo".
-	e.safety.Store(&safetyMap{
-		defaultMode: cfg.DefaultMode,
-		rules:       withSystemKeyException(cfg.KeyRangeRules),
-	})
 
 	if cfg.Broadcaster != nil {
 		e.horizon = newHorizonSet(e)
@@ -765,35 +737,6 @@ func (e *Engine) SetOnLocalEffect(hook func(offset Tip, eff *pb.Effect)) {
 	e.localEffectMu.Lock()
 	e.OnLocalEffect = hook
 	e.localEffectMu.Unlock()
-}
-
-// UpdateSafetyRules atomically replaces the key-range safety configuration.
-func (e *Engine) UpdateSafetyRules(defaultMode SafetyMode, rules []KeyRangeRule) {
-	e.safety.Store(&safetyMap{
-		defaultMode: defaultMode,
-		rules:       withSystemKeyException(rules),
-	})
-}
-
-// withSystemKeyException returns a private copy of rules with the pinned
-// "__swytch:*" UnsafeMode rule prepended. System keys are commutative protocol
-// metadata that must never be quorum-gated, so first-match-wins makes this an
-// invariant no config can override. Copying detaches the running config from
-// the caller's slice, so later mutations can't reach into the live engine.
-func withSystemKeyException(rules []KeyRangeRule) []KeyRangeRule {
-	out := make([]KeyRangeRule, 0, len(rules)+1)
-
-	out = append(out, KeyRangeRule{Pattern: logicalAddress("__swytch:*"), Mode: UnsafeMode})
-	for _, rule := range rules {
-		rule.Pattern = logicalAddress(rule.Pattern)
-		out = append(out, rule)
-	}
-
-	return out
-}
-
-func (e *Engine) modeForKey(key string) SafetyMode {
-	return e.safety.Load().modeForKey(key)
 }
 
 type Tip = keytrie.EffectRef
@@ -1450,13 +1393,15 @@ func (e *Engine) receiveFrontiers(frontiers ingestedFrontiers) (verdictMap, erro
 }
 
 func (e *Engine) frontierRoot(key string, tip Tip, pins *[]Tip) (*pb.Effect, error) {
-	if eff, err := e.localFrontierRecord(key, tip, pins); eff != nil || err != nil {
-		return eff, err
+	eff := Hooks.ApplyGetEffect(e, key, tip)
+	if eff == nil {
+		return nil, fmt.Errorf("frontier %v: %w", tip, errEffectNotResident)
 	}
 
-	eff, err := e.fetchEffect(key, tip, PreferPeers)
-	if err != nil {
-		return nil, err
+	if e.effectCache != nil {
+		if v, ok := e.effectCache.Lookup(tip); ok && v.Effect() == eff {
+			return e.retainEffect(tip, eff, pins)
+		}
 	}
 
 	expected := ComputeForkChoiceHash(pb.NodeID(eff.GetNodeId()), eff.GetHlc())

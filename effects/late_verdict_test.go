@@ -69,9 +69,9 @@ func TestCertificationLearnsOpenWin(t *testing.T) {
 }
 
 func checkLateBooking(t *testing.T, aliceFirst, extraSubscriber, timeout bool) {
-	a := NewEngine(EngineConfig{DefaultMode: SafeMode})
-	b := NewEngine(EngineConfig{DefaultMode: SafeMode})
-	c := NewEngine(EngineConfig{DefaultMode: SafeMode})
+	a := NewEngine(EngineConfig{})
+	b := NewEngine(EngineConfig{})
+	c := NewEngine(EngineConfig{})
 
 	defer closeTestEngine(t, a)
 	defer closeTestEngine(t, b)
@@ -90,7 +90,7 @@ func checkLateBooking(t *testing.T, aliceFirst, extraSubscriber, timeout bool) {
 	var remaining []uint64
 
 	if extraSubscriber {
-		d := NewEngine(EngineConfig{DefaultMode: SafeMode, Location: []string{"remote"}})
+		d := NewEngine(EngineConfig{Location: []string{"remote"}})
 		defer closeTestEngine(t, d)
 
 		nodes[d.NodeID()] = d

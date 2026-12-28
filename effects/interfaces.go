@@ -50,12 +50,10 @@ type Broadcaster interface {
 	FetchFromAnyForKey(key string, ref *pb.EffectRef, hint FetchHint) ([]byte, error)
 	PeerIDs() []pb.NodeID
 	// AllRegionPeersReachable returns true if every same-region peer is
-	// alive and has a verified symmetric path. Used by SafeMode to gate
-	// writes: a key must not be written unless all region peers are reachable.
+	// alive and has a verified symmetric path.
 	AllRegionPeersReachable() bool
 	// InMajorityPartition returns true if this node can reach a strict
-	// majority of same-region nodes (including itself). Used by SafeMode
-	// to block transactions when in a minority partition.
+	// majority of same-region nodes (including itself).
 	InMajorityPartition() bool
 }
 

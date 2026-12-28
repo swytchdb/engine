@@ -33,10 +33,10 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/modules/policy"
+	"google.golang.org/protobuf/proto"
 )
 
 // gatedPairedBus is a two-node in-process replication shim that wires two
@@ -350,10 +350,10 @@ func replayHorizon(t *testing.T, mode string) {
 
 	// Both engines get a real broadcaster, which auto-inits horizon.
 	engA := effects.NewEngine(effects.EngineConfig{
-		NodeID: 1001, DefaultMode: effects.UnsafeMode, // skip majority-partition gating
+		NodeID: 1001, Modules: []any{policy.Config{DefaultMode: policy.UnsafeMode}}, // skip majority-partition gating
 	})
 	engB := effects.NewEngine(effects.EngineConfig{
-		NodeID: 1002, DefaultMode: effects.UnsafeMode,
+		NodeID: 1002, Modules: []any{policy.Config{DefaultMode: policy.UnsafeMode}},
 	})
 
 	// Hook SetBroadcaster so the engines learn about each other via the

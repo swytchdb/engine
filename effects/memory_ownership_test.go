@@ -33,7 +33,7 @@ import (
 )
 
 func TestMemorySharedPrimaryKeyOwners(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -82,7 +82,7 @@ func TestMemorySharedPrimaryKeyOwners(t *testing.T) {
 }
 
 func TestMemoryClusterFiltersHaveIndependentBudget(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {

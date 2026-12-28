@@ -14,11 +14,12 @@ import (
 func init() {
 	RegisterVertexPool()
 	RegisterGraphstore()
+	RegisterPeerAcquisition()
 }
 
 const (
 	residentPriority = 0
-	graphPriority    = 5
+	peerPriority     = 10
 )
 
 // RegisterVertexPool restores the resident provider and hydration consumer
@@ -63,7 +64,7 @@ func RegisterVertexPool() {
 
 // RegisterGraphstore restores disk acquisition after a registry reset.
 func RegisterGraphstore() {
-	Hooks.GetEffect.Add(graphPriority, func(e *Engine, key string, tip Tip, current *pb.Effect) *pb.Effect {
+	Hooks.GetEffect.Add(5, func(e *Engine, key string, tip Tip, current *pb.Effect) *pb.Effect {
 		if current != nil || e == nil || e.tier == nil || key == "" {
 			return current
 		}
@@ -77,31 +78,23 @@ func RegisterGraphstore() {
 	})
 }
 
-// Only earlier providers may supply shared records while reading a graph.
-// Recursing into graphstore would wait for the read already in progress.
-func (h *EngineHooks) getBefore(e *Engine, key string, tip Tip, limit int) *pb.Effect {
-	var current *pb.Effect
-
-	for priority, get := range h.GetEffect.All {
-		if priority >= limit {
-			break
+// RegisterPeerAcquisition restores single-record peer lookup after a hook reset.
+func RegisterPeerAcquisition() {
+	Hooks.GetEffect.Add(peerPriority, func(e *Engine, key string, tip Tip, current *pb.Effect) *pb.Effect {
+		if current != nil || e == nil || e.broadcaster == nil {
+			return current
 		}
 
-		current = get(e, key, tip, current)
-	}
-
-	return current
-}
-
-// A peer attempt may intervene between local storage and external providers.
-func (h *EngineHooks) getAfterDisk(e *Engine, key string, tip Tip) *pb.Effect {
-	var current *pb.Effect
-
-	for priority, get := range h.GetEffect.All {
-		if priority > graphPriority {
-			current = get(e, key, tip, current)
+		data, err := e.broadcaster.FetchFromAnyForKey(key, toPbRef(tip), e.fetchHint(key))
+		if err != nil {
+			return current
 		}
-	}
 
-	return current
+		eff, err := parseWireEffect(data)
+		if err != nil {
+			return current
+		}
+
+		return eff
+	})
 }

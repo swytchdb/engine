@@ -67,7 +67,7 @@ func TestPredicateDisjointBindDoesNotRequirePriorityVerdict(t *testing.T) {
 					links[i].allRegionPeersReachable = true
 					es[i] = newTxnTestEngine(links[i])
 					es[i].nodeID = pb.NodeID(i + 1)
-					es[i].UpdateSafetyRules(SafeMode, nil)
+					SetTestPolicy(es[i], true)
 
 					for j, key := range []string{"k", "other"} {
 						base := Tip{99, uint64(j + 1)}

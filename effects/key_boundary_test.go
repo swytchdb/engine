@@ -13,7 +13,7 @@ import (
 func auditEngine(t *testing.T) *Engine {
 	t.Helper()
 
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -206,19 +206,6 @@ func TestBoundaryAuditOrdinaryNoopRouting(t *testing.T) {
 				t.Errorf("ordinary observation excludes its actual subscriber: %v", got)
 			}
 		})
-	}
-}
-
-func TestBoundaryAuditSafetyPolicy(t *testing.T) {
-	e := auditEngine(t)
-	e.UpdateSafetyRules(SafeMode, []KeyRangeRule{{Pattern: "main", Mode: UnsafeMode}})
-
-	if e.modeForKey(logicalAddress("main")) != UnsafeMode {
-		t.Fatal("logical policy control failed")
-	}
-
-	if got := e.modeForKey(keytrie.InternalKey("main", "a")); got != SafeMode {
-		t.Fatalf("distinct internal key inherited main key policy: %v", got)
 	}
 }
 

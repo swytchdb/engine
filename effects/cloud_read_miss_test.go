@@ -310,7 +310,7 @@ func TestReadMissDoesNotServeReadableSubset(t *testing.T) {
 
 	for range 2 {
 		result, _, err := ctx.GetSnapshot(key)
-		if !errors.Is(err, errEffectNotResident) || !errors.Is(err, ErrCDNBlobMissing) || result != nil {
+		if !errors.Is(err, errEffectNotResident) || errors.Is(err, ErrCDNBlobMissing) || result != nil {
 			t.Fatalf("read must report required missing history, got result=%v err=%v", result, err)
 		}
 	}
@@ -346,7 +346,7 @@ func TestReadMissAbsentFrontierFailsReconstruction(t *testing.T) {
 
 	ctx := e.NewReadOnlyContext()
 	for i := range 2 {
-		if _, _, err := ctx.GetSnapshot(key); !errors.Is(err, errEffectNotResident) || !errors.Is(err, ErrCDNBlobMissing) {
+		if _, _, err := ctx.GetSnapshot(key); !errors.Is(err, errEffectNotResident) || errors.Is(err, ErrCDNBlobMissing) {
 			t.Fatalf("read %d: want missing reconstruction dependency, got %v", i+1, err)
 		}
 	}

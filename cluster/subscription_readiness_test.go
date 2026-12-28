@@ -11,6 +11,7 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/keytrie"
+	"github.com/swytchdb/engine/modules/policy"
 )
 
 // Hold only B's reply after it has accepted the subscription. Arrival at
@@ -61,7 +62,7 @@ func readBootstrapTx(n *bootstrapNode, key string, opts effects.ContextOptions, 
 func TestSubscriptionCausalReadiness(t *testing.T) {
 	for _, strongFirst := range []bool{false, true} {
 		t.Run(fmt.Sprintf("full-first=%t", strongFirst), func(t *testing.T) {
-			nodes := bootstrapNodes(t, 3, effects.SafeMode)
+			nodes := bootstrapNodes(t, 3, policy.SafeMode)
 			a, b, c := nodes[0], nodes[1], nodes[2]
 			key := "causal-readiness"
 			seedBootstrapKey(t, a, b, key)
@@ -160,7 +161,7 @@ func TestSubscriptionCausalReadiness(t *testing.T) {
 // A and B have never exchanged subscriptions. C can stage on A's value,
 // then must freeze B as a subscriber if B's late response claims the key.
 func TestSubscriptionPrivateStagingAndBind(t *testing.T) {
-	nodes := bootstrapNodes(t, 3, effects.SafeMode)
+	nodes := bootstrapNodes(t, 3, policy.SafeMode)
 	a, b, c := nodes[0], nodes[1], nodes[2]
 	key := "private-staging"
 	a.increment(t, key, 1, false)
@@ -235,7 +236,7 @@ func TestSubscriptionPrivateStagingAndBind(t *testing.T) {
 // Both subscribers start with no value. Their only evidence for one another
 // is the two brand-new announcements. The existing value lives at A.
 func TestSubscriptionSimultaneousColdReaders(t *testing.T) {
-	nodes := bootstrapNodes(t, 3, effects.SafeMode)
+	nodes := bootstrapNodes(t, 3, policy.SafeMode)
 	a, b, c := nodes[0], nodes[1], nodes[2]
 
 	const key = "simultaneous-cold"
@@ -311,7 +312,7 @@ func TestSubscriptionSimultaneousColdReaders(t *testing.T) {
 // The late independent branch is checked against the exact cut used for
 // staging. Discovering it must not silently rebase the private transaction.
 func TestSubscriptionLateWriteDuringStaging(t *testing.T) {
-	nodes := bootstrapNodes(t, 3, effects.SafeMode)
+	nodes := bootstrapNodes(t, 3, policy.SafeMode)
 	a, b, c := nodes[0], nodes[1], nodes[2]
 
 	const key = "stale-observation"
@@ -374,7 +375,7 @@ func TestSubscriptionLateWriteDuringStaging(t *testing.T) {
 // A causal write can publish while B's enrollment is still in flight.
 // B's late response must merge with the new frontier at C.
 func TestSubscriptionCausalWrite(t *testing.T) {
-	nodes := bootstrapNodes(t, 3, effects.SafeMode)
+	nodes := bootstrapNodes(t, 3, policy.SafeMode)
 	a, b, c := nodes[0], nodes[1], nodes[2]
 
 	const key = "in-flight-causal-write"
@@ -421,10 +422,10 @@ func TestSubscriptionCausalWrite(t *testing.T) {
 func TestSubscriptionShutdownDuringHandoff(t *testing.T) {
 	const key = "late-on-close"
 
-	cfg := effects.EngineConfig{DataDir: t.TempDir(), DefaultMode: effects.SafeMode}
+	cfg := effects.EngineConfig{DataDir: t.TempDir(), Modules: []any{policy.Config{DefaultMode: policy.SafeMode}}}
 	if !t.Run("acquire", func(t *testing.T) {
-		a := newBootstrapNode(t, effects.EngineConfig{DefaultMode: effects.SafeMode})
-		b := newBootstrapNode(t, effects.EngineConfig{DefaultMode: effects.SafeMode})
+		a := newBootstrapNode(t, effects.EngineConfig{Modules: []any{policy.Config{DefaultMode: policy.SafeMode}}})
+		b := newBootstrapNode(t, effects.EngineConfig{Modules: []any{policy.Config{DefaultMode: policy.SafeMode}}})
 		c := newBootstrapNode(t, cfg)
 		seedBootstrapKey(t, a, b, key)
 		b.increment(t, key, 4, false)
@@ -482,7 +483,7 @@ func TestSubscriptionShutdownDuringHandoff(t *testing.T) {
 func TestSubscriptionRepairAfterCausalRead(t *testing.T) {
 	for _, shutdown := range []bool{false, true} {
 		t.Run(fmt.Sprintf("shutdown=%t", shutdown), func(t *testing.T) {
-			nodes := bootstrapNodes(t, 3, effects.SafeMode)
+			nodes := bootstrapNodes(t, 3, policy.SafeMode)
 			a, b, c := nodes[0], nodes[1], nodes[2]
 
 			const key = "late-repair"
@@ -490,6 +491,8 @@ func TestSubscriptionRepairAfterCausalRead(t *testing.T) {
 			b.increment(t, key, 4, false)
 			c.prefer(a)
 			c.link.failNextFetch.Store(true)
+			// Keep the advertised branch unavailable through single-record fallback.
+			c.link.failNextSingle.Store(true)
 
 			repair := make(chan struct{}, 1)
 			hold := make(chan struct{})
@@ -552,7 +555,7 @@ func TestSubscriptionRepairAfterCausalRead(t *testing.T) {
 func TestSubscriptionHistoryFromReplication(t *testing.T) {
 	for _, metadataFirst := range []bool{false, true} {
 		t.Run(fmt.Sprintf("metadata-first=%t", metadataFirst), func(t *testing.T) {
-			nodes := bootstrapNodes(t, 3, effects.SafeMode)
+			nodes := bootstrapNodes(t, 3, policy.SafeMode)
 			a, b, c := nodes[0], nodes[1], nodes[2]
 
 			const key = "replicated-during-handoff"

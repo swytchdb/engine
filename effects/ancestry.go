@@ -223,55 +223,15 @@ func (e *Engine) receivedEffect(tip Tip) {
 	}
 }
 
-func (p *VertexPool) getWithPins(tip Tip, pins *[]Tip) *pb.Effect {
-	if p == nil {
-		return nil
-	}
-
-	eff, ok := p.Get(tip)
-	if !ok {
-		return nil
-	}
-
-	if pins != nil {
-		if !p.Incref(tip) {
-			return nil
-		}
-
-		*pins = append(*pins, tip)
-	}
-
-	return eff
-}
-
-// Advertised roots and holes discovered during closure share the same local
-// acquisition path. A cold graph still owns the history on disk. A peer may
-// lack the very edge that proves we have already consumed the incoming tip.
-func (e *Engine) localFrontierRecord(key string, tip Tip, pins *[]Tip) (*pb.Effect, error) {
-	eff := Hooks.getBefore(e, key, tip, graphPriority+1)
-	if eff == nil || pins == nil {
-		return eff, nil
-	}
-	// Take a caller pin independently of any ownership acquired by hydration.
-	if cached := e.effectCache.getWithPins(tip, pins); cached != nil {
-		return cached, nil
-	}
-
-	return eff, e.putIngested(tip, eff, pins)
-}
-
 func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip, bootstrap *subscriptionHistory) ([]Tip, error) {
-	if e.tier != nil {
-		if eff, err := e.localFrontierRecord(key, root, pins); eff != nil || err != nil {
-			return nil, err
-		}
-	}
-
 	if e.broadcaster == nil || key == "" || e.effectCache == nil {
 		_, err := e.getEffectWithPins(key, root, pins)
 
 		return nil, err
 	}
+
+	// Recover cold history before starting a bulk ancestry stream.
+	e.tryHydrate(key)
 
 	for e.effectCache.GetVertex(root) == nil {
 		// CloseWithDisconnect drains registered discovery before saving
@@ -336,7 +296,7 @@ func (e *Engine) downloadAncestry(load *ancestryLoad, key string, root Tip, pins
 	}
 
 	if err != nil && load.ctx.Err() == nil && !have(root) {
-		if eff := Hooks.getAfterDisk(e, key, root); eff != nil {
+		if eff := Hooks.ApplyGetEffect(e, key, root); eff != nil {
 			return nil, e.putIngested(root, eff, pins)
 		}
 	}

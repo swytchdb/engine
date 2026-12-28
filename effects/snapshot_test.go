@@ -118,7 +118,7 @@ func newSnapshotEngine(log *snapshotLog) *Engine {
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	SetTestPolicy(e, false)
 	// Seed the engine's offset counter far above snapshotLog's faked offset space
 	// (base 100, +100/effect). In production every effect — data, subscription,
 	// bind — is minted from this one counter, so Tips are globally unique; the test
@@ -1212,7 +1212,7 @@ func TestSubscriptionBootstrap_FetchesRemoteState(t *testing.T) {
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
-	remoteEngine.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	SetTestPolicy(remoteEngine, false)
 
 	// Write data on remote node
 	remoteCtx := remoteEngine.NewContext()
@@ -1249,7 +1249,7 @@ func TestSubscriptionBootstrap_FetchesRemoteState(t *testing.T) {
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
-	localEngine.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	SetTestPolicy(localEngine, false)
 
 	bc.remoteEngine = remoteEngine
 
@@ -1336,7 +1336,7 @@ func TestHandleRemote_SubscriptionEffect_SendsNack(t *testing.T) {
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	SetTestPolicy(e, false)
 
 	// Pre-populate: node 1 has data for "k"
 	off := log.putEffect(&pb.Effect{
@@ -1398,7 +1398,7 @@ func TestHandleRemote_SubscriptionEffect_NoAuthority_EmptyAck(t *testing.T) {
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	SetTestPolicy(e, false)
 
 	// No data for "newkey", and the engine has not subscribed to it.
 	subEff := &pb.Effect{
@@ -1448,7 +1448,7 @@ func TestHandleRemote_TxnBind_AuthorityViaNonCanonicalKey(t *testing.T) {
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	SetTestPolicy(e, false)
 
 	// Subscribed only to "B" (non-canonical). No subscription, no
 	// index entry for "A" (canonical) — pre-fix this configuration

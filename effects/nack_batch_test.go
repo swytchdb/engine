@@ -456,9 +456,9 @@ func TestNackCollectsAvailableHistoryOnce(t *testing.T) {
 
 		requireFrontier(t, e, Tip{7, 3})
 	}
-	// The first delivery collects through state to an exhausted dependency.
+	// The exhausted dependency gets one stream attempt and one single-record fallback.
 	// The second reaches an explored vertex and does not reopen the gap.
-	if want := []Tip{{7, 3}, {7, 2}, {7, 1}}; !slices.Equal(b.loads, want) {
+	if want := []Tip{{7, 3}, {7, 2}, {7, 1}, {7, 1}}; !slices.Equal(b.loads, want) {
 		t.Fatalf("loads %v, want %v", b.loads, want)
 	}
 }

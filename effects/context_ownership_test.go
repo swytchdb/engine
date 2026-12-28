@@ -52,7 +52,7 @@ func TestBuildOffsetNotifyOwnsKey(t *testing.T) {
 }
 
 func TestTransactionOwnsBorrowedElementIDs(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
