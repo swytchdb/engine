@@ -14,7 +14,6 @@ import (
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/durability"
 	"github.com/swytchdb/engine/internal/graphstore"
 )
 
@@ -146,11 +145,14 @@ func TestGraphPublicationDiskOnlyAncestor(t *testing.T) {
 			dir := t.TempDir()
 			e := durableTestEngine(t, dir)
 			stopMemoryGovernorForTest(e)
+
 			key := logicalAddress("k")
+
 			durableSet(t, e, "k", "before")
 			old := e.index.ContainsInternal(key).Tips()[0]
 			durableSet(t, e, "k", "after")
 			coldTestKey(t, e, "k")
+
 			base := e.index.ContainsInternal(key).Tips()[0]
 			if old == base || e.effectCache.getVertex(old) != nil {
 				t.Fatal("expected an evicted predecessor below the published tip")
@@ -160,14 +162,18 @@ func TestGraphPublicationDiskOnlyAncestor(t *testing.T) {
 			id := Tip{77, 1}
 			eff := residentScalarSet("k", "")
 			eff.Kind = &pb.Effect_Noop{Noop: &pb.NoopEffect{}}
+
 			eff.Deps = toPbRefs([]Tip{old})
 			if err := e.effectCache.Put(id, eff); err != nil {
 				t.Fatal(err)
 			}
+
 			e.updateIndex(key, nil, id)
+
 			if err := e.SyncStorage(); err != nil {
 				t.Fatal(err)
 			}
+
 			if replace {
 				// Rewrite the published frontier with the same partial residency.
 				c, err := e.tier.store.UpdateKey(key, true, func(_ string, tips []Tip, full bool) (*graphstore.Update, error) {
@@ -178,21 +184,27 @@ func TestGraphPublicationDiskOnlyAncestor(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+
 				if err = c.Wait(); err != nil {
 					t.Fatal(err)
 				}
 			}
+
 			if e.effectCache.getVertex(old) != nil {
 				t.Fatal("publication readmitted the evicted history")
 			}
+
 			if err := e.Close(); err != nil {
 				t.Fatal(err)
 			}
+
 			reopened := durableTestEngine(t, dir)
+
 			tips := reopened.index.ContainsInternal(key).Tips()
 			if len(tips) != 2 || !slices.Contains(tips, base) || !slices.Contains(tips, id) {
 				t.Fatalf("restored frontier %v, want %v and %v", tips, base, id)
 			}
+
 			if got := durableValue(t, reopened, "k"); got != "after" {
 				t.Fatalf("restored %q, want after", got)
 			}
@@ -883,38 +895,14 @@ func TestGraphDurabilityConflictAbort(t *testing.T) {
 }
 
 func TestGraphDurabilityMigrationProofOwnership(t *testing.T) {
-	dir := t.TempDir()
-	source := newVertexPool()
+	member := Tip{1, 1}
 
-	member, owner := Tip{1, 1}, Tip{1, 2}
-	if err := source.Put(member, residentScalarSet("foreign", "proof")); err != nil {
-		t.Fatal(err)
-	}
-
-	data, err := source.MarshalEffect(evidenceSnapshot("key", member))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	legacy, err := durability.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err = legacy.Put(owner, data); err != nil {
-		t.Fatal(err)
-	}
-
-	if err = legacy.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	e := durableTestEngine(t, dir)
+	e := durableTestEngine(t, legacyFixture(t, "proof"))
 	if e.index.Contains("foreign") != nil {
 		t.Fatal("migration promoted embedded proof into a durable key")
 	}
 
-	if err := e.loadColdGraph(logicalAddress("key")); err != nil {
+	if err := e.loadColdGraph(logicalAddress("k")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -924,45 +912,8 @@ func TestGraphDurabilityMigrationProofOwnership(t *testing.T) {
 }
 
 func TestTierMigratesReleasedCompactedSnapshots(t *testing.T) {
-	dir := t.TempDir()
-	old := legacyTestEngine(t, dir)
-	stopMemoryGovernorForTest(old)
-
-	for i := range 6 {
-		durableSet(t, old, "legacy", fmt.Sprint(i))
-		c := old.NewContext()
-
-		state, tips, _, err := old.GetSnapshot("legacy")
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if err = c.emitStateSnapshot(logicalAddress("legacy"), state, tips); err != nil {
-			t.Fatal(err)
-		}
-
-		if err = c.Flush(); err != nil {
-			t.Fatal(err)
-		}
-
-		durableValue(t, old, "legacy")
-		old.reclaimUnreferenced()
-	}
-
-	if err := old.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	old = legacyTestEngine(t, dir)
-	if got := durableValue(t, old, "legacy"); got != "5" {
-		t.Fatal("released replay", got)
-	}
-
-	if err := old.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	current := durableTestEngine(t, dir)
+	// Six writes and state snapshots, with superseded records reclaimed.
+	current := durableTestEngine(t, legacyFixture(t, "compacted"))
 	if got := durableValue(t, current, "legacy"); got != "5" {
 		t.Fatal("migration", got)
 	}

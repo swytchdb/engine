@@ -343,66 +343,62 @@ func TestTransactionRecordsAreOnlyDependencies(t *testing.T) {
 }
 
 func TestRecoveryKeepsUnboundRecordsOffFrontier(t *testing.T) {
-	for _, legacy := range []bool{false, true} {
-		t.Run(map[bool]string{true: "legacy log", false: "graph"}[legacy], func(t *testing.T) {
-			dir := t.TempDir()
+	check := func(t *testing.T, dir string, before map[string][]Tip) {
+		t.Helper()
 
-			open := durableTestEngine
-			if legacy {
-				open = legacyTestEngine
+		recovered := durableTestEngine(t, dir)
+		for k, want := range before {
+			if got := recovered.index.Contains(k).Tips(); !slices.Equal(got, want) {
+				t.Errorf("recovered %s at %v, want %v", k, got, want)
 			}
+		}
 
-			e := open(t, dir)
-			durableSet(t, e, "k", "base")
-
-			if err := e.Subscribe("empty"); err != nil {
-				t.Fatal(err)
-			}
-
-			before := map[string][]Tip{"k": slices.Clone(e.index.Contains("k").Tips()), "empty": slices.Clone(e.index.Contains("empty").Tips())}
-			tx := e.NewContext()
-			tx.BeginTx()
-
-			if err := tx.Emit(scalarSet("k", "private")); err != nil {
-				t.Fatal(err)
-			}
-
-			if _, _, err := tx.GetSnapshot("empty"); err != nil {
-				t.Fatal(err)
-			}
-			// Model an older log that persisted individual records before
-			// the bind. Recovery must still leave the prior heads intact.
-			if legacy {
-				if err := tx.persistPending(); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			sp := tx.TakeSavepoint()
-			tx.Abort()
-
-			ordinary := e.NewContext()
-			if err := ordinary.Emit(scalarSet("k", "discarded")); err != nil {
-				t.Fatal(err)
-			}
-
-			pinned := ordinary.TakeSavepoint()
-			ordinary.Abort()
-			closeTestEngine(t, e)
-
-			recovered := open(t, dir)
-			for k, want := range before {
-				if got := recovered.index.Contains(k).Tips(); !slices.Equal(got, want) {
-					t.Errorf("recovered %s at %v, want %v", k, got, want)
-				}
-			}
-
-			if got := durableValue(t, recovered, "k"); got != "base" {
-				t.Fatalf("recovered value %q", got)
-			}
-
-			runtime.KeepAlive(sp)
-			runtime.KeepAlive(pinned)
-		})
+		if got := durableValue(t, recovered, "k"); got != "base" {
+			t.Fatalf("recovered value %q", got)
+		}
 	}
+
+	t.Run("legacy log", func(t *testing.T) {
+		// The log ends after the private write to k and read of empty,
+		// before the transaction bind. Both prior heads must survive.
+		check(t, legacyFixture(t, "unbound"), map[string][]Tip{"k": {{7, 2}}, "empty": {{7, 3}}})
+	})
+
+	t.Run("graph", func(t *testing.T) {
+		dir := t.TempDir()
+		e := durableTestEngine(t, dir)
+		durableSet(t, e, "k", "base")
+
+		if err := e.Subscribe("empty"); err != nil {
+			t.Fatal(err)
+		}
+
+		before := map[string][]Tip{"k": slices.Clone(e.index.Contains("k").Tips()), "empty": slices.Clone(e.index.Contains("empty").Tips())}
+		tx := e.NewContext()
+		tx.BeginTx()
+
+		if err := tx.Emit(scalarSet("k", "private")); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, _, err := tx.GetSnapshot("empty"); err != nil {
+			t.Fatal(err)
+		}
+
+		sp := tx.TakeSavepoint()
+		tx.Abort()
+
+		ordinary := e.NewContext()
+		if err := ordinary.Emit(scalarSet("k", "discarded")); err != nil {
+			t.Fatal(err)
+		}
+
+		pinned := ordinary.TakeSavepoint()
+		ordinary.Abort()
+		closeTestEngine(t, e)
+
+		check(t, dir, before)
+		runtime.KeepAlive(sp)
+		runtime.KeepAlive(pinned)
+	})
 }

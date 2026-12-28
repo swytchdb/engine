@@ -33,13 +33,11 @@ import (
 	"sync/atomic"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/durability"
 	"github.com/swytchdb/engine/keytrie"
+	"github.com/swytchdb/engine/migration"
 )
 
 var errRecoveryMemory = errors.New("not enough free memory to recover state")
-
-const recoveryMemoryWarning = "not enough free memory to recover state, please restart with more memory. Deleting storage and continuing in 30s"
 
 type recoveryRun struct {
 	cancel context.CancelCauseFunc
@@ -79,6 +77,7 @@ func OpenEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	if cfg.ForceStart && cfg.DataDir == "" {
 		return nil, fmt.Errorf("%w: force-start requires a data directory", errIncompleteParticipant)
 	}
+
 	e := newEngine(cfg)
 	if cfg.DataDir == "" {
 		e.startMemoryGovernor(e.memTarget)
@@ -101,7 +100,12 @@ type recoveryShard struct {
 	keys map[string]map[Tip]bool // true: present frontier candidate; false: consumed
 }
 
-func (e *Engine) restoreEffects(ctx context.Context, s *durability.Store, rn *recoveryRun) error {
+func (e *Engine) restoreEffects(ctx context.Context, dir string) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	rn := recoveryRun{cancel: cancel}
+
 	var shards [256]recoveryShard
 
 	add := func(key []byte, id Tip, deps []*pb.EffectRef, extra *pb.EffectRef) {
@@ -139,7 +143,7 @@ func (e *Engine) restoreEffects(ctx context.Context, s *durability.Store, rn *re
 		}
 	}
 
-	err := s.Recover(ctx, 0, func(id durability.ID, data []byte) error {
+	err := migration.Read(ctx, dir, func(id Tip, data []byte) error {
 		if rn.count.Add(1)%256 == 1 {
 			rn.checkMemory(e.memTarget)
 		}
@@ -172,6 +176,11 @@ func (e *Engine) restoreEffects(ctx context.Context, s *durability.Store, rn *re
 	if err != nil {
 		return err
 	}
+
+	if rn.count.Load() == 0 {
+		return context.Cause(ctx)
+	}
+
 	// Install complete frontiers in parallel; there is no serving or eviction
 	// during this phase. Memory pressure still cancels the entire recovery.
 	jobs := make(chan *recoveryShard)
@@ -217,9 +226,7 @@ func (e *Engine) restoreEffects(ctx context.Context, s *durability.Store, rn *re
 	close(jobs)
 	wg.Wait()
 
-	if rn.count.Load() != 0 {
-		rn.checkMemory(e.memTarget)
-	}
+	rn.checkMemory(e.memTarget)
 
 	return context.Cause(ctx)
 }

@@ -14,6 +14,7 @@ import (
 
 type discoveryReplyPeer struct {
 	*mockBroadcaster
+
 	version atomic.Uint64
 	probe   func(*pb.OffsetNotify) ([]*pb.NackNotify, error)
 }
@@ -168,6 +169,7 @@ func TestDiscoveryRequiresMatchingFrontier(t *testing.T) {
 func TestDiscoveryNackCannotCrossKeys(t *testing.T) {
 	e := newTestEngine(nil)
 	preSubscribe(e, "leaf-a", "leaf-b")
+
 	origin, tip := e.nextOffset(), Tip{7, 1}
 	if err := e.effectCache.Put(tip, residentScalarSet("leaf-a", "a")); err != nil {
 		t.Fatal(err)
@@ -175,6 +177,7 @@ func TestDiscoveryNackCannotCrossKeys(t *testing.T) {
 
 	bc := &bootstrapCollector{key: logicalAddress("leaf-b")}
 	e.pendingBootstraps.Store(origin, bc)
+
 	reply := e.buildSubscriptionNack(logicalAddress("leaf-a"), toPbRef(origin), []Tip{tip})
 	if err := e.HandlePeerNack(7, reply); err == nil {
 		t.Fatal("accepted another leaf's discovery response")

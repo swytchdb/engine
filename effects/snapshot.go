@@ -39,7 +39,6 @@ import (
 	"unsafe"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/durability"
 	"github.com/swytchdb/engine/keytrie"
 	"github.com/swytchdb/engine/memsize"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -966,7 +965,7 @@ func (e *Engine) startBootstrap(key string, state *subscriptionState, notify *pb
 		var retry []Tip
 
 		if e.closed.Load() {
-			b.err = durability.ErrClosed
+			b.err = ErrClosed
 		} else {
 			retry, b.err = e.bootstrapSubscription(key, notify, b, unsafe)
 		}
@@ -1015,10 +1014,12 @@ func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *b
 	defer func() { e.effectCache.releaseEvidence(round.history.pins) }()
 
 	deadline := time.Now().Add(30 * time.Second)
+
 	for attempt := 0; ; attempt++ {
 		round.missing = round.missing[:0]
 		round.reprobe = round.reprobe[:0]
 		e.collectSubscription(key, notify, peers, &round)
+
 		if err := e.subscriptionErr(); err != nil {
 			return nil, err
 		}
@@ -1032,7 +1033,7 @@ func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *b
 		}
 
 		if e.closed.Load() {
-			return nil, durability.ErrClosed
+			return nil, ErrClosed
 		}
 
 		if time.Now().After(deadline) {
@@ -1214,12 +1215,13 @@ func (e *Engine) retryBootstrap(key string, stateTips []Tip, unsafe bool) error 
 	const maxRetries = 10
 	for attempt := range maxRetries {
 		if e.closed.Load() {
-			return durability.ErrClosed
+			return ErrClosed
 		}
 
 		time.Sleep(500 * time.Millisecond)
+
 		if e.closed.Load() {
-			return durability.ErrClosed
+			return ErrClosed
 		}
 
 		installed, skipped := e.walkAndInstall(key, stateTips)
@@ -1577,6 +1579,7 @@ func (d *dag) bindEvidence(tips []Tip) (evidenceGraph, error) {
 	d.topoOrder = nil
 	d.lcaTip = Tip{}
 	d.discoverLosses = true
+
 	paths, err := d.profiledCollectPaths(tips, true, nil, bindEvidenceWalk)
 	defer paths.recycle()
 

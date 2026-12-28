@@ -149,6 +149,7 @@ func startDurableRuntime(t *testing.T, ctx context.Context, cfg RuntimeConfig) *
 
 func durableRuntimeConfig(t *testing.T) RuntimeConfig {
 	t.Helper()
+
 	l, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -319,28 +320,36 @@ func TestDurableMemberDeclarationChangesAtSameAddress(t *testing.T) {
 func TestDurableShutdownAcquiresRequiredHistory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
+
 	a, b := durableRuntimeConfig(t), durableRuntimeConfig(t)
+
 	first, err := NewRuntime(ctx, a)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	defer func() {
 		if err := first.Stop(); err != nil {
 			t.Error(err)
 		}
 	}()
+
 	b.JoinAddr = a.AdvertiseAddr
+
 	client, signal := context.WithCancel(ctx)
 	defer signal()
+
 	second, err := NewRuntime(client, b)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	defer func() {
 		if err := second.Stop(); err != nil {
 			t.Error(err)
 		}
 	}()
+
 	for !second.PeerManager.AllRegionPeersReachable() || len(second.Beacon.Members()) != 2 {
 		select {
 		case <-ctx.Done():
@@ -352,24 +361,31 @@ func TestDurableShutdownAcquiresRequiredHistory(t *testing.T) {
 	// frontier, so ordinary bootstrap cannot fill the gap before close.
 	key := []byte("required")
 	prior := effects.Tip{uint64(first.Engine.NodeID()), 1 << 45}
+
 	value := &pb.Effect{NodeId: prior[0], Key: key, IKey: keytrie.LogicalAddressBytes(key), Kind: &pb.Effect_Data{Data: &pb.DataEffect{Op: pb.EffectOp_INSERT_OP, Merge: pb.MergeRule_LAST_WRITE_WINS, Collection: pb.CollectionKind_SCALAR, Value: &pb.DataEffect_Raw{Raw: []byte("persisted")}}}}
 	if err := first.Engine.EffectCache().Put(prior, value); err != nil {
 		t.Fatal(err)
 	}
+
 	c := second.Engine.NewContext()
 	if err := c.Emit(&pb.Effect{Key: key, Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}}, []effects.Tip{prior}); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := c.Flush(); err != nil {
 		t.Fatal(err)
 	}
+
 	if _, ok := second.Engine.EffectCache().Get(prior); ok {
 		t.Fatal("predecessor already resident")
 	}
+
 	signal()
+
 	if err := second.Stop(); err != nil {
 		t.Fatal(err)
 	}
+
 	restored, err := effects.OpenEngine(ctx, effects.EngineConfig{DataDir: b.DataDir})
 	if err != nil {
 		t.Fatal(err)
@@ -379,6 +395,7 @@ func TestDurableShutdownAcquiresRequiredHistory(t *testing.T) {
 			t.Error(err)
 		}
 	}()
+
 	got, _, _, err := restored.GetSnapshot(string(key))
 	if err != nil || string(got.GetScalar().GetRaw()) != "persisted" {
 		t.Fatalf("restored %v, %v", got, err)

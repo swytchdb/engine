@@ -288,9 +288,11 @@ func (op *closureOperation) release() {
 	op.engine.effectCache.releaseEvidence(op.pins)
 	op.pins = nil
 	op.resetDiscovery()
+
 	for _, key := range op.published {
 		op.engine.reclaimPublished(key)
 	}
+
 	op.published = nil
 }
 
@@ -360,6 +362,7 @@ func (op *closureOperation) publish(key string, arrivals []Tip, failOnError bool
 			return slices.Clone(current.Tips()), true, nil
 		}
 	}
+
 	return op.run(key, arrivals, true, failOnError)
 }
 
@@ -547,6 +550,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			if complete && !op.readOnly && !op.deferEvidence {
 				op.work[key].rememberExploration()
 			}
+
 			return live, complete, err
 		}
 
@@ -584,6 +588,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 				return pinned && e.effectCache.ownsCreation(key, tip)
 			})
 		}
+
 		next := keytrie.NewTipSet(live...)
 
 		changed := current.Len() != next.Len() || !current.ContainsAll(live)
@@ -614,6 +619,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		if complete && !op.subscriptionOnly {
 			op.work[key].rememberExploration()
 		}
+
 		e.effectCache.finishPublication(key)
 
 		if changed {
@@ -623,6 +629,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 					e.notifySubscriptionProgress(key)
 				}
 			}
+
 			e.notifyKeyChanged(key)
 		}
 

@@ -50,6 +50,7 @@ func (c *Context) TakeSavepoint() *ContextSavepoint {
 		if c.inTx {
 			state.txnID = c.txnID
 		}
+
 		state.position.refs.Add(1)
 		runtime.AddCleanup(state, releaseContextHistory, state.position)
 	}
@@ -298,38 +299,6 @@ func (c *Context) releaseReadMarkers() {
 	c.reads = nil
 }
 
-// The legacy log recovers ordinary records as published effects. Keep private
-// records out of that log until flush, even if a savepoint retains their pins.
-// The graph store persists from the published index independently.
-func (c *Context) persistPending() error {
-	p := c.engine.effectCache
-	if p == nil || p.mirror == nil {
-		return nil
-	}
-
-	for change := c.pending; change != nil; change = change.prev {
-		record := change
-		if record.read != nil {
-			record = record.read
-		}
-
-		if record.tip == (Tip{}) || record.published {
-			continue
-		}
-
-		eff, ok := p.Get(record.tip)
-		if !ok {
-			return fmt.Errorf("lost pinned effect %v during flush", record.tip)
-		}
-
-		if err := p.put(record.tip, eff, false, nil); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
 // Publication transfers creation ownership to the indexed chain. Saved history
 // retains its separate pin until released. Re-publication can follow compaction
 // or eviction, so restore any creation ownership those operations released.
@@ -348,6 +317,7 @@ func (c *Context) publishPending(state *contextKey) *pb.Effect {
 			if change.tip == last && !change.published {
 				head = eff
 			}
+
 			change.published = true
 		}
 

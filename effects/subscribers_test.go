@@ -84,6 +84,7 @@ func TestCollectPeerTipsReportsMissingPeersAndDiscardsFailedReplies(t *testing.T
 // The other reachable member cannot speak for that holder.
 type sequenceBootstrapPeers struct {
 	selectiveBroadcaster
+
 	offline bool
 }
 
@@ -92,16 +93,20 @@ func (b *sequenceBootstrapPeers) ReplicateTo(_ *pb.OffsetNotify, _ []byte, peer 
 		if b.offline {
 			return nil, errors.New("unreachable")
 		}
+
 		return []*pb.NackNotify{{Tips: toPbRefs([]Tip{{7, 100}})}}, nil
 	}
+
 	if len(b.nackTips) == 0 {
 		return nil, nil
 	}
+
 	return []*pb.NackNotify{{Tips: b.nackTips}}, nil
 }
 
 func TestBootstrapMissingSequenceHolder(t *testing.T) {
 	const key = "sequence"
+
 	for _, other := range []string{"empty", "has history"} {
 		t.Run(other, func(t *testing.T) {
 			tip, data := makeReachableEffect(t, key, 100)
@@ -109,35 +114,44 @@ func TestBootstrapMissingSequenceHolder(t *testing.T) {
 			b.peerIDs = []pb.NodeID{7, 8}
 			b.allRegionPeersReachable = true
 			b.fetchable = map[Tip][]byte{tip: data}
+
 			if other == "has history" {
 				older, record := makeReachableEffect(t, key, 90)
 				b.fetchable[older] = record
 				b.nackTips = toPbRefs([]Tip{older})
 			}
+
 			e, err := OpenEngine(t.Context(), EngineConfig{DataDir: t.TempDir(), NodeID: 42, DefaultMode: SafeMode, Broadcaster: b})
 			if err != nil {
 				t.Fatal(err)
 			}
+
 			defer func() {
 				if err := e.Close(); err != nil {
 					t.Error(err)
 				}
 			}()
+
 			addr := logicalAddress(key)
 			holder := newTestEngine(nil)
 			holder.ownFilterAdd(addr)
 			filter, version := holder.OwnBloomFilterSnapshot()
 			e.CachePeerBloomFilter(7, filter, version)
+
 			if !e.clusterMaybeHasKey(addr) {
 				t.Fatal("holder missing from routing information")
 			}
+
 			if err := e.ensureSubscribedBlocking(addr); !errors.Is(err, ErrBootstrapIncomplete) {
 				t.Fatalf("bootstrap without possible holder: %v", err)
 			}
+
 			b.offline = false
+
 			if err := e.ensureSubscribedBlocking(addr); err != nil {
 				t.Fatal(err)
 			}
+
 			if !slices.Contains(e.index.Contains(key).Tips(), tip) {
 				t.Fatal("missing recovered holder's tip")
 			}

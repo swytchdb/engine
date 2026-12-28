@@ -71,11 +71,13 @@ func (l *recordedLosses) observe(eff *pb.Effect) {
 	if s == nil || s.GetEvidence() != nil || eff.GetTxnId() != "" {
 		return
 	}
+
 	for txn, decision := range s.GetTxnVerdicts() {
 		if decision == pb.Verdict_LOST && txn != "" {
 			if *l == nil {
 				*l = make(recordedLosses)
 			}
+
 			(*l)[txn] = struct{}{}
 		}
 	}
@@ -83,6 +85,7 @@ func (l *recordedLosses) observe(eff *pb.Effect) {
 
 func (l recordedLosses) rejected(eff *pb.Effect) bool {
 	_, ok := l[eff.GetTxnId()]
+
 	return ok && eff.GetTxnBind() != nil
 }
 
@@ -210,7 +213,6 @@ type dag struct {
 	// prepare and iterate.
 	topoOrder   []Tip
 	foldLatches bool // causal placement is needed only for a fork with defaults
-
 }
 
 var errEffectNotResident = errors.New("required effect is not resident")
@@ -507,6 +509,7 @@ func walkDataFrontier(key string, tips []Tip, load func(Tip) (*vertex, error), l
 			discover.observe(eff)
 			lost = *discover
 		}
+
 		if eff.GetSubscription() != nil {
 			delete(frontier, t)
 
@@ -613,6 +616,7 @@ func (e *Engine) reclaimPublished(key string) {
 	if e.effectCache == nil || !e.effectCache.canReclaim(key) {
 		return
 	}
+
 	if err := e.reclaimHistory(key); err != nil {
 		slog.Warn("history reclamation skipped", "key", key, "error", err)
 	}
@@ -629,11 +633,13 @@ func (e *Engine) reclaimHistory(key string) error {
 
 	boundary := &coverage.boundary
 	e.historyBoundary(key, peers, boundary, &coverage.roots)
+
 	if boundary.missingHeartbeat {
 		return nil
 	}
 
 	frontier := e.index.ContainsInternal(key)
+
 	indexed := frontier.Tips()
 	if len(indexed) == 0 || !coverage.project(e, key, indexed, boundary.oldest) ||
 		!coverage.project(e, key, indexed, boundary.heartbeat) {
@@ -641,6 +647,7 @@ func (e *Engine) reclaimHistory(key string) error {
 	}
 
 	history := newDag(e, key, "")
+
 	paths, err := history.profiledCollectPaths(indexed, false, coverage, reclamationWalk)
 	if err != nil || history.lcaTip == (Tip{}) {
 		return err
@@ -651,7 +658,9 @@ func (e *Engine) reclaimHistory(key string) error {
 		if cut == (Tip{}) {
 			return nil
 		}
+
 		var witness Tip
+
 		for _, tip := range history.topoOrder {
 			if (tip[0] == peer.Node && tip[1] <= peer.Minted) ||
 				(tip[0] == uint64(e.nodeID) && tip[1] == peer.Processed) {
@@ -662,6 +671,7 @@ func (e *Engine) reclaimHistory(key string) error {
 				}
 			}
 		}
+
 		cut = paths.intersect(cut, witness)
 	}
 
@@ -987,6 +997,7 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 		if d.discoverLosses {
 			discover = (*recordedLosses)(&d.lost)
 		}
+
 		nodes, cut, err = walkDataFrontier(d.key, tips, func(t Tip) (*vertex, error) { return lookup(t), nil }, true, d.activeTxnID, d.lost, discover)
 
 		if fresh {
@@ -1120,18 +1131,22 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 	// with outstanding obligations, independent of any reader's view.
 	if coverage != nil {
 		coverage.addBindRoots(d, paths)
+
 		for _, tip := range coverage.roots {
 			if d.lcaTip == (Tip{}) {
 				break
 			}
+
 			p, err := visit(tip)
 			if err != nil {
 				return nil, err
 			}
+
 			if p.data {
 				d.lcaTip = paths.intersect(d.lcaTip, p.root)
 			}
 		}
+
 		coverage.order = d.topoOrder
 	}
 

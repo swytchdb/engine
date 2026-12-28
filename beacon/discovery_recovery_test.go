@@ -45,6 +45,7 @@ func TestDiscoveryRecoversMissedPolicyWrite(t *testing.T) {
 		if ctx.Err() != nil {
 			t.Fatal("source did not return")
 		}
+
 		time.Sleep(time.Millisecond)
 	}
 

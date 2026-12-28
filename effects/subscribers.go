@@ -60,6 +60,7 @@ func (e *Engine) subscriptionProvider(key string, peers []pb.NodeID) int {
 	var bestRTT time.Duration
 
 	best, priority := -1, -1
+
 	for i, peer := range peers {
 		pf := filters.find(peer)
 		rank := 0

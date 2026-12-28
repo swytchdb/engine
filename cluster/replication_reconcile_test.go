@@ -27,6 +27,7 @@ func (h delayedDivergence) HandleOffsetNotify(n *pb.OffsetNotify) ([]*pb.NackNot
 	case h.replies <- replies:
 	default:
 	}
+
 	return replies, err
 }
 
@@ -127,6 +128,7 @@ func TestReplicationReconcilesAfterFirstACK(t *testing.T) {
 	if _, err := a.HandleRemote(notify(b, frontier(b)[0])); err != nil {
 		t.Fatal(err)
 	}
+
 	for _, e := range engines[1:] {
 		if _, err := e.HandleRemote(base); err != nil {
 			t.Fatal(err)

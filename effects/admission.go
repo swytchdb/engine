@@ -148,6 +148,7 @@ func (p *VertexPool) addOwnerLocked(key string, t Tip, v *vertex) {
 	if snapshotStateFor(v.eff, "") != nil {
 		a.snapshots++
 	}
+
 	if !a.hasFirst {
 		a.first = t
 		a.hasFirst = true

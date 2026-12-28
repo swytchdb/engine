@@ -175,6 +175,7 @@ func (w *observationCheck) changed() bool {
 	current := w.frontier.Tips()
 	if len(current) == 0 && len(w.observed) != 0 {
 		w.abort = &TxnAbortError{Reason: "frontier_disappeared"}
+
 		return true
 	}
 
@@ -193,6 +194,7 @@ func (w *observationCheck) changed() bool {
 
 	seen := make(map[Tip]bool)
 	ancestry := newAncestrySearch(key, w.observed, w.load)
+
 	var losses recordedLosses
 
 	for len(stack) > 0 {
@@ -212,6 +214,7 @@ func (w *observationCheck) changed() bool {
 			}
 
 			w.abort = &TxnAbortError{Reason: "ancestry_unavailable", Evidence: tip}
+
 			return true
 		}
 
@@ -220,12 +223,15 @@ func (w *observationCheck) changed() bool {
 		}
 
 		losses.observe(eff)
+
 		if losses.rejected(eff) {
 			for ref := range losses.deps(key, eff) {
 				stack = append(stack, r(ref))
 			}
+
 			continue
 		}
+
 		if eff.GetTxnId() != txnID || txnID == "" {
 			writes := eff.GetTxnId() == "" && (eff.GetData() != nil || eff.GetMeta() != nil)
 			if eff.GetTxnBind() != nil {
@@ -237,6 +243,7 @@ func (w *observationCheck) changed() bool {
 				effects, err := collectBindEffects(eff, key, w.load)
 				if err != nil {
 					w.abort = &TxnAbortError{Reason: "bind_effects_unavailable", Evidence: tip, CompetingTxn: eff.GetTxnId()}
+
 					return true
 				}
 
@@ -263,6 +270,7 @@ func (w *observationCheck) changed() bool {
 			if writes {
 				if !ancestry.contains(tip) {
 					w.abort = &TxnAbortError{Reason: "unobserved_write", CompetingTxn: eff.GetTxnId(), Evidence: tip}
+
 					return true
 				}
 
@@ -599,6 +607,7 @@ func (e *Engine) nackOrder(txn *pendingTxn, key string, details ...*pb.NackTipDe
 	nodes, err := d.bindEvidence(tips)
 	ancestry := nodes.ancestry(key)
 	ancestry.losses = d.lost
+
 	return &nackOrder{ours: ours, nodes: nodes, ancestry: ancestry, err: err}
 }
 

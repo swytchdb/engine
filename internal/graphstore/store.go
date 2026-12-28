@@ -556,6 +556,7 @@ func (s *Store) ReadForUpdate(key string) ([]Record, error) {
 	s.reads.Add(1)
 	sh := s.shard(key)
 	records, _, err := sh.read(sh.readers, key, nil, nil)
+
 	return records, err
 }
 

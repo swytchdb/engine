@@ -70,6 +70,7 @@ func (c *causalIndex) deps(eff *pb.Effect) []*pb.EffectRef {
 			if c.losses.rejected(eff) && len(kb.GetConsumedTips()) > 0 {
 				return kb.GetConsumedTips()
 			}
+
 			return []*pb.EffectRef{kb.GetNewTip()}
 		}
 	}

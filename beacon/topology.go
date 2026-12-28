@@ -68,6 +68,7 @@ func (b *Beacon) topologyLoop() {
 	defer timer.Stop()
 
 	backoff := 100 * time.Millisecond
+
 	for b.ctx.Err() == nil {
 		select {
 		case <-b.ctx.Done():

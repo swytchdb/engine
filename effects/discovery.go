@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/durability"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -73,7 +72,7 @@ func (e *Engine) acquireInterrupted(key string, state *subscriptionState, throug
 
 		switch current, ok := e.subscriptions.Load(key); {
 		case e.closed.Load():
-			b.err = durability.ErrClosed
+			b.err = ErrClosed
 		case !ok || current != state:
 			b.err = ErrAuthorityDropped
 		default:

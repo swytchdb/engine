@@ -15,7 +15,9 @@ func (p Path) Domain(level uint32) (Path, bool) {
 	if uint64(level) >= uint64(len(p)) {
 		return nil, false
 	}
+
 	n := int(level) + 1
+
 	return p[:n:n], true
 }
 
@@ -25,6 +27,7 @@ func (p Path) Within(domain Path) bool {
 
 func (p Path) Shares(other Path, level uint32) bool {
 	d, ok := p.Domain(level)
+
 	return ok && other.Within(d)
 }
 
@@ -49,6 +52,7 @@ type Policy interface {
 func Eligibility(p Policy, origin Path) func(Path) bool {
 	relative, level := p.Relative(), p.RelativeLevel()
 	allowed, denied := p.Permitted(), p.Prohibited()
+
 	return func(location Path) bool {
 		return len(location) > 0 && (!relative || origin.Shares(location, level)) &&
 			(len(allowed) == 0 || slices.ContainsFunc(allowed, location.Within)) &&
@@ -74,28 +78,36 @@ type Domain struct {
 // Group order is lexical by full path, then numeric by member ID.
 func (members Population) Group(level uint32) []Domain {
 	var ids []uint64
+
 	for id, m := range members {
 		if _, ok := m.Location.Domain(level); ok {
 			ids = append(ids, id)
 		}
 	}
+
 	slices.SortFunc(ids, func(a, b uint64) int {
 		x, _ := members[a].Location.Domain(level)
+
 		y, _ := members[b].Location.Domain(level)
 		if c := slices.Compare(x, y); c != 0 {
 			return c
 		}
+
 		return cmp.Compare(a, b)
 	})
+
 	var groups []Domain
+
 	for _, id := range ids {
 		path, _ := members[id].Location.Domain(level)
 		if len(groups) == 0 || !slices.Equal(groups[len(groups)-1].Path, path) {
 			groups = append(groups, Domain{Path: path})
 		}
+
 		g := &groups[len(groups)-1]
 		g.Members = append(g.Members, id)
 	}
+
 	return groups
 }
 
@@ -122,13 +134,16 @@ func (d domains) id(path Path) int {
 	parent := 0
 	for _, label := range path {
 		k := prefix{parent, label}
+
 		id := d[k]
 		if id == 0 {
 			id = len(d) + 1
 			d[k] = id
 		}
+
 		parent = id
 	}
+
 	return parent
 }
 
@@ -136,6 +151,7 @@ func (d domains) id(path Path) int {
 // only grows to the largest observed partial count, even for large budgets.
 func (r *Report) deficit(counts map[int]int) {
 	var frequency []int
+
 	for _, count := range counts {
 		if count >= r.PerDomain {
 			r.QualifyingDomains++
@@ -143,11 +159,14 @@ func (r *Report) deficit(counts map[int]int) {
 			for len(frequency) <= count {
 				frequency = append(frequency, 0)
 			}
+
 			frequency[count]++
 		}
 	}
+
 	r.MissingDomains = max(0, r.RequiredDomains-r.QualifyingDomains)
 	r.MissingHolders = r.MissingDomains * r.PerDomain
+
 	remaining := r.MissingDomains
 	for i := len(frequency) - 1; i > 0 && remaining > 0; i-- {
 		used := min(remaining, frequency[i])
@@ -179,8 +198,10 @@ func (t DurabilityTarget) Confirm(w Witnesses) bool {
 				return true
 			}
 		}
+
 		return false
 	}
+
 	return t.domains > 0 && t.count(w, make(map[int]int), t.domains) == t.domains
 }
 
@@ -190,6 +211,7 @@ func (t DurabilityTarget) Evaluate(w Witnesses) Report {
 	t.count(w, counts, 0)
 	r := Report{RequiredDomains: t.domains, PerDomain: t.perDomain}
 	r.deficit(counts)
+
 	return r
 }
 
@@ -197,12 +219,15 @@ func (t DurabilityTarget) Evaluate(w Witnesses) Report {
 func (t DurabilityTarget) count(w Witnesses, counts map[int]int, stopAt int) int {
 	ids := make(domains)
 	qualified := 0
+
 	for _, path := range w {
 		domain, ok := path.Domain(t.level)
 		if !ok {
 			continue
 		}
+
 		id := ids.id(domain)
+
 		counts[id]++
 		if counts[id] == t.perDomain {
 			qualified++
@@ -211,6 +236,7 @@ func (t DurabilityTarget) count(w Witnesses, counts map[int]int, stopAt int) int
 			}
 		}
 	}
+
 	return qualified
 }
 
@@ -222,15 +248,19 @@ func EvaluatePlacement(p Policy, origin Path, members Population) Report {
 	eligible := Eligibility(p, origin)
 	ids := make(domains)
 	counts := make(map[int]int)
+
 	for _, m := range members {
 		if !m.Holder || !m.Available || !eligible(m.Location) {
 			continue
 		}
+
 		if domain, ok := m.Location.Domain(level); ok {
 			counts[ids.id(domain)]++
 		}
 	}
+
 	r.deficit(counts)
+
 	if r.Satisfied() {
 		return r
 	}
@@ -240,45 +270,59 @@ func EvaluatePlacement(p Policy, origin Path, members Population) Report {
 		need       int
 		candidates []uint64
 	}
+
 	var gaps []gap
+
 	byDomain := make(map[int]int)
+
 	for id, m := range members {
 		if !m.Available || !eligible(m.Location) {
 			continue
 		}
+
 		path, ok := m.Location.Domain(level)
 		if !ok {
 			continue
 		}
+
 		d := ids.id(path)
+
 		need := r.PerDomain - counts[d]
 		if need <= 0 {
 			continue
 		}
+
 		i, found := byDomain[d]
 		if !found {
 			i = len(gaps)
 			byDomain[d] = i
+
 			gaps = append(gaps, gap{path: path, need: need})
 		}
+
 		if !m.Holder {
 			gaps[i].candidates = append(gaps[i].candidates, id)
 		}
 	}
 	// Prefer the smallest attainable gap, then the fewest new holders.
 	residual := func(g gap) int { return max(0, g.need-len(g.candidates)) }
+
 	slices.SortFunc(gaps, func(a, b gap) int {
 		if c := cmp.Compare(residual(a), residual(b)); c != 0 {
 			return c
 		}
+
 		if c := cmp.Compare(a.need, b.need); c != 0 {
 			return c
 		}
+
 		return slices.Compare(a.path, b.path)
 	})
+
 	for _, g := range gaps[:min(len(gaps), r.MissingDomains)] {
 		slices.Sort(g.candidates)
 		r.Candidates = append(r.Candidates, g.candidates[:min(g.need, len(g.candidates))]...)
 	}
+
 	return r
 }

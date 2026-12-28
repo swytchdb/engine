@@ -9,7 +9,6 @@ import (
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/durability"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/keytrie"
 )
@@ -451,7 +450,7 @@ func TestSubscriptionShutdownDuringHandoff(t *testing.T) {
 		go func() { stopped <- c.Close() }()
 
 		deadline := time.Now().Add(time.Second)
-		for !errors.Is(observeBootstrap(c, key), durability.ErrClosed) {
+		for !errors.Is(observeBootstrap(c, key), effects.ErrClosed) {
 			if time.Now().After(deadline) {
 				t.Fatal("engine did not start shutdown")
 			}

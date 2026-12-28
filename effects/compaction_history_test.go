@@ -185,6 +185,7 @@ func TestCompactionRequiresSubscriberEvidence(t *testing.T) {
 			e.index.Insert("k", nil, keytrie.NewTipSet(latest))
 			e.addPeerSubscriber(logicalAddress("k"), 2)
 			e.addPeerSubscriber(logicalAddress("k"), 3)
+
 			if err := e.reclaimHistory(logicalAddress("k")); err != nil {
 				t.Fatal(err)
 			}
@@ -537,6 +538,7 @@ func TestCompactionExcludesCrossKeyObservation(t *testing.T) {
 
 	putCutEffects(t, e, nodes)
 	e.index.Insert("k", nil, keytrie.NewTipSet(latest))
+
 	if err := e.reclaimHistory(logicalAddress("k")); err != nil {
 		t.Fatal(err)
 	}
@@ -885,6 +887,7 @@ func TestCompactionRetainsCommonSnapshotsDuringRejoin(t *testing.T) {
 				putCutEffects(t, e, nodes)
 				e.index.Insert("k", nil, keytrie.NewTipSet(latest))
 				e.addPeerSubscriber(logicalAddress("k"), 2)
+
 				if err := e.reclaimHistory(logicalAddress("k")); err != nil {
 					t.Fatal(err)
 				}
@@ -972,6 +975,7 @@ func BenchmarkReclamationReadRoots(b *testing.B) {
 			}
 
 			e.retainReadTips(&tx.history, key, roots)
+
 			if err := e.reclaimHistory(key); err != nil {
 				b.Fatal(err)
 			}

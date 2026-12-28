@@ -24,15 +24,12 @@
 package effects
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"runtime"
 	"slices"
 	"testing"
 	"time"
-
-	"github.com/swytchdb/engine/durability"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
@@ -524,13 +521,9 @@ func TestSavepointRestoresReadErrorWithoutChangingReadView(t *testing.T) {
 	}
 }
 
-func TestPendingHistoryDurabilityAtFlush(t *testing.T) {
-	store, err := durability.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := newHorizonTestEngine()
-	e.effectCache.mirror = store
+func TestPendingHistoryRecoveryExcludesAbortedSavepoint(t *testing.T) {
+	dir := t.TempDir()
+	e := durableTestEngine(t, dir)
 	c := e.NewContext()
 	discarded := pendingTestEmit(t, c, "key")
 	saved := c.TakeSavepoint()
@@ -542,93 +535,25 @@ func TestPendingHistoryDurabilityAtFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	persisted := map[Tip]bool{}
-	if err := store.Recover(context.Background(), 1, func(id durability.ID, _ []byte) error {
-		persisted[id] = true
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	closeTestEngine(t, e)
+
+	recovered := durableTestEngine(t, dir)
+	if got := recovered.index.Contains("key"); got.Len() != 1 || !got.Contains(last) {
+		t.Fatalf("recovered frontier %v, want %v", got.Tips(), last)
 	}
 
-	if persisted[discarded] || !persisted[first] || !persisted[last] {
-		t.Fatalf("recovered %v, want only published history %v and %v", persisted, first, last)
+	for id, want := range map[Tip]bool{discarded: false, first: true, last: true} {
+		eff, err := recovered.effectCache.GetStoredInternal(logicalAddress("key"), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if (eff != nil) != want {
+			t.Errorf("recovered effect %v: present=%v, want %v", id, eff != nil, want)
+		}
 	}
 
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	failed := pendingTestEmit(t, c, "key")
-	if err := c.Flush(); err == nil {
-		t.Fatal("flush to closed store succeeded")
-	}
-
-	if got := e.index.Contains("key"); got.Len() != 1 || !got.Contains(last) || e.effectCache.ownsCreation(logicalAddress("key"), failed) {
-		t.Fatalf("failed flush changed published history: %v", got.Tips())
-	}
-	e.effectCache.mirror = nil
-	c.Abort()
 	runtime.KeepAlive(saved)
-}
-
-func TestFailedTransactionPersistenceReleasesPrivateHistory(t *testing.T) {
-	store, err := durability.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	e := newTestEngine(nil)
-	preSubscribe(e, "one", "two", "three")
-	historicalTestWrite(t, e, map[string]string{"one": "before"}, false)
-	base := e.index.Contains("one").Tips()
-	c := e.NewContext()
-	c.BeginTx()
-
-	tips := make(map[string]Tip)
-	for _, key := range []string{"one", "two", "three"} {
-		tips[key] = pendingTestEmit(t, c, key)
-	}
-	// Persistence fails after staging every private projection.
-	e.effectCache.mirror = store
-
-	if err := c.Flush(); err == nil {
-		t.Fatal("transaction persistence unexpectedly succeeded")
-	}
-
-	e.effectCache.mirror = nil
-
-	e.effectCache.drainReclaim()
-
-	for key, tip := range tips {
-		if _, ok := e.effectCache.Get(tip); ok {
-			t.Errorf("failed flush retained private effect for %s", key)
-		}
-
-		var want []Tip
-		if key == "one" {
-			want = base
-		}
-
-		if got := e.index.Contains(key).Tips(); !slices.Equal(got, want) {
-			t.Errorf("failed flush changed frontier for %s: got %v want %v", key, got, want)
-		}
-	}
-
-	if err := c.Emit(scalarSet("one", "next")); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := c.Flush(); err != nil {
-		t.Fatal(err)
-	}
-
-	if got := e.index.Contains("two").Len(); got != 0 {
-		t.Fatal("context reuse published the failed transaction")
-	}
 }
 
 func TestCopiedAndZeroSavepoints(t *testing.T) {

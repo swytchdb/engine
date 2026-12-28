@@ -38,7 +38,6 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/durability"
 	"github.com/swytchdb/engine/memsize"
 )
 
@@ -131,11 +130,8 @@ type VertexPool struct {
 	admissionGate   sync.RWMutex
 	admissionShards [64]admissionShard
 	evictionEpoch   atomic.Uint64
-	// Set before serving; nil during recovery so restored records are not rewritten.
-	loadGraph   func(string) error
-	mirror      *durability.Store
-	mirrorLocks [256]sync.Mutex
-	m           *xsync.Map[Tip, *vertex]
+	loadGraph       func(string) error
+	m               *xsync.Map[Tip, *vertex]
 
 	// reclaimQueue holds tips whose refcount just transitioned to zero — the
 	// candidates the governor's per-tick drainReclaim frees without ever scanning
@@ -283,8 +279,8 @@ func missingCreationKeys(eff *pb.Effect, existing func(string) bool, owns func([
 	return slices.Compact(keys)
 }
 
-// put takes an effect with complete trie addresses and owns persistence, publication, and accounting for both owned and cache-only
-// effects. Creation references are initialized before a vertex is published.
+// put publishes and accounts for a resident effect with complete trie addresses.
+// Creation references are initialized before a vertex is published.
 func (p *VertexPool) put(tip Tip, eff *pb.Effect, takeOwnership bool, owns func([]byte) bool) error {
 	return p.putWithPin(tip, eff, takeOwnership, owns, false)
 }
@@ -315,23 +311,6 @@ func (p *VertexPool) putWithPin(tip Tip, eff *pb.Effect, takeOwnership bool, own
 		defer release()
 
 		eff = clean
-	}
-	// Package members are durable inside their owning snapshot. Writing them
-	// as independent records would promote proof-only history into key
-	// frontiers during restart. An ordinary ingestion persists them normally.
-	if p.mirror != nil && (!pin || takeOwnership) {
-		lock := &p.mirrorLocks[(tip[0]^tip[1])%256]
-		lock.Lock()
-		defer lock.Unlock()
-
-		data, err := p.MarshalEffect(eff)
-		if err != nil {
-			return err
-		}
-
-		if err := p.mirror.Put(tip, data); err != nil {
-			return err
-		}
 	}
 
 retry:
@@ -475,19 +454,6 @@ func (p *VertexPool) PutSizedCache(tip Tip, eff *pb.Effect, _ int) error {
 // catches each newly-zero vertex). Returns the per-vertex size estimate freed
 // (telemetry only), or 0 if tip was absent. Its only caller is claimAndDelete.
 func (p *VertexPool) delete(tip Tip) int64 {
-	if p.mirror != nil {
-		if err := p.mirror.Delete(tip); err != nil {
-			slog.Error("durability: failed to reclaim effect", "tip", tip, "error", err)
-
-			if v, ok := p.m.Load(tip); ok {
-				v.refs.Store(0)
-				p.enqueueReclaim(tip)
-			}
-
-			return 0
-		}
-	}
-
 	prev, loaded := p.m.LoadAndDelete(tip)
 	if !loaded {
 		return 0
@@ -531,6 +497,7 @@ func (p *VertexPool) decrefChainNode(key string, tip Tip) (*pb.Effect, bool) {
 		if snapshotStateFor(v.eff, "") != nil {
 			owner.snapshots--
 		}
+
 		p.removeOwnerLocked(key, owner, tip)
 		p.decref(tip)
 	}
@@ -590,15 +557,6 @@ func (p *VertexPool) enqueueReclaim(tip Tip) {
 // claim is safe. Without the CAS this check-then-delete races incref and frees a
 // referenced vertex.
 func (p *VertexPool) claimAndDelete(tip Tip, v *vertex) int64 {
-	if p.mirror != nil {
-		// Claim and removal are one operation relative to re-ingestion. Taking
-		// this lock only in delete lets a successful Put see the tombstone and
-		// return before delete removes its supposedly re-acquired effect.
-		lock := &p.mirrorLocks[(tip[0]^tip[1])%256]
-		lock.Lock()
-		defer lock.Unlock()
-	}
-
 	// Finish navigation/accounting updates before retiring their storage.
 	v.creationMu.Lock()
 	defer v.creationMu.Unlock()

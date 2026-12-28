@@ -40,6 +40,7 @@ func (p *participant) write(dir string) error {
 	if err := gob.NewEncoder(&buf).Encode(p); err != nil {
 		return err
 	}
+
 	return writeTierFile(dir, "participant", buf.Bytes())
 }
 
@@ -49,13 +50,16 @@ func (e *Engine) restoreParticipant(dir string, fresh bool) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+
 	var p participant
+
 	data, err := os.ReadFile(filepath.Join(dir, "participant"))
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		if !fresh {
 			return fmt.Errorf("%w: missing participant checkpoint", errIncompleteParticipant)
 		}
+
 		p.ID = e.nodeID
 	case err != nil:
 		return err
@@ -64,9 +68,11 @@ func (e *Engine) restoreParticipant(dir string, fresh bool) error {
 			return fmt.Errorf("restore participant: %w", err)
 		}
 	}
+
 	if p.SQLite {
 		return errors.New("participant uses an external SQLite subscription inventory")
 	}
+
 	if p.ID == 0 || p.Reserved > ^uint64(0)-offsetRange {
 		return errors.New("invalid or exhausted durable participant")
 	}
@@ -76,21 +82,27 @@ func (e *Engine) restoreParticipant(dir string, fresh bool) error {
 			return fmt.Errorf("%w: member %d missing graph for %q", errIncompleteParticipant, p.ID, r.Key)
 		}
 	}
+
 	e.nodeID = p.ID
 	e.nextOff.Store(p.Reserved)
+
 	p.Reserved += offsetRange
 	if err := p.write(dir); err != nil {
 		return err
 	}
+
 	e.tier.offsetLimit = p.Reserved
 	e.tier.registered.Store(p.Registered)
+
 	for _, r := range p.Keys {
 		for _, id := range r.Peers {
 			e.addPeerSubscriber(r.Key, id)
 		}
+
 		if !r.Local {
 			continue
 		}
+
 		state := &subscriptionState{ready: make(chan struct{}), ownedKey: true}
 		if len(r.Announcement) != 0 {
 			state.announcement = new(pb.OffsetNotify)
@@ -100,17 +112,22 @@ func (e *Engine) restoreParticipant(dir string, fresh bool) error {
 		} else {
 			state.markReady()
 		}
+
 		e.subscriptions.Store(e.retainKey(r.Key), state)
 	}
+
 	if err := writeTierFile(filepath.Dir(dir), "participant.running", nil); err != nil {
 		return err
 	}
+
 	e.tier.checkpointDir = dir
+
 	return nil
 }
 
 func (e *Engine) saveParticipant() error {
 	t := e.tier
+
 	p := participant{ID: e.nodeID, Reserved: t.offsetLimit, Registered: t.registered.Load()}
 	if !t.retired.Load() {
 		for _, key := range e.index.KeysInternal() {
@@ -120,12 +137,15 @@ func (e *Engine) saveParticipant() error {
 				if state.announcement != nil {
 					data, err := proto.Marshal(state.announcement)
 					state.bootstrapMu.Unlock()
+
 					if err != nil {
 						return err
 					}
+
 					r.Local, r.Announcement = true, data
 				} else {
 					state.bootstrapMu.Unlock()
+
 					select {
 					case <-state.ready:
 						r.Local = !state.incomplete.Load()
@@ -133,11 +153,13 @@ func (e *Engine) saveParticipant() error {
 					}
 				}
 			}
+
 			if r.Local || len(r.Peers) > 0 {
 				p.Keys = append(p.Keys, r)
 			}
 		}
 	}
+
 	return p.write(t.checkpointDir)
 }
 
@@ -153,6 +175,7 @@ func (e *Engine) MarkRegistered() error {
 	if e.Durable() {
 		e.tier.registered.Store(true)
 	}
+
 	return nil
 }
 
@@ -165,6 +188,8 @@ func (e *Engine) Retire() error {
 	if err := writeTierFile(e.tier.checkpointDir, "retired", nil); err != nil {
 		return err
 	}
+
 	e.tier.retired.Store(true)
+
 	return nil
 }

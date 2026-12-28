@@ -91,8 +91,7 @@ type bootstrapCollector struct {
 // The index and vertex pool synchronize their own state. Engine locks protect
 // lifecycle transitions and shared bookkeeping; Context owns command-local state.
 type Engine struct {
-	tier     *diskTier
-	recovery atomic.Pointer[recoveryRun]
+	tier *diskTier
 	// index is the per-key tip frontier. Its leaf payload is *leafState,
 	// which carries the cached subdag (and, later, eviction metadata) for
 	// each key — one structure, the trie, owns both the tips and the
@@ -208,7 +207,7 @@ type Engine struct {
 	// Striped locks for per-key atomic operations
 	locks [4096]sync.Mutex
 
-	// Notification callbacks — fired after effects are durable
+	// Notification callbacks for published key changes.
 	OnKeyDataAdded func(key string) // wake oldest waiter (data inserted)
 	OnKeyDeleted   func(key string) // wake all waiters (key removed)
 	keyChanged     atomic.Pointer[func(string)]
@@ -729,6 +728,7 @@ func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Eff
 	data, err := e.effectCache.MarshalEffect(eff)
 	if err != nil {
 		e.effectCache.finishPublication(key)
+
 		return Tip{}, err
 	}
 
@@ -736,6 +736,7 @@ func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Eff
 	if e.effectCache != nil {
 		if err := e.effectCache.Put(offset, eff); err != nil {
 			e.effectCache.finishPublication(key)
+
 			return Tip{}, err
 		}
 	}
@@ -754,6 +755,7 @@ func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Eff
 
 	e.effectCache.finishPublication(key)
 	e.reclaimPublished(key)
+
 	return offset, nil
 }
 
@@ -789,6 +791,7 @@ func (e *Engine) fireLocalPublication(offset Tip, eff *pb.Effect) {
 
 	e.localEffectMu.RLock()
 	defer e.localEffectMu.RUnlock()
+
 	if e.OnLocalEffect != nil {
 		e.OnLocalEffect(offset, eff)
 	}
@@ -989,6 +992,7 @@ func (e *Engine) publishVerdict(key string, verdicts map[string]pb.Verdict, evid
 		eff.Deps = toPbRefs(compactTips(binds))
 	} else {
 		eff.Deps = toPbRefs(frontier.resolved)
+
 		if view != nil {
 			snapshot.State = view.materializeVerdict(key)
 			snapshot.Collection = snapshot.GetState().GetCollection()
@@ -1554,7 +1558,6 @@ func (e *Engine) receiveFrontiers(frontiers ingestedFrontiers) (verdictMap, erro
 			}
 
 			e.applySnapshotVerdicts(eff)
-
 		}
 
 		if !subscribed || len(tips) == 0 {
@@ -1689,6 +1692,7 @@ func (e *Engine) handleNack(nack *pb.NackNotify, peer *pb.NodeID) error {
 		if string(nack.GetKey()) != wireKey(key) {
 			return fmt.Errorf("discovery NACK %v: got key %q, want %q", r(nack.GetConflicting()), nack.GetKey(), wireKey(key))
 		}
+
 		if peer != nil {
 			e.storagePeerFrontier(key, *peer, nack)
 		}
@@ -1960,9 +1964,11 @@ func (e *Engine) UnsubscribeBeforeLeave(key string) error {
 	if e.Durable() {
 		return fmt.Errorf("cannot discard a durable subscription")
 	}
+
 	if err := e.dropSubscription(key); err != nil {
 		return err
 	}
+
 	return e.announceUnsubscribe(key, true)
 }
 
@@ -1976,6 +1982,7 @@ func (e *Engine) announceUnsubscribe(key string, leaving bool) error {
 		offset := e.nextOffset()
 
 		address := []byte(key)
+
 		unsub := &pb.Effect{
 			Key: keytrie.WireKeyBytes(address), IKey: address,
 			Hlc:            hlc,
@@ -2010,6 +2017,7 @@ func (e *Engine) announceUnsubscribe(key string, leaving bool) error {
 			if leaving {
 				return e.sendBeforeLeave(notify)
 			}
+
 			e.broadcaster.BroadcastWithData(notify, notify.GetEffectData())
 		} else {
 			return fmt.Errorf("marshal unsubscribe: %w", err)
@@ -2024,13 +2032,19 @@ func (e *Engine) sendBeforeLeave(notify *pb.OffsetNotify) error {
 	// instead of abandoning unacknowledged departure notifications.
 	peers := e.broadcaster.PeerIDs()
 	errs := make([]error, len(peers))
+
 	var wg sync.WaitGroup
 	for i, peer := range peers {
 		wg.Go(func() { _, errs[i] = e.broadcaster.ReplicateTo(notify, notify.GetEffectData(), peer) })
 	}
+
 	wg.Wait()
+
 	return errors.Join(errs...)
 }
+
+// ErrClosed indicates that the engine has stopped accepting work.
+var ErrClosed = errors.New("engine is closed")
 
 // Close performs graceful shutdown of the engine and its background components.
 func (e *Engine) Close() error { return e.CloseWithDisconnect(nil) }
@@ -2042,6 +2056,7 @@ func (e *Engine) CloseWithDisconnect(disconnect func()) error {
 		if disconnect != nil {
 			disconnect()
 		}
+
 		return nil
 	}
 
@@ -2076,18 +2091,18 @@ func (e *Engine) CloseWithDisconnect(disconnect func()) error {
 		if err == nil {
 			err = e.SyncStorage()
 		}
+
 		err = errors.Join(err, e.subscriptionErr())
 	}
+
 	if disconnect != nil {
 		disconnect()
 	}
-	if e.effectCache != nil && e.effectCache.mirror != nil {
-		e.reclaimUnreferenced()
-		return errors.Join(err, e.effectCache.mirror.Close())
-	}
+
 	if e.tier != nil {
 		return e.tier.close(err)
 	}
+
 	return err
 }
 

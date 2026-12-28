@@ -45,6 +45,7 @@ func TestClosureParentLinksBoundIncrementalDiscovery(t *testing.T) {
 			if after-before > uint64(12*length) {
 				t.Fatalf("%d arrivals caused %d vertex lookups", length, after-before)
 			}
+
 			t.Logf("%d arrivals expanded %d vertices, %d pool hits", length, total, after-before)
 		})
 	}

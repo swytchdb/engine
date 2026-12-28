@@ -86,6 +86,7 @@ func TestRuntimeFailedJoinReleasesResources(t *testing.T) {
 		OnKeyDataAdded: func(key string) {
 			if key == MembershipKey && !registered {
 				registered = true
+
 				cancel()
 			}
 		},

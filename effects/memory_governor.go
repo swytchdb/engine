@@ -109,12 +109,6 @@ func (e *Engine) memoryGovernorLoop() {
 		case <-ticker.C:
 		}
 
-		if r := e.recovery.Load(); r != nil {
-			r.checkMemory(e.cacheTarget)
-
-			continue
-		}
-
 		if e.cacheTarget > 0 {
 			e.evictToTarget(e.cacheTarget)
 		} else {
@@ -232,14 +226,6 @@ func (e *Engine) backpressure(ctx context.Context) {
 // nothing evictable (all pinned / empty window this pass); the persistent clock
 // hand means the next call resumes elsewhere in the arena.
 func (e *Engine) drainEvictBudget(maxKeys int) {
-	if r := e.recovery.Load(); r != nil {
-		if e.evictBudget.Load() > 0 {
-			r.cancel(errRecoveryMemory)
-		}
-
-		return
-	}
-
 	for maxKeys > 0 {
 		b := e.evictBudget.Load()
 		if b <= 0 {

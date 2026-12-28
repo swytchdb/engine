@@ -528,32 +528,15 @@ func TestMemoryDoesNotEvictBelowConfiguredBudget(t *testing.T) {
 }
 
 func TestMemoryRecoveryPreservesConfiguredCacheBudget(t *testing.T) {
-	previous := debug.SetMemoryLimit(-1)
-
-	t.Cleanup(func() { debug.SetMemoryLimit(previous) })
-
-	e := newEngine(EngineConfig{MemoryLimit: 512 << 20})
-
-	_, cancel := context.WithCancelCause(context.Background())
-	defer cancel(nil)
-
-	e.recovery.Store(&recoveryRun{cancel: cancel})
-	e.startMemoryGovernor(e.memTarget)
-	t.Cleanup(func() {
-		if err := e.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-
-	budget := e.cacheTarget
-	close(e.memGovStop)
-	e.memGovWg.Wait()
-	e.memGovStop = nil
-	e.recovery.Store(nil)
+	const budget = 512 << 20
 
 	restoreScratch := make([]byte, 4<<20)
 
-	e.startMemoryGovernor(e.memTarget)
+	e, err := OpenEngine(t.Context(), EngineConfig{DataDir: t.TempDir(), MemoryLimit: budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestEngine(t, e)
 
 	if e.cacheTarget != budget {
 		t.Fatal("restore scratch changed the configured cache budget")

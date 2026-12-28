@@ -235,8 +235,10 @@ func exchangeAncestry(ctx context.Context, conn *quic.Conn, req *pb.AncestryRequ
 	root := effects.Tip{req.GetRoot().GetNodeId(), req.GetRoot().GetOffset()}
 	found, answered := false, false
 
-	var reply *pb.NackNotify
-	var missing []effects.Tip
+	var (
+		reply   *pb.NackNotify
+		missing []effects.Tip
+	)
 
 	for count := 0; ; count++ {
 		if err := stream.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {

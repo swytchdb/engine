@@ -37,7 +37,6 @@ import (
 	"sync"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/durability"
 	"github.com/swytchdb/engine/keytrie"
 	"github.com/swytchdb/engine/tracing"
 	"go.opentelemetry.io/otel/attribute"
@@ -530,6 +529,7 @@ func (c *Context) emitStateSnapshot(key string, result *pb.ReducedEffect, tips [
 	}
 
 	address := []byte(key)
+
 	return c.Emit(&pb.Effect{
 		Key: keytrie.WireKeyBytes(address), IKey: address,
 		Kind: &pb.Effect_Snapshot{Snapshot: snapshot},
@@ -610,7 +610,7 @@ func (c *Context) Observe(key string) ([]Tip, error) {
 // ObserveInternal uses a complete trie address. The caller owns the returned slice.
 func (c *Context) ObserveInternal(key string) ([]Tip, error) {
 	if c.engine.closed.Load() {
-		return nil, durability.ErrClosed
+		return nil, ErrClosed
 	}
 
 	if err := c.engine.ensureSubscribedMode(key, subscriptionCausal); err != nil {
@@ -667,6 +667,7 @@ func (c *Context) BeginTx() {
 	if c.txnID == "" {
 		c.txnID = c.engine.generateTxnID()
 	}
+
 	c.RefreshMvccView()
 }
 
@@ -674,9 +675,11 @@ func (c *Context) RefreshMvccView() {
 	if !c.inTx {
 		return
 	}
+
 	if !c.TxnOpts().HasMvccView() {
 		c.txSnapshot = nil
 		c.engine.unpinHistory(&c.history)
+
 		return
 	}
 
@@ -749,7 +752,7 @@ func (c *Context) Emit(eff *pb.Effect, snapshotTips ...[]Tip) error {
 
 func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) error {
 	if c.engine.closed.Load() {
-		return durability.ErrClosed
+		return ErrClosed
 	}
 
 	if !c.inTx && transactionRecord(eff) {
@@ -1135,6 +1138,7 @@ func (c *Context) FlushBeforeLeave() error {
 	if c.inTx {
 		return errors.New("cannot depart during a transaction")
 	}
+
 	return c.flush(true)
 }
 
@@ -1179,8 +1183,10 @@ func (c *Context) flush(leaving bool) error {
 
 // flushNonTx is the original Flush body for non-transactional writes.
 func (c *Context) flushNonTx(leaving bool) error {
-	var departureErr error
-	var protect []string
+	var (
+		departureErr error
+		protect      []string
+	)
 
 	if slog.Default().Enabled(c.TraceCtx(), slog.LevelDebug) {
 		slog.Debug("Flush: non-tx", "keys", len(c.keys))
@@ -1194,10 +1200,6 @@ func (c *Context) flushNonTx(leaving bool) error {
 		key  string
 		ck   *contextKey
 		wait func() error // nil when the key needs no acknowledgement
-	}
-
-	if err := c.persistPending(); err != nil {
-		return err
 	}
 
 	flushed := make([]flushedKey, 0, len(c.keys))
@@ -1302,7 +1304,7 @@ func (c *Context) flushNonTx(leaving bool) error {
 			}
 		}
 
-		// Fire notification callbacks after effect is durable
+		// Notify after publication and any replication wait.
 		if ck.shouldNotifyData {
 			c.engine.ownFilterAdd(key)
 
@@ -1515,10 +1517,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		if err != nil {
 			return fmt.Errorf("flushTx: marshal bind notify: %w", err)
 		}
-	}
-
-	if err := c.persistPending(); err != nil {
-		return err
 	}
 
 	ptxn = &pendingTxn{
@@ -1861,6 +1859,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	if state != txnStateCommitted {
 		if state == txnStateAmbiguous {
 			slog.Debug("Flush: transaction outcome unknown", "bind_offset", bindOffset)
+
 			return ErrTxnAmbiguous
 		}
 
@@ -1878,10 +1877,12 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		if abortErr != nil {
 			return abortErr
 		}
+
 		return ErrTxnAborted
 	}
 
 	slog.Debug("Flush: transaction committed", "bind_offset", bindOffset)
+
 	for _, pk := range ptxn.keys {
 		c.engine.resetAbortCount(pk.key)
 	}
@@ -1902,6 +1903,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	}
 
 	*protect = c.protectedWriteKeys()
+
 	return nil
 }
 
@@ -1935,6 +1937,7 @@ func (c *Context) emitSerializationEffect(key string) {
 		"key", key, "leader", leader, "self", c.engine.nodeID)
 
 	ctx := c.engine.NewContext()
+
 	address := []byte(key)
 	if err := ctx.Emit(&pb.Effect{
 		Key: keytrie.WireKeyBytes(address), IKey: address,

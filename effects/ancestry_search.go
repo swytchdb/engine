@@ -51,6 +51,7 @@ func (s *ancestrySearch) contains(target Tip) bool {
 		}
 
 		s.losses.observe(eff)
+
 		for ref := range s.losses.deps(s.key, eff) {
 			s.push(r(ref))
 		}

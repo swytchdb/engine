@@ -12,7 +12,6 @@ import (
 
 	"github.com/swytchdb/engine/cluster"
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/durability"
 	"github.com/swytchdb/engine/effects"
 )
 
@@ -110,12 +109,12 @@ func TestPredecessorEvictionFailureReturnsErrorAfterProjection(t *testing.T) {
 
 	before := testRoster(t, e)
 
-	// Cached membership remains readable, but writes fail at the closed mirror.
+	// The closed engine rejects writes while cached membership remains readable.
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := b.refreshTopology(); !errors.Is(err, durability.ErrClosed) {
+	if err := b.refreshTopology(); !errors.Is(err, effects.ErrClosed) {
 		t.Fatalf("predecessor eviction error was swallowed: %v", err)
 	}
 

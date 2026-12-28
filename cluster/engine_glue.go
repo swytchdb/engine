@@ -68,10 +68,13 @@ func (h *EngineEffectHandler) accept() bool {
 	if !h.ingress.TryRLock() {
 		return false
 	}
+
 	if h.stopped {
 		h.ingress.RUnlock()
+
 		return false
 	}
+
 	return true
 }
 
@@ -93,6 +96,7 @@ func (h *EngineEffectHandler) HandleOffsetNotify(notify *pb.OffsetNotify) ([]*pb
 		return nil, errQuiesced
 	}
 	defer h.ingress.RUnlock()
+
 	if h.engine == nil {
 		return nil, nil
 	}
@@ -144,6 +148,7 @@ func (h *EngineEffectHandler) HandlePeerNack(peer NodeId, nack *pb.NackNotify) e
 		return errQuiesced
 	}
 	defer h.ingress.RUnlock()
+
 	if h.engine != nil {
 		return h.engine.HandlePeerNack(peer, nack)
 	}
@@ -157,6 +162,7 @@ func (h *EngineEffectHandler) HandleNack(nack *pb.NackNotify) error {
 		return errQuiesced
 	}
 	defer h.ingress.RUnlock()
+
 	if h.engine != nil {
 		return h.engine.HandleNack(nack)
 	}

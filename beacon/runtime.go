@@ -279,6 +279,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 	}
 
 	rt.ingress = cluster.NewEngineEffectHandler(engine)
+
 	pm, err := cluster.NewPeerManager(peerCfg, rt.ingress, cluster.NewEngineLogReader(engine.EffectCache()))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create peer manager: %w", err)
@@ -298,6 +299,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		// PeerManager.Stop owns transport cancellation for durable participants.
 		peerCtx = context.WithoutCancel(ctx)
 	}
+
 	if err := pm.Start(peerCtx); err != nil {
 		return nil, fmt.Errorf("failed to start peer manager: %w", err)
 	}
@@ -410,6 +412,7 @@ func (r *Runtime) stop(leave bool) error {
 			r.CloudSync.Stop()
 			r.CloudSync = nil
 		}
+
 		if r.PeerManager != nil {
 			r.PeerManager.Stop()
 			r.PeerManager = nil
@@ -417,20 +420,28 @@ func (r *Runtime) stop(leave bool) error {
 	}
 	if r.Engine == nil {
 		disconnect()
+
 		return departure
 	}
+
 	durable, id := r.Engine.Durable(), r.Engine.NodeID()
+
 	var err error
+
 	if durable {
 		if r.ingress != nil {
 			r.ingress.Quiesce()
 		}
+
 		slog.Info("replication quiesced", "node_id", id, "leave", leave, "elapsed", time.Since(started), "error", departure)
+
 		err = r.Engine.CloseWithDisconnect(disconnect)
 	} else {
 		disconnect()
+
 		err = r.Engine.Close()
 	}
+
 	if durable {
 		slog.Info("durable shutdown finished", "node_id", id, "elapsed", time.Since(started), "ok", err == nil && departure == nil)
 	}

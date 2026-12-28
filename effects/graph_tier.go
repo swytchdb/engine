@@ -14,7 +14,6 @@ import (
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/durability"
 	"github.com/swytchdb/engine/internal/graphstore"
 	"github.com/swytchdb/engine/keytrie"
 )
@@ -51,6 +50,7 @@ func (t *diskTier) close(err error) error {
 			err = graphstore.SyncDirectory(dir)
 		}
 	}
+
 	return errors.Join(err, t.lock.Close())
 }
 
@@ -69,9 +69,11 @@ func (e *Engine) openGraphTier(ctx context.Context, dir string, forceStart bool)
 		if !marker.Mode().IsRegular() {
 			return fmt.Errorf("%w: invalid shutdown marker", errIncompleteParticipant)
 		}
+
 		if !forceStart {
 			return fmt.Errorf("%w: previous shutdown did not complete (use -force-start to attempt recovery)", errIncompleteParticipant)
 		}
+
 		slog.Warn("FORCE START: clean shutdown verification overridden, checkpoint may be stale", "data_dir", dir)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -79,11 +81,14 @@ func (e *Engine) openGraphTier(ctx context.Context, dir string, forceStart bool)
 
 	path := filepath.Join(dir, "graphs")
 	fresh := false
+
 	if _, err = os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		if forceStart {
 			return fmt.Errorf("%w: force-start requires an existing graph store", errIncompleteParticipant)
 		}
+
 		fresh = true
+
 		if err = e.migrateGraphs(ctx, dir, path); err != nil {
 			return err
 		}
@@ -169,16 +174,7 @@ func (e *Engine) observeStorageFrontier(key string, ls *leafState, deleted bool)
 }
 
 func (e *Engine) migrateGraphs(ctx context.Context, dir, path string) (err error) {
-	old, err := durability.OpenMigrationReader(ctx, dir)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, old.Close()) }()
-
-	recovery, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-
-	if err = e.restoreEffects(recovery, old, &recoveryRun{cancel: cancel}); err != nil {
+	if err = e.restoreEffects(ctx, dir); err != nil {
 		return err
 	}
 
@@ -297,8 +293,11 @@ func (g *graphGap) Unwrap() error { return g.cause }
 
 func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bool, emit func(graphstore.Record) error, shared graphstore.SharedEmitter) error {
 	seen := make(map[Tip]struct{})
-	var stored map[Tip][]byte
-	var losses recordedLosses
+
+	var (
+		stored map[Tip][]byte
+		losses recordedLosses
+	)
 
 	// Carry the edge that queued each dependency so a failed publication
 	// can identify the exact gap without another traversal or a peer fetch.
@@ -337,14 +336,17 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 			if err != nil {
 				return err
 			}
+
 			stored = make(map[Tip][]byte, len(records))
 			for _, rec := range records {
 				stored[rec.ID] = rec.Data
 			}
 		}
 
-		var eff *pb.Effect
-		var root bool
+		var (
+			eff  *pb.Effect
+			root bool
+		)
 		if v != nil {
 			eff, root = v.eff, v.root()
 		} else if data, ok := stored[id]; ok {
@@ -352,6 +354,7 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 				// Appending retains the published records in place.
 				continue
 			}
+
 			eff = new(pb.Effect)
 			if err := UnmarshalEffect(data, eff); err != nil {
 				return err
@@ -373,8 +376,10 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 			if v == nil {
 				return stored[id], nil
 			}
+
 			return e.effectCache.MarshalEffect(eff)
 		}
+
 		var err error
 		if len(eff.GetTxnBind().GetKeys()) > 1 {
 			err = shared(id, encode)
@@ -395,6 +400,7 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 		// format state snapshots supply the boundary after physical reclamation.
 		boundary := root || legacy && snapshotStateFor(eff, "") != nil
 		losses.observe(eff)
+
 		foreign := v != nil && losses.rejected(eff) && len(v.bindKeys[key].GetConsumedTips()) > 0 &&
 			!e.isServed([]byte(key))
 		for ref := range losses.deps(key, eff) {
@@ -416,6 +422,7 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 					if legacy && !root {
 						v.markRoot()
 					}
+
 					continue
 				}
 			}
@@ -553,6 +560,7 @@ func (e *Engine) readGraph(key string, ls *leafState) error {
 	// The package's identities identify dependencies outside the retained
 	// bottom, even when another key still owns a shared dependency in the pool.
 	var losses recordedLosses
+
 	for _, rec := range records {
 		eff := ids[rec.ID]
 		if eff == nil {
@@ -560,8 +568,10 @@ func (e *Engine) readGraph(key string, ls *leafState) error {
 			if err := UnmarshalEffect(rec.Data, eff); err != nil {
 				return err
 			}
+
 			ids[rec.ID] = eff
 		}
+
 		losses.observe(eff)
 	}
 
@@ -579,6 +589,7 @@ func (e *Engine) readGraph(key string, ls *leafState) error {
 				continue
 			}
 		}
+
 		for ref := range keyDeps(key, eff) {
 			if _, ok := ids[r(ref)]; !ok {
 				if v := e.effectCache.getVertex(rec.ID); v != nil {
@@ -728,12 +739,15 @@ func (e *Engine) syncKey(key string) (graphStatus, error) {
 			e.effectCache.Decref(id)
 		}
 	}()
+
 	for {
 		status, err := e.persistKeyStatus(context.Background(), key, true)
+
 		var gap *graphGap
 		if err == nil || e.broadcaster == nil || !errors.As(err, &gap) || slices.Contains(pins, gap.missing) {
 			return status, err
 		}
+
 		if _, fetchErr := e.getEffectWithPins(key, gap.missing, &pins); fetchErr != nil {
 			return status, errors.Join(err, fetchErr)
 		}

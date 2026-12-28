@@ -19,20 +19,25 @@ import (
 
 func participantOnDisk(t *testing.T, dir string) participant {
 	t.Helper()
+
 	data, err := os.ReadFile(filepath.Join(dir, "graphs", "participant"))
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	var p participant
 	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&p); err != nil {
 		t.Fatal(err)
 	}
+
 	return p
 }
 
 func requireRecoveryRefused(t *testing.T, dir string) {
 	t.Helper()
+
 	path := filepath.Join(dir, "graphs", "participant")
+
 	before, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -43,6 +48,7 @@ func requireRecoveryRefused(t *testing.T, dir string) {
 		if e != nil || !errors.Is(err, errIncompleteParticipant) {
 			t.Fatalf("expected recovery refusal, opened=%t err=%v", e != nil, err)
 		}
+
 		after, err := os.ReadFile(path)
 		if err != nil || !bytes.Equal(before, after) {
 			t.Fatalf("refused recovery changed the checkpoint: %v", err)
@@ -52,27 +58,34 @@ func requireRecoveryRefused(t *testing.T, dir string) {
 
 func TestSubscriptionFailedGraphShutdown(t *testing.T) {
 	dir := t.TempDir()
+
 	e := durableTestEngine(t, dir)
 	if err := e.MarkRegistered(); err != nil {
 		t.Fatal(err)
 	}
+
 	id := e.NodeID()
 	if err := e.Subscribe("k"); err != nil {
 		t.Fatal(err)
 	}
+
 	key := logicalAddress("k")
 	e.addPeerSubscriber(key, 42)
 	// Use the same incomplete graph as TestTierIncompletePublicationLeavesOldPackage.
 	before := e.index.ContainsInternal(key)
 	eff := residentScalarSet("k", "incomplete")
+
 	eff.Deps = toPbRefs([]Tip{{99, 9}})
 	if err := e.effectCache.Put(Tip{77, 1}, eff); err != nil {
 		t.Fatal(err)
 	}
+
 	e.updateIndex(key, before, Tip{77, 1})
+
 	if err := e.Close(); !errors.Is(err, graphstore.ErrIncomplete) {
 		t.Fatalf("expected incomplete graph, got %v", err)
 	}
+
 	t.Run("inventory preserved", func(t *testing.T) {
 		p := participantOnDisk(t, dir)
 		if p.ID != id || !p.Registered || len(p.Keys) != 1 || p.Keys[0].Key != key ||
@@ -86,6 +99,7 @@ func TestSubscriptionFailedGraphShutdown(t *testing.T) {
 		if opened != nil || !errors.Is(err, errIncompleteParticipant) || !strings.Contains(err.Error(), "missing graph") {
 			t.Fatalf("expected missing graph, opened=%t err=%v", opened != nil, err)
 		}
+
 		requireRecoveryRefused(t, dir)
 	})
 }
@@ -132,11 +146,13 @@ func TestSubscriptionProcessExit(t *testing.T) {
 		}
 
 		fmt.Printf("member %d\n", e.NodeID())
+
 		if os.Getenv("SWYTCH_TEST_CLEAN_EXIT") == "yes" {
 			if err := e.Close(); err != nil {
 				t.Fatal(err)
 			}
 		}
+
 		os.Exit(37)
 	}
 
@@ -170,22 +186,29 @@ func TestSubscriptionProcessExit(t *testing.T) {
 				if p := participantOnDisk(t, dir); p.ID != id {
 					t.Fatal("lost original identity")
 				}
+
 				requireRecoveryRefused(t, dir)
+
 				recovered, err := OpenEngine(t.Context(), EngineConfig{DataDir: dir, ForceStart: true})
 				if err != nil {
 					t.Fatal(err)
 				}
+
 				if recovered.NodeID() != id {
 					t.Fatal("force-start replaced the original identity")
 				}
+
 				if err := recovered.Close(); err != nil {
 					t.Fatal(err)
 				}
+
 				if durableTestEngine(t, dir).NodeID() != id {
 					t.Fatal("identity changed after clean shutdown")
 				}
+
 				return
 			}
+
 			e := durableTestEngine(t, dir)
 			if e.NodeID() != id || !e.Registered() {
 				t.Fatal("lost membership")
@@ -243,6 +266,7 @@ func TestSubscriptionLegacyInventory(t *testing.T) {
 	requireRecoveryRefused(t, dir)
 
 	p.SQLite = true
+
 	p.Keys = nil
 	if err := p.write(graphs); err != nil {
 		t.Fatal(err)

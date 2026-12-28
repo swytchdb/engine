@@ -73,6 +73,7 @@ func (h *EngineEffectHandler) HandleTransaction(notify *pb.OffsetNotify, receive
 		return nil, errQuiesced
 	}
 	defer h.ingress.RUnlock()
+
 	if h.engine == nil {
 		return nil, fmt.Errorf("transaction receiver unavailable")
 	}

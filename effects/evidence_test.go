@@ -334,35 +334,9 @@ func TestSnapshotEvidenceMalformedPackageRollsBack(t *testing.T) {
 }
 
 func TestSnapshotEvidenceDurabilityKeepsProofOutOfFrontiers(t *testing.T) {
-	dir := t.TempDir()
-	source := newVertexPool()
-
 	member, owner := Tip{1, 1}, Tip{1, 2}
-	if err := source.Put(member, residentScalarSet("foreign", "proof")); err != nil {
-		t.Fatal(err)
-	}
 
-	data, err := source.MarshalEffect(evidenceSnapshot("k", member))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	wire := &pb.Effect{}
-	if err := UnmarshalEffect(data, wire); err != nil {
-		t.Fatal(err)
-	}
-
-	// Seed the released format directly through its vertex writer.
-	e := legacyTestEngine(t, dir)
-	if err := e.effectCache.Put(owner, wire); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := e.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	e = durableTestEngine(t, dir)
+	e := durableTestEngine(t, legacyFixture(t, "proof"))
 	if !e.index.Contains("k").Contains(owner) {
 		t.Fatal("proof owner not restored")
 	}

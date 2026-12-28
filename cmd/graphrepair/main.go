@@ -42,41 +42,53 @@ type report struct {
 func id(t effects.Tip) string { return fmt.Sprintf("%d:%d", t[0], t[1]) }
 
 func readEffect(path string) (*pb.Effect, error) {
-	var data []byte
-	var err error
+	var (
+		data []byte
+		err  error
+	)
 	if path == "-" {
 		data, err = io.ReadAll(os.Stdin)
 	} else {
 		data, err = os.ReadFile(path)
 	}
+
 	if err != nil {
 		return nil, err
 	}
+
 	var v pb.Effect
 	if err = protojson.Unmarshal(data, &v); err != nil {
 		return nil, err
 	}
-	if v.Kind == nil || v.TxnId != "" || v.GetTxnBind() != nil || v.GetSubscription() != nil || len(v.EvidencePackage) > 0 {
+
+	if v.Kind == nil || v.GetTxnId() != "" || v.GetTxnBind() != nil || v.GetSubscription() != nil || len(v.GetEvidencePackage()) > 0 {
 		return nil, errors.New("expected a standalone effect payload")
 	}
-	if len(v.Key)+len(v.IKey)+len(v.Deps)+len(v.ForkChoiceHash) > 0 || v.NodeId != 0 || v.Hlc != nil {
+
+	if len(v.GetKey())+len(v.GetIKey())+len(v.GetDeps())+len(v.GetForkChoiceHash()) > 0 || v.GetNodeId() != 0 || v.GetHlc() != nil {
 		return nil, errors.New("omit key, identity and dependencies: the engine mints them at the subscribed frontier")
 	}
+
 	return &v, nil
 }
 
 func (out *report) dump(ctx context.Context, e *effects.Engine, key string, tips []effects.Tip) error {
 	seen := make(map[effects.Tip]bool)
+
 	var err error
+
 	for _, tip := range tips {
 		e.EffectCache().VisitAncestryInternal(key, tip, func(t effects.Tip, v *pb.Effect, root bool) bool {
 			if ctx.Err() != nil {
 				return false
 			}
+
 			if seen[t] {
 				return true
 			}
+
 			seen[t] = true
+
 			row := record{ID: id(t), Root: root, Missing: v == nil}
 			if v != nil {
 				row.Effect, err = protojson.Marshal(v)
@@ -84,26 +96,34 @@ func (out *report) dump(ctx context.Context, e *effects.Engine, key string, tips
 					return false
 				}
 			}
+
 			out.Records = append(out.Records, row)
+
 			return true
 		})
+
 		if err != nil {
 			return err
 		}
+
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 	}
+
 	return nil
 }
 
 func (out *report) inject(rt *beacon.Runtime, key string, tips []effects.Tip, v *pb.Effect) error {
 	e := rt.Engine
+
 	peers := e.PeerSubscribersInternal(key)
 	if len(peers) == 0 {
 		return errors.New("no other subscriber to retain the effect after departure")
 	}
+
 	v.Key = []byte(keytrie.WireKey(key))
+
 	v.IKey = []byte(key)
 	if state := v.GetSnapshot().GetState(); state != nil {
 		state.Subscribers = make(map[uint64]bool, len(peers))
@@ -111,6 +131,7 @@ func (out *report) inject(rt *beacon.Runtime, key string, tips []effects.Tip, v 
 			state.Subscribers[uint64(peer)] = true
 		}
 	}
+
 	var minted effects.Tip
 
 	e.SetOnLocalMint(func(t effects.Tip, eff *pb.Effect) {
@@ -122,14 +143,18 @@ func (out *report) inject(rt *beacon.Runtime, key string, tips []effects.Tip, v 
 	err := c.Emit(v, tips)
 
 	e.SetOnLocalMint(nil)
+
 	if err != nil {
 		return err
 	}
+
 	payload, err := protojson.Marshal(v)
 	if err != nil {
 		return err
 	}
+
 	out.Records = []record{{ID: id(minted), Effect: payload}}
+
 	if err = c.Flush(); err != nil {
 		return err
 	}
@@ -139,19 +164,25 @@ func (out *report) inject(rt *beacon.Runtime, key string, tips []effects.Tip, v 
 	if err != nil {
 		return fmt.Errorf("published %s locally, peer copy unconfirmed: %w", id(minted), err)
 	}
+
 	return nil
 }
 
 func run(ctx context.Context, cfg beacon.RuntimeConfig, key string, v *pb.Effect) (out report, err error) {
 	// Keep transport alive through unsubscribe and departure on interrupt.
 	runtimeCtx, cancelRuntime := context.WithCancel(context.WithoutCancel(ctx))
+
 	stopJoin := context.AfterFunc(ctx, cancelRuntime)
 	defer cancelRuntime()
+
 	rt, err := beacon.NewRuntime(runtimeCtx, cfg)
+
 	stopJoin()
+
 	if err != nil {
 		return out, err
 	}
+
 	defer func() {
 		if leaveErr := rt.Leave(); leaveErr != nil {
 			err = errors.Join(err, fmt.Errorf("leave unconfirmed: %w", leaveErr))
@@ -159,6 +190,7 @@ func run(ctx context.Context, cfg beacon.RuntimeConfig, key string, v *pb.Effect
 			out.Left = true
 		}
 	}()
+
 	if rt.PeerManager == nil || len(rt.PeerManager.PeerIDs()) == 0 {
 		return out, errors.New("no cluster peer found")
 	}
@@ -166,6 +198,7 @@ func run(ctx context.Context, cfg beacon.RuntimeConfig, key string, v *pb.Effect
 	// its discovery ID to its permanent ID. Leave needs the real peer.
 	ready, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+
 	for !rt.PeerManager.AllRegionPeersReachable() {
 		select {
 		case <-ready.Done():
@@ -173,8 +206,10 @@ func run(ctx context.Context, cfg beacon.RuntimeConfig, key string, v *pb.Effect
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
+
 	e := rt.Engine
 	out.Node = uint64(e.NodeID())
+
 	out.Address = hex.EncodeToString([]byte(key))
 	defer func() {
 		if unsubErr := e.UnsubscribeBeforeLeave(key); unsubErr != nil {
@@ -189,12 +224,15 @@ func run(ctx context.Context, cfg beacon.RuntimeConfig, key string, v *pb.Effect
 	if err != nil {
 		return out, err
 	}
+
 	for _, t := range tips {
 		out.Frontier = append(out.Frontier, id(t))
 	}
+
 	if ctx.Err() != nil {
 		return out, ctx.Err()
 	}
+
 	if v == nil {
 		out.Action = "dump"
 		err = out.dump(ctx, e, key, tips)
@@ -202,7 +240,9 @@ func run(ctx context.Context, cfg beacon.RuntimeConfig, key string, v *pb.Effect
 		out.Action = "inject"
 		err = out.inject(rt, key, tips, v)
 	}
+
 	out.Completed = err == nil
+
 	return out, err
 }
 
@@ -211,37 +251,49 @@ func cli() error {
 	flag.StringVar(&cfg.JoinAddr, "join", "", "cluster seed host:port (requires SWYTCH_CLUSTER_PASSPHRASE)")
 	flag.IntVar(&cfg.ClusterPort, "cluster-port", 7380, "local QUIC port")
 	flag.StringVar(&cfg.AdvertiseAddr, "advertise-addr", "", "reachable host:port for this temporary member")
+
 	logical := flag.String("key", "", "logical key")
 	address := flag.String("address-hex", "", "hex-encoded canonical trie address")
 	dump := flag.Bool("dump", false, "dump the retained graph")
 	inject := flag.String("inject", "", "standalone protobuf JSON effect file, or - for stdin")
+
 	flag.Parse()
+
 	cfg.ClusterPassphrase = os.Getenv("SWYTCH_CLUSTER_PASSPHRASE")
 	if cfg.ClusterPassphrase == "" || cfg.JoinAddr == "" || flag.NArg() != 0 || (*logical == "") == (*address == "") || *dump == (*inject != "") {
 		return errors.New("set SWYTCH_CLUSTER_PASSPHRASE and specify -join, one of -key or -address-hex, and one of -dump or -inject")
 	}
+
 	key := keytrie.LogicalAddress(*logical)
+
 	if *address != "" {
 		raw, err := hex.DecodeString(*address)
 		if err != nil || keytrie.LogicalKey(raw) == nil {
 			return errors.New("invalid canonical address")
 		}
+
 		key = string(raw)
 	}
+
 	var v *pb.Effect
+
 	if *inject != "" {
 		var err error
+
 		v, err = readEffect(*inject)
 		if err != nil {
 			return err
 		}
 	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
 	out, err := run(ctx, cfg, key, v)
 	if out.Action != "" {
 		err = errors.Join(err, json.NewEncoder(os.Stdout).Encode(out))
 	}
+
 	return err
 }
 
