@@ -97,9 +97,7 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 
 		if sub := eff.GetSubscription(); sub != nil && eff.GetNodeId() != uint64(e.nodeID) {
 			key := string(eff.GetIKey())
-			if err := e.changePeer(key, pb.NodeID(eff.GetNodeId()), !sub.GetUnsubscribe()); err != nil {
-				return nil, err
-			}
+			e.applyPeerChange(key, subOp{peer: pb.NodeID(eff.GetNodeId()), unsubscribe: sub.GetUnsubscribe()})
 		}
 	}
 

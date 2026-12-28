@@ -125,25 +125,15 @@ func TestSubscriptionProcessExit(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err = e.changePeer(key, peer, true); err != nil {
-			t.Fatal(err)
-		}
-
-		if err = e.changePeer(key, 20, true); err != nil {
-			t.Fatal(err)
-		}
-
-		if err = e.changePeer(key, 20, false); err != nil {
-			t.Fatal(err)
-		}
+		e.addPeerSubscriber(key, peer)
+		e.addPeerSubscriber(key, 20)
+		e.removePeerSubscriber(key, 20)
 
 		if err = e.Subscribe("temporary"); err != nil {
 			t.Fatal(err)
 		}
 
-		if err = e.dropSubscription(logicalAddress("temporary")); err != nil {
-			t.Fatal(err)
-		}
+		e.dropSubscription(logicalAddress("temporary"))
 
 		fmt.Printf("member %d\n", e.NodeID())
 
@@ -214,11 +204,11 @@ func TestSubscriptionProcessExit(t *testing.T) {
 				t.Fatal("lost membership")
 			}
 
-			if _, ok := e.subscription(key); !ok {
+			if _, ok := e.subscriptions.Load(key); !ok {
 				t.Fatal("lost local subscription")
 			}
 
-			if _, ok := e.subscription(logicalAddress("temporary")); ok {
+			if _, ok := e.subscriptions.Load(logicalAddress("temporary")); ok {
 				t.Fatal("removal lost")
 			}
 
@@ -291,12 +281,12 @@ func TestSubscriptionPendingRestart(t *testing.T) {
 
 	waitForBroadcast(t, b)
 
-	data, ok, err := e.subscriptionStore().local(k)
-	if err != nil || !ok || data.state.announcement == nil {
-		t.Fatalf("pending announcement %v %v", ok, err)
+	state, ok := e.subscriptions.Load(k)
+	if !ok || state.announcement == nil {
+		t.Fatal("missing pending announcement")
 	}
 
-	if err = e.Close(); err != nil {
+	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -320,8 +310,8 @@ func TestSubscriptionPendingRestart(t *testing.T) {
 		}
 	}
 
-	data, ok, err = e.subscriptionStore().local(k)
-	if err != nil || !ok || data.state.announcement != nil || g.rounds.Load() != 2 || before != e.nextOff.Load() {
-		t.Fatalf("discovery incomplete or duplicated: %v rounds=%d", err, g.rounds.Load())
+	state, ok = e.subscriptions.Load(k)
+	if !ok || state.announcement != nil || g.rounds.Load() != 2 || before != e.nextOff.Load() {
+		t.Fatalf("discovery incomplete or duplicated: subscribed=%v rounds=%d", ok, g.rounds.Load())
 	}
 }

@@ -217,9 +217,7 @@ func (e *Engine) detachAdmission(key string) (*keyAdmission, bool) {
 		return nil, false
 	}
 
-	if err := e.dropSubscription(key); err != nil {
-		return nil, false
-	}
+	e.dropSubscription(key)
 	// Detach in constant time under the trie lock. The governor can shrink
 	// the active map after this batch has left the eviction path.
 	delete(s.entries, key)

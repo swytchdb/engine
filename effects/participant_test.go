@@ -28,7 +28,7 @@ func TestDurableParticipant(t *testing.T) {
 		t.Fatal("identity or offset range not restored")
 	}
 
-	if _, ok := e.subscription(k); !ok {
+	if _, ok := e.subscriptions.Load(k); !ok {
 		t.Fatal("restored key has no subscription")
 	}
 

@@ -624,9 +624,6 @@ func (e *Engine) reclaimPublished(key string) {
 
 func (e *Engine) reclaimHistory(key string) error {
 	peers := e.reclamationPeers(key)
-	if err := e.subscriptionErr(); err != nil {
-		return err
-	}
 
 	coverage := compactionPool.Get().(*compactionCoverage)
 	defer coverage.recycle()

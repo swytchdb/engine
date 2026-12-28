@@ -49,7 +49,7 @@ import (
 
 // isServed reports local subscription membership.
 func (e *Engine) isServed(key []byte) bool {
-	_, sub := e.subscription(string(key))
+	_, sub := e.subscriptions.Load(string(key))
 
 	return sub
 }
@@ -198,8 +198,7 @@ type Engine struct {
 	releaseItems []evictedKey
 	releaseSpare []evictedKey
 
-	closed     atomic.Bool
-	subFailure atomic.Pointer[error]
+	closed atomic.Bool
 
 	// Transaction ID counter
 	txnIDCounter atomic.Uint64
@@ -542,11 +541,11 @@ func (e *Engine) MemoryTarget() int64 {
 func (e *Engine) DropPeer(peer pb.NodeID) {
 	e.removePeerKeyFilter(peer)
 
-	if err := e.subscriptionStore().dropPeer(peer); err != nil {
-		e.subscriptionError(err)
+	e.index.RangeInternal(func(key string) bool {
+		e.removePeerSubscriber(key, peer)
 
-		return
-	}
+		return true
+	})
 
 	if e.Durable() {
 		e.refreshStorageRedundancy()
@@ -929,9 +928,6 @@ func (v *snapshotReadView) materializeVerdict(key string) *pb.ReducedEffect {
 	}
 
 	state.Subscribers = e.snapshotSubscribers(key)
-	if e.subscriptionErr() != nil {
-		return nil
-	}
 
 	return state
 }
@@ -1064,17 +1060,7 @@ func (e *Engine) HandleSubscriptionInternal(key string, notify *pb.OffsetNotify)
 	return nacks[0], nil
 }
 
-func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) (reply []*pb.NackNotify, retErr error) {
-	if err := e.subscriptionErr(); err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err := e.subscriptionErr(); err != nil {
-			reply = nil
-			retErr = errors.Join(retErr, err)
-		}
-	}()
-
+func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb.NackNotify, error) {
 	if notify == nil || notify.GetOrigin() == nil {
 		return nil, nil
 	}
@@ -1216,7 +1202,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) (reply
 	// the bind when authority holds for any key in bind.Keys (not just
 	// eff.Key, the canonical first key).
 	key := immutableKeyString(eff.GetIKey())
-	_, subscribed := e.subscription(key)
+	_, subscribed := e.subscriptions.Load(key)
 	{
 		authoritative := subscribed || e.index.ContainsInternal(key) != nil
 
@@ -1224,7 +1210,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) (reply
 			if bind := eff.GetTxnBind(); bind != nil {
 				for _, kb := range bind.GetKeys() {
 					kbKey := bindKeyString(kb)
-					if _, sub := e.subscription(kbKey); sub || e.index.ContainsInternal(kbKey) != nil {
+					if _, sub := e.subscriptions.Load(kbKey); sub || e.index.ContainsInternal(kbKey) != nil {
 						authoritative = true
 
 						break
@@ -1327,7 +1313,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) (reply
 
 		for _, kb := range bind.GetKeys() {
 			kbKey := bindKeyString(kb)
-			if _, ok := e.subscription(kbKey); ok {
+			if _, ok := e.subscriptions.Load(kbKey); ok {
 				frontiers.add(kbKey, r(notify.GetOrigin()))
 			}
 		}
@@ -1430,9 +1416,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) (reply
 	// A handoff captures the frontier only after recording the subscriber.
 	// Existing notifications retain their pre-update reply semantics.
 	if sub := eff.GetSubscription(); sub != nil && eff.GetNodeId() != uint64(e.nodeID) {
-		if err := e.changePeer(key, pb.NodeID(eff.GetNodeId()), !sub.GetUnsubscribe()); err != nil {
-			return nil, err
-		}
+		e.applyPeerChange(key, subOp{peer: pb.NodeID(eff.GetNodeId()), unsubscribe: sub.GetUnsubscribe()})
 
 		slog.Debug("HandleRemote: remote subscription, bootstrap NACK",
 			"key", key, "from_node", eff.GetNodeId(), "unsubscribe", sub.GetUnsubscribe())
@@ -1532,7 +1516,7 @@ func (e *Engine) receiveFrontiers(frontiers ingestedFrontiers) (verdictMap, erro
 	defer func() { e.effectCache.releaseEvidence(pins) }()
 
 	for key, tips := range frontiers {
-		_, subscribed := e.subscription(key)
+		_, subscribed := e.subscriptions.Load(key)
 		for tip := range tips {
 			eff, loadErr := e.frontierRoot(key, tip, &pins)
 			if loadErr != nil {
@@ -1965,9 +1949,7 @@ func (e *Engine) UnsubscribeBeforeLeave(key string) error {
 		return fmt.Errorf("cannot discard a durable subscription")
 	}
 
-	if err := e.dropSubscription(key); err != nil {
-		return err
-	}
+	e.dropSubscription(key)
 
 	return e.announceUnsubscribe(key, true)
 }
@@ -2091,8 +2073,6 @@ func (e *Engine) CloseWithDisconnect(disconnect func()) error {
 		if err == nil {
 			err = e.SyncStorage()
 		}
-
-		err = errors.Join(err, e.subscriptionErr())
 	}
 
 	if disconnect != nil {

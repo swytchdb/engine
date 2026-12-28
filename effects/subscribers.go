@@ -106,7 +106,7 @@ type subscriptionReply struct {
 // peer's address over its inbound connection using checked history.
 func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 	key = logicalAddress(key)
-	if _, ok := e.subscription(key); !ok {
+	if _, ok := e.subscriptions.Load(key); !ok {
 		return ErrAuthorityDropped
 	}
 
@@ -152,7 +152,7 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 			e.seedSubscribersFromDag(key)
 		}
 
-		return e.subscriptionErr()
+		return nil
 	}
 
 	return nil
@@ -244,7 +244,7 @@ func (s *subscriptionRound) handoff(e *Engine, key string, tips []Tip) {
 	// Two first-time subscribers can exchange announcements before either
 	// has heard from an existing holder. Those replies establish membership
 	// but cannot by themselves supply an initial value or prove absence.
-	if !e.subscriptionOnlyTips(tips) && e.subscriptionErr() == nil && (s.unsafe || e.inMajorityPartition()) {
+	if !e.subscriptionOnlyTips(tips) && (s.unsafe || e.inMajorityPartition()) {
 		close(s.discovery.causal)
 	}
 }
@@ -370,26 +370,27 @@ func (e *Engine) collectSubscription(key string, notify *pb.OffsetNotify, peers 
 	}
 }
 
-func (e *Engine) addPeerSubscriber(key string, peer pb.NodeID) {
-	if err := e.changePeer(key, peer, true); err != nil {
-		e.subscriptionError(err)
+// apply is shared by the private bind-time membership calculation and the
+// in-memory update at publication. The caller owns the slice.
+func (op subOp) apply(ids []pb.NodeID) []pb.NodeID {
+	i := slices.Index(ids, op.peer)
+	if !op.unsubscribe && i < 0 {
+		return append(ids, op.peer)
 	}
+
+	if op.unsubscribe && i >= 0 {
+		return shrinkSlice(slices.Delete(ids, i, i+1))
+	}
+
+	return ids
+}
+
+func (e *Engine) addPeerSubscriber(key string, peer pb.NodeID) {
+	e.applyPeerChange(key, subOp{peer: peer})
 }
 
 func (e *Engine) removePeerSubscriber(key string, peer pb.NodeID) {
-	if err := e.changePeer(key, peer, false); err != nil {
-		e.subscriptionError(err)
-	}
-}
-
-func (e *Engine) changePeer(key string, peer pb.NodeID, add bool) error {
-	if err := e.subscriptionErr(); err != nil {
-		return err
-	}
-
-	e.applyPeerChange(key, subOp{peer: peer, unsubscribe: !add})
-
-	return nil
+	e.applyPeerChange(key, subOp{peer: peer, unsubscribe: true})
 }
 
 // Membership storage is in the leaf. Reapply just the staged delta to
@@ -426,30 +427,23 @@ func (e *Engine) applyPeerChange(key string, op subOp) {
 	}
 }
 
-func (e *Engine) peersLocked(key string, ls *leafState) []pb.NodeID {
-	ids, err := e.subscriptionStore().peers(key, ls)
-	if err != nil {
-		e.subscriptionError(err)
-	}
-
-	return ids
-}
-
-// Snapshot membership is filtered against permanent departures. Durable
-// removal is handled by DropPeer even for keys with no resident leaf.
+// Filter permanent departures from the snapshot without mutating a durable leaf.
 func (e *Engine) snapshotSubscribers(key string) map[uint64]bool {
 	ls := e.index.LoadDataInternal(key)
-	if ls != nil {
-		ls.subMu.Lock()
-		defer ls.subMu.Unlock()
+	if ls == nil {
+		return nil
 	}
 
-	ids := e.peersLocked(key, ls)
+	ls.subMu.Lock()
+	defer ls.subMu.Unlock()
+
+	ids := slices.Clone(ls.subscribers)
+
 	if e.broadcaster != nil {
 		members := e.broadcaster.PeerIDs()
 
 		ids = slices.DeleteFunc(ids, func(id pb.NodeID) bool { return !slices.Contains(members, id) })
-		if !e.Durable() && ls != nil {
+		if !e.Durable() {
 			e.setSubscribers(key, ls, shrinkSlice(ids))
 		}
 	}
@@ -477,12 +471,14 @@ func (e *Engine) PeerSubscribers(key string) []pb.NodeID {
 // PeerSubscribersInternal uses a complete trie address.
 func (e *Engine) PeerSubscribersInternal(key string) []pb.NodeID {
 	ls := e.index.LoadDataInternal(key)
-	if ls != nil {
-		ls.subMu.Lock()
-		defer ls.subMu.Unlock()
+	if ls == nil {
+		return nil
 	}
 
-	return e.peersLocked(key, ls)
+	ls.subMu.Lock()
+	defer ls.subMu.Unlock()
+
+	return slices.Clone(ls.subscribers)
 }
 
 // collectSubscribers returns distinct subscribers that are still cluster members.

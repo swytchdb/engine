@@ -54,9 +54,7 @@ func TestMemorySharedPrimaryKeyOwners(t *testing.T) {
 	})
 	before := e.keyBytes
 
-	if err := e.dropSubscription(logicalAddress(key)); err != nil {
-		t.Fatal(err)
-	}
+	e.dropSubscription(logicalAddress(key))
 
 	if e.keyBytes >= before {
 		t.Fatal("subscription allocation was not released")

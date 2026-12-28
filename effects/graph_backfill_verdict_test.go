@@ -99,7 +99,7 @@ func TestGraphBackfillDoesNotAcquireOtherKeys(t *testing.T) {
 					requireCutTips(t, e.index.Contains("animals").Tips(), []Tip{owner})
 				}
 
-				if _, subscribed := e.subscription(other); subscribed || e.index.ContainsInternal(other).Len() != 0 {
+				if _, subscribed := e.subscriptions.Load(other); subscribed || e.index.ContainsInternal(other).Len() != 0 {
 					t.Fatal("historical recovery admitted the sibling key")
 				}
 			})

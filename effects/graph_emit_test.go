@@ -216,7 +216,7 @@ func TestGraphRemoteAndBackfillUseInternalIdentity(t *testing.T) {
 	}
 
 	sibling := keytrie.InternalKey("animals", "unseen")
-	if _, subscribed := receiver.subscription(sibling); subscribed || receiver.isServed([]byte(sibling)) || receiver.index.ContainsInternal(sibling) != nil {
+	if _, subscribed := receiver.subscriptions.Load(sibling); subscribed || receiver.isServed([]byte(sibling)) || receiver.index.ContainsInternal(sibling) != nil {
 		t.Fatal("receipt granted ownership of an unseen sibling")
 	}
 

@@ -311,7 +311,7 @@ func TestGraphDurabilityResidency(t *testing.T) {
 			t.Fatalf("resident effects after eviction: %d", e.VertexCount())
 		}
 
-		if _, ok := e.subscription(logicalAddress("key")); !ok {
+		if _, ok := e.subscriptions.Load(logicalAddress("key")); !ok {
 			t.Fatal("eviction relinquished subscription")
 		}
 

@@ -144,7 +144,7 @@ func (e *Engine) evaluateStoragePolicy(key string, ls *leafState) {
 		return
 	}
 
-	if !e.needsLocalProtection(key, e.peersLocked(key, ls), sample.peers, protected) {
+	if !e.needsLocalProtection(key, ls.subscribers, sample.peers, protected) {
 		if protected {
 			p.forget(key)
 		}
@@ -303,7 +303,7 @@ func (e *Engine) storagePeerFrontier(key string, peer pb.NodeID, n *pb.NackNotif
 	ls.subMu.Lock()
 	defer ls.subMu.Unlock()
 
-	if !slices.Contains(e.peersLocked(key, ls), peer) {
+	if !slices.Contains(ls.subscribers, peer) {
 		return
 	}
 

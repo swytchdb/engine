@@ -304,9 +304,7 @@ func TestInternalAddressUnsubscribePreservesOwner(t *testing.T) {
 		t.Fatalf("node unsubscribe removed owner peer: %v", got)
 	}
 
-	if err := e.dropSubscription(address); err != nil {
-		t.Fatal(err)
-	}
+	e.dropSubscription(address)
 
 	if _, ok := e.subscriptions.Load(logicalAddress("animals")); !ok {
 		t.Fatal("node eviction removed owner subscription")

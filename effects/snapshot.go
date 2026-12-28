@@ -645,7 +645,7 @@ func (e *Engine) freeMissEligible(key string) bool {
 		return false
 	}
 
-	if _, ok := e.subscription(key); ok || e.subscriptionErr() != nil {
+	if _, ok := e.subscriptions.Load(key); ok {
 		return false
 	}
 
@@ -776,7 +776,7 @@ const (
 
 func (e *Engine) failBootstrap(key string, state *subscriptionState) {
 	// Allow a later call to retry discovery.
-	e.releaseBootstrap(key)
+	e.dropSubscription(key)
 	state.markFailed()
 }
 
@@ -790,17 +790,8 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	e.tryHydrate(key)
 
 	isUnsafe := e.modeForKey(key) == UnsafeMode
-	if err := e.subscriptionErr(); err != nil {
-		return err
-	}
-
-	record, present, err := e.subscriptionStore().local(key)
-	if err != nil {
-		return err
-	}
-
-	if present {
-		return e.awaitSubscription(key, record.state, isUnsafe, mode)
+	if state, ok := e.subscriptions.Load(key); ok {
+		return e.awaitSubscription(key, state, isUnsafe, mode)
 	}
 	// Callers on the Redis hot path may borrow key from a pooled command
 	// buffer. A new subscription outlives that command, so own the map/trie key
@@ -874,16 +865,6 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 
 	async := notify != nil && mode == subscriptionOrdinary &&
 		(e.inMajorityPartition() || isUnsafe) && !e.clusterMaybeHasKey(ownedKey)
-	if err := e.subscriptionStore().publish(ownedKey, notify, async); err != nil {
-		e.failBootstrap(ownedKey, state)
-		state.bootstrapMu.Unlock()
-
-		if e.effectCache != nil {
-			e.effectCache.decrefChainNode(ownedKey, offset)
-		}
-
-		return err
-	}
 
 	e.updateIndex(ownedKey, nil, offset)
 	e.fireLocalEffect(offset, eff)
@@ -970,11 +951,6 @@ func (e *Engine) startBootstrap(key string, state *subscriptionState, notify *pb
 			retry, b.err = e.bootstrapSubscription(key, notify, b, unsafe)
 		}
 
-		if err := e.subscriptionErr(); err != nil {
-			b.err = err
-			retry = nil
-		}
-
 		if len(retry) == 0 {
 			finish(b.err)
 			close(b.done)
@@ -1019,10 +995,6 @@ func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *b
 		round.missing = round.missing[:0]
 		round.reprobe = round.reprobe[:0]
 		e.collectSubscription(key, notify, peers, &round)
-
-		if err := e.subscriptionErr(); err != nil {
-			return nil, err
-		}
 
 		if len(round.missing) != len(peers) {
 			break
@@ -1228,7 +1200,7 @@ func (e *Engine) retryBootstrap(key string, stateTips []Tip, unsafe bool) error 
 		if skipped == 0 || (unsafe && installed > 0) {
 			e.seedSubscribersFromDag(key)
 
-			return e.subscriptionErr()
+			return nil
 		}
 
 		slog.Debug("retryBootstrap: still incomplete",

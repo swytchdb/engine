@@ -136,7 +136,7 @@ func TestTransactionFirstPublicationIsBind(t *testing.T) {
 }
 
 func TestTransactionPreparationFailure(t *testing.T) {
-	for _, failure := range []string{"membership", "admission", "encoding"} {
+	for _, failure := range []string{"admission", "encoding"} {
 		t.Run(failure, func(t *testing.T) {
 			bc := &admissionArrivalBroadcaster{}
 			bc.peerIDs = []pb.NodeID{99, 100}
@@ -168,32 +168,22 @@ func TestTransactionPreparationFailure(t *testing.T) {
 				private = append(private, ck.lastOffset)
 			}
 
-			storageErr := errors.New("membership unavailable")
-
 			var advance Tip
 
-			bc.arrive = func() {
-				switch failure {
-				case "membership":
-					// The memory backend cannot fail an individual update. Inject
-					// its sticky error at the last membership read instead.
-					e.subscriptionError(storageErr)
-				case "admission":
+			switch failure {
+			case "admission":
+				bc.arrive = func() {
 					historicalTestWrite(t, e, map[string]string{"k": "advance"}, false)
 					advance = e.index.Contains("k").Tips()[0]
 				}
-			}
-
-			if failure == "encoding" {
+			case "encoding":
 				tx.txnID = "\xff" // invalid UTF-8 in the bind, after valid data frames
 			}
 
 			err := tx.Flush()
-			if err == nil || (failure == "admission" && !errors.Is(err, ErrTxnAborted)) || (failure == "membership" && !errors.Is(err, storageErr)) {
+			if err == nil || (failure == "admission" && !errors.Is(err, ErrTxnAborted)) {
 				t.Fatalf("wrong failure: %v", err)
 			}
-
-			e.subFailure.Store(nil) // restore the test store before examining subsequent writes
 
 			if failure == "admission" {
 				if advance == (Tip{}) {

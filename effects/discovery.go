@@ -161,9 +161,5 @@ func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) err
 		e.seedSubscribersFromDag(key)
 	}
 
-	if err != nil {
-		return err
-	}
-
-	return e.subscriptionErr()
+	return err
 }

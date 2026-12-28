@@ -513,9 +513,6 @@ func (c *Context) emitStateSnapshot(key string, result *pb.ReducedEffect, tips [
 	state := cloneReduced(result)
 
 	state.Subscribers = c.engine.snapshotSubscribers(key)
-	if err := c.engine.subscriptionErr(); err != nil {
-		return err
-	}
 
 	snapshot := &pb.SnapshotEffect{Collection: state.GetCollection(), State: state}
 
@@ -1069,14 +1066,10 @@ func ownPredicateBytes(p *pb.Predicate) {
 
 // applySubOps applies a key's deferred peer-subscriber mutations after its leaf
 // has been created by updateIndex.
-func (c *Context) applySubOps(key string, ck *contextKey) error {
+func (c *Context) applySubOps(key string, ck *contextKey) {
 	for _, op := range ck.subOps {
-		if err := c.engine.changePeer(key, op.peer, !op.unsubscribe); err != nil {
-			return err
-		}
+		c.engine.applyPeerChange(key, op)
 	}
-
-	return nil
 }
 
 // rawEmit mints a fully populated record, pins it for the context and
@@ -1223,9 +1216,7 @@ func (c *Context) flushNonTx(leaving bool) error {
 			c.engine.fireLocalPublication(ck.lastOffset, head)
 		}
 
-		if err := c.applySubOps(key, ck); err != nil {
-			return err
-		}
+		c.applySubOps(key, ck)
 
 		if c.engine.broadcaster != nil {
 			var bcastTrace []byte
@@ -1486,10 +1477,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	// Freeze the participant set before publishing the bind. Replication and
 	// the verdict's competition-closure accounting use this exact membership.
 	subscribers := c.collectSubscribers()
-	if err := c.engine.subscriptionErr(); err != nil {
-		return err
-	}
-
 	slices.Sort(subscribers)
 
 	bind.Subscribers = &pb.SubscriberSet{NodeIds: make([]uint64, len(subscribers))}
@@ -1582,9 +1569,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		ck := c.keys[key]
 		c.engine.updateIndex(key, ck.consumed, bindOffset)
 
-		for _, op := range ck.subOps {
-			c.engine.applyPeerChange(key, op)
-		}
+		c.applySubOps(key, ck)
 	}
 
 	ptxn.bindOffset = bindOffset
