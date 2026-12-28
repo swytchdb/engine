@@ -66,71 +66,13 @@ func TestIsRealConflict_MetaEffect_NotConflict(t *testing.T) {
 	})
 
 	detail := &pb.NackTipDetail{
-		Ref:             &pb.EffectRef{NodeId: 1, Offset: 600},
-		Hlc:             tTs(110),
-		IsData:          false,
-		IsBind:          false,
-		IsTransactional: false,
+		Ref:    &pb.EffectRef{NodeId: 1, Offset: 600},
+		IsData: false,
+		IsBind: false,
 	}
 
 	if testIsRealConflict(t, ptxn, detail) {
 		t.Fatal("MetaEffect should not be a real conflict")
-	}
-}
-
-func TestIsRealConflict_NonTxSameElementID_NotConflict(t *testing.T) {
-	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:    logicalAddress("k"),
-		newTip: Tip{1, 500},
-	})
-
-	detail := &pb.NackTipDetail{
-		Ref:        &pb.EffectRef{NodeId: 1, Offset: 600},
-		Hlc:        tTs(110),
-		IsData:     true,
-		Collection: pb.CollectionKind_KEYED,
-		ElementId:  []byte("field1"),
-	}
-
-	if testIsRealConflict(t, ptxn, detail) {
-		t.Fatal("non-transactional writes do not defeat a published bind, even on the same element")
-	}
-}
-
-func TestIsRealConflict_DifferentElementID_NotConflict(t *testing.T) {
-	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:    logicalAddress("k"),
-		newTip: Tip{1, 500},
-	})
-
-	detail := &pb.NackTipDetail{
-		Ref:        &pb.EffectRef{NodeId: 1, Offset: 600},
-		Hlc:        tTs(110),
-		IsData:     true,
-		Collection: pb.CollectionKind_KEYED,
-		ElementId:  []byte("field2"),
-	}
-
-	if testIsRealConflict(t, ptxn, detail) {
-		t.Fatal("different element ID should not be a real conflict")
-	}
-}
-
-func TestIsRealConflict_NoopKey_NonTxWriteNotConflict(t *testing.T) {
-	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:    logicalAddress("k"),
-		newTip: Tip{1, 500},
-	})
-
-	detail := &pb.NackTipDetail{
-		Ref:        &pb.EffectRef{NodeId: 1, Offset: 600},
-		Hlc:        tTs(110),
-		IsData:     true,
-		Collection: pb.CollectionKind_SCALAR,
-	}
-
-	if testIsRealConflict(t, ptxn, detail) {
-		t.Fatal("a non-transactional write to a read key does not defeat a published bind")
 	}
 }
 
@@ -143,11 +85,9 @@ func TestIsRealConflict_NonTxDependsOnUnboundEffect_NotConflict(t *testing.T) {
 	// Observing a pre-bind effect does not observe our commit, but an ordinary
 	// write still cannot establish a transaction loss after bind publication.
 	detail := &pb.NackTipDetail{
-		Ref:        &pb.EffectRef{NodeId: 1, Offset: 600},
-		Hlc:        tTs(110),
-		IsData:     true,
-		Collection: pb.CollectionKind_SCALAR,
-		Deps:       []*pb.EffectRef{{NodeId: 1, Offset: 500}}, // depends on our newTip
+		Ref:    &pb.EffectRef{NodeId: 1, Offset: 600},
+		IsData: true,
+		Deps:   []*pb.EffectRef{{NodeId: 1, Offset: 500}}, // depends on our newTip
 	}
 
 	if testIsRealConflict(t, ptxn, detail) {
@@ -174,14 +114,8 @@ func TestIsRealConflict_CompetingBind_TheirHashLower_WeAbort(t *testing.T) {
 
 	detail := &pb.NackTipDetail{
 		Ref:                &pb.EffectRef{NodeId: 1, Offset: 600},
-		Hlc:                tTs(100),
 		IsBind:             true,
-		BindHlc:            tTs(100),
-		BindNodeId:         uint64(theirNode),
 		BindForkChoiceHash: theirHash,
-		BindConsumedTips: []*pb.KeyConsumedTips{
-			{Key: []byte("k"), ConsumedTips: []*pb.EffectRef{{NodeId: 1, Offset: 400}}},
-		},
 	}
 	if !testIsRealConflict(t, ptxn, detail) {
 		t.Fatal("their lower hash → we must abort")
@@ -204,14 +138,8 @@ func TestIsRealConflict_CompetingBind_OurHashLower_WeWin(t *testing.T) {
 
 	detail := &pb.NackTipDetail{
 		Ref:                &pb.EffectRef{NodeId: 1, Offset: 600},
-		Hlc:                tTs(200),
 		IsBind:             true,
-		BindHlc:            tTs(200),
-		BindNodeId:         uint64(theirNode),
 		BindForkChoiceHash: theirHash,
-		BindConsumedTips: []*pb.KeyConsumedTips{
-			{Key: []byte("k"), ConsumedTips: []*pb.EffectRef{{NodeId: 1, Offset: 400}}},
-		},
 	}
 
 	e := newTxnTestEngine(nil)
@@ -228,44 +156,30 @@ func TestIsRealConflict_CompetingBind_OurHashLower_WeWin(t *testing.T) {
 	}
 }
 
-func TestIsRealConflict_NonTxCompetitor_NotConflict(t *testing.T) {
+func TestIsRealConflict_DataWithoutBind_NotConflict(t *testing.T) {
 	ptxn := newTestPendingTxn(pendingTxnKey{
 		key:    logicalAddress("k"),
 		newTip: Tip{1, 500},
 	})
 
-	// Non-transactional data effect on same key
-	detail := &pb.NackTipDetail{
-		Ref:             &pb.EffectRef{NodeId: 1, Offset: 600},
-		Hlc:             tTs(110),
-		IsData:          true,
-		IsTransactional: false,
-		Collection:      pb.CollectionKind_SCALAR,
-	}
+	for _, tc := range []struct {
+		name string
+		txn  string
+		data *pb.DataEffect
+	}{
+		{"scalar", "", scalarInsertRaw([]byte("v"))},
+		{"keyed", "", keyedInsertRaw("field1", []byte("v"))},
+		{"other field", "", keyedInsertRaw("field2", []byte("v"))},
+		{"in-progress transaction", "in-progress", scalarInsertRaw([]byte("v"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eff := &pb.Effect{TxnId: tc.txn, Kind: &pb.Effect_Data{Data: tc.data}}
 
-	if testIsRealConflict(t, ptxn, detail) {
-		t.Fatal("non-transactional data on the same scalar key must not defeat a published bind")
-	}
-}
-
-func TestIsRealConflict_InProgressTx_NotConflict(t *testing.T) {
-	ptxn := newTestPendingTxn(pendingTxnKey{
-		key:    logicalAddress("k"),
-		newTip: Tip{1, 500},
-	})
-
-	// Transactional effect without a bind → in-progress, not competing yet
-	detail := &pb.NackTipDetail{
-		Ref:             &pb.EffectRef{NodeId: 1, Offset: 600},
-		Hlc:             tTs(110),
-		IsData:          true,
-		IsTransactional: true,
-		IsBind:          false,
-		Collection:      pb.CollectionKind_SCALAR,
-	}
-
-	if testIsRealConflict(t, ptxn, detail) {
-		t.Fatal("in-progress tx effect without bind should not be a real conflict")
+			detail := nackCandidateDetail(Tip{1, 600}, eff)
+			if testIsRealConflict(t, ptxn, detail) {
+				t.Fatal("data without a competing bind must not defeat a published bind")
+			}
+		})
 	}
 }
 
@@ -278,7 +192,6 @@ func TestIsRealConflict_SubscriptionEffect_NotConflict(t *testing.T) {
 	// SubscriptionEffect: not data, not bind
 	detail := &pb.NackTipDetail{
 		Ref:    &pb.EffectRef{NodeId: 1, Offset: 600},
-		Hlc:    tTs(110),
 		IsData: false,
 		IsBind: false,
 	}
@@ -296,11 +209,9 @@ func TestIsRealConflict_DependsOnBindOffset_NotConflict(t *testing.T) {
 
 	// Effect that depends on our bind offset → sequential
 	detail := &pb.NackTipDetail{
-		Ref:        &pb.EffectRef{NodeId: 1, Offset: 600},
-		Hlc:        tTs(110),
-		IsData:     true,
-		Collection: pb.CollectionKind_SCALAR,
-		Deps:       []*pb.EffectRef{{NodeId: 1, Offset: 9999}}, // depends on our bindOffset
+		Ref:    &pb.EffectRef{NodeId: 1, Offset: 600},
+		IsData: true,
+		Deps:   []*pb.EffectRef{{NodeId: 1, Offset: 9999}}, // depends on our bindOffset
 	}
 
 	if testIsRealConflict(t, ptxn, detail) {
@@ -370,13 +281,7 @@ func TestDefeatedCompetitor_TheirBindReachableViaDeps_NotDefeated(t *testing.T) 
 	detail := &pb.NackTipDetail{
 		Ref:                &pb.EffectRef{NodeId: 5, Offset: 100},
 		IsBind:             true,
-		IsTransactional:    true,
-		BindHlc:            theirBindHLC,
-		BindNodeId:         5,
 		BindForkChoiceHash: theirHash,
-		BindConsumedTips: []*pb.KeyConsumedTips{
-			{Key: []byte("k"), ConsumedTips: []*pb.EffectRef{}},
-		},
 	}
 
 	if defeated := e.defeatedNackTxn(t, ptxn, logicalAddress("k"), detail); defeated != "" {
@@ -424,14 +329,8 @@ func TestDefeatedCompetitor_DetailDepsReferenceOurNewTip_StillCompetes(t *testin
 	detail := &pb.NackTipDetail{
 		Ref:                &pb.EffectRef{NodeId: 5, Offset: 600},
 		IsBind:             true,
-		IsTransactional:    true,
-		BindHlc:            theirBindHLC,
-		BindNodeId:         5,
 		BindForkChoiceHash: theirHash,
 		Deps:               []*pb.EffectRef{{NodeId: 42, Offset: 500}},
-		BindConsumedTips: []*pb.KeyConsumedTips{
-			{Key: []byte("k"), ConsumedTips: []*pb.EffectRef{}},
-		},
 	}
 
 	if err := e.effectCache.Put(ptxn.keys[0].newTip, residentScalarSet("k", "ours")); err != nil {
@@ -492,13 +391,7 @@ func TestDefeatedCompetitor_ConcurrentHigherHash_Defeated(t *testing.T) {
 	detail := &pb.NackTipDetail{
 		Ref:                &pb.EffectRef{NodeId: 5, Offset: 100},
 		IsBind:             true,
-		IsTransactional:    true,
-		BindHlc:            theirBindHLC,
-		BindNodeId:         5,
 		BindForkChoiceHash: theirHash,
-		BindConsumedTips: []*pb.KeyConsumedTips{
-			{Key: []byte("k"), ConsumedTips: []*pb.EffectRef{}},
-		},
 	}
 
 	if err := e.effectCache.Put(ptxn.keys[0].newTip, residentScalarSet("k", "ours")); err != nil {

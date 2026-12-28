@@ -15,14 +15,17 @@ import (
 type batchBroadcaster struct {
 	mockBroadcaster
 
-	version    string
 	bind       *pb.OffsetNotify
 	records    []*pb.OffsetNotify
 	batchCount int
 }
 
-func (b *batchBroadcaster) MinimumVersion() string { return b.version }
-func (b *batchBroadcaster) ReplicateTransaction(bind *pb.OffsetNotify, _ []byte, records []*pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *batchBroadcaster) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
+	bind, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -32,10 +35,10 @@ func (b *batchBroadcaster) ReplicateTransaction(bind *pb.OffsetNotify, _ []byte,
 	return nil, nil
 }
 
-func captureTransactionBatch(t *testing.T, version string, count int) (*Engine, *batchBroadcaster) {
+func captureTransactionBatch(t *testing.T, count int) (*Engine, *batchBroadcaster) {
 	t.Helper()
 
-	b := &batchBroadcaster{version: version, peerIDs: []pb.NodeID{77}}
+	b := &batchBroadcaster{peerIDs: []pb.NodeID{77}}
 	e := newTestEngine(b)
 
 	t.Cleanup(func() { _ = e.Close() })
@@ -64,34 +67,48 @@ func captureTransactionBatch(t *testing.T, version string, count int) (*Engine, 
 	return e, b
 }
 
-func TestTransactionBatchVersionAndPublication(t *testing.T) {
-	for _, version := range []string{"", "1.7.9", "1.8.0", "dev"} {
-		t.Run(version, func(t *testing.T) {
-			_, b := captureTransactionBatch(t, version, 8)
-			if version == "" || version == "1.7.9" {
-				if b.batchCount != 0 || len(b.broadcasts) < 16 {
-					t.Fatal("legacy cluster lost individual delivery")
-				}
-
-				return
-			}
-
-			if b.batchCount != 1 || len(b.records) != 16 {
-				t.Fatalf("batches=%d records=%d", b.batchCount, len(b.records))
-			}
-
-			for _, notify := range b.broadcasts {
-				eff, err := parseWireEffect(notify.GetEffectData())
-				if err != nil {
-					t.Fatal(err)
-				}
-
-				if eff.GetData() != nil {
-					t.Fatal("batch also broadcast an individual mutation")
-				}
-			}
-		})
+func TestTransactionBatchPublication(t *testing.T) {
+	_, b := captureTransactionBatch(t, 8)
+	if b.batchCount != 1 || len(b.records) != 16 {
+		t.Fatalf("batches=%d records=%d", b.batchCount, len(b.records))
 	}
+
+	for _, notify := range b.broadcasts {
+		eff, err := parseWireEffect(notify.GetEffectData())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if eff.GetData() != nil {
+			t.Fatal("batch also broadcast an individual mutation")
+		}
+	}
+}
+
+// A transaction sends its bind as a shared serialized OffsetNotify.
+func decodeTestBind(body []byte) (*pb.OffsetNotify, error) {
+	n := new(pb.OffsetNotify)
+	if err := proto.Unmarshal(body, n); err != nil {
+		return nil, err
+	}
+
+	return n, nil
+}
+
+// Pin a private record as it would be held between batch receipt and
+// publication of the bind. No frontier is published by receiving it.
+func pinTestRecord(t *testing.T, e *Engine, tip Tip, eff *pb.Effect) func() {
+	t.Helper()
+
+	if err := prepareEffectAddress(eff); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.effectCache.putWithPin(tip, eff, false, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	return func() { e.effectCache.decref(tip) }
 }
 
 func batchReceiver(records []*pb.OffsetNotify, end error) TransactionReceiver {
@@ -107,7 +124,7 @@ func batchReceiver(records []*pb.OffsetNotify, end error) TransactionReceiver {
 }
 
 func TestTransactionBatchSurvivesOriginLoss(t *testing.T) {
-	source, b := captureTransactionBatch(t, "dev", 8)
+	source, b := captureTransactionBatch(t, 8)
 	receiver := newTestEngine(nil)
 
 	t.Cleanup(func() { _ = receiver.Close() })
@@ -137,7 +154,7 @@ func TestTransactionBatchSurvivesOriginLoss(t *testing.T) {
 }
 
 func TestTransactionBatchIncompleteDoesNotPublish(t *testing.T) {
-	_, b := captureTransactionBatch(t, "dev", 2)
+	_, b := captureTransactionBatch(t, 2)
 	for _, tc := range []struct {
 		name    string
 		records []*pb.OffsetNotify
@@ -190,7 +207,7 @@ func TestBindNACKDoesNotEchoIncomingBind(t *testing.T) {
 	previous := 0
 
 	for _, count := range []int{16, 64} {
-		_, batch := captureTransactionBatch(t, "dev", count)
+		_, batch := captureTransactionBatch(t, count)
 		e := newTestEngine(nil)
 
 		t.Cleanup(func() { _ = e.Close() })
@@ -239,8 +256,8 @@ func TestBindNACKDoesNotEchoIncomingBind(t *testing.T) {
 }
 
 func TestBindClosureFailureIsNotAcceptance(t *testing.T) {
-	_, b := captureTransactionBatch(t, "dev", 1)
-	e := newTestEngine(&mockBroadcaster{}) // empty fetch payload is an error
+	_, b := captureTransactionBatch(t, 1)
+	e := newTestEngine(&mockBroadcaster{}) // no peer has the bound records
 
 	t.Cleanup(func() { _ = e.Close() })
 	preSubscribe(e, "batch:0")
@@ -251,7 +268,7 @@ func TestBindClosureFailureIsNotAcceptance(t *testing.T) {
 }
 
 func TestTransactionBatchRetainsReadObservations(t *testing.T) {
-	b := &batchBroadcaster{version: "dev", peerIDs: []pb.NodeID{77}}
+	b := &batchBroadcaster{peerIDs: []pb.NodeID{77}}
 	e := newTestEngine(b)
 
 	t.Cleanup(func() { _ = e.Close() })
@@ -355,7 +372,7 @@ func TestTransactionBatchRetainsReadObservations(t *testing.T) {
 }
 
 func TestTransactionBatchDoesNotOwnUnsubscribedKeys(t *testing.T) {
-	_, batch := captureTransactionBatch(t, "dev", 2)
+	_, batch := captureTransactionBatch(t, 2)
 	e := newTestEngine(nil)
 
 	t.Cleanup(func() { _ = e.Close() })

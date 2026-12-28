@@ -34,14 +34,10 @@ import (
 // notSubscribedHandler always NACKs with NotSubscribed, simulating a peer
 // that has no authority on the key (the exact path HandleRemote takes at
 // effects/effect.go:817-819).
-type notSubscribedHandler struct{}
+type notSubscribedHandler struct{ recordingHandler }
 
 func (h *notSubscribedHandler) HandleOffsetNotify(notify *pb.OffsetNotify) ([]*pb.NackNotify, error) {
 	return []*pb.NackNotify{{Key: notify.GetKey(), NotSubscribed: true}}, nil
-}
-
-func (h *notSubscribedHandler) HandleNack(_ *pb.NackNotify) error {
-	return nil
 }
 
 // TestReplicate_AllPeersNotSubscribed_FastReject verifies that when every
@@ -69,10 +65,10 @@ func TestReplicate_AllPeersNotSubscribed_FastReject(t *testing.T) {
 		Origin: &pb.EffectRef{NodeId: uint64(pms[0].config.NodeID), Offset: 1},
 		Key:    []byte("test-key"),
 	}
-	wireData := []byte("fake-effect-data")
+	notify.EffectData = []byte("fake-effect-data")
 
 	start := time.Now()
-	err := pms[0].Replicate(notify, wireData)
+	err := pms[0].ReplicateAsync(notify)()
 	elapsed := time.Since(start)
 
 	if elapsed > 5*time.Second {
@@ -87,10 +83,10 @@ func TestReplicate_AllPeersNotSubscribed_FastReject(t *testing.T) {
 }
 
 // TestReplicate_AllPeersNotSubscribed_BroadcastThenReplicate reproduces the
-// exact SafeMode flush pattern: BroadcastWithData (fire-and-forget) for
+// exact SafeMode flush pattern: Broadcast (fire-and-forget) for
 // intermediate effects, then Replicate (blocking) for the final one. Both
 // go to peers that NACKs with NotSubscribed. The Replicate must still
-// fast-reject and not be confused by the BroadcastWithData tracked requests.
+// fast-reject and not be confused by the Broadcast tracked requests.
 func TestReplicate_AllPeersNotSubscribed_BroadcastThenReplicate(t *testing.T) {
 	handlers := []EffectHandler{
 		&recordingHandler{},
@@ -105,12 +101,13 @@ func TestReplicate_AllPeersNotSubscribed_BroadcastThenReplicate(t *testing.T) {
 
 	pms := startNNodeCluster(t, handlers, logReaders)
 
-	// Intermediate effect — fire and forget (like BroadcastWithData)
+	// Intermediate effect — fire and forget (like Broadcast)
 	intermediate := &pb.OffsetNotify{
 		Origin: &pb.EffectRef{NodeId: uint64(pms[0].config.NodeID), Offset: 1},
 		Key:    []byte("test-key"),
 	}
-	pms[0].BroadcastWithData(intermediate, []byte("intermediate-data"))
+	intermediate.EffectData = []byte("intermediate-data")
+	pms[0].Broadcast(intermediate)
 
 	// Small delay so intermediate NACKs are in flight
 	time.Sleep(10 * time.Millisecond)
@@ -122,22 +119,23 @@ func TestReplicate_AllPeersNotSubscribed_BroadcastThenReplicate(t *testing.T) {
 	}
 
 	start := time.Now()
-	err := pms[0].Replicate(final, []byte("final-data"))
+	final.EffectData = []byte("final-data")
+	err := pms[0].ReplicateAsync(final)()
 	elapsed := time.Since(start)
 
 	if elapsed > 5*time.Second {
-		t.Fatalf("Replicate took %v after BroadcastWithData — expected fast reject", elapsed)
+		t.Fatalf("Replicate took %v after Broadcast — expected fast reject", elapsed)
 	}
 
 	if !errors.Is(err, ErrAllPeersNotSubscribed) {
 		t.Fatalf("expected ErrAllPeersNotSubscribed, got: %v", err)
 	}
 
-	t.Logf("BroadcastWithData+Replicate: rejected in %v", elapsed)
+	t.Logf("Broadcast+ReplicateAsync: rejected in %v", elapsed)
 }
 
 // TestReplicate_AllPeersNotSubscribed_HighConcurrency floods the system
-// with many concurrent BroadcastWithData + Replicate pairs, simulating the
+// with many concurrent Broadcast + ReplicateAsync pairs, simulating the
 // production workload where hundreds of keys are being written simultaneously
 // and peers NACK everything with NotSubscribed.
 func TestReplicate_AllPeersNotSubscribed_HighConcurrency(t *testing.T) {
@@ -168,7 +166,8 @@ func TestReplicate_AllPeersNotSubscribed_HighConcurrency(t *testing.T) {
 				Origin: &pb.EffectRef{NodeId: origin, Offset: uint64(i*2 + 1)},
 				Key:    []byte("key-" + string(rune('A'+i%26))),
 			}
-			pms[0].BroadcastWithData(intermediate, []byte("intermediate"))
+			intermediate.EffectData = []byte("intermediate")
+			pms[0].Broadcast(intermediate)
 
 			// Final effect (blocking)
 			final := &pb.OffsetNotify{
@@ -176,7 +175,8 @@ func TestReplicate_AllPeersNotSubscribed_HighConcurrency(t *testing.T) {
 				Key:    []byte("key-" + string(rune('A'+i%26))),
 			}
 			start := time.Now()
-			err := pms[0].Replicate(final, []byte("final"))
+			final.EffectData = []byte("final")
+			err := pms[0].ReplicateAsync(final)()
 
 			durations <- time.Since(start)
 

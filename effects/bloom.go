@@ -36,7 +36,7 @@ import (
 // both sides of the wire — the dataplane builds one per cluster and ships it
 // as a frame; the node queries it to gate read-miss cloud consults — so the
 // hashing is fixed: a filter built on one process and queried on another must
-// agree. Unlike CuckooChain it cannot grow; the holder rebuilds at a larger
+// agree. A Bloom has a fixed size. The holder rebuilds at a larger
 // size when Fill crosses BloomResizeFill.
 //
 // Not internally synchronized: a holder either treats a built filter as

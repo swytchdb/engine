@@ -2,6 +2,7 @@ package effects
 
 import (
 	"bytes"
+	"context"
 	"slices"
 	"testing"
 
@@ -129,13 +130,15 @@ func (b *graphRecorder) RecordHistorySent(peer pb.NodeID, offset uint64) {
 	b.historySent[peer] = append(b.historySent[peer], offset)
 }
 
-// Ordinary subscription discovery is protocol traffic, not a graph publication.
-func (b *graphRecorder) BroadcastWithData(n *pb.OffsetNotify, data []byte) {
+func (b *graphRecorder) BroadcastVerdict(n *pb.OffsetNotify) { b.Broadcast(n) }
+
+// Count graph publications separately from subscription announcements.
+func (b *graphRecorder) Broadcast(n *pb.OffsetNotify) {
 	if eff, err := parseWireEffect(n.GetEffectData()); err == nil && eff.GetSubscription() != nil {
 		return
 	}
 
-	b.mockBroadcaster.BroadcastWithData(n, data)
+	b.mockBroadcaster.Broadcast(n)
 }
 
 type graphSource struct {
@@ -144,7 +147,13 @@ type graphSource struct {
 	source *Engine
 }
 
-func (b *graphSource) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *graphSource) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
+}
+
+func (b *graphSource) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	eff, ok := b.source.effectCache.Get(r(ref))
 	if !ok {
 		return nil, ErrEffectNotFound
@@ -319,9 +328,9 @@ func TestGraphSharedDescriptorAndNodeBindRemainsANodeDependency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	binds := snapshot.GetSnapshot().GetEvidence().GetBinds()
-	if len(binds) != 1 {
-		t.Fatalf("expected evidence for one shared bind, got %v", binds)
+	binds := snapshot.GetDeps()
+	if snapshot.GetSnapshot() == nil || len(binds) != 1 || bindAtTip(t, e, descriptorTips.Tips()[0]).GetTxnBind() == nil {
+		t.Fatalf("expected one shared bind dependency, got %v", binds)
 	}
 
 	bindTip := r(binds[0])

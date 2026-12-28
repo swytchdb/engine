@@ -9,19 +9,32 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
-type handoffLink struct{ *winnerTestLink }
-
-func (l handoffLink) SubscribeAncestry(key string, n *pb.OffsetNotify, _ pb.NodeID, history bool,
+func subscribeTestPeer(peer *Engine, key string, n *pb.OffsetNotify, history bool,
 	have func(Tip) bool, receive func(Tip, []byte, bool) error,
 ) (*pb.NackNotify, error) {
-	reply, err := l.peer.HandleSubscriptionInternal(key, n)
+	reply, err := peer.HandleSubscriptionInternal(key, n)
 	if err != nil || !history {
 		return reply, err
 	}
 
-	walkErr := l.peer.EffectCache().VisitStoredFrontierInternal(key, fromPbRefs(reply.GetTips()), nil, func(tip Tip, eff *pb.Effect, root bool) bool {
-		if eff != nil && !have(tip) {
-			err = receive(tip, wireEffect(eff), root)
+	walkErr := peer.EffectCache().VisitStoredFrontierInternal(key, fromPbRefs(reply.GetTips()), nil, func(tip Tip, eff *pb.Effect, root bool) bool {
+		if tip == r(n.GetOrigin()) {
+			return true
+		}
+
+		if have(tip) {
+			if root {
+				err = receive(tip, nil, true)
+			}
+		} else if eff == nil {
+			err = receive(tip, nil, root)
+		} else {
+			var body []byte
+
+			body, err = peer.EffectCache().MarshalEffect(eff)
+			if err == nil {
+				err = receive(tip, BuildOffsetNotify(peer.NodeID(), tip, eff, body, nil).GetEffectData(), root)
+			}
 		}
 
 		return err == nil
@@ -58,7 +71,7 @@ func TestSubscriptionHandoffAfterBindFreeze(t *testing.T) {
 		link := &winnerTestLink{t: t}
 		link.peer, link.peerIDs = peer, []pb.NodeID{peer.NodeID()}
 		link.allRegionPeersReachable = true
-		e.SetBroadcaster(handoffLink{link})
+		e.SetBroadcaster(link)
 	}
 
 	var bind *pb.TransactionalBindEffect

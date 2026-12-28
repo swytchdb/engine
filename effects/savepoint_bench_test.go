@@ -14,7 +14,7 @@ func BenchmarkContextSavepoint(b *testing.B) {
 		{1, 1}, {64, 1}, {1024, 1}, {1, 64}, {1, 4096},
 	} {
 		b.Run(fmt.Sprintf("Keys%d/WritesPerKey%d", shape.keys, shape.writes), func(b *testing.B) {
-			e := NewEngine(EngineConfig{DefaultMode: SafeMode, BuildVersion: "dev"})
+			e := NewEngine(EngineConfig{DefaultMode: SafeMode})
 			c := e.NewContext()
 
 			b.Cleanup(func() {

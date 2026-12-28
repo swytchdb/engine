@@ -16,6 +16,26 @@ func bindEvidenceSnapshot(key string, proof *pb.BindEvidence) *pb.Effect {
 	return &pb.Effect{Key: []byte(key), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{Evidence: proof}}}
 }
 
+// closureBind fixtures have one layer of data records per bind. Describe
+// the stored package explicitly, including any non-candidate connectors.
+func storedBindEvidence(t *testing.T, log *snapshotLog, candidates []Tip, connectors ...Tip) *pb.BindEvidence {
+	t.Helper()
+
+	proof := &pb.BindEvidence{Binds: toPbRefs(candidates), Deps: toPbRefs(connectors)}
+	for _, group := range [][]Tip{candidates, connectors} {
+		for _, tip := range group {
+			bind, ok := log.effectCache.Get(tip)
+			if !ok || bind.GetTxnBind() == nil {
+				t.Fatalf("missing fixture bind %v", tip)
+			}
+
+			proof.Deps = append(proof.Deps, bind.GetDeps()...)
+		}
+	}
+
+	return proof
+}
+
 func TestSnapshotEvidenceReconstructsPriorityChainWithoutLabels(t *testing.T) {
 	log := newSnapshotLog()
 	source := newSnapshotEngine(log)
@@ -28,24 +48,11 @@ func TestSnapshotEvidenceReconstructsPriorityChainWithoutLabels(t *testing.T) {
 	// Unrelated history is available at the sender but is not proof.
 	unrelated := log.putEffect(scalarSet("bc", "not part of the proof"))
 
-	cProof, err := source.bindProof(c, map[string]Tip{"B": b}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cSnapshot := log.putEffect(bindEvidenceSnapshot("bc", cProof))
-	source.effectCache.releaseEvidence(evidenceTips(cProof))
-
-	aProof, err := source.bindProof(a, nil, []Tip{cSnapshot})
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	aProof := storedBindEvidence(t, log, []Tip{a, b, c})
 	snapshot := bindEvidenceSnapshot("winner", aProof)
 	snapshot.Deps = toPbRefs([]Tip{a})
 	owner := log.putEffect(snapshot)
 
-	source.effectCache.releaseEvidence(evidenceTips(aProof))
 	snapshot, _ = source.effectCache.Get(owner)
 
 	data, err := source.effectCache.MarshalEffect(snapshot)
@@ -58,7 +65,7 @@ func TestSnapshotEvidenceReconstructsPriorityChainWithoutLabels(t *testing.T) {
 	t.Cleanup(func() { _ = fresh.Close() })
 	preSubscribe(fresh, "winner")
 
-	if _, err := fresh.HandleRemote(&pb.OffsetNotify{Origin: toPbRef(owner), Key: []byte("winner"), EffectData: data}); err != nil {
+	if _, err := fresh.HandleRemote(BuildOffsetNotify(source.nodeID, owner, snapshot, data, nil)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -248,24 +255,11 @@ func TestSnapshotEvidenceSupportingBindIsNotCandidate(t *testing.T) {
 
 	old := closureBind(log, "old", 1, []string{"k"}, nil)
 
-	oldProof, err := e.bindProof(old, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	prior := log.putEffect(bindEvidenceSnapshot("k", oldProof))
-	e.effectCache.releaseEvidence(evidenceTips(oldProof))
-
 	connector := closureBind(log, "connector", 0, []string{"k"}, map[string]Tip{"k": old})
 	current := closureBind(log, "current", 2, []string{"k"}, map[string]Tip{"k": connector})
 
-	proof, err := e.bindProof(current, nil, []Tip{prior})
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	proof := storedBindEvidence(t, log, []Tip{old, current}, connector)
 	owner := log.putEffect(bindEvidenceSnapshot("k", proof))
-	e.effectCache.releaseEvidence(evidenceTips(proof))
 	eff, _ := e.effectCache.Get(owner)
 
 	data, err := e.effectCache.MarshalEffect(eff)

@@ -34,23 +34,20 @@ import (
 // Nil means standalone mode.
 type Broadcaster interface {
 	Broadcast(notify *pb.OffsetNotify)
-	BroadcastWithData(notify *pb.OffsetNotify, effectData []byte)
-	Replicate(notify *pb.OffsetNotify, wireData []byte) error
+	// BroadcastVerdict schedules a published decision without waiting for sends.
+	BroadcastVerdict(notify *pb.OffsetNotify)
+	// ReplicateAsync admits a framed notification and returns its ACK wait.
+	ReplicateAsync(notify *pb.OffsetNotify) func() error
 	// ReplicateTo sends to a specific peer and waits for ACK/NACK.
 	// Returns NackNotify slice on conflict, nil on ACK.
-	ReplicateTo(notify *pb.OffsetNotify, wireData []byte, targetNodeID pb.NodeID) ([]*pb.NackNotify, error)
-	// ReplicateMarshalled is ReplicateTo with a pre-marshalled notify body, so
-	// a fan-out (the bind to every subscriber) marshals the body once instead
-	// of once per peer. notify is passed for inspection; the body is the wire
-	// payload.
-	ReplicateMarshalled(notify *pb.OffsetNotify, notifyBody []byte, targetNodeID pb.NodeID) ([]*pb.NackNotify, error)
-	// SendNack sends an enriched NACK to the originator.
-	SendNack(nack *pb.NackNotify, targetNodeID pb.NodeID)
-	// FetchFromAny fetches effect bytes from peers or the cloud CDN. hint
-	// orders the two sources; the second is a fallback tried only after the
-	// first actually failed — never raced.
-	FetchFromAny(ref *pb.EffectRef, hint FetchHint) ([]byte, error)
-	Fetch(ref *pb.EffectRef) ([]byte, error)
+	ReplicateTo(notify *pb.OffsetNotify, targetNodeID pb.NodeID) ([]*pb.NackNotify, error)
+	// ReplicateTransaction sends a shared bind body with its private records.
+	// Only a complete transfer can receive a response.
+	ReplicateTransaction(body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error)
+	SubscriptionFetcher
+	AncestryFetcher
+	// An empty address means the caller only knows the effect identity.
+	FetchFromAnyForKey(key string, ref *pb.EffectRef, hint FetchHint) ([]byte, error)
 	PeerIDs() []pb.NodeID
 	// AllRegionPeersReachable returns true if every same-region peer is
 	// alive and has a verified symmetric path. Used by SafeMode to gate
@@ -62,49 +59,11 @@ type Broadcaster interface {
 	InMajorityPartition() bool
 }
 
-// A keyed fetch can recover an evicted effect on a peer. Callers with no
-// graph context and older broadcasters retain the ID-only path.
-type keyedFetcher interface {
-	FetchFromAnyForKey(key string, ref *pb.EffectRef, hint FetchHint) ([]byte, error)
-}
-
-func (e *Engine) fetchEffect(key string, ref *pb.EffectRef, hint FetchHint) ([]byte, error) {
-	if f, ok := e.broadcaster.(keyedFetcher); ok && key != "" {
-		return f.FetchFromAnyForKey(key, ref, hint)
-	}
-
-	return e.broadcaster.FetchFromAny(ref, hint)
-}
-
-// AsyncReplicator is implemented by broadcasters that can start a SafeMode
-// replication without waiting for its acknowledgement. ReplicateAsync admits
-// the notify for sending exactly as Replicate does and returns a wait function
-// with Replicate's result. A flush starts every key's replication before
-// waiting on any, so its keys' acknowledgements overlap instead of costing one
-// round trip each.
-type AsyncReplicator interface {
-	ReplicateAsync(notify *pb.OffsetNotify, wireData []byte) (wait func() error)
-}
-
-// VerdictBroadcaster schedules delivery of an already-published verdict
-// without waiting for the peer sends.
-type VerdictBroadcaster interface {
-	BroadcastVerdict(notify *pb.OffsetNotify, effectData []byte)
-}
-
-// TransactionBroadcaster delivers a bind and its tentative effects as one
-// ingestion operation. A successful response requires complete delivery.
-// Version negotiation must enable this optional path before individual effect
-// notifications can be omitted.
-type TransactionBroadcaster interface {
-	ReplicateTransaction(notify *pb.OffsetNotify, body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error)
-}
-
 // TransactionReceiver streams transaction records into temporary pool pins.
 // It must return an error on truncation, cancellation, or an incomplete transfer.
 type TransactionReceiver func(func(*pb.FetchResponse) error) error
 
-// FetchHint orders the two effect-byte sources for FetchFromAny. The engine
+// FetchHint orders the two effect-byte sources for FetchFromAnyForKey. The engine
 // derives it from knowledge it already holds: the per-peer key filters claim
 // the key → PreferPeers; otherwise the cluster provably lacks it →
 // PreferCDN. The unpreferred source is a failure fallback, never raced.

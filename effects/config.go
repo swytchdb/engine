@@ -44,10 +44,6 @@ type KeyRangeRule struct {
 
 // EngineConfig holds configuration for creating an Engine.
 type EngineConfig struct {
-	// BuildVersion identifies the application in standalone mode. Empty means
-	// unknown and retains compatibility evidence. Clustered engines use their
-	// broadcaster's MinimumVersion, including its local node.
-	BuildVersion string
 	// DataDir enables a disk tier for retained per-key history. Empty keeps memory-only behavior.
 	DataDir string
 	// ForceStart skips only the clean shutdown check for an existing participant.

@@ -62,7 +62,7 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 
 	visited := make(map[effects.Tip]bool)
 
-	if err := pms[1].FetchAncestry(t.Context(), address, last, []pb.NodeID{source.NodeID()}, func(effects.Tip) bool { return false }, func(tip effects.Tip, _ []byte, _ bool) error {
+	if err := pms[1].FetchMissingAncestry(t.Context(), address, last, []pb.NodeID{source.NodeID()}, nil, func(effects.Tip) bool { return false }, func(tip effects.Tip, _ []byte, _ bool) error {
 		visited[tip] = true
 
 		return nil
@@ -75,7 +75,7 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 	}
 
 	notify := effects.BuildOffsetNotify(source.NodeID(), last, envelope, wire, nil)
-	if _, err := pms[0].ReplicateTo(notify, notify.GetEffectData(), target.NodeID()); err != nil {
+	if _, err := pms[0].ReplicateTo(notify, target.NodeID()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -107,7 +107,7 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 	}
 
 	decision := effects.BuildOffsetNotify(source.NodeID(), tips[0], verdict, data, nil)
-	if _, err := pms[0].ReplicateTo(decision, decision.GetEffectData(), target.NodeID()); err != nil {
+	if _, err := pms[0].ReplicateTo(decision, target.NodeID()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -269,7 +269,7 @@ func TestFetchColdTransactionEffect(t *testing.T) {
 		t.Fatal("missing data tip")
 	}
 
-	want, err := NewEngineLogReader(source.EffectCache()).ReadEffect(ref)
+	want, err := NewEngineLogReader(source.EffectCache()).ReadEffectForKey(address, ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +289,7 @@ func TestFetchColdTransactionEffect(t *testing.T) {
 		[]LogReader{newStaticLogReader(), NewEngineLogReader(peer.EffectCache())})[0]
 	before := peer.DiskReads()
 
-	if _, err := pm.FetchFromAny(ref, effects.PreferPeers); !errors.Is(err, effects.ErrEffectNotFound) {
+	if _, err := pm.FetchFromAnyForKey("", ref, effects.PreferPeers); !errors.Is(err, effects.ErrEffectNotFound) {
 		t.Fatalf("cold ID-only fetch: %v", err)
 	}
 

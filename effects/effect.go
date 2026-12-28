@@ -26,7 +26,6 @@ package effects
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -78,8 +77,6 @@ func (e *Engine) putIngested(tip Tip, eff *pb.Effect, pins *[]Tip) error {
 // bootstrapCollector correlates replies to the same in-flight acquisition.
 // Subscription callers join at either causal readiness or full completion.
 type bootstrapCollector struct {
-	key string // canonical address of the request; replies carry its wire name
-
 	published chan struct{} // coalesced wakeup for outstanding metadata
 	causal    chan struct{} // a holder's post-enrollment history passed checked closure
 	done      chan struct{} // all replies processed, err and repair are final
@@ -104,7 +101,6 @@ type Engine struct {
 	nodeID       pb.NodeID
 	capabilities []string
 	location     []string
-	buildVersion string
 	clock        *crdt.HLC
 	temporal     temporalEvidence
 
@@ -130,21 +126,15 @@ type Engine struct {
 	// keyfilter.go and keyfilter_bloom.go). ownKeyFilter holds the keys this
 	// node has data for; the cluster layer ships it to each peer at
 	// connection establishment so peers can answer a read-miss without
-	// subscribing. Until every member runs keyFilterBloomVersion, ownCuckoo
-	// holds the same keys in the format older members read, under
-	// keyFilterMu. peerFilters caches each peer's keys — bulk from the
+	// subscribing. peerFilters caches each peer's keys — bulk from the
 	// connection handshake, real-time from inbound SubscriptionEffects — and
 	// is read without locks; peerFiltersMu serializes replacing it.
-	// ownSnapshotMu guards the marshaled own filters and their version.
+	// ownSnapshotMu guards the serialized filter and its version.
 	ownKeyFilter   BloomChain
 	ownFilterDirty atomic.Bool
-	keyFilterMu    sync.RWMutex
-	ownCuckoo      CuckooChain
-	cuckooRetired  atomic.Bool
 	ownSnapshotMu  sync.Mutex
 	ownFilterVer   uint64
 	ownBloomBytes  []byte
-	ownCuckooBytes []byte
 	peerFilters    atomic.Pointer[peerFilterSet]
 	peerFiltersMu  sync.Mutex
 
@@ -380,7 +370,6 @@ func newEngine(cfg EngineConfig) *Engine {
 
 	e.memTarget = memTarget
 	e.configureIndexEviction(memTarget)
-	e.buildVersion = cfg.BuildVersion
 
 	// System keys ("__swytch:*": membership, flush, ...) are commutative
 	// protocol metadata and must never be quorum-gated — a node has to be able
@@ -396,8 +385,6 @@ func newEngine(cfg EngineConfig) *Engine {
 	if cfg.Broadcaster != nil {
 		e.horizon = newHorizonSet(e)
 	}
-
-	e.retireOwnCuckoo()
 
 	return e
 }
@@ -528,8 +515,6 @@ func (e *Engine) SetBroadcaster(b Broadcaster) {
 	if e.horizon == nil && b != nil {
 		e.horizon = newHorizonSet(e)
 	}
-
-	e.retireOwnCuckoo()
 }
 
 // SetRTTProvider supplies heartbeat measurements for subscription routing and peer recovery.
@@ -680,7 +665,7 @@ func (e *Engine) InstallCloudTipsInternal(key string, tips []Tip, sidecar []Clou
 func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Effect) (Tip, error) {
 	e.effectCache.holdAdmission(key)
 
-	data, err := e.effectCache.MarshalEffect(eff)
+	data, err := MarshalEffect(eff)
 	if err != nil {
 		e.effectCache.finishPublication(key)
 
@@ -701,11 +686,7 @@ func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Eff
 
 	if e.broadcaster != nil {
 		notify := BuildOffsetNotify(e.nodeID, offset, eff, data, context.Background())
-		if b, ok := e.broadcaster.(VerdictBroadcaster); ok {
-			b.BroadcastVerdict(notify, data)
-		} else {
-			e.broadcaster.BroadcastWithData(notify, data)
-		}
+		e.broadcaster.BroadcastVerdict(notify)
 	}
 
 	e.effectCache.finishPublication(key)
@@ -821,16 +802,6 @@ func fromPbRefs(refs []*pb.EffectRef) []Tip {
 	return tips
 }
 
-// emitSnapshot writes a verdict-carrying snapshot over the published tips.
-func (e *Engine) emitSnapshot(key string, verdicts map[string]pb.Verdict, evidence *pb.BindEvidence, outstanding ...*pb.SubscriberSet) error {
-	var pending *pb.SubscriberSet
-	if len(outstanding) != 0 {
-		pending = outstanding[0]
-	}
-
-	return e.emitVerdict(key, verdicts, evidence, pending, false)
-}
-
 // Seed discovery with the decision before it leaves the local horizon.
 // All compacted keys share competition discovery, never value roots.
 func (e *Engine) verdictView(keys []string, snap *pb.SnapshotEffect) *snapshotReadView {
@@ -881,16 +852,7 @@ func (v *snapshotReadView) materializeVerdict(key string) *pb.ReducedEffect {
 	return state
 }
 
-func (e *Engine) emitVerdict(key string, verdicts map[string]pb.Verdict, evidence *pb.BindEvidence, outstanding *pb.SubscriberSet, compact bool) error {
-	var view *snapshotReadView
-	if compact {
-		view = e.verdictView([]string{key}, &pb.SnapshotEffect{TxnVerdicts: verdicts, OutstandingSubscribers: outstanding})
-	}
-
-	return e.publishVerdict(key, verdicts, evidence, outstanding, view, nil)
-}
-
-func (e *Engine) publishVerdict(key string, verdicts map[string]pb.Verdict, evidence *pb.BindEvidence, outstanding *pb.SubscriberSet, view *snapshotReadView, binds []Tip) error {
+func (e *Engine) publishVerdict(key string, verdicts map[string]pb.Verdict, outstanding *pb.SubscriberSet, view *snapshotReadView, binds []Tip) error {
 	hlc := timestamppb.New(e.clock.Now())
 	address := []byte(key)
 	eff := &pb.Effect{
@@ -899,13 +861,12 @@ func (e *Engine) publishVerdict(key string, verdicts map[string]pb.Verdict, evid
 		NodeId:         uint64(e.nodeID),
 		ForkChoiceHash: ComputeForkChoiceHash(e.nodeID, hlc),
 		Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
-			TxnVerdicts: verdicts,
-			Evidence:    evidence,
+			TxnVerdicts:            verdicts,
+			OutstandingSubscribers: outstanding,
 		}},
 	}
 
 	snapshot := eff.GetSnapshot()
-	snapshot.OutstandingSubscribers = outstanding
 
 	var frontier snapshotFrontier
 	if view != nil {
@@ -978,13 +939,11 @@ func (e *Engine) applySnapshotVerdicts(eff *pb.Effect) {
 
 // HandleRemote acquires a remote effect. Ordinary replies advertise surviving
 // frontier tips after closure. Bind replies observe all keys together, while
-// standalone transaction records can only satisfy dependency acquisition.
+// private transaction records arrive in the bind batch.
 //
-// EffectData may be in wire format [4-byte LE keyLen][key][protoData] or
-// raw proto bytes. Both are handled transparently.
+// EffectData carries a length-prefixed key followed by the effect.
 //
-// Returns all NACKs generated (one per diverged key) so the caller can
-// send them synchronously as the ReplicateTo response.
+// The reply carries all divergent projections for this request.
 func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error) {
 	return e.handleRemote(notify, "")
 }
@@ -1003,7 +962,7 @@ func (e *Engine) HandleSubscriptionInternal(key string, notify *pb.OffsetNotify)
 	}
 
 	if len(nacks) == 0 {
-		return &pb.NackNotify{Key: notify.GetKey(), Conflicting: notify.GetOrigin(), NotSubscribed: true}, nil
+		return &pb.NackNotify{Key: []byte(key), Conflicting: notify.GetOrigin(), NotSubscribed: true}, nil
 	}
 
 	return nacks[0], nil
@@ -1031,42 +990,18 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 		"node", notify.GetOrigin().GetNodeId(),
 		"key", notify.GetKey())
 
-	effectData := notify.GetEffectData()
-	if len(effectData) == 0 {
-		// Need to fetch from the originator
-		if e.broadcaster == nil {
-			return nil, nil
-		}
-
-		slog.Debug("HandleRemote: fetching missing effect data", "offset", notify.GetOrigin())
-
-		var err error
-
-		effectData, err = e.broadcaster.FetchFromAny(notify.GetOrigin(), PreferPeers)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	// Parse wire format: [4-byte LE keyLen][key][protoData]
-	// If it doesn't look like wire format, treat as raw proto bytes.
-	protoData := effectData
-	if len(effectData) > 4 {
-		keyLen := binary.LittleEndian.Uint32(effectData[:4])
-		if keyLen > 0 && uint32(len(effectData)) >= 4+keyLen {
-			protoData = effectData[4+keyLen:]
-		}
-	}
-
-	// Deserialize to inspect
-	eff := &pb.Effect{}
-	if err := UnmarshalEffect(protoData, eff); err != nil {
+	eff, err := parseWireEffect(notify.GetEffectData())
+	if err != nil {
 		return nil, err
+	}
+
+	if transactionRecord(eff) {
+		return nil, fmt.Errorf("transaction record received outside a batch")
 	}
 
 	if handoffKey != "" {
 		sub := eff.GetSubscription()
-		if !emptySubscription(eff) || transactionRecord(eff) || sub.GetDiscovery() || sub.GetEphemeral() || sub.GetUnsubscribe() ||
+		if !emptySubscription(eff) || sub.GetDiscovery() || sub.GetEphemeral() || sub.GetUnsubscribe() ||
 			string(eff.GetIKey()) != handoffKey || !bytes.Equal(eff.GetKey(), notify.GetKey()) ||
 			eff.GetNodeId() != notify.GetOrigin().GetNodeId() || eff.GetNodeId() != sub.GetSubscriberNodeId() || eff.GetNodeId() == uint64(e.nodeID) {
 			return nil, fmt.Errorf("invalid subscription for %q", handoffKey)
@@ -1179,7 +1114,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 			slog.Debug("HandleRemote: dropping notify for key with no local authority",
 				"key", key, "offset", notify.GetOrigin())
 
-			return []*pb.NackNotify{{Key: eff.GetKey(), NotSubscribed: true}}, nil
+			return []*pb.NackNotify{{Key: eff.GetIKey(), NotSubscribed: true}}, nil
 		}
 	}
 
@@ -1193,7 +1128,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 	}
 
 	// Membership announcements publish directly, without a closure walk.
-	membership := !transactionRecord(eff) && emptySubscription(eff)
+	membership := emptySubscription(eff)
 	if membership {
 		e.effectCache.holdAdmission(key)
 		defer e.effectCache.finishPublication(key)
@@ -1204,15 +1139,6 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 		return nil, err
 	}
 	defer e.effectCache.releaseEvidence(pins)
-
-	// Legacy individual notifications can satisfy acquisition, including
-	// concurrent waits for a bind's dependencies. A transaction record
-	// cannot independently advance the frontier or convey a verdict.
-	if transactionRecord(eff) {
-		e.receivedEffect(r(notify.GetOrigin()))
-
-		return nil, nil
-	}
 
 	// Verdict-snapshot arrival ends horizon wait for every txn it adjudicates.
 	e.applySnapshotVerdicts(eff)
@@ -1232,17 +1158,12 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 		"key", key, "offset", notify.GetOrigin().GetOffset(),
 		"deps", eff.GetDeps())
 
-	var subscriptionTips []Tip
-
 	var storedTips *keytrie.TipSet
 
 	if eff.GetSubscription() != nil {
 		// Adding the announcement invalidates the checkpoint for the
 		// whole frontier, but the records it covered remain available.
 		storedTips = e.storedSubscriptionTips(key)
-		if handoffKey == "" {
-			subscriptionTips = e.index.ContainsInternal(key).Tips()
-		}
 	}
 
 	var nacks []*pb.NackNotify
@@ -1341,9 +1262,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 					"key", kbKey, "consumed_tips", kb.GetConsumedTips(),
 					"new_tip", kb.GetNewTip(),
 					"current_tips", kbTips.Tips())
-				// The sender already owns this bind. Echoing its complete
-				// key list in every key's NACK makes the response quadratic
-				// in transaction size. Preserve all other frontier evidence.
+				// The sender already owns this bind. Return the other tips.
 				tips := make([]Tip, 0, kbTips.Len())
 				for _, tip := range kbTips.Tips() {
 					if tip != r(notify.GetOrigin()) {
@@ -1363,7 +1282,6 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 	}
 
 	// A handoff captures the frontier only after recording the subscriber.
-	// Existing notifications retain their pre-update reply semantics.
 	if sub := eff.GetSubscription(); sub != nil && eff.GetNodeId() != uint64(e.nodeID) {
 		e.applyPeerChange(key, subOp{peer: pb.NodeID(eff.GetNodeId()), unsubscribe: sub.GetUnsubscribe()})
 
@@ -1376,9 +1294,9 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 			if !indexed || !slices.Contains(e.PeerSubscribersInternal(key), pb.NodeID(eff.GetNodeId())) {
 				return nil, ErrBootstrapIncomplete
 			}
-
-			subscriptionTips = e.index.ContainsInternal(key).Tips()
 		}
+
+		subscriptionTips := e.index.ContainsInternal(key).Tips()
 
 		nack, err := e.subscriptionFrontier(key, notify.GetOrigin(), subscriptionTips, storedTips)
 		if err != nil {
@@ -1514,7 +1432,7 @@ func (e *Engine) frontierRoot(key string, tip Tip, pins *[]Tip) (*pb.Effect, err
 		return nil, ErrEffectNotFound
 	}
 
-	data, err := e.fetchEffect(key, toPbRef(tip), PreferPeers)
+	data, err := e.broadcaster.FetchFromAnyForKey(key, toPbRef(tip), PreferPeers)
 	if err != nil {
 		return nil, err
 	}
@@ -1550,11 +1468,6 @@ func (e *Engine) handleRemoteBind(bind *pb.TransactionalBindEffect, bindOffset T
 		e.horizon.Add(txnID, bindOffset, bind)
 		e.horizon.ScheduleMakeVisible(txnID, horizonFallbackWait)
 	}
-
-	// Ignore legacy abort_deps. A tentative tip does not establish a losing
-	// bind; aborting by offset here can contradict fork choice and expose an
-	// aborted transaction during reconstruction. Peer conflict responses decide
-	// published binds. Local publication rechecks the observed frontier.
 }
 
 // HandleReplicationNacks reconciles ordinary single-key fan-out replies.
@@ -1574,7 +1487,7 @@ func (e *Engine) HandleReplicationNacks(sent *pb.OffsetNotify, nacks []*pb.NackN
 	frontiers := make(ingestedFrontiers)
 
 	for _, nack := range nacks {
-		if !bytes.Equal(nack.GetKey(), eff.GetKey()) || r(nack.GetConflicting()) != origin {
+		if !bytes.Equal(nack.GetKey(), eff.GetIKey()) || r(nack.GetConflicting()) != origin {
 			return fmt.Errorf("NACK does not match sent effect %v on %q", origin, key)
 		}
 
@@ -1598,17 +1511,8 @@ func (e *Engine) HandleReplicationNacks(sent *pb.OffsetNotify, nacks []*pb.NackN
 	return err
 }
 
-// HandleNack processes a NACK from a remote peer.
+// HandleNack ingests a direct reply carrying a canonical trie address.
 func (e *Engine) HandleNack(nack *pb.NackNotify) error {
-	return e.handleNack(nack, nil)
-}
-
-// HandlePeerNack retains the transport sender for solicited discovery evidence.
-func (e *Engine) HandlePeerNack(peer pb.NodeID, nack *pb.NackNotify) error {
-	return e.handleNack(nack, &peer)
-}
-
-func (e *Engine) handleNack(nack *pb.NackNotify, peer *pb.NodeID) error {
 	if nack == nil {
 		return nil
 	}
@@ -1617,21 +1521,7 @@ func (e *Engine) handleNack(nack *pb.NackNotify, peer *pb.NodeID) error {
 		"conflicting_offset", nack.GetConflicting().GetOffset(),
 		"tip_count", len(nack.GetTips()))
 
-	// Delivery can wake the probe and retire its collector immediately.
-	// Keep the canonical address from this lookup through publication.
-	var key string
-	if bc, ok := e.pendingBootstraps.Load(r(nack.GetConflicting())); ok {
-		key = bc.key
-		if string(nack.GetKey()) != wireKey(key) {
-			return fmt.Errorf("discovery NACK %v: got key %q, want %q", r(nack.GetConflicting()), nack.GetKey(), wireKey(key))
-		}
-
-		if peer != nil {
-			e.storagePeerFrontier(key, *peer, nack)
-		}
-	} else {
-		key = e.nackKey(nack)
-	}
+	key := string(nack.GetKey())
 
 	groups := []keyNacks{{key: key, details: nack.GetTipDetails()}}
 	if _, err := e.receiveFrontiers(advertisedFrontiers(groups)); err != nil {
@@ -1643,7 +1533,7 @@ func (e *Engine) handleNack(nack *pb.NackNotify, peer *pb.NodeID) error {
 
 // buildSubscriptionNack advertises resident history for membership and discovery.
 // These replies do not adjudicate a transaction: bootstrap needs the tips, and
-// asynchronous ingestion (including older peers) needs TipDetails.Ref. Ingestion
+// asynchronous ingestion needs TipDetails.Ref. Ingestion
 // reads classification and dependencies from the fetched effects. Expanding a
 // shared bind here would repeat its entire write set for each subscribed key.
 func (e *Engine) buildSubscriptionNack(key string, conflicting *pb.EffectRef, tips []Tip) *pb.NackNotify {
@@ -1677,7 +1567,7 @@ func (e *Engine) subscriptionFrontier(key string, origin *pb.EffectRef, tips []T
 }
 
 func (e *Engine) subscriptionReply(key string, conflicting *pb.EffectRef, tips []Tip, available *keytrie.TipSet) *pb.NackNotify {
-	nack := &pb.NackNotify{Key: e.nackWireKey(key, conflicting), Conflicting: conflicting}
+	nack := &pb.NackNotify{Key: []byte(key), Conflicting: conflicting}
 	if e.effectCache == nil {
 		return nack
 	}
@@ -1706,7 +1596,7 @@ func (e *Engine) subscriptionReply(key string, conflicting *pb.EffectRef, tips [
 // NACK.
 func (e *Engine) buildEnrichedNack(key string, conflicting *pb.EffectRef, tips []keytrie.EffectRef) *pb.NackNotify {
 	nack := &pb.NackNotify{
-		Key:         e.nackWireKey(key, conflicting),
+		Key:         []byte(key),
 		Conflicting: conflicting,
 	}
 
@@ -1721,48 +1611,24 @@ func (e *Engine) buildEnrichedNack(key string, conflicting *pb.EffectRef, tips [
 		}
 
 		nack.Tips = append(nack.Tips, toPbRef(tp))
-		nack.TipDetails = append(nack.TipDetails, nackTipDetail(tp, eff))
+		nack.TipDetails = append(nack.TipDetails, nackCandidateDetail(tp, eff))
 	}
 
 	return nack
 }
 
-// nackCandidateDetail is sufficient for local classification. The full key
-// list is outgoing metadata, not an input to local fork choice.
+// Include only evidence used by certification. A shared bind can appear
+// once per key, so its full write set must stay out of these replies.
 func nackCandidateDetail(tp Tip, eff *pb.Effect) *pb.NackTipDetail {
 	detail := &pb.NackTipDetail{
-		Ref:             toPbRef(tp),
-		Hlc:             eff.GetHlc(),
-		IsTransactional: eff.GetTxnId() != "",
-		Deps:            eff.GetDeps(),
+		Ref:    toPbRef(tp),
+		IsData: eff.GetData() != nil,
 	}
-	if data := eff.GetData(); data != nil {
-		detail.IsData = true
-		detail.Collection = data.GetCollection()
-		detail.ElementId = data.GetId()
-		detail.Op = data.GetOp()
-	}
-
 	if bind := eff.GetTxnBind(); bind != nil {
 		detail.IsBind = true
-		detail.BindHlc = bind.GetTxnHlc()
-		detail.BindNodeId = bind.GetOriginatorNodeId()
 		detail.BindForkChoiceHash = ComputeForkChoiceHash(pb.NodeID(bind.GetOriginatorNodeId()), bind.GetTxnHlc())
-	}
-
-	return detail
-}
-
-// nackTipDetail preserves the existing outgoing per-key consumed-tip metadata.
-func nackTipDetail(tp Tip, eff *pb.Effect) *pb.NackTipDetail {
-	detail := nackCandidateDetail(tp, eff)
-	if bind := eff.GetTxnBind(); bind != nil {
-		for _, kb := range bind.GetKeys() {
-			detail.BindConsumedTips = append(detail.BindConsumedTips, &pb.KeyConsumedTips{
-				Key:          bytes.Clone(keytrie.WireKeyBytes(kb.GetKey())),
-				ConsumedTips: kb.GetConsumedTips(),
-			})
-		}
+	} else if !detail.GetIsData() {
+		detail.Deps = eff.GetDeps()
 	}
 
 	return detail
@@ -1949,7 +1815,7 @@ func (e *Engine) announceUnsubscribe(key string, leaving bool) error {
 				return e.sendBeforeLeave(notify)
 			}
 
-			e.broadcaster.BroadcastWithData(notify, notify.GetEffectData())
+			e.broadcaster.Broadcast(notify)
 		} else {
 			return fmt.Errorf("marshal unsubscribe: %w", err)
 		}
@@ -1966,7 +1832,7 @@ func (e *Engine) sendBeforeLeave(notify *pb.OffsetNotify) error {
 
 	var wg sync.WaitGroup
 	for i, peer := range peers {
-		wg.Go(func() { _, errs[i] = e.broadcaster.ReplicateTo(notify, notify.GetEffectData(), peer) })
+		wg.Go(func() { _, errs[i] = e.broadcaster.ReplicateTo(notify, peer) })
 	}
 
 	wg.Wait()
@@ -2033,19 +1899,8 @@ func (e *Engine) CloseWithDisconnect(disconnect func()) error {
 // storeWireData parses wire-format bytes and caches the deserialized effect.
 // Wire format: [4-byte LE keyLen][key][protoData].
 func (e *Engine) storeWireData(offset Tip, wireData []byte, pins *[]Tip) error {
-	if len(wireData) <= 4 {
-		return fmt.Errorf("wire data too short: %d bytes", len(wireData))
-	}
-
-	keyLen := binary.LittleEndian.Uint32(wireData[:4])
-	if keyLen == 0 || uint32(len(wireData)) < 4+keyLen {
-		return fmt.Errorf("invalid wire data format")
-	}
-
-	protoData := wireData[4+keyLen:]
-
-	eff := &pb.Effect{}
-	if err := UnmarshalEffect(protoData, eff); err != nil {
+	eff, err := parseWireEffect(wireData)
+	if err != nil {
 		return err
 	}
 

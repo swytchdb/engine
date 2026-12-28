@@ -1,6 +1,7 @@
 package effects
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -20,17 +21,32 @@ type bindPublicationBroadcaster struct {
 	bindSent chan struct{}
 }
 
-func (b *bindPublicationBroadcaster) ReplicateTo(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *bindPublicationBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify, _ pb.NodeID, history bool, have func(Tip) bool, receive func(Tip, []byte, bool) error) (*pb.NackNotify, error) {
+	return subscribeTestPeer(b.peer, key, n, history, have, receive)
+}
+
+func (b *bindPublicationBroadcaster) ReplicateTo(n *pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
 	return b.peer.HandleRemote(n)
 }
 
-func (b *bindPublicationBroadcaster) ReplicateMarshalled(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *bindPublicationBroadcaster) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
+	n, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	b.bindSent <- struct{}{}
 
-	return b.peer.HandleRemote(n)
+	return b.peer.HandleTransaction(n, batchReceiver(records, nil))
 }
 
-func (b *bindPublicationBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *bindPublicationBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
+}
+
+func (b *bindPublicationBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	if eff, ok := b.peer.effectCache.Get(r(ref)); ok {
 		return wireEffect(eff), nil
 	}

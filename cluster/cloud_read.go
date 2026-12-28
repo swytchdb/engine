@@ -39,7 +39,7 @@ import (
 	gproto "google.golang.org/protobuf/proto"
 )
 
-// FetchFromCDN implements CDNFetcher: FetchFromAny orders this against peer
+// FetchFromCDN implements CDNFetcher: FetchFromAnyForKey orders this against peer
 // fetch by the caller's FetchHint, so every recursive dep fetch (NACK ingest,
 // backfill, subscription bootstrap) transparently falls back to the cloud for
 // effects no live peer holds. Returns wire-format bytes, same as a peer fetch.

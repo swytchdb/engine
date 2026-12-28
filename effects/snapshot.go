@@ -832,7 +832,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 		}},
 	}
 
-	data, err := e.effectCache.MarshalEffect(eff)
+	data, err := MarshalEffect(eff)
 	if err != nil {
 		// Marshal failure is a code bug; remove state so a fresh call
 		// retries from scratch and concurrent waiters re-bootstrap.
@@ -876,7 +876,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	if async {
 		state.announcement = notify
 
-		go e.broadcaster.BroadcastWithData(notify, notify.GetEffectData())
+		go e.broadcaster.Broadcast(notify)
 		state.bootstrapMu.Unlock()
 
 		return nil
@@ -891,16 +891,13 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 // creator or the caller upgrading an announcement. No network work holds
 // that lock. The admission keeps eviction out until the last publication.
 func (e *Engine) startBootstrap(key string, state *subscriptionState, notify *pb.OffsetNotify, unsafe bool, mode subscriptionMode) error {
-	_, streaming := e.broadcaster.(SubscriptionFetcher)
-
-	b := &bootstrapCollector{key: key, done: make(chan struct{})}
-	if streaming {
-		b.published = make(chan struct{}, 1)
-
-		b.causal = make(chan struct{})
-		if state.hasHistory {
-			close(b.causal)
-		}
+	b := &bootstrapCollector{
+		done:      make(chan struct{}),
+		published: make(chan struct{}, 1),
+		causal:    make(chan struct{}),
+	}
+	if state.hasHistory {
+		close(b.causal)
 	}
 
 	state.discovery.Store(b)
@@ -964,7 +961,7 @@ func (e *Engine) startBootstrap(key string, state *subscriptionState, notify *pb
 		}()
 	}
 
-	if mode == subscriptionBlocking || !streaming {
+	if mode == subscriptionBlocking {
 		run()
 	} else {
 		go run()
@@ -988,7 +985,6 @@ func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *b
 
 	for attempt := 0; ; attempt++ {
 		round.missing = round.missing[:0]
-		round.reprobe = round.reprobe[:0]
 		e.collectSubscription(key, notify, peers, &round)
 
 		if len(round.missing) != len(peers) {
@@ -1020,31 +1016,21 @@ func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *b
 		return nil, ErrRegionPartitioned
 	}
 
-	// Legacy pre-enrollment frontiers still need a second check. Modern
-	// responses captured after enrollment already cover that interval.
-	var missedAgain []pb.NodeID
-	if len(round.reprobe) != 0 {
-		round.tips, missedAgain = e.collectPeerTips(key, notify, round.reprobe, round.tips)
-	}
-
 	// A regional majority cannot vouch for a missing holder's frontier.
 	// Only a known negative filter can rule out a non-subscriber.
-	if !unsafe && (len(round.missing) != 0 || len(missedAgain) != 0) {
+	if !unsafe && len(round.missing) != 0 {
 		subscribers := e.PeerSubscribersInternal(key)
 		filters := e.peerFilters.Load()
 		wire := wireKey(key)
 		h := hashKey(wire)
 
-		for _, peer := range append(round.missing, missedAgain...) {
+		for _, peer := range round.missing {
 			pf := filters.find(peer)
-			if slices.Contains(subscribers, peer) || pf == nil || !pf.hasBulk() || pf.maybeContains(h, wire) {
+			if slices.Contains(subscribers, peer) || pf == nil || !pf.hasBulk() || pf.maybeContains(h) {
 				return nil, ErrBootstrapIncomplete
 			}
 		}
 	}
-
-	// Legacy replies may overlap frontiers already published during handoff.
-	round.install(e, key, round.tips)
 
 	if round.installed > 0 {
 		e.seedSubscribersFromDag(key)
@@ -2375,7 +2361,7 @@ func (e *Engine) getEffectWithPins(key string, offset Tip, pins *[]Tip) (*pb.Eff
 		return nil, fmt.Errorf("getEffect: offset %d not cached and no broadcaster", offset)
 	}
 
-	fetchedData, fetchErr := e.fetchEffect(key, toPbRef(offset), e.fetchHint(key))
+	fetchedData, fetchErr := e.broadcaster.FetchFromAnyForKey(key, toPbRef(offset), e.fetchHint(key))
 	if fetchErr != nil {
 		return nil, fmt.Errorf("getEffect: offset %d fetch failed: %w", offset, fetchErr)
 	}
@@ -2406,13 +2392,11 @@ func parseWireEffect(wireData []byte) (*pb.Effect, error) {
 	}
 
 	keyLen := binary.LittleEndian.Uint32(wireData[:4])
-
-	var protoData []byte
-	if keyLen > 0 && uint32(len(wireData)) >= 4+keyLen {
-		protoData = wireData[4+keyLen:]
-	} else {
-		protoData = wireData
+	if uint64(keyLen) >= uint64(len(wireData)-4) {
+		return nil, fmt.Errorf("invalid effect frame key length %d", keyLen)
 	}
+
+	protoData := wireData[4+int(keyLen):]
 
 	eff := &pb.Effect{}
 	if err := UnmarshalEffect(protoData, eff); err != nil {

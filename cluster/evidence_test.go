@@ -58,7 +58,7 @@ func TestSnapshotEvidencePeerAndCloudTransport(t *testing.T) {
 	reader := NewEngineLogReader(source.EffectCache())
 
 	t.Run("fetch", func(t *testing.T) {
-		data, err := reader.ReadEffect(ref(owner))
+		data, err := reader.ReadEffectForKey(keytrie.LogicalAddress("k"), ref(owner))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -68,7 +68,7 @@ func TestSnapshotEvidencePeerAndCloudTransport(t *testing.T) {
 	t.Run("ancestry", func(t *testing.T) {
 		count := 0
 
-		err := reader.ReadAncestry(keytrie.LogicalAddress("k"), owner, func(record *pb.AncestryResponse) error {
+		err := reader.ReadFrontier(keytrie.LogicalAddress("k"), []effects.Tip{owner}, nil, func(record *pb.AncestryResponse) error {
 			count++
 
 			verify(t, record.GetEffectData())

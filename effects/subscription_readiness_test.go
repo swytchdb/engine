@@ -37,38 +37,25 @@ type gatedBootstrapBroadcaster struct {
 
 	rounds atomic.Int32
 	binds  atomic.Int32
-	gates  [2]chan struct{}
+	gate   chan struct{}
 }
 
-func (b *gatedBootstrapBroadcaster) ReplicateTo(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
-	var effect pb.Effect
-	if err := UnmarshalEffect(n.GetEffectData()[4+len(n.GetKey()):], &effect); err != nil {
-		return nil, err
-	}
+func (b *gatedBootstrapBroadcaster) SubscribeAncestry(key string, _ *pb.OffsetNotify, _ pb.NodeID, _ bool, _ func(Tip) bool, _ func(Tip, []byte, bool) error) (*pb.NackNotify, error) {
+	b.rounds.Add(1)
+	<-b.gate
 
-	if effect.GetSubscription() != nil {
-		round := b.rounds.Add(1)
-		if round <= 2 {
-			<-b.gates[round-1]
-		}
-		// An empty NACK still identifies a peer subscriber. No ancestry is needed.
-		return []*pb.NackNotify{{Key: n.GetKey()}}, nil
-	}
+	return &pb.NackNotify{Key: []byte(key)}, nil
+}
 
-	if effect.GetTxnBind() != nil {
-		b.binds.Add(1)
-	}
+func (b *gatedBootstrapBroadcaster) ReplicateTransaction(_ []byte, _ []*pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
+	b.binds.Add(1)
 
 	return nil, nil
 }
 
-func (b *gatedBootstrapBroadcaster) ReplicateMarshalled(n *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	return b.ReplicateTo(n, n.GetEffectData(), target)
-}
-
 func TestAsyncSubscriptionRequiresDiscoveryBeforeCommit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		b := &gatedBootstrapBroadcaster{peerIDs: []pb.NodeID{2}, allRegionPeersReachable: true, gates: [2]chan struct{}{make(chan struct{}), make(chan struct{})}}
+		b := &gatedBootstrapBroadcaster{peerIDs: []pb.NodeID{2}, allRegionPeersReachable: true, gate: make(chan struct{})}
 		e := newTestEngine(b)
 		e.safety.Store(&safetyMap{defaultMode: SafeMode})
 
@@ -107,20 +94,17 @@ func TestAsyncSubscriptionRequiresDiscoveryBeforeCommit(t *testing.T) {
 		waiter := make(chan error, 1)
 		go func() { waiter <- e.ensureSubscribedBlocking(logicalAddress("fresh")) }()
 
-		for round := range 2 {
-			synctest.Wait()
+		synctest.Wait()
 
-			if got := b.rounds.Load(); got != int32(round+1) {
-				t.Errorf("rounds=%d, want %d", got, round+1)
-			}
-
-			if len(done) != 0 || len(waiter) != 0 || b.binds.Load() != 0 {
-				t.Error("transaction or blocking caller escaped unfinished bootstrap")
-			}
-
-			close(b.gates[round])
+		if got := b.rounds.Load(); got != 1 {
+			t.Errorf("rounds=%d, want 1", got)
 		}
 
+		if len(done) != 0 || len(waiter) != 0 || b.binds.Load() != 0 {
+			t.Error("transaction or blocking caller escaped unfinished bootstrap")
+		}
+
+		close(b.gate)
 		synctest.Wait()
 
 		if err := <-done; err != nil {
@@ -131,8 +115,8 @@ func TestAsyncSubscriptionRequiresDiscoveryBeforeCommit(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if b.rounds.Load() != 2 || b.binds.Load() != 1 {
-			t.Errorf("rounds=%d binds=%d, want 2 and 1", b.rounds.Load(), b.binds.Load())
+		if b.rounds.Load() != 1 || b.binds.Load() != 1 {
+			t.Errorf("rounds=%d binds=%d, want 1 and 1", b.rounds.Load(), b.binds.Load())
 		}
 
 		select {
@@ -145,7 +129,7 @@ func TestAsyncSubscriptionRequiresDiscoveryBeforeCommit(t *testing.T) {
 
 func TestAsyncSubscriptionUpgradePropagatesPartition(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		b := &gatedBootstrapBroadcaster{peerIDs: []pb.NodeID{2}, allRegionPeersReachable: true, gates: [2]chan struct{}{make(chan struct{}), make(chan struct{})}}
+		b := &gatedBootstrapBroadcaster{peerIDs: []pb.NodeID{2}, allRegionPeersReachable: true, gate: make(chan struct{})}
 		e := newTestEngine(b)
 		e.safety.Store(&safetyMap{defaultMode: SafeMode})
 
@@ -163,8 +147,7 @@ func TestAsyncSubscriptionUpgradePropagatesPartition(t *testing.T) {
 		synctest.Wait()
 
 		b.allRegionPeersReachable = false
-		close(b.gates[0])
-		close(b.gates[1])
+		close(b.gate)
 		synctest.Wait()
 
 		if err := <-done; !errors.Is(err, ErrRegionPartitioned) {

@@ -108,7 +108,6 @@ func TestSubscriptionNackDoesNotExpandBind(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				nacks = append(nacks, bc.sentNacks...)
 				if len(nacks) != 1 {
 					t.Fatalf("expected one reply, got %d", len(nacks))
 				}

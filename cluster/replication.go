@@ -24,7 +24,6 @@
 package cluster
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -85,28 +84,9 @@ type Replicator struct {
 // QUICNotifyTransport is the production implementation.
 type NotificationTransport interface {
 	Send(peerID NodeId, plaintext []byte) (int, error)
-	SendDirect(peerID NodeId, plaintext []byte) error
-}
-
-// Replication packets are immutable through retransmission. Admission can
-// return before the write, while the registered request still owns the verdict.
-func (r *Replicator) sendNotify(peer NodeId, packet []byte, written func(int, error)) {
-	if transport, ok := r.transport.(interface {
-		enqueueNotify(NodeId, []byte, func(int, error))
-	}); ok {
-		transport.enqueueNotify(peer, packet, written)
-
-		return
-	}
-
-	if packet[0] == PacketTypeNotifyACK {
-		written(0, r.transport.SendDirect(peer, packet))
-
-		return
-	}
-
-	n, err := r.transport.Send(peer, packet)
-	written(n, err)
+	SendTransaction(peerID NodeId, packet []byte, records []*pb.OffsetNotify) error
+	// EnqueueNotify takes an immutable packet and reports one write result.
+	EnqueueNotify(peer NodeId, packet []byte, written func(int, error))
 }
 
 func recordTrackedSend(_ int, err error) {
@@ -221,7 +201,7 @@ func (r *Replicator) InMajorityPartition() bool {
 // Returns a future that resolves when the first same-region ACK arrives, or rejects
 // with ErrNoPeers if there are no alive+symmetric same-region peers.
 // Cross-region peers receive the notification fire-and-forget.
-func (r *Replicator) Replicate(notify *pb.OffsetNotify, wireData []byte) *ReplicationFuture {
+func (r *Replicator) Replicate(notify *pb.OffsetNotify) *ReplicationFuture {
 	var sendSpan trace.Span
 
 	if tracing.Enabled() {
@@ -249,14 +229,6 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify, wireData []byte) *Replic
 
 	if len(targets) == 0 && !crossRegion {
 		return rejectedFuture(ErrNoPeers)
-	}
-
-	// Discovery can reuse an announcement while its broadcast is in flight.
-	// The usual caller already attached the frame. Only an override needs
-	// a private message.
-	if !bytes.Equal(notify.GetEffectData(), wireData) {
-		notify = proto.CloneOf(notify)
-		notify.EffectData = wireData
 	}
 
 	// Marshal the notify body once: it is byte-identical for every peer
@@ -309,7 +281,7 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify, wireData []byte) *Replic
 			// available and only gives up if the peer leaves the
 			// alive+symmetric set. We must NOT drop it: an un-replicated tip
 			// that a later effect depends on becomes an unrecoverable orphan.
-			r.sendNotify(targetID, tr.packetData, recordTrackedSend)
+			r.transport.EnqueueNotify(targetID, tr.packetData, recordTrackedSend)
 		}(targetID)
 	}
 
@@ -347,7 +319,7 @@ func (r *Replicator) sendCrossRegion(body []byte, regions map[NodeId]string) {
 		}
 		requestID := r.tracker.register(tr, body)
 
-		r.sendNotify(peerID, tr.packetData, func(_ int, err error) {
+		r.transport.EnqueueNotify(peerID, tr.packetData, func(_ int, err error) {
 			if err != nil {
 				r.tracker.pending.Delete(requestID)
 				slog.Error("cross-region send failed, notification dropped", "peer", peerID, "error", err)
@@ -362,11 +334,7 @@ func (r *Replicator) sendCrossRegion(body []byte, regions map[NodeId]string) {
 
 // HandleNotify processes an inbound notification from a peer.
 // It applies the effect and sends an ACK or NACK response back via QUIC.
-func (r *Replicator) HandleNotify(peerID NodeId, requestID uint64, notify *pb.OffsetNotify) {
-	r.handleNotify(peerID, requestID, notify, nil)
-}
-
-func (r *Replicator) handleNotify(peerID NodeId, requestID uint64, notify *pb.OffsetNotify, done func()) {
+func (r *Replicator) HandleNotify(peerID NodeId, requestID uint64, notify *pb.OffsetNotify, done func()) {
 	var recvSpan trace.Span
 
 	if tracing.Enabled() {
@@ -413,20 +381,18 @@ func (r *Replicator) handleNotify(peerID NodeId, requestID uint64, notify *pb.Of
 }
 
 func (r *Replicator) respondToNotify(peerID NodeId, requestID uint64, nacks []*pb.NackNotify, done func()) {
-	// Credits field kept for wire compatibility but QUIC handles flow control
-	credits := uint32(0)
 	status := "ACK"
 
 	var packet []byte
 
 	if len(nacks) > 0 {
 		status = "NACK"
-		packet = MarshalNotifyNACKPacket(r.nodeID, requestID, nacks, credits)
+		packet = MarshalNotifyNACKPacket(r.nodeID, requestID, nacks)
 	} else {
-		packet = MarshalNotifyACKPacket(r.nodeID, requestID, 0x00, credits)
+		packet = MarshalNotifyACKPacket(r.nodeID, requestID, 0x00)
 	}
 
-	r.sendNotify(peerID, packet, func(_ int, err error) {
+	r.transport.EnqueueNotify(peerID, packet, func(_ int, err error) {
 		if done != nil {
 			done()
 		}
@@ -442,7 +408,7 @@ func (r *Replicator) respondToNotify(peerID NodeId, requestID uint64, nacks []*p
 }
 
 // HandleNotifyACK processes an inbound ACK from a peer.
-func (r *Replicator) HandleNotifyACK(peerID NodeId, requestID uint64, status byte, credits uint32) {
+func (r *Replicator) HandleNotifyACK(peerID NodeId, requestID uint64, status byte) {
 	tr, ok := r.tracker.pending.LoadAndDelete(requestID)
 	if !ok {
 		slog.Debug("HandleNotifyACK: late ACK (already timed out or resolved)",
@@ -476,7 +442,7 @@ func (r *Replicator) HandleNotifyACK(peerID NodeId, requestID uint64, status byt
 
 // HandleNotifyACKWithData processes the full ACK/NACK packet including payload.
 // Called from dispatch when status=0x01 to extract embedded NACKs.
-func (r *Replicator) HandleNotifyACKWithData(peerID NodeId, requestID uint64, status byte, credits uint32, fullPacket []byte) {
+func (r *Replicator) HandleNotifyACKWithData(peerID NodeId, requestID uint64, status byte, fullPacket []byte) {
 	tr, ok := r.tracker.pending.LoadAndDelete(requestID)
 	if !ok {
 		slog.Debug("HandleNotifyACKWithData: late NACK (already timed out or resolved)",
@@ -550,25 +516,15 @@ func (r *Replicator) reconcileReply(tr *trackedRequest, nacks []*pb.NackNotify) 
 	if !r.startWorker(func() {
 		defer func() { <-r.reconcileSlots }()
 
-		if h, ok := r.handler.(interface {
-			HandleReplicationNacks(*pb.OffsetNotify, []*pb.NackNotify) error
-		}); ok {
-			// The tracked packet owns the exact effect sent, including its
-			// canonical address, even after the caller and vertex are gone.
-			_, sent, err := parseNotifyPacket(tr.packetData)
-			if err == nil {
-				err = h.HandleReplicationNacks(sent, nacks)
-			}
-
-			if err != nil {
-				slog.Warn("replication reconciliation failed", "peer", tr.peerID, "error", err)
-			}
-
-			return
+		// The tracked packet owns the exact effect sent even after the
+		// caller and vertex are gone.
+		_, sent, err := parseNotifyPacket(tr.packetData)
+		if err == nil {
+			err = r.handler.HandleReplicationNacks(sent, nacks)
 		}
 
-		for _, nack := range nacks {
-			handlePeerNack(r.handler, tr.peerID, nack)
+		if err != nil {
+			slog.Warn("replication reconciliation failed", "peer", tr.peerID, "error", err)
 		}
 	}) {
 		<-r.reconcileSlots
@@ -591,36 +547,14 @@ func (r *Replicator) startWorker(work func()) bool {
 }
 
 // ReplicateTo sends a notification to a specific peer and waits for ACK or NACK.
-// Used by transactional bind to get deliberate per-subscriber responses.
-func (r *Replicator) ReplicateTo(notify *pb.OffsetNotify, wireData []byte, targetPeerID NodeId) ([]*pb.NackNotify, error) {
-	// Subscription fan-out shares notify across peer goroutines. Keep the
-	// caller's message immutable while attaching this call's wire payload.
-	message := proto.Clone(notify).(*pb.OffsetNotify)
-	message.EffectData = wireData
-
-	body, err := proto.Marshal(message)
+func (r *Replicator) ReplicateTo(notify *pb.OffsetNotify, targetPeerID NodeId) ([]*pb.NackNotify, error) {
+	body, err := proto.Marshal(notify)
 	if err != nil {
 		return nil, fmt.Errorf("marshal notify packet: %w", err)
 	}
 
-	return r.replicateBody(body, targetPeerID)
-}
-
-// ReplicateMarshalled sends an already-marshalled OffsetNotify body to a
-// specific peer and waits for ACK/NACK. The body is the proto-marshalled
-// notify, shared across a fan-out so it is marshalled once; only the per-peer
-// request header is assembled here. notify is unused by the wire path (the
-// body carries everything) and is present only so test doubles can inspect it.
-func (r *Replicator) ReplicateMarshalled(_ *pb.OffsetNotify, notifyBody []byte, targetPeerID NodeId) ([]*pb.NackNotify, error) {
-	return r.replicateBody(notifyBody, targetPeerID)
-}
-
-// replicateBody registers a tracked request, frames the notify body into a
-// packet, sends it, and blocks for the ACK/NACK. Shared by ReplicateTo (which
-// marshals per call) and ReplicateMarshalled (which reuses a shared body).
-func (r *Replicator) replicateBody(notifyBody []byte, targetPeerID NodeId) ([]*pb.NackNotify, error) {
-	return r.replicateBodyWith(notifyBody, targetPeerID, func(packet []byte, written func(int, error)) {
-		r.sendNotify(targetPeerID, packet, written)
+	return r.replicateBodyWith(body, targetPeerID, func(packet []byte, written func(int, error)) {
+		r.transport.EnqueueNotify(targetPeerID, packet, written)
 	})
 }
 
@@ -629,7 +563,7 @@ func (r *Replicator) replicateBodyWith(notifyBody []byte, targetPeerID NodeId, s
 	// so the sweep can never observe a deadline=0 entry and expire it in the
 	// window before initialization. Stored before Send because a fast peer's
 	// ACK/NACK can land before Send() returns. retransmit stays false: this is
-	// the deadline-mode bind ReplicateTo path.
+	// a targeted request with a deadline.
 	now := time.Now().UnixNano()
 	future := &ReplicationFuture{done: make(chan struct{})}
 	future.setupDone.Store(true)
@@ -676,9 +610,7 @@ func (r *Replicator) replicateBodyWith(notifyBody []byte, targetPeerID NodeId, s
 // and-forget: no retransmits (which would violate at-most-once), no
 // future to wait on, the ACK that comes back is silently discarded by
 // HandleNotifyACK's missing-entry path.
-func (r *Replicator) SendOneWay(notify *pb.OffsetNotify, wireData []byte, targetPeerID NodeId) error {
-	notify.EffectData = wireData
-
+func (r *Replicator) SendOneWay(notify *pb.OffsetNotify, targetPeerID NodeId) error {
 	notifyPkt, err := MarshalNotifyPacket(0, notify)
 	if err != nil {
 		return fmt.Errorf("marshal notify packet: %w", err)
@@ -691,20 +623,6 @@ func (r *Replicator) SendOneWay(notify *pb.OffsetNotify, wireData []byte, target
 	RecordNotificationSent()
 
 	return nil
-}
-
-// SendNack sends an enriched NACK to a specific peer.
-func (r *Replicator) SendNack(nack *pb.NackNotify, targetPeerID NodeId) {
-	pkt, err := MarshalNackPacket(nack)
-	if err != nil {
-		slog.Error("failed to marshal NACK packet", "error", err)
-
-		return
-	}
-
-	if err := r.transport.SendDirect(targetPeerID, pkt); err != nil {
-		slog.Debug("failed to send NACK", "peer", targetPeerID, "error", err)
-	}
 }
 
 // sweepLoop periodically retransmits held same-region requests and expires
@@ -734,7 +652,7 @@ func (r *Replicator) sweepLoop() {
 }
 
 // sweep advances every pending request once per tick. Deadline-mode requests
-// (cross-region, bind ReplicateTo) expire on their clock. Same-region
+// (cross-region and targeted requests) expire on their clock. Same-region
 // first-ACK requests (retransmit=true) are driven to durability: a request
 // whose target has left the alive+symmetric set is given up — the peer is
 // declared dead, so we stop holding the write open and let the originator
@@ -782,7 +700,7 @@ func (r *Replicator) sweep() {
 
 		tr.lastSentAt.Store(now)
 
-		r.sendNotify(tr.peerID, tr.packetData, recordTrackedSend)
+		r.transport.EnqueueNotify(tr.peerID, tr.packetData, recordTrackedSend)
 
 		return true
 	})

@@ -24,6 +24,7 @@
 package effects
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"testing"
@@ -57,7 +58,13 @@ type frontierBroadcaster struct {
 	fetched map[Tip]bool
 }
 
-func (b *frontierBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *frontierBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
+}
+
+func (b *frontierBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	b.fetched[r(ref)] = true
 
 	if data := b.fetchable[r(ref)]; data != nil {
@@ -296,7 +303,7 @@ func checkNackFrontier(t *testing.T, tc nackFrontierCase, reverseTips, reverseDe
 		tips = append(tips, tips...)
 	}
 
-	nack := &pb.NackNotify{Key: []byte("k")}
+	nack := &pb.NackNotify{Key: []byte(logicalAddress("k"))}
 	for _, tip := range tips {
 		nack.TipDetails = append(nack.TipDetails, &pb.NackTipDetail{Ref: toPbRef(tip)})
 	}

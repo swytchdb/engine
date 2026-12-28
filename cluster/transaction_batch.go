@@ -16,35 +16,15 @@ import (
 
 // A transaction uses one notification stream and one existing ACK/NACK. Each
 // frame keeps the ordinary size limit; no whole-transaction buffer is required.
-// Enabled only after the cluster's minimum version supports batch delivery.
 const wireTransaction byte = 2
 
-type transactionTransport interface {
-	SendTransaction(NodeId, []byte, []*pb.OffsetNotify) error
-}
-
-type transactionHandler interface {
-	HandleTransaction(*pb.OffsetNotify, effects.TransactionReceiver) ([]*pb.NackNotify, error)
-}
-
-type transactionPacketHandler interface {
-	HandleTransactionNotify(NodeId, uint64, *pb.OffsetNotify, effects.TransactionReceiver)
-}
-
-func (pm *PeerManager) ReplicateTransaction(_ *pb.OffsetNotify, body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+func (pm *PeerManager) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
 	if pm.replicator == nil {
 		return nil, ErrNoPeers
 	}
 
 	return pm.replicator.replicateBodyWith(body, target, func(packet []byte, written func(int, error)) {
-		transport, ok := pm.replicator.transport.(transactionTransport)
-		if !ok {
-			written(0, fmt.Errorf("transaction transport unavailable"))
-
-			return
-		}
-
-		written(0, transport.SendTransaction(target, packet, records))
+		written(0, pm.replicator.transport.SendTransaction(target, packet, records))
 	})
 }
 
@@ -53,8 +33,8 @@ func (pm *PeerManager) HandleTransactionNotify(peer NodeId, request uint64, noti
 		return
 	}
 
-	handler, ok := pm.replicator.handler.(transactionHandler)
-	if !ok {
+	handler := pm.replicator.handler
+	if handler == nil {
 		return
 	}
 
@@ -263,8 +243,7 @@ func (t *QUICNotifyTransport) handleTransactionStream(peer NodeId, stream *quic.
 		return
 	}
 
-	handler, ok := t.handler.(transactionPacketHandler)
-	if !ok {
+	if t.handler == nil {
 		return
 	}
 
@@ -274,7 +253,7 @@ func (t *QUICNotifyTransport) handleTransactionStream(peer NodeId, stream *quic.
 	}
 	defer t.activeNotifies.Delete(key)
 
-	handler.HandleTransactionNotify(peer, request, notify, func(accept func(*pb.FetchResponse) error) error {
+	t.handler.HandleTransactionNotify(peer, request, notify, func(accept func(*pb.FetchResponse) error) error {
 		return receiveTransactionRecords(stream, accept)
 	})
 }

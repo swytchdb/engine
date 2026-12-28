@@ -25,27 +25,20 @@ package cluster
 
 import (
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/effects"
 )
 
 // EffectHandler is called when a remote notification or data arrives.
 type EffectHandler interface {
-	// HandleOffsetNotify processes a remote effect notification.
-	// Returns all NACKs generated (one per diverged key). The caller
-	// sends these as the ReplicateTo response so the originator can
-	// evaluate fork-choice across all keys.
 	HandleOffsetNotify(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
-	// HandleNack processes an enriched NACK from a remote peer.
-	HandleNack(nack *pb.NackNotify) error
+	HandleTransaction(notify *pb.OffsetNotify, receive effects.TransactionReceiver) ([]*pb.NackNotify, error)
+	// Reconcile the full response against the original fan-out request.
+	HandleReplicationNacks(sent *pb.OffsetNotify, nacks []*pb.NackNotify) error
+	HandleSubscriptionInternal(key string, notify *pb.OffsetNotify) (*pb.NackNotify, error)
 }
 
-// LogReader reads effect data from the local log by offset.
-// The redis package provides the concrete implementation at startup.
-//
-// Wire format: ReadEffect returns [4 bytes keyLen (little-endian)][key][effectData].
-// This allows the receiver to reconstruct the full log entry including the key,
-// which is stored separately from the effect data in the log.
+// LogReader serves a single record or a shared frontier from local storage.
 type LogReader interface {
-	// ReadEffect reads effect bytes from the local log at the given offset.
-	// Returns the data in wire format: [4-byte LE keyLen][key bytes][effect data].
-	ReadEffect(offset *pb.EffectRef) ([]byte, error)
+	ReadFrontier(key string, roots, acquired []effects.Tip, send func(*pb.AncestryResponse) error) error
+	ReadEffectForKey(address string, offset *pb.EffectRef) ([]byte, error)
 }

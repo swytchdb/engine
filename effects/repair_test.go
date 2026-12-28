@@ -24,6 +24,7 @@
 package effects
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -96,7 +97,13 @@ type holedFetchBroadcaster struct {
 	mockBroadcaster
 }
 
-func (b *holedFetchBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *holedFetchBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
+}
+
+func (b *holedFetchBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	return nil, fmt.Errorf("cdn fetch %v: %w", r(ref), ErrCDNBlobMissing)
 }
 

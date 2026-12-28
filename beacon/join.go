@@ -179,7 +179,7 @@ func (b *Beacon) exchangeMembership(ctx context.Context, peers []cluster.NodeId)
 					break
 				}
 
-				nacks, err := b.pm.ReplicateTo(notify, notify.GetEffectData(), peer)
+				nacks, err := b.pm.ReplicateTo(notify, peer)
 
 				res.nacks = append(res.nacks, nacks...)
 				if err != nil {

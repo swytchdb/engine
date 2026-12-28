@@ -199,12 +199,8 @@ func (e *Engine) releaseKey(key string) {
 func (e *Engine) keyFilterBytes() int64 {
 	n := e.ownKeyFilter.residentBytes()
 
-	e.keyFilterMu.RLock()
-	n += e.ownCuckoo.residentBytes()
-	e.keyFilterMu.RUnlock()
-
 	e.ownSnapshotMu.Lock()
-	n += memsize.Alloc(int64(cap(e.ownBloomBytes))) + memsize.Alloc(int64(cap(e.ownCuckooBytes)))
+	n += memsize.Alloc(int64(cap(e.ownBloomBytes)))
 	e.ownSnapshotMu.Unlock()
 
 	set := e.peerFilters.Load()
@@ -218,11 +214,7 @@ func (e *Engine) keyFilterBytes() int64 {
 
 		if bulk := pf.bulk.Load(); bulk != nil {
 			n += memsize.Alloc(int64(unsafe.Sizeof(*bulk)))
-			if bulk.bloom != nil {
-				n += bulk.bloom.residentBytes()
-			} else {
-				n += bulk.cuckoo.residentBytes()
-			}
+			n += bulk.bloom.residentBytes()
 		}
 	}
 
@@ -236,19 +228,6 @@ func (c *BloomChain) residentBytes() int64 {
 	for _, s := range segs {
 		// Each segment's lanes sit in an allocation padded to align them.
 		n += memsize.Alloc(int64(unsafe.Sizeof(*s))) + memsize.Alloc(int64(len(s.words)+bloomLanes-1)*8)
-	}
-
-	return n
-}
-
-func (cc *CuckooChain) residentBytes() int64 {
-	n := memsize.Alloc(int64(cap(cc.sealed)) * 8)
-	for _, filter := range cc.sealed {
-		n += memsize.Alloc(int64(unsafe.Sizeof(*filter))) + memsize.Alloc(int64(cap(filter.buckets))*2)
-	}
-
-	if cc.active != nil {
-		n += memsize.Alloc(int64(unsafe.Sizeof(*cc.active))) + memsize.Alloc(int64(cap(cc.active.buckets))*2)
 	}
 
 	return n

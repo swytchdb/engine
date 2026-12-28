@@ -40,7 +40,7 @@ func TestPeerFetch(t *testing.T) {
 	want := &pb.FetchRequest{Ref: ref}
 	response := &pb.FetchResponse{EffectData: []byte("effect")}
 	tlsConfig := generateTestTLSConfig(t)
-	tlsConfig.NextProtos = []string{"swytch-cluster"}
+	tlsConfig.NextProtos = []string{clusterALPN}
 
 	listener, err := quic.ListenAddr("127.0.0.1:0", tlsConfig, clusterQUICConfig())
 	if err != nil {
@@ -77,7 +77,7 @@ func TestPeerFetch(t *testing.T) {
 		done := make(chan error, 1)
 
 		go func() {
-			data, callErr := pc.Fetch(requestCtx, ref)
+			data, callErr := fetchOverConn(requestCtx, pc.GetQuicConn(), &pb.FetchRequest{Ref: ref})
 			if callErr == nil && !bytes.Equal(data, response.GetEffectData()) {
 				t.Errorf("response = %v, want %v", data, response.GetEffectData())
 			}

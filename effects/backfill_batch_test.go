@@ -92,9 +92,9 @@ func TestNackBatchPublishesOnlyAdvertisedKeysAfterAllGroups(t *testing.T) {
 
 		return nil, ErrEffectNotFound
 	}}
-	_, _ = e.receiveFrontiers(advertisedFrontiers(e.groupNacks([]*pb.NackNotify{
-		{Key: []byte("a"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(latest)}}},
-		{Key: []byte("last"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(missing)}}},
+	_, _ = e.receiveFrontiers(advertisedFrontiers(groupNacks([]*pb.NackNotify{
+		{Key: []byte(logicalAddress("a")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(latest)}}},
+		{Key: []byte(logicalAddress("last")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(missing)}}},
 	})))
 
 	if !fetched {
@@ -226,7 +226,13 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 
 type timeoutHistoryBroadcaster struct{ historyBroadcaster }
 
-func (*timeoutHistoryBroadcaster) FetchFromAny(*pb.EffectRef, FetchHint) ([]byte, error) {
+func (b *timeoutHistoryBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
+}
+
+func (*timeoutHistoryBroadcaster) FetchFromAnyForKey(string, *pb.EffectRef, FetchHint) ([]byte, error) {
 	return nil, context.DeadlineExceeded
 }
 

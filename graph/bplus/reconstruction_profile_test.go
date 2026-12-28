@@ -216,7 +216,7 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 
 		return map[string]any{"kind": kind, "requests": requests, "elapsed_ns": elapsed.Nanoseconds(), "p50_ns": samples[127], "p95_ns": samples[242], "allocated_bytes": after.TotalAlloc - before.TotalAlloc, "allocations": after.Mallocs - before.Mallocs, "vertex_pool_hits": h1 - h0, "vertex_pool_misses": m1 - m0, "observed_addresses": observed}
 	}
-	result := map[string]any{"entries": entries, "build": build, "max_keys": 8, "setup_ns": setup.Nanoseconds(), "minimum_version": e.MinimumVersion(), "before_history": audit()}
+	result := map[string]any{"entries": entries, "build": build, "max_keys": 8, "setup_ns": setup.Nanoseconds(), "before_history": audit()}
 	measure := func() []map[string]any { return []map[string]any{query("Descriptor"), query("Root"), query("Get")} }
 	result["before_queries"] = measure()
 	stateSnapshots, verdictSnapshots := 0, 0

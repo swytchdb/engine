@@ -16,6 +16,12 @@ type storagePeer struct {
 	available bool
 }
 
+func (b *storagePeer) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
+}
+
 func (p *storagePeer) FetchFromAnyForKey(key string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	p.calls = append(p.calls, r(ref))
 	if !p.available || key != logicalAddress("k") || r(ref) != (Tip{7, 11}) {

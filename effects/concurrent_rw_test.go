@@ -120,21 +120,12 @@ func TestConcurrentRowWritesSharedBase_WeWin(t *testing.T) {
 
 	bc.replicateToResults = map[pb.NodeID]*pb.NackNotify{
 		99: {
-			Key: []byte("k"),
-			TipDetails: []*pb.NackTipDetail{
-				{
-					Ref:                toPbRef(theirBindOffset),
-					Hlc:                theirBindHLC,
-					IsBind:             true,
-					IsTransactional:    true,
-					BindHlc:            theirBindHLC,
-					BindNodeId:         5,
-					BindForkChoiceHash: theirHash,
-					BindConsumedTips: []*pb.KeyConsumedTips{
-						{Key: []byte("k"), ConsumedTips: sharedBase},
-					},
-				},
-			},
+			Key: []byte(logicalAddress("k")),
+			TipDetails: []*pb.NackTipDetail{{
+				Ref:                toPbRef(theirBindOffset),
+				IsBind:             true,
+				BindForkChoiceHash: theirHash,
+			}},
 		},
 	}
 

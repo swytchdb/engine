@@ -74,7 +74,7 @@ func TestSubscriptionCausalReadiness(t *testing.T) {
 			captured, release := holdBootstrapReply(b)
 			defer release()
 
-			connectBootstrapNodes(t, nodes, false)
+			connectBootstrapNodes(t, nodes)
 
 			const readers = 8
 
@@ -181,7 +181,7 @@ func TestSubscriptionPrivateStagingAndBind(t *testing.T) {
 			binds <- bind
 		}
 	})
-	connectBootstrapNodes(t, nodes, false)
+	connectBootstrapNodes(t, nodes)
 
 	tx := c.NewContext()
 	tx.BeginTx()
@@ -272,7 +272,7 @@ func TestSubscriptionSimultaneousColdReaders(t *testing.T) {
 		<-pause
 	}
 
-	connectBootstrapNodes(t, nodes, false)
+	connectBootstrapNodes(t, nodes)
 
 	done := make(chan error, 2)
 
@@ -322,7 +322,7 @@ func TestSubscriptionLateWriteDuringStaging(t *testing.T) {
 	captured, release := holdBootstrapReply(b)
 	defer release()
 
-	connectBootstrapNodes(t, nodes, false)
+	connectBootstrapNodes(t, nodes)
 
 	tx := c.NewContext()
 	tx.SetTxnOpts(effects.ContextWith(effects.MvccViewOff, effects.EmitReadObservations))
@@ -385,7 +385,7 @@ func TestSubscriptionCausalWrite(t *testing.T) {
 	captured, release := holdBootstrapReply(b)
 	defer release()
 
-	connectBootstrapNodes(t, nodes, false)
+	connectBootstrapNodes(t, nodes)
 
 	written := make(chan error, 1)
 
@@ -433,7 +433,7 @@ func TestSubscriptionShutdownDuringHandoff(t *testing.T) {
 		captured, release := holdBootstrapReply(b)
 		defer release()
 
-		connectBootstrapNodes(t, []*bootstrapNode{a, b, c}, false)
+		connectBootstrapNodes(t, []*bootstrapNode{a, b, c})
 
 		observed := make(chan error, 1)
 		go func() { observed <- observeBootstrap(c, key) }()
@@ -503,7 +503,7 @@ func TestSubscriptionRepairAfterCausalRead(t *testing.T) {
 				<-hold
 			}
 
-			connectBootstrapNodes(t, nodes, false)
+			connectBootstrapNodes(t, nodes)
 
 			if err := c.Subscribe(key); !errors.Is(err, effects.ErrBootstrapIncomplete) {
 				t.Fatalf("discovery error %v, want incomplete", err)
@@ -565,7 +565,7 @@ func TestSubscriptionHistoryFromReplication(t *testing.T) {
 			capturedB, releaseB := holdBootstrapReply(b)
 			defer releaseB()
 
-			connectBootstrapNodes(t, nodes, false)
+			connectBootstrapNodes(t, nodes)
 
 			observed := make(chan error, 1)
 			go func() { observed <- observeBootstrap(c, key) }()

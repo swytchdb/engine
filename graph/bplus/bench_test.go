@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"os"
 	"testing"
 
 	"github.com/swytchdb/engine/keytrie"
 
 	"github.com/swytchdb/engine/effects"
-	"github.com/swytchdb/engine/internal/compatversion"
 )
 
 func benchmarkKey(i int) []byte {
@@ -106,26 +104,13 @@ func BenchmarkBPlusRead(b *testing.B) {
 func benchmarkReadFixture(t testing.TB, entries int, build string) (*effects.Engine, *Tree, [][]byte, []byte) {
 	t.Helper()
 
-	version := os.Getenv("BPLUS_SCALE_VERSION")
-	if version != "" && compatversion.Normalize(version) == "" {
-		t.Fatal("invalid BPLUS_SCALE_VERSION")
-	}
-
-	e := effects.NewEngine(effects.EngineConfig{DefaultMode: effects.SafeMode, BuildVersion: version})
+	e := effects.NewEngine(effects.EngineConfig{DefaultMode: effects.SafeMode})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
 			t.Error(err)
 		}
 	})
-
-	if version != "" {
-		if e.MinimumVersion() != compatversion.Normalize(version) {
-			t.Fatal("unexpected fixture version")
-		}
-
-		fmt.Fprintf(os.Stderr, "BPLUS_VERSION minimum=%s\n", e.MinimumVersion())
-	}
 
 	c := e.NewContext()
 

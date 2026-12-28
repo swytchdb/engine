@@ -73,7 +73,8 @@ func TestReplicate_HeldThroughSendFailure_GivenUpWhenPeerDies(t *testing.T) {
 		Origin: &pb.EffectRef{NodeId: uint64(self), Offset: 1},
 		Key:    []byte("k"),
 	}
-	future := r.Replicate(notify, []byte("data"))
+	notify.EffectData = []byte("data")
+	future := r.Replicate(notify)
 
 	// The initial send failed, but the peer is alive: the request must be held,
 	// not dropped. Old behavior rejected here with ErrNoPeers.

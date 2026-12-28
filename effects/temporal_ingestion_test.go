@@ -142,7 +142,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		t.Fatalf("fetched reconstruction: %v, %v", data, err)
 	}
 
-	wire, err := reader.broadcaster.FetchFromAny(toPbRef(newest), reader.fetchHint(logicalAddress(key)))
+	wire, err := reader.broadcaster.FetchFromAnyForKey(logicalAddress(key), toPbRef(newest), reader.fetchHint(logicalAddress(key)))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -300,8 +300,8 @@ func TestTransactionRecordsAreOnlyDependencies(t *testing.T) {
 			deliver := func() {
 				t.Helper()
 
-				if _, err := e.HandleRemote(n); err != nil {
-					t.Fatal(err)
+				if _, err := e.HandleRemote(n); err == nil {
+					t.Fatal("accepted a private transaction record outside its batch")
 				}
 
 				if err := e.handleBackfill(n); err != nil {
@@ -319,7 +319,9 @@ func TestTransactionRecordsAreOnlyDependencies(t *testing.T) {
 			}
 
 			b := remoteWriteBind(bind, tip, base)
-			if _, err := e.HandleRemote(&pb.OffsetNotify{Origin: toPbRef(bind), EffectData: wireEffect(b)}); err != nil {
+
+			bindNotify := notifyWithFrame(bind, b, wireEffect(b), nil)
+			if _, err := e.HandleTransaction(bindNotify, batchReceiver([]*pb.OffsetNotify{n}, nil)); err != nil {
 				t.Fatal(err)
 			}
 

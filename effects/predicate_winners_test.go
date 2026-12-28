@@ -20,19 +20,26 @@ type winnerTestLink struct {
 	deliver chan struct{}
 }
 
-func (l *winnerTestLink) BroadcastWithData(n *pb.OffsetNotify, _ []byte) {
+func (l *winnerTestLink) BroadcastVerdict(n *pb.OffsetNotify) { l.Broadcast(n) }
+
+func (l *winnerTestLink) Broadcast(n *pb.OffsetNotify) {
 	if _, err := l.peer.HandleRemote(n); err != nil {
 		l.t.Errorf("receive broadcast: %v", err)
 	}
 }
 
-func (l *winnerTestLink) ReplicateMarshalled(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
+func (l *winnerTestLink) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
+	n, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	if l.sent != nil {
 		close(l.sent)
 		<-l.deliver
 	}
 
-	return l.peer.HandleRemote(n)
+	return l.peer.HandleTransaction(n, batchReceiver(records, nil))
 }
 
 func pendingRowInsert(t *testing.T, e *Engine, row, value string) (*Context, string) {
@@ -102,8 +109,8 @@ func requireRowWinner(t *testing.T, e *Engine, id string) Tip {
 			continue
 		}
 
-		proof, err := e.proofVerdicts(tip, eff)
-		if err != nil {
+		proof := make(verdictMap)
+		if err := e.harvestProofVerdicts(tip, eff, proof); err != nil {
 			t.Fatal(err)
 		}
 
@@ -111,7 +118,7 @@ func requireRowWinner(t *testing.T, e *Engine, id string) Tip {
 			continue
 		}
 
-		for _, ref := range eff.GetSnapshot().GetEvidence().GetBinds() {
+		for _, ref := range eff.GetDeps() {
 			bind, err := e.getEffect(logicalAddress("rows"), r(ref))
 			if err != nil {
 				t.Fatal(err)

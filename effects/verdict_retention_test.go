@@ -77,7 +77,7 @@ func TestOfflineLossPublication(t *testing.T) {
 			if !owned {
 				// Re-publishing after hydration must not turn a decision-only
 				// projection into a claim to the missing pre-transaction value.
-				if err := e.publishVerdict(key, v.GetSnapshot().GetTxnVerdicts(), nil, nil, nil, []Tip{bind}); err != nil {
+				if err := e.publishVerdict(key, v.GetSnapshot().GetTxnVerdicts(), nil, nil, []Tip{bind}); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -39,7 +39,7 @@ type bootstrapReplyBroadcaster struct {
 	started sync.WaitGroup
 }
 
-func (b *bootstrapReplyBroadcaster) ReplicateTo(_ *pb.OffsetNotify, _ []byte, peer pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *bootstrapReplyBroadcaster) SubscribeAncestry(key string, _ *pb.OffsetNotify, peer pb.NodeID, _ bool, _ func(Tip) bool, _ func(Tip, []byte, bool) error) (*pb.NackNotify, error) {
 	// All requests must start before any completes, exercising independent
 	// result slots and ensuring bootstrap still probes peers concurrently.
 	b.started.Done()
@@ -47,20 +47,25 @@ func (b *bootstrapReplyBroadcaster) ReplicateTo(_ *pb.OffsetNotify, _ []byte, pe
 
 	switch peer {
 	case 2:
-		return nil, nil // ACK without state
+		return &pb.NackNotify{Key: []byte(key), NotSubscribed: true}, nil
 	case 3:
-		return []*pb.NackNotify{
-			{Tips: []*pb.EffectRef{{NodeId: 3, Offset: 10}}},
-			{Tips: []*pb.EffectRef{{NodeId: 3, Offset: 11}}},
-		}, nil
+		return &pb.NackNotify{Key: []byte(key), Tips: toPbRefs([]Tip{{3, 10}, {3, 11}})}, nil
 	default:
-		return []*pb.NackNotify{{Tips: []*pb.EffectRef{{NodeId: 4, Offset: 12}}}}, errors.New("unreachable")
+		return &pb.NackNotify{Key: []byte(key), Tips: toPbRefs([]Tip{{4, 12}})}, errors.New("unreachable")
 	}
 }
 
-func TestCollectPeerTipsReportsMissingPeersAndDiscardsFailedReplies(t *testing.T) {
+func TestCollectSubscriptionReportsMissingPeersAndDiscardsFailedReplies(t *testing.T) {
 	e := newHorizonTestEngine()
 	e.index.Insert("key", nil, keytrie.NewTipSet())
+
+	key := logicalAddress("key")
+
+	for _, tip := range []Tip{{3, 10}, {3, 11}, {4, 12}} {
+		if err := e.effectCache.Put(tip, residentScalarSet("key", "value")); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	b := &bootstrapReplyBroadcaster{}
 	e.broadcaster = b
@@ -69,9 +74,12 @@ func TestCollectPeerTipsReportsMissingPeersAndDiscardsFailedReplies(t *testing.T
 	for range 2 {
 		b.started.Add(len(peers))
 
-		tips, missing := e.collectPeerTips(logicalAddress("key"), &pb.OffsetNotify{}, peers, []Tip{{1, 1}})
-		if !slices.Equal(missing, []pb.NodeID{4}) || !slices.Equal(tips, []Tip{{1, 1}, {3, 10}, {3, 11}}) {
-			t.Fatalf("unexpected replies: missing %v, tips %v", missing, tips)
+		round := subscriptionRound{discovery: &bootstrapCollector{causal: make(chan struct{})}, unsafe: true, history: subscriptionHistory{key: key}}
+		e.collectSubscription(key, &pb.OffsetNotify{}, peers, &round)
+		e.effectCache.releaseEvidence(round.history.pins)
+
+		if !slices.Equal(round.missing, []pb.NodeID{4}) || len(round.checked) != 2 || !round.checked[Tip{3, 10}] || !round.checked[Tip{3, 11}] {
+			t.Fatalf("unexpected replies: missing %v, checked %v", round.missing, round.checked)
 		}
 
 		if got := e.PeerSubscribers("key"); !slices.Equal(got, []pb.NodeID{3}) {
@@ -88,20 +96,16 @@ type sequenceBootstrapPeers struct {
 	offline bool
 }
 
-func (b *sequenceBootstrapPeers) ReplicateTo(_ *pb.OffsetNotify, _ []byte, peer pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *sequenceBootstrapPeers) SubscribeAncestry(key string, _ *pb.OffsetNotify, peer pb.NodeID, _ bool, _ func(Tip) bool, _ func(Tip, []byte, bool) error) (*pb.NackNotify, error) {
 	if peer == 7 {
 		if b.offline {
 			return nil, errors.New("unreachable")
 		}
 
-		return []*pb.NackNotify{{Tips: toPbRefs([]Tip{{7, 100}})}}, nil
+		return &pb.NackNotify{Key: []byte(key), Tips: toPbRefs([]Tip{{7, 100}})}, nil
 	}
 
-	if len(b.nackTips) == 0 {
-		return nil, nil
-	}
-
-	return []*pb.NackNotify{{Tips: b.nackTips}}, nil
+	return &pb.NackNotify{Key: []byte(key), NotSubscribed: len(b.nackTips) == 0, Tips: b.nackTips}, nil
 }
 
 func TestBootstrapMissingSequenceHolder(t *testing.T) {

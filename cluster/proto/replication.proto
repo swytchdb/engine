@@ -120,15 +120,15 @@ message EffectRef {
 message TransactionalBindEffect {
   message KeyBind {
     bytes key = 1;
-    repeated uint64 heads = 2;           // branch tips for this key
+    reserved 2; // heads
     repeated EffectRef consumed_tips = 3;   // tips at tx start (for fork identification)
     EffectRef new_tip = 4;                  // last effect offset per key
   }
   repeated KeyBind keys = 1;
   google.protobuf.Timestamp txn_hlc = 2;                      // originator HLC for FWW
   uint64 originator_node_id = 3;           // originator node
-  repeated EffectRef abort_deps = 4;       // competing tx effects being folded
-  // Frozen before publication. Absent on binds emitted by older peers.
+  reserved 4; // abort_deps
+  // Frozen before publication.
   SubscriberSet subscribers = 5;
 }
 
@@ -208,15 +208,12 @@ message SnapshotEffect {
   // Zero-valued if no prior snapshot exists for this key.
   EffectRef prev_snapshot = 4;
 
-  // Owned proof references for the recorded bind outcomes. These are not
-  // value dependencies and do not participate in frontier or LCA selection.
+  // Recovered snapshots can own historical proof records. New decisions
+  // use the verdicts and outstanding subscribers without minting proofs.
   BindEvidence evidence = 5;
 
-  // Origins and bind-time subscribers still outstanding across the competition
-  // represented by the verdict evidence, including predecessor proof subjects.
-  // A present empty set closes competition. Absence means its extent is unknown
-  // (for example, a competing bind came from an older peer).
-  // Evidence remains populated so older peers can recompute the outcomes.
+  // Origins and bind-time subscribers still outstanding across the competition.
+  // A present empty set closes competition. Absence means its extent is unknown.
   SubscriberSet outstanding_subscribers = 6;
 }
 
@@ -363,7 +360,7 @@ message Effect {
   bytes fork_choice_hash = 6;     // SHA-256(node_id_LE8 || hlc_LE8), computed at emit time
   bytes virtual = 7;              // partition key WITHIN the key (empty = root partition); enables nested values
 
-  // Transport-only payloads for snapshot.evidence (including nested proofs).
+  // Self-contained records for a recovered snapshot with owned evidence.
   // Receivers install these before the owner and strip this field in the pool.
   repeated EvidenceRecord evidence_package = 8;
 
@@ -371,7 +368,7 @@ message Effect {
   // Range reads, skipped members and metadata changes require broader coverage.
   bool member_scoped = 23;
 
-  bytes i_key = 22; // complete trie address; absent = legacy logical key in key
+  bytes i_key = 22; // complete trie address; old durable records may lack this field
 
   // The effect payload — exactly one of these is set.
   oneof kind {
@@ -396,7 +393,7 @@ message OffsetNotify {
   google.protobuf.Timestamp hlc = 2; // effect's HLC timestamp (for causality ordering)
   repeated EffectRef deps = 3;       // parent effects (0 = root, 1 = linear, 2 = bind)
   bytes key = 4;                     // Redis key
-  bytes effect_data = 5;             // eagerly-pushed effect bytes (same-region only)
+  bytes effect_data = 5;             // key length, key and serialized effect
   bytes trace_context = 7;           // OTel trace context (26 bytes, optional)
 }
 
@@ -413,49 +410,25 @@ message FetchResponse {
   bytes effect_data = 2;
 }
 
-// NackTipDetail provides metadata about a competing tip to avoid extra fetches.
+// NackTipDetail carries the classification needed for bind certification.
 message NackTipDetail {
-  EffectRef ref = 1;                   // the tip's identity (node_id + offset)
-  google.protobuf.Timestamp hlc = 2;
-  bool is_transactional = 4;
-  bool is_data = 5;                    // true = DataEffect
-  bool is_bind = 6;                    // true = TransactionalBindEffect
-  google.protobuf.Timestamp bind_hlc = 7;                // the bind's txn_hlc (for FWW comparison)
-  CollectionKind collection = 8;
-  bytes element_id = 9;
-  EffectOp op = 10;
+  EffectRef ref = 1;
+  reserved 2, 4, 7 to 10, 12, 14;
+  bool is_data = 5;
+  bool is_bind = 6;
   repeated EffectRef deps = 11;
-  uint64 bind_node_id = 12;
   bytes bind_fork_choice_hash = 13;
-  repeated KeyConsumedTips bind_consumed_tips = 14; // per-key consumed tips for bindsShareBase check
-}
-
-// KeyConsumedTips carries a bind's consumed tips for one key.
-message KeyConsumedTips {
-  bytes key = 1;
-  repeated EffectRef consumed_tips = 2;
 }
 
 // NackNotify signals a causal conflict on a key.
 // Sent when a received effect's deps don't match the receiver's current tips.
 message NackNotify {
-  bytes key = 1;                    // the key with the conflict
+  bytes key = 1;                    // complete trie address of this projection
   EffectRef conflicting = 2;         // the effect that triggered the conflict
   repeated EffectRef tips = 3;       // sender's full tip set for this key
   repeated NackTipDetail tip_details = 4;  // metadata per tip for smart conflict detection
   bool not_subscribed = 5;           // receiver is not subscribed to this key, so it discarded the write
-  repeated EffectRef causal_chain = 6; // all effect refs from tips to LCA snapshot; lets receiver bulk-fetch
-  bytes node_key_filter = 7;         // responder's own per-node cuckoo filter of keys it holds (for free read-misses)
-  uint64 filter_version = 8;         // monotonic version of node_key_filter; cache replace-if-newer
-}
-
-service Replication {
-  // NotifyStream is a bidirectional stream for offset notifications.
-  // Each peer opens one stream; both sides send OffsetNotify messages.
-  rpc NotifyStream(stream OffsetNotify) returns (stream OffsetNotify);
-
-  // Fetch retrieves effect bytes by offset from the origin node.
-  rpc Fetch(FetchRequest) returns (FetchResponse);
+  reserved 6 to 8; // causal_chain, node_key_filter, filter_version
 }
 
 // Message presence distinguishes an explicitly empty set from unknown state.

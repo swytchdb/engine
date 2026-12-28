@@ -52,7 +52,7 @@ func BenchmarkNotifyNACKPacket(b *testing.B) {
 	b.ReportAllocs()
 
 	for b.Loop() {
-		MarshalNotifyNACKPacket(1, 42, nacks, 0)
+		MarshalNotifyNACKPacket(1, 42, nacks)
 	}
 }
 

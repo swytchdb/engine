@@ -78,22 +78,12 @@ func handleFetchStream(stream *quic.Stream, logReader LogReader) {
 		return
 	}
 
-	var (
-		data []byte
-		err  error
-	)
-	if reader, ok := logReader.(interface {
-		ReadEffectForKey(string, *pb.EffectRef) ([]byte, error)
-	}); ok && len(req.GetKey()) != 0 {
-		data, err = reader.ReadEffectForKey(string(req.GetKey()), req.GetRef())
-		// An empty response proves absence. A failed disk read cannot.
-		if err != nil && !errors.Is(err, effects.ErrEffectNotFound) {
-			slog.Warn("could not serve keyed effect", "offset", req.GetRef(), "error", err)
+	data, err := logReader.ReadEffectForKey(string(req.GetKey()), req.GetRef())
+	// An empty response proves absence. A failed disk read cannot.
+	if err != nil && !errors.Is(err, effects.ErrEffectNotFound) {
+		slog.Warn("could not serve effect", "offset", req.GetRef(), "error", err)
 
-			return
-		}
-	} else {
-		data, err = logReader.ReadEffect(req.GetRef())
+		return
 	}
 
 	if err != nil {

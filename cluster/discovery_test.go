@@ -102,7 +102,7 @@ func TestAcquisitionAfterIndependentReturns(t *testing.T) {
 	d.increment(t, key, 16, false)
 	other.increment(t, "unrelated", 32, false)
 
-	connectBootstrapNodes(t, nodes, false)
+	connectBootstrapNodes(t, nodes)
 
 	tick(a, 1)
 

@@ -23,16 +23,20 @@ type bookingLink struct {
 	timeout  bool
 }
 
-func (*bookingLink) MinimumVersion() string            { return "1.8.0" }
 func (*bookingLink) GetRTT(pb.NodeID) time.Duration    { return time.Millisecond }
 func (l *bookingLink) DeclaredDead(id pb.NodeID) bool  { return !l.timeout && id != l.peer.NodeID() }
 func (*bookingLink) RecoveryVersion() uint64           { return 0 }
 func (*bookingLink) RecoveredSince(uint64) []pb.NodeID { return nil }
-func (l *bookingLink) ReplicateTo(n *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
+func (l *bookingLink) ReplicateTo(n *pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
 	return l.nodes[target].HandleRemote(n)
 }
 
-func (l *bookingLink) ReplicateTransaction(n *pb.OffsetNotify, _ []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+func (l *bookingLink) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	n, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	if target != l.peer.NodeID() {
 		return nil, errors.New("no bind reply")
 	}
@@ -44,7 +48,7 @@ func (l *bookingLink) ReplicateTransaction(n *pb.OffsetNotify, _ []byte, records
 	return replies, err
 }
 
-func (l *bookingLink) BroadcastVerdict(n *pb.OffsetNotify, _ []byte) {
+func (l *bookingLink) BroadcastVerdict(n *pb.OffsetNotify) {
 	l.verdicts = append(l.verdicts, n)
 }
 

@@ -1053,7 +1053,7 @@ func (c *Context) rawEmit(eff *pb.Effect) (Tip, *pb.OffsetNotify, error) {
 			"key", string(eff.GetIKey()), "offset", offset, "deps", eff.GetDeps(), "tx", eff.GetTxnId() != "")
 	}
 
-	frame, err := c.prepareNotifyFrame(eff, false)
+	frame, err := c.prepareNotifyFrame(eff)
 	if err != nil {
 		return Tip{}, nil, err
 	}
@@ -1078,18 +1078,12 @@ func (c *Context) rawEmit(eff *pb.Effect) (Tip, *pb.OffsetNotify, error) {
 	return offset, notify, nil
 }
 
-func (c *Context) prepareNotifyFrame(eff *pb.Effect, canonicalBind bool) ([]byte, error) {
+func (c *Context) prepareNotifyFrame(eff *pb.Effect) ([]byte, error) {
 	if c.engine.broadcaster == nil {
 		return nil, nil
 	}
 
-	if canonicalBind {
-		return marshalNotifyFrame(eff.GetKey(), eff)
-	}
-
-	return c.engine.effectCache.marshalEffect(eff, func(wire *pb.Effect) ([]byte, error) {
-		return marshalNotifyFrame(eff.GetKey(), effectForWire(wire))
-	})
+	return marshalNotifyFrame(eff.GetKey(), effectForWire(eff))
 }
 
 // Flush updates the index for all touched keys and broadcasts all
@@ -1167,7 +1161,6 @@ func (c *Context) flushNonTx(leaving bool) error {
 	}
 
 	flushed := make([]flushedKey, 0, len(c.keys))
-	async, _ := c.engine.broadcaster.(AsyncReplicator)
 
 	for key, ck := range c.keys {
 		mode := c.engine.modeForKey(key)
@@ -1233,19 +1226,14 @@ func (c *Context) flushNonTx(leaving bool) error {
 				// Submit intermediate effects in emission order. Only the
 				// final effect waits for a replication ACK.
 				for _, n := range ck.notifies[:len(ck.notifies)-1] {
-					c.engine.broadcaster.BroadcastWithData(n, n.GetEffectData())
+					c.engine.broadcaster.Broadcast(n)
 				}
 
 				last := ck.notifies[len(ck.notifies)-1]
-				if async != nil {
-					wait = async.ReplicateAsync(last, last.GetEffectData())
-				} else {
-					err := c.engine.broadcaster.Replicate(last, last.GetEffectData())
-					wait = func() error { return err }
-				}
+				wait = c.engine.broadcaster.ReplicateAsync(last)
 			} else {
 				for _, n := range ck.notifies {
-					c.engine.broadcaster.BroadcastWithData(n, n.GetEffectData())
+					c.engine.broadcaster.Broadcast(n)
 				}
 			}
 		}
@@ -1380,16 +1368,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		}
 	}
 
-	batchBroadcaster := c.engine.transactionBroadcaster()
-
-	var batchRecords []*pb.OffsetNotify
-
-	if batchBroadcaster != nil {
-		for _, ck := range c.keys {
-			batchRecords = append(batchRecords, ck.notifies...)
-		}
-	}
-
 	// Construct the bind over the private chains. No frontier changes until
 	// all fallible preparation and the final admission check have passed.
 	txnHLC := c.engine.clock.Now()
@@ -1454,19 +1432,24 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 	broadcaster := c.engine.broadcaster
 
-	frame, err := c.prepareNotifyFrame(bindEff, batchBroadcaster != nil)
-	if err != nil {
-		return err
-	}
-
 	bindOffset := c.engine.nextOffset()
 
-	var bindNotify *pb.OffsetNotify
-
-	var bindBody []byte
+	var (
+		bindBody     []byte
+		batchRecords []*pb.OffsetNotify
+	)
 
 	if broadcaster != nil && len(subscribers) > 0 {
-		bindNotify = notifyWithFrame(bindOffset, bindEff, frame, c.TraceCtx())
+		frame, err := c.prepareNotifyFrame(bindEff)
+		if err != nil {
+			return err
+		}
+
+		for _, ck := range c.keys {
+			batchRecords = append(batchRecords, ck.notifies...)
+		}
+
+		bindNotify := notifyWithFrame(bindOffset, bindEff, frame, c.TraceCtx())
 		// All peers share the same immutable body.
 		bindBody, err = proto.Marshal(bindNotify)
 		if err != nil {
@@ -1549,18 +1532,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 	c.engine.fireLocalPublication(bindOffset, bindEff)
 
-	// Legacy peers receive the records individually. Only send records
-	// after the bind exists and is available for acquisition.
-	if broadcaster != nil && batchBroadcaster == nil {
-		for _, ck := range c.keys {
-			for _, n := range ck.notifies {
-				if n != nil {
-					broadcaster.BroadcastWithData(n, n.GetEffectData())
-				}
-			}
-		}
-	}
-
 	// Step 5: Replicate to the frozen bind-time subscribers.
 	const (
 		txnStateCommitted uint32 = 1
@@ -1618,20 +1589,11 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 				go func(idx int, target pb.NodeID) {
 					defer wg.Done()
 
-					slog.Debug("flushTx: ReplicateTo",
+					slog.Debug("flushTx: ReplicateTransaction",
 						"bind_offset", bindOffset,
 						"target", target)
 
-					var (
-						nacks []*pb.NackNotify
-						err   error
-					)
-					if batchBroadcaster != nil {
-						nacks, err = batchBroadcaster.ReplicateTransaction(bindNotify, bindBody, batchRecords, target)
-					} else {
-						nacks, err = broadcaster.ReplicateMarshalled(bindNotify, bindBody, target)
-					}
-
+					nacks, err := broadcaster.ReplicateTransaction(bindBody, batchRecords, target)
 					results[idx] = replicaResult{subID: target, replied: err == nil, nacks: nacks, err: err}
 				}(i, subID)
 			}
@@ -1644,7 +1606,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 			for _, res := range results {
 				if res.err != nil {
-					slog.Warn("flushTx: ReplicateTo failed", "bind_offset", bindOffset, "target", res.subID, "error", res.err)
+					slog.Warn("flushTx: ReplicateTransaction failed", "bind_offset", bindOffset, "target", res.subID, "error", res.err)
 
 					continue
 				}
@@ -1664,7 +1626,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 				_, certification = tracing.Tracer().Start(c.TraceCtx(), "bind.certification", trace.WithAttributes(attribute.Int("nacks", len(ptxn.responses))))
 			}
 
-			groups := c.engine.groupNacks(ptxn.responses)
+			groups := groupNacks(ptxn.responses)
 
 			known, certErr := c.engine.receiveFrontiers(advertisedFrontiers(groups))
 			if certErr == nil {
@@ -1691,21 +1653,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 			if certification != nil {
 				certification.End()
 			}
-		}
-	}
-
-	// Older or unversioned members need recomputable evidence. Modern clusters
-	// publish the verdict and competition metadata without building or owning
-	// an evidence graph, including standalone commits.
-	var proof *pb.BindEvidence
-	if decision == txnStateCommitted && c.engine.EffectMode() == 1 {
-		proof, err = c.engine.bindProof(bindOffset, defeatedSet, ptxn.proofSources)
-		defer func() { c.engine.effectCache.releaseEvidence(evidenceTips(proof)) }()
-
-		if err != nil {
-			decision = txnStateAmbiguous
-
-			slog.Warn("flushTx: bind proof failed", "bind_offset", bindOffset, "error", err)
 		}
 	}
 
@@ -1783,7 +1730,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 				stateView = view
 			}
 
-			if err := c.engine.publishVerdict(key, outcomes, proof, outstanding, stateView, binds); err != nil {
+			if err := c.engine.publishVerdict(key, outcomes, outstanding, stateView, binds); err != nil {
 				decision = txnStateAmbiguous
 
 				slog.Warn("flushTx: emitSnapshot for verdict failed",

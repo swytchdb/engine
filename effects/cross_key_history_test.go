@@ -94,7 +94,7 @@ func (f crossKeyHistory) settle(t *testing.T) {
 	t.Helper()
 
 	outcomes := map[string]pb.Verdict{"shared": pb.Verdict_WON, "competitor": pb.Verdict_LOST}
-	if err := f.engine.emitSnapshot(logicalAddress("el-0"), outcomes, nil, &pb.SubscriberSet{}); err != nil {
+	if err := f.engine.publishVerdict(logicalAddress("el-0"), outcomes, &pb.SubscriberSet{}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -173,18 +173,7 @@ func TestBindReconstructionAfterOtherKeyCompaction(t *testing.T) {
 		for _, compact := range []bool{false, true} {
 			t.Run(fmt.Sprintf("gap=%t/compacted=%t", gap, compact), func(t *testing.T) {
 				f := newCrossKeyHistory(t, gap)
-				// The committing key retains the resolution proof before any
-				// other key can compact it. The old fixture omitted this owner.
-				proof, err := f.engine.bindProof(f.shared, map[string]Tip{"competitor": f.competitor}, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-
-				if err := f.engine.emitSnapshot(logicalAddress("el-0"), nil, proof); err != nil {
-					t.Fatal(err)
-				}
-
-				f.engine.effectCache.releaseEvidence(evidenceTips(proof))
+				f.settle(t)
 
 				if compact {
 					f.compact(t)
@@ -362,9 +351,9 @@ func TestHistoricalBindRetainsOtherKeyLoss(t *testing.T) {
 
 	// As in flushTx, retain the result of the competition independently
 	// of the data dependencies folded into the state snapshot.
-	if err := f.engine.emitSnapshot(logicalAddress("el-4"), map[string]pb.Verdict{
+	if err := f.engine.publishVerdict(logicalAddress("el-4"), map[string]pb.Verdict{
 		"shared": pb.Verdict_LOST, "winner": pb.Verdict_WON,
-	}, nil, &pb.SubscriberSet{}); err != nil {
+	}, &pb.SubscriberSet{}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 

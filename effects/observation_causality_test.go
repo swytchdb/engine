@@ -7,7 +7,7 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
-func ingestObservation(t *testing.T, e *Engine, tip Tip, deps []Tip) {
+func pinObservation(t *testing.T, e *Engine, tip Tip, deps []Tip) func() {
 	t.Helper()
 
 	eff := &pb.Effect{
@@ -17,14 +17,7 @@ func ingestObservation(t *testing.T, e *Engine, tip Tip, deps []Tip) {
 		Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
 	}
 
-	data, err := MarshalEffect(eff)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := e.HandleRemote(BuildOffsetNotify(pb.NodeID(tip[0]), tip, eff, data, nil)); err != nil {
-		t.Fatal(err)
-	}
+	return pinTestRecord(t, e, tip, eff)
 }
 
 // Old engines could publish a standalone observation. Model an already
@@ -33,7 +26,8 @@ func legacyObservation(t *testing.T, e *Engine, tip Tip) {
 	t.Helper()
 
 	base := e.index.Contains("k")
-	ingestObservation(t, e, tip, base.Tips())
+	defer pinObservation(t, e, tip, base.Tips())()
+
 	e.effectCache.acquireCreation(logicalAddress("k"), tip)
 	e.updateIndex(logicalAddress("k"), base, tip)
 }
@@ -74,7 +68,7 @@ func TestObservationsRemainCausalDependencies(t *testing.T) {
 				c.BeginTx()
 				err = c.Emit(scalarSet("k", "next"))
 			case "verdict":
-				err = e.emitSnapshot(logicalAddress("k"), nil, nil)
+				err = e.publishVerdict(logicalAddress("k"), nil, nil, nil, nil)
 			}
 
 			if err != nil {
@@ -112,7 +106,7 @@ func TestObservationDoesNotInvalidateTransaction(t *testing.T) {
 				}
 			}
 
-			ingestObservation(t, e, Tip{7, 100}, e.index.Contains("k").Tips())
+			defer pinObservation(t, e, Tip{7, 100}, e.index.Contains("k").Tips())()
 
 			if watched {
 				c.BeginTx()
@@ -244,7 +238,7 @@ func TestObservingNoopDoesNotOrderBinds(t *testing.T) {
 	}
 
 	ptxn := &pendingTxn{txnID: "reader", bindOffset: readerBind, forkChoiceHash: reader.GetForkChoiceHash(), keys: []pendingTxnKey{{key: logicalAddress("k"), newTip: observation}}}
-	detail := nackTipDetail(writerBind, writer)
+	detail := nackCandidateDetail(writerBind, writer)
 
 	detail.BindForkChoiceHash = writer.GetForkChoiceHash()
 	if !e.isRealConflict(ptxn, logicalAddress("k"), detail) {

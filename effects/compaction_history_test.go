@@ -996,7 +996,7 @@ func BenchmarkReclamationReadRoots(b *testing.B) {
 // retains its older MVCC boundary. A fresh reader must not walk protected
 // history to prove reclamation, even when its value DAG is private.
 func TestHotKeyTransactionsReadWithoutReclamation(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: SafeMode, BuildVersion: "1.8.0"})
+	e := NewEngine(EngineConfig{DefaultMode: SafeMode})
 	defer closeTestEngine(t, e)
 
 	older := e.NewContext()

@@ -59,41 +59,6 @@ func prepareEffectAddress(eff *pb.Effect) error {
 func logicalAddress(key string) string { return keytrie.LogicalAddress(key) }
 func wireKey(key string) string        { return keytrie.WireKey(key) }
 
-// nackKey resolves legacy reply names at the transport boundary. Mixed binds
-// use canonical addresses because their projected names need not be unique.
-func (e *Engine) nackKey(nack *pb.NackNotify) string {
-	key := string(nack.GetKey())
-	if e.effectCache != nil {
-		if eff, ok := e.effectCache.Get(r(nack.GetConflicting())); ok {
-			if eff.GetTxnBind() != nil && !logicalOnlyBind(eff) {
-				return key
-			}
-
-			if string(eff.GetKey()) == key {
-				return immutableKeyString(eff.GetIKey())
-			}
-
-			for _, kb := range eff.GetTxnBind().GetKeys() {
-				if bytes.Equal(keytrie.WireKeyBytes(kb.GetKey()), nack.GetKey()) {
-					return bindKeyString(kb)
-				}
-			}
-		}
-	}
-
-	return logicalAddress(key)
-}
-
-func (e *Engine) nackWireKey(key string, conflicting *pb.EffectRef) []byte {
-	if e.effectCache != nil {
-		if eff, ok := e.effectCache.Get(r(conflicting)); ok && eff.GetTxnBind() != nil && !logicalOnlyBind(eff) {
-			return []byte(key)
-		}
-	}
-
-	return []byte(wireKey(key))
-}
-
 // effectHasAddress includes shared binds in every key they bind.
 func effectHasAddress(eff *pb.Effect, key string) bool {
 	if bind := eff.GetTxnBind(); bind != nil {

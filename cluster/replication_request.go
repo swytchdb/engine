@@ -133,8 +133,8 @@ type trackedRequest struct {
 	// it orphaned compaction snapshots whose dependents later became
 	// unreconstructable cluster-wide. The sweep retransmits the packet every
 	// tick until the peer ACKs or leaves the alive+symmetric set — no
-	// wall-clock deadline. When false (cross-region fire-and-forget, bind
-	// ReplicateTo) the sweep uses the deadline-based give-up below.
+	// wall-clock deadline. Cross-region and targeted requests expire at
+	// their deadline.
 	retransmit bool
 	reconcile  bool // fan-out replies belong to the engine, targeted replies to the caller
 

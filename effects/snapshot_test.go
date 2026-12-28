@@ -24,6 +24,7 @@
 package effects
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"slices"
@@ -666,7 +667,7 @@ func TestGetSnapshot_SubscriptionBroadcast(t *testing.T) {
 	bc := &mockBroadcaster{peerIDs: []pb.NodeID{10, 20}}
 	e := newSnapshotEngine(log)
 	e.broadcaster = bc
-	bc.nackTarget = e // wire up so bootstrap NACKs arrive and don't block
+
 	// A peer claims the key so the subscribe takes the blocking bootstrap
 	// (a nowhere-key would announce async without probing anyone).
 	e.peerFilterAdd(pb.NodeID(10), logicalAddress("newkey"))
@@ -1159,26 +1160,19 @@ type bootstrapBroadcaster struct {
 	remoteEngine *Engine // the "remote" engine that has data
 }
 
-func (b *bootstrapBroadcaster) ReplicateMarshalled(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	return b.ReplicateTo(notify, notify.GetEffectData(), target)
+func (b *bootstrapBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify, peer pb.NodeID, history bool, have func(Tip) bool, receive func(Tip, []byte, bool) error) (*pb.NackNotify, error) {
+	b.replicateToPeers = append(b.replicateToPeers, peer)
+
+	return subscribeTestPeer(b.remoteEngine, key, n, history, have, receive)
 }
 
-func (b *bootstrapBroadcaster) ReplicateTo(notify *pb.OffsetNotify, wireData []byte, targetNodeID pb.NodeID) ([]*pb.NackNotify, error) {
-	b.replicateToPeers = append(b.replicateToPeers, targetNodeID)
-
-	// Simulate the remote side: process the SubscriptionEffect via HandleRemote.
-	// HandleRemote returns NACKs synchronously — forward them to the caller
-	// so ensureSubscribed can collect bootstrap tips.
-	if b.remoteEngine != nil {
-		nacks, err := b.remoteEngine.HandleRemote(notify)
-
-		return nacks, err
-	}
-
-	return nil, nil
+func (b *bootstrapBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
 }
 
-func (b *bootstrapBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *bootstrapBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	if b.remoteEngine == nil {
 		return nil, nil
 	}
@@ -1245,9 +1239,6 @@ func TestSubscriptionBootstrap_FetchesRemoteState(t *testing.T) {
 		peerIDs:                 []pb.NodeID{2},
 		allRegionPeersReachable: true,
 	}
-	// The remote engine's broadcaster needs to forward NACKs to the local engine
-	// We'll set this up after creating the local engine
-
 	localEngine := &Engine{
 		effectCache:       localLog.effectCache,
 		index:             keytrie.NewCritbit[leafState](),
@@ -1260,9 +1251,6 @@ func TestSubscriptionBootstrap_FetchesRemoteState(t *testing.T) {
 	}
 	localEngine.safety.Store(&safetyMap{defaultMode: UnsafeMode})
 
-	// Wire up: remote engine sends NACKs through the local engine's HandleNack
-	nackForwarder := &nackForwardBroadcaster{target: localEngine}
-	remoteEngine.broadcaster = nackForwarder
 	bc.remoteEngine = remoteEngine
 
 	// Peer 2 holds "shared-key"; in a real cluster its SubscriptionEffect would
@@ -1284,18 +1272,6 @@ func TestSubscriptionBootstrap_FetchesRemoteState(t *testing.T) {
 	if string(r.GetScalar().GetRaw()) != "remote-value" {
 		t.Fatalf("expected 'remote-value', got %q", r.GetScalar().GetRaw())
 	}
-}
-
-// nackForwardBroadcaster forwards SendNack calls to a target engine's HandleNack.
-type nackForwardBroadcaster struct {
-	mockBroadcaster
-
-	target *Engine
-}
-
-func (b *nackForwardBroadcaster) SendNack(nack *pb.NackNotify, targetNodeID pb.NodeID) {
-	b.sentNacks = append(b.sentNacks, nack)
-	_ = b.target.HandleNack(nack)
 }
 
 func TestSubscriptionBootstrap_NoPeers_NoBlock(t *testing.T) {
@@ -1320,7 +1296,6 @@ func TestSubscriptionBootstrap_AllPeersEmpty(t *testing.T) {
 	bc := &mockBroadcaster{peerIDs: []pb.NodeID{10, 20}, allRegionPeersReachable: true}
 	e := newSnapshotEngine(log)
 	e.broadcaster = bc
-	bc.nackTarget = e // wired, but the free miss won't drive it
 
 	// Peers exist but none holds this key (clusterMaybeHasKey is false): there
 	// is nothing to bootstrap and no writer to hear from, so the read is a
@@ -3221,7 +3196,6 @@ func TestIsRealConflict_TransitiveReachMakesSequential(t *testing.T) {
 
 	detail := &pb.NackTipDetail{
 		Ref:                &pb.EffectRef{NodeId: yBind[0], Offset: yBind[1]},
-		Hlc:                sTs(35),
 		IsBind:             true,
 		BindForkChoiceHash: yHash,
 		Deps:               []*pb.EffectRef{toPbRef(yData)},

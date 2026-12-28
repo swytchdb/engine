@@ -85,7 +85,7 @@ func TestFetchFromAnyPreferPeersFallsBackToCDN(t *testing.T) {
 	cdn := &recordingCDN{data: []byte("cdn-bytes")}
 	pm.SetCDNFetcher(cdn)
 
-	data, err := pm.FetchFromAny(&pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferPeers)
+	data, err := pm.FetchFromAnyForKey("", &pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferPeers)
 	if err != nil {
 		t.Fatalf("expected CDN fallback to serve the fetch, got error: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestFetchFromAnyPreferCDNServesWithoutPeers(t *testing.T) {
 	cdn := &recordingCDN{data: []byte("cdn-bytes")}
 	pm.SetCDNFetcher(cdn)
 
-	data, err := pm.FetchFromAny(&pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferCDN)
+	data, err := pm.FetchFromAnyForKey("", &pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferCDN)
 	if err != nil {
 		t.Fatalf("PreferCDN fetch errored: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestFetchFromAnyPreferCDNFallsBackToPeers(t *testing.T) {
 	cdn := &recordingCDN{err: errors.New("edge reset the stream")}
 	pm.SetCDNFetcher(cdn)
 
-	_, err := pm.FetchFromAny(&pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferCDN)
+	_, err := pm.FetchFromAnyForKey("", &pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferCDN)
 	if err == nil {
 		t.Fatal("expected an error when both CDN and peers fail")
 	}
@@ -143,7 +143,7 @@ func TestFetchFromAnyPreferCDNMissSkipsPeerLeg(t *testing.T) {
 	cdn := &recordingCDN{err: effects.ErrCDNBlobMissing}
 	pm.SetCDNFetcher(cdn)
 
-	_, err := pm.FetchFromAny(&pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferCDN)
+	_, err := pm.FetchFromAnyForKey("", &pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferCDN)
 	if !errors.Is(err, effects.ErrCDNBlobMissing) {
 		t.Fatalf("want the CDN-missing sentinel surfaced, got: %v", err)
 	}
@@ -161,7 +161,7 @@ func TestFetchFromAnyPreferPeersMissStillTriesCDN(t *testing.T) {
 	cdn := &recordingCDN{err: effects.ErrCDNBlobMissing}
 	pm.SetCDNFetcher(cdn)
 
-	_, err := pm.FetchFromAny(&pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferPeers)
+	_, err := pm.FetchFromAnyForKey("", &pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferPeers)
 	if err == nil {
 		t.Fatal("expected an error when both peers and CDN fail")
 	}
@@ -181,7 +181,7 @@ func TestFetchFromAnyCDN404NotMaskedByPeerError(t *testing.T) {
 	cdn := &recordingCDN{err: effects.ErrCDNBlobMissing}
 	pm.SetCDNFetcher(cdn)
 
-	_, err := pm.FetchFromAny(&pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferPeers)
+	_, err := pm.FetchFromAnyForKey("", &pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferPeers)
 	if !errors.Is(err, effects.ErrCDNBlobMissing) {
 		t.Fatalf("want the CDN-missing sentinel preserved through errors.Is, got: %v", err)
 	}
@@ -194,7 +194,7 @@ func TestFetchFromAnyCDN404NotMaskedByPeerError(t *testing.T) {
 func TestFetchFromAnyNoCDNFetcherPeersOnly(t *testing.T) {
 	pm := newFetchTestPM(t)
 
-	_, err := pm.FetchFromAny(&pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferCDN)
+	_, err := pm.FetchFromAnyForKey("", &pb.EffectRef{NodeId: 1, Offset: 1}, effects.PreferCDN)
 	if !errors.Is(err, ErrPeerUnavailable) {
 		t.Fatalf("want ErrPeerUnavailable with no CDN fetcher and no peers, got: %v", err)
 	}

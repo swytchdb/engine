@@ -37,6 +37,7 @@ import (
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/effects"
 )
 
 // generateTestTLSConfig creates a self-signed TLS config for tests.
@@ -91,8 +92,16 @@ func (h *recordingHandler) HandleOffsetNotify(notify *pb.OffsetNotify) ([]*pb.Na
 	return nil, nil
 }
 
-func (h *recordingHandler) HandleNack(_ *pb.NackNotify) error {
+func (*recordingHandler) HandleReplicationNacks(*pb.OffsetNotify, []*pb.NackNotify) error {
 	return nil
+}
+
+func (*recordingHandler) HandleSubscriptionInternal(string, *pb.OffsetNotify) (*pb.NackNotify, error) {
+	return nil, ErrPeerUnavailable
+}
+
+func (*recordingHandler) HandleTransaction(*pb.OffsetNotify, effects.TransactionReceiver) ([]*pb.NackNotify, error) {
+	return nil, ErrPeerUnavailable
 }
 
 func (h *recordingHandler) waitForCount(target int32, timeout time.Duration) bool {
@@ -118,8 +127,16 @@ func (h *recordingHandler) getAll() []*pb.OffsetNotify {
 	return cp
 }
 
+type noFrontier struct{}
+
+func (noFrontier) ReadFrontier(string, []effects.Tip, []effects.Tip, func(*pb.AncestryResponse) error) error {
+	return ErrPeerUnavailable
+}
+
 // staticLogReader stores effects by EffectRef key and implements LogReader.
 type staticLogReader struct {
+	noFrontier
+
 	mu   sync.RWMutex
 	data map[pb.EffectSeq][]byte
 }
@@ -135,7 +152,7 @@ func (r *staticLogReader) Put(nodeID uint64, offset uint64, data []byte) {
 	r.data[pb.NewEffectSeq(pb.NodeID(nodeID), offset)] = data
 }
 
-func (r *staticLogReader) ReadEffect(ref *pb.EffectRef) ([]byte, error) {
+func (r *staticLogReader) ReadEffectForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -151,10 +168,12 @@ func (r *staticLogReader) ReadEffect(ref *pb.EffectRef) ([]byte, error) {
 
 // mockLogReader returns fixed data for any ref. Used when fetch content doesn't matter.
 type mockLogReader struct {
+	noFrontier
+
 	data []byte
 }
 
-func (m *mockLogReader) ReadEffect(_ *pb.EffectRef) ([]byte, error) {
+func (m *mockLogReader) ReadEffectForKey(_ string, _ *pb.EffectRef) ([]byte, error) {
 	return m.data, nil
 }
 

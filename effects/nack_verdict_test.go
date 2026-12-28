@@ -121,7 +121,7 @@ func TestNackVerdictForCurrentTransaction(t *testing.T) {
 				}
 
 				responses := make([]*pb.NackNotify, 1, 1+len(outcomes))
-				responses[0] = &pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{99, 1}), IsBind: true}}}
+				responses[0] = &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{99, 1}), IsBind: true}}}
 
 				for _, outcome := range outcomes {
 					owner := log.putEffect(&pb.Effect{Key: []byte("evidence"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
@@ -183,14 +183,14 @@ func TestNackAdjudicatedReplayKeepsOtherFrontiers(t *testing.T) {
 				}}
 
 				responses := []*pb.NackNotify{
-					{Key: []byte("a"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(binds[0]), IsBind: true}}},
-					{Key: []byte("evidence"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(owner)}}},
+					{Key: []byte(logicalAddress("a")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(binds[0]), IsBind: true}}},
+					{Key: []byte(logicalAddress("evidence")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(owner)}}},
 				}
 				if reverse {
 					slices.Reverse(responses)
 				}
 
-				verdicts, err := e.receiveFrontiers(advertisedFrontiers(e.groupNacks(responses)))
+				verdicts, err := e.receiveFrontiers(advertisedFrontiers(groupNacks(responses)))
 				if err != nil || !verdicts.adjudicated("txn-0") {
 					t.Fatalf("response verdict was lost during closure: %v, %v", verdicts, err)
 				}

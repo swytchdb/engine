@@ -1,6 +1,7 @@
 package effects
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -48,7 +49,13 @@ type mixedFailureBroadcaster struct {
 	transportErr error
 }
 
-func (b *mixedFailureBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *mixedFailureBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
+}
+
+func (b *mixedFailureBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	switch r(ref) {
 	case (Tip{7, 4}):
 		return wireEffect(frontierEffect(4, 2, 3)), nil

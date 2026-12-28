@@ -24,6 +24,7 @@
 package effects
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -35,7 +36,7 @@ import (
 )
 
 // selectiveBroadcaster returns a fixed set of NACK tips from
-// ReplicateTo and selectively serves FetchFromAny based on the
+// SubscribeAncestry and selectively serves FetchFromAnyForKey based on the
 // fetchable map. Used to drive ensureSubscribed through ghost-tip
 // scenarios.
 type selectiveBroadcaster struct {
@@ -45,20 +46,22 @@ type selectiveBroadcaster struct {
 	fetchable map[Tip][]byte // offset → wire bytes; absence = NACK only, not fetchable
 }
 
-func (b *selectiveBroadcaster) ReplicateMarshalled(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	return b.ReplicateTo(notify, notify.GetEffectData(), target)
-}
+func (b *selectiveBroadcaster) SubscribeAncestry(key string, _ *pb.OffsetNotify, target pb.NodeID, _ bool, _ func(Tip) bool, _ func(Tip, []byte, bool) error) (*pb.NackNotify, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
-func (b *selectiveBroadcaster) ReplicateTo(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
 	b.replicateToPeers = append(b.replicateToPeers, target)
 
-	return []*pb.NackNotify{{
-		Key:  notify.GetKey(),
-		Tips: b.nackTips,
-	}}, nil
+	return &pb.NackNotify{Key: []byte(key), Tips: b.nackTips}, nil
 }
 
-func (b *selectiveBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *selectiveBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
+}
+
+func (b *selectiveBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	if data, ok := b.fetchable[Tip{ref.GetNodeId(), ref.GetOffset()}]; ok && data != nil {
 		return data, nil
 	}
@@ -217,7 +220,7 @@ func TestEnsureSubscribed_InstallsOnlyWalkableTips(t *testing.T) {
 		nackTips:                []*pb.EffectRef{toPbRef(realTip), toPbRef(ghostTip)},
 		fetchable: map[Tip][]byte{
 			realTip: realBytes,
-			// ghostTip intentionally absent — FetchFromAny returns error.
+			// ghostTip intentionally absent — FetchFromAnyForKey returns error.
 		},
 	}
 

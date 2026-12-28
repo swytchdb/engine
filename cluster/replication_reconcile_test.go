@@ -146,7 +146,7 @@ func TestReplicationReconcilesAfterFirstACK(t *testing.T) {
 	pms[0].replicator.AddPeer(ids[3], "remote")
 
 	done := make(chan error, 1)
-	go func() { done <- pms[0].Replicate(n, n.GetEffectData()) }()
+	go func() { done <- pms[0].ReplicateAsync(n)() }()
 
 	select {
 	case err := <-done:
@@ -244,12 +244,12 @@ func TestReplicationReconcilesAfterFirstACK(t *testing.T) {
 type blockedReconciliation struct {
 	recordingHandler
 
-	entered chan NodeId
+	entered chan []*pb.NackNotify
 	release chan struct{}
 }
 
-func (h *blockedReconciliation) HandlePeerNack(peer NodeId, _ *pb.NackNotify) error {
-	h.entered <- peer
+func (h *blockedReconciliation) HandleReplicationNacks(_ *pb.OffsetNotify, nacks []*pb.NackNotify) error {
+	h.entered <- nacks
 
 	<-h.release
 
@@ -257,7 +257,7 @@ func (h *blockedReconciliation) HandlePeerNack(peer NodeId, _ *pb.NackNotify) er
 }
 
 func TestReplicationFirstNACKDoesNotWaitForReconciliation(t *testing.T) {
-	h := &blockedReconciliation{entered: make(chan NodeId, 4), release: make(chan struct{})}
+	h := &blockedReconciliation{entered: make(chan []*pb.NackNotify, 4), release: make(chan struct{})}
 	health := NewPeerHealthTable(ClockConfig{})
 	r := NewReplicator(1, "local", health, nil, h, time.Second)
 	r.AddPeer(2, "local")
@@ -274,17 +274,17 @@ func TestReplicationFirstNACKDoesNotWaitForReconciliation(t *testing.T) {
 
 		reply := MarshalNotifyNACKPacket(peer, request, []*pb.NackNotify{
 			{NotSubscribed: true}, {Key: []byte("k")},
-		}, 0)
+		})
 		// A retransmitted response must not start a second reconciliation.
 		for range 2 {
-			r.HandleNotifyACKWithData(peer, request, 1, 0, reply)
+			r.HandleNotifyACKWithData(peer, request, 1, reply)
 		}
 
 		return len(packet), nil
 	})
 
 	done := make(chan error, 1)
-	go func() { done <- r.Replicate(&pb.OffsetNotify{}, nil).Wait() }()
+	go func() { done <- r.Replicate(&pb.OffsetNotify{}).Wait() }()
 
 	defer func() {
 		close(h.release)
@@ -296,9 +296,9 @@ func TestReplicationFirstNACKDoesNotWaitForReconciliation(t *testing.T) {
 	}()
 
 	select {
-	case id := <-h.entered:
-		if id != 2 {
-			t.Fatalf("reconciling peer %d, want 2", id)
+	case nacks := <-h.entered:
+		if len(nacks) != 1 || string(nacks[0].GetKey()) != "k" {
+			t.Fatalf("reconciling unexpected NACKs: %v", nacks)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("first NACK never reached reconciliation")
@@ -313,7 +313,7 @@ func TestReplicationFirstNACKDoesNotWaitForReconciliation(t *testing.T) {
 		t.Fatal("replication blocked behind reconciliation")
 	}
 
-	nacks, err := r.ReplicateTo(&pb.OffsetNotify{}, nil, 2)
+	nacks, err := r.ReplicateTo(&pb.OffsetNotify{}, 2)
 	if err != nil || len(nacks) != 2 || !nacks[0].GetNotSubscribed() || string(nacks[1].GetKey()) != "k" {
 		t.Fatalf("targeted response = %v, err=%v", nacks, err)
 	}

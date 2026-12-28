@@ -15,12 +15,7 @@ import (
 // missing boundary from a completed stream. Replication
 // reconciles further divergence; this is not a cluster-wide absence search.
 type AncestryFetcher interface {
-	FetchAncestry(ctx context.Context, key string, root Tip, peers []pb.NodeID, have func(Tip) bool, receive func(Tip, []byte, bool) error) error
-}
-
-// Only bootstrap has evidence from a previous holder in the same operation.
-// Peers without this extension still serve an ordinary ancestry stream.
-type incrementalAncestryFetcher interface {
+	// Acquired holds work already done in this bootstrap round.
 	FetchMissingAncestry(ctx context.Context, key string, root Tip, peers []pb.NodeID, acquired []Tip,
 		have func(Tip) bool, receive func(Tip, []byte, bool) error) error
 }
@@ -160,7 +155,7 @@ func (e *Engine) ancestryPeers(key string, root Tip, source pb.NodeID) []pb.Node
 
 		pf := filters.find(peer)
 
-		return pf != nil && pf.hasBulk() && !pf.maybeContains(h, wk)
+		return pf != nil && pf.hasBulk() && !pf.maybeContains(h)
 	})
 
 	rand.Shuffle(len(peers), func(i, j int) { peers[i], peers[j] = peers[j], peers[i] })
@@ -272,8 +267,7 @@ func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip, bootst
 		}
 	}
 
-	fetcher, ok := e.broadcaster.(AncestryFetcher)
-	if !ok || key == "" || e.effectCache == nil {
+	if e.broadcaster == nil || key == "" || e.effectCache == nil {
 		_, err := e.getEffectWithPins(key, root, pins)
 
 		return nil, err
@@ -298,7 +292,7 @@ func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip, bootst
 			continue
 		}
 
-		missing, err := e.downloadAncestry(fetcher, load, key, root, pins, bootstrap)
+		missing, err := e.downloadAncestry(load, key, root, pins, bootstrap)
 		e.endAncestry(root, load, err)
 
 		return missing, err
@@ -307,7 +301,7 @@ func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip, bootst
 	return nil, nil
 }
 
-func (e *Engine) downloadAncestry(fetcher AncestryFetcher, load *ancestryLoad, key string, root Tip, pins *[]Tip, bootstrap *subscriptionHistory) ([]Tip, error) {
+func (e *Engine) downloadAncestry(load *ancestryLoad, key string, root Tip, pins *[]Tip, bootstrap *subscriptionHistory) ([]Tip, error) {
 	var acquired []Tip
 
 	var source pb.NodeID
@@ -333,12 +327,7 @@ func (e *Engine) downloadAncestry(fetcher AncestryFetcher, load *ancestryLoad, k
 		return e.receiveAncestry(tip, data, isRoot, pins)
 	}
 
-	var err error
-	if incremental, ok := fetcher.(incrementalAncestryFetcher); ok && len(acquired) != 0 {
-		err = incremental.FetchMissingAncestry(load.ctx, key, root, peers, acquired, have, receive)
-	} else {
-		err = fetcher.FetchAncestry(load.ctx, key, root, peers, have, receive)
-	}
+	err := e.broadcaster.FetchMissingAncestry(load.ctx, key, root, peers, acquired, have, receive)
 
 	// Ordinary replication can satisfy the root before the stream replies.
 	// Only a complete ancestry stream may report missing boundaries.

@@ -156,11 +156,6 @@ func (x *TransactionalBindEffect) residentBytes() int64 {
 
 	n += timestampBytes(x.GetTxnHlc())
 
-	n += sliceBytes(x.GetAbortDeps())
-	for _, item := range x.GetAbortDeps() {
-		n += item.residentBytes()
-	}
-
 	n += x.GetSubscribers().residentBytes()
 
 	return n
@@ -259,7 +254,6 @@ func (x *TransactionalBindEffect_KeyBind) residentBytes() int64 {
 
 	n := memsize.Alloc(int64(unsafe.Sizeof(*x))) + sliceBytes(x.unknownFields)
 	n += sliceBytes(x.GetKey())
-	n += sliceBytes(x.GetHeads())
 
 	n += sliceBytes(x.GetConsumedTips())
 	for _, item := range x.GetConsumedTips() {

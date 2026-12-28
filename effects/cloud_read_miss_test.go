@@ -273,7 +273,13 @@ type partialHoleBroadcaster struct {
 	fetchable map[Tip][]byte
 }
 
-func (b *partialHoleBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *partialHoleBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
+}
+
+func (b *partialHoleBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	if data, ok := b.fetchable[Tip{ref.GetNodeId(), ref.GetOffset()}]; ok {
 		return data, nil
 	}

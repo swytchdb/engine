@@ -111,11 +111,7 @@ func TestHistoricalMembershipPreservesEquivalentFrozenProof(t *testing.T) {
 
 	bind := closureBind(log, "old", 1, []string{"a", "b"}, nil)
 
-	proof, err := e.bindProof(bind, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	proof := storedBindEvidence(t, log, []Tip{bind})
 	frozenEffect := bindEvidenceSnapshot("a", proof)
 	frozenEffect.GetSnapshot().State = &pb.ReducedEffect{}
 	frozenEffect.Deps = toPbRefs([]Tip{{99, 99}}) // Reclaimed value ancestry.
@@ -124,8 +120,6 @@ func TestHistoricalMembershipPreservesEquivalentFrozenProof(t *testing.T) {
 	liveEffect.GetSnapshot().State = &pb.ReducedEffect{}
 	liveEffect.Deps = toPbRefs([]Tip{frozen})
 	newer := log.putEffect(liveEffect)
-
-	e.effectCache.releaseEvidence(evidenceTips(proof))
 
 	key := logicalAddress("a")
 	e.updateIndex(key, nil, newer)

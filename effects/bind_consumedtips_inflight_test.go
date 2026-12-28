@@ -63,7 +63,7 @@ func TestBindConsumedTipsExcludeForeignInflightTip(t *testing.T) {
 
 	e.index.Insert(key, nil, keytrie.NewTipSet(base))
 
-	// A legacy notification arrives ahead of the decision.
+	// The foreign batch holds a private record while the local writer commits.
 	foreignInflight := Tip{uint64(foreignNode), 491}
 	foreignEff := &pb.Effect{
 		Key:            []byte(key),
@@ -80,15 +80,7 @@ func TestBindConsumedTipsExcludeForeignInflightTip(t *testing.T) {
 		}},
 	}
 
-	foreignData, err := MarshalEffect(foreignEff)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	notify := BuildOffsetNotify(foreignNode, foreignInflight, foreignEff, foreignData, nil)
-	if _, err := e.HandleRemote(notify); err != nil {
-		t.Fatal(err)
-	}
+	defer pinTestRecord(t, e, foreignInflight, foreignEff)()
 
 	if idx := e.index.Contains(key); idx.Len() != 1 || !idx.Contains(base) {
 		t.Fatalf("published unbound record: %v", idx.Tips())

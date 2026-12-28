@@ -235,10 +235,7 @@ func TestBindEvidence_ReclaimedPredecessorDoesNotBreakBatch(t *testing.T) {
 	winner := closureBind(log, "winner", 1, []string{"k"}, nil)
 	loser := closureBind(log, "loser", 2, []string{"k"}, nil)
 
-	proof, err := e.bindProof(winner, map[string]Tip{"loser": loser}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	proof := storedBindEvidence(t, log, []Tip{winner, loser})
 
 	var previous Tip
 
@@ -257,7 +254,6 @@ func TestBindEvidence_ReclaimedPredecessorDoesNotBreakBatch(t *testing.T) {
 		snapshots = append(snapshots, previous)
 	}
 
-	e.effectCache.releaseEvidence(evidenceTips(proof))
 	e.updateIndex(logicalAddress("k"), nil, previous)
 
 	before, err := e.GetSnapshots(context.Background(), []string{"k"})

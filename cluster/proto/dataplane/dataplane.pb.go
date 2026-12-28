@@ -578,8 +578,8 @@ func (x *FetchRequest) GetRef() *EffectRef {
 	return nil
 }
 
-// KeyFilter is the folder's key-name cuckoo filter (effects.CuckooChain wire
-// format) over the (encrypted) key names the cloud holds, pushed on stream open
+// KeyFilter is the folder's Bloom filter over the encrypted key names
+// held by the cloud. The service pushes the filter on stream open
 // and whenever the folder's filter changes. Advisory: a stale or absent filter
 // only changes read-miss cost, never correctness. Each frame replaces the
 // previous one wholesale.

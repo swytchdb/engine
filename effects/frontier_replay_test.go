@@ -191,7 +191,7 @@ func TestClosureReplayAfterReadmission(t *testing.T) {
 // Route notifications to a real engine. Interrupt only the first request
 // for the selected dependency, leaving concurrent deliveries free to finish.
 type replayPeer struct {
-	Broadcaster
+	mockBroadcaster
 
 	source           *Engine
 	sent             chan *pb.OffsetNotify
@@ -209,11 +209,30 @@ func (p *replayPeer) PeerIDs() []pb.NodeID {
 }
 func (*replayPeer) InMajorityPartition() bool     { return true }
 func (*replayPeer) AllRegionPeersReachable() bool { return true }
-func (p *replayPeer) ReplicateTo(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
+func (p *replayPeer) SubscribeAncestry(key string, n *pb.OffsetNotify, _ pb.NodeID, history bool, have func(Tip) bool, receive func(Tip, []byte, bool) error) (*pb.NackNotify, error) {
+	// Omit the interrupted dependency from the initial history. Its
+	// subsequent acquisition is gated by FetchFromAnyForKey.
+	return subscribeTestPeer(p.source, key, n, history, func(tip Tip) bool { return tip == p.gate || have(tip) }, receive)
+}
+
+func (p *replayPeer) ReplicateTo(n *pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
 	return p.source.HandleRemote(n)
 }
-func (p *replayPeer) BroadcastWithData(n *pb.OffsetNotify, _ []byte) { p.sent <- n }
-func (p *replayPeer) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (p *replayPeer) BroadcastVerdict(n *pb.OffsetNotify) { p.Broadcast(n) }
+
+func (p *replayPeer) Broadcast(n *pb.OffsetNotify) {
+	if p.sent != nil {
+		p.sent <- n
+	}
+}
+
+func (b *replayPeer) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
+}
+
+func (p *replayPeer) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	id := Tip{ref.GetNodeId(), ref.GetOffset()}
 	if id == p.gate && p.first.CompareAndSwap(false, true) {
 		close(p.started)
@@ -450,7 +469,7 @@ func TestReplayAfterDurableEviction(t *testing.T) {
 				}})
 
 				if err := e.HandleNack(&pb.NackNotify{
-					Key: []byte("k"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(first)}},
+					Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(first)}},
 				}); err != nil {
 					t.Fatal(err)
 				}

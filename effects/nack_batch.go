@@ -13,7 +13,7 @@ type keyNacks struct {
 // groupNacks combines the complete response set before any key is walked.
 // Identity is (internal key, effect ref): the same bind can conflict differently
 // on different keys. Preserve richer duplicate details without mutating replies.
-func (e *Engine) groupNacks(nacks []*pb.NackNotify) []keyNacks {
+func groupNacks(nacks []*pb.NackNotify) []keyNacks {
 	var groups []keyNacks
 
 	keys := make(map[string]int)
@@ -24,7 +24,7 @@ func (e *Engine) groupNacks(nacks []*pb.NackNotify) []keyNacks {
 			continue
 		}
 
-		key := e.nackKey(nack)
+		key := string(nack.GetKey())
 
 		idx, ok := keys[key]
 		if !ok {

@@ -729,8 +729,7 @@ func (cs *CloudSync) handleFilter(kf *dp.KeyFilter) {
 
 // ownFilter is the append-only approximate set of this node's own uploaded
 // key names: a bloom list that grows by doubling, so membership stays O(k)
-// per bloom at any upload count (the CuckooChain it replaced degraded to a
-// linear walk of ~500 segments at trace scale). Bits are never cleared and
+// per bloom at any upload count. Bits are never cleared and
 // the list is never reset — a false negative here would free-miss a key
 // whose upload the cloud frame doesn't cover yet.
 type ownFilter struct {

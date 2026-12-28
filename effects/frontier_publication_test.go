@@ -149,7 +149,7 @@ func TestHistoricalBindAcrossCompactedGapStaysOffFrontier(t *testing.T) {
 			e.index.Insert("a", nil, keytrie.NewTipSet(cut))
 
 			if path == "nack" {
-				if err := e.HandleNack(&pb.NackNotify{Key: []byte("b"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(arrival)}}}); err != nil {
+				if err := e.HandleNack(&pb.NackNotify{Key: []byte(logicalAddress("b")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(arrival)}}}); err != nil {
 					t.Fatal(err)
 				}
 			} else {

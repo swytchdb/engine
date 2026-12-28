@@ -165,72 +165,116 @@ func TestCompetitionOutstandingIncludesOtherBindParticipants(t *testing.T) {
 		refs = append(refs, log.putEffect(&pb.Effect{Key: []byte("k"), Kind: &pb.Effect_TxnBind{TxnBind: bind}}))
 	}
 
-	proof := &pb.BindEvidence{Binds: toPbRefs(refs)}
-
-	got := e.competitionOutstanding(proof, map[uint64]bool{1: true, 9: true})
+	got := e.competitionOutstanding(refs, map[uint64]bool{1: true, 9: true})
 	if !slices.Equal(got.GetNodeIds(), []uint64{11, 12}) {
 		t.Fatalf("uncontacted competitor subscriber and origin = %v, want [11 12]", got)
 	}
 
-	got = e.competitionOutstanding(proof, map[uint64]bool{1: true, 9: true, 11: true, 12: true})
+	got = e.competitionOutstanding(refs, map[uint64]bool{1: true, 9: true, 11: true, 12: true})
 	if got == nil || len(got.GetNodeIds()) != 0 {
 		t.Fatalf("completed competition = %v, want explicit empty set", got)
 	}
 
 	legacy := log.putEffect(&pb.Effect{Key: []byte("k"), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{}}})
 
-	proof.Binds = append(proof.Binds, toPbRef(legacy))
-	if e.competitionOutstanding(proof, map[uint64]bool{1: true, 9: true, 11: true, 12: true}) != nil {
+	refs = append(refs, legacy)
+	if e.competitionOutstanding(refs, map[uint64]bool{1: true, 9: true, 11: true, 12: true}) != nil {
 		t.Fatal("legacy membership became an explicitly empty set")
 	}
 }
 
-func TestCompletedVerdictRetainsLegacyWireEvidence(t *testing.T) {
-	source := newTxnTestEngine(nil)
-	c := source.NewContext()
-	c.BeginTx()
+func TestVerdictWithoutGeneratedEvidence(t *testing.T) {
+	for _, clustered := range []bool{false, true} {
+		t.Run(map[bool]string{false: "standalone", true: "cluster"}[clustered], func(t *testing.T) {
+			e := newTxnTestEngine(nil)
+			defer func() { _ = e.Close() }()
 
-	txn := c.txnID
-	if err := c.Emit(scalarSet("k", "value")); err != nil {
-		t.Fatal(err)
+			if clustered {
+				e.broadcaster = &mockBroadcaster{}
+			}
+
+			for range 2 {
+				c := e.NewContext()
+				c.BeginTx()
+
+				txn := c.txnID
+				if err := c.Emit(scalarSet("k", "value")); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := c.Flush(); err != nil {
+					t.Fatal(err)
+				}
+
+				tip := e.index.Contains("k").Tips()[0]
+
+				eff, err := e.getEffect(logicalAddress("k"), tip)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				snap := eff.GetSnapshot()
+				if snap.GetEvidence() != nil {
+					t.Fatal("new verdict generated historical evidence")
+				}
+
+				if snap.GetOutstandingSubscribers() == nil || len(snap.GetOutstandingSubscribers().GetNodeIds()) != 0 {
+					t.Fatal("omitting evidence lost competition closure")
+				}
+
+				wire, err := e.effectCache.MarshalEffect(eff)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				decoded := &pb.Effect{}
+				if err := UnmarshalEffect(wire, decoded); err != nil {
+					t.Fatal(err)
+				}
+
+				if len(decoded.GetEvidencePackage()) != 0 {
+					t.Fatal("unexpected wire evidence package")
+				}
+
+				verdicts := make(verdictMap)
+				if err := e.harvestProofVerdicts(tip, decoded, verdicts); err != nil || !verdicts[txn].settled {
+					t.Fatalf("verdict cannot be read: %v, %v", verdicts, err)
+				}
+
+				value, _, _, err := e.GetSnapshot("k")
+				if err != nil || string(value.GetScalar().GetRaw()) != "value" {
+					t.Fatalf("value=%v, err=%v", value, err)
+				}
+			}
+		})
 	}
+}
 
-	if err := c.Flush(); err != nil {
-		t.Fatal(err)
-	}
+func TestVerdictOutstandingWithoutPredecessorEvidence(t *testing.T) {
+	log := newSnapshotLog()
+	e := newSnapshotEngine(log)
 
-	owner := source.index.Contains("k").Tips()[0]
+	bind := log.putEffect(&pb.Effect{Key: []byte("k"), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
+		OriginatorNodeId: 1, Subscribers: &pb.SubscriberSet{NodeIds: []uint64{2}},
+	}}})
+	for _, tc := range []struct {
+		name  string
+		prior *pb.SubscriberSet
+		want  *pb.SubscriberSet
+	}{
+		{"closed", &pb.SubscriberSet{}, &pb.SubscriberSet{}},
+		{"outstanding", &pb.SubscriberSet{NodeIds: []uint64{2, 3}}, &pb.SubscriberSet{NodeIds: []uint64{3}}},
+		{"legacy", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := log.putEffect(&pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
+				TxnVerdicts: map[string]pb.Verdict{"old": pb.Verdict_LOST}, OutstandingSubscribers: tc.prior,
+			}}})
 
-	eff, err := source.getEffect(logicalAddress("k"), owner)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	data, err := source.effectCache.MarshalEffect(eff)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	wire := &pb.Effect{}
-	if err := UnmarshalEffect(data, wire); err != nil {
-		t.Fatal(err)
-	}
-
-	if wire.GetSnapshot().GetOutstandingSubscribers() == nil || len(wire.GetEvidencePackage()) == 0 {
-		t.Fatal("completed snapshot omitted completion state or legacy evidence")
-	}
-	// Simulate an older reader ignoring the newly added field.
-	wire.GetSnapshot().OutstandingSubscribers = nil
-
-	legacy := newTestEngine(nil)
-	if err := legacy.effectCache.Put(owner, wire); err != nil {
-		t.Fatal(err)
-	}
-
-	stored, _ := legacy.effectCache.Get(owner)
-
-	verdicts, err := legacy.proofVerdicts(owner, stored)
-	if err != nil || !verdicts[txn].proven || verdicts[txn].settled || verdicts[txn].verdict != pb.Verdict_WON {
-		t.Fatalf("legacy proof evaluation=%v, error=%v", verdicts, err)
+			got := e.verdictOutstanding(bind, nil, []Tip{source, source}, map[uint64]bool{1: true, 2: true})
+			if (got == nil) != (tc.want == nil) || !slices.Equal(got.GetNodeIds(), tc.want.GetNodeIds()) {
+				t.Fatalf("outstanding=%v, want %v", got, tc.want)
+			}
+		})
 	}
 }

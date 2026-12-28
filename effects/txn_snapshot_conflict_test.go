@@ -257,8 +257,8 @@ func TestNackConflictFetchesWrappedCompetitors(t *testing.T) {
 			bc.fetchable[base] = wireEffect(baseEff)
 
 			nack := peer.buildEnrichedNack(logicalAddress("k"), nil, []Tip{tip, base})
-			if len(nack.GetCausalChain()) != 0 {
-				t.Fatal("sender traversed history for a NACK")
+			if len(nack.GetTipDetails()) != 2 {
+				t.Fatalf("expected just the two advertised tips, got %v", nack.GetTipDetails())
 			}
 
 			local := newTxnTestEngine(bc)
@@ -614,7 +614,7 @@ func (e *Engine) nackCandidates(ptxn *pendingTxn, key string, details []*pb.Nack
 // A better hash grants priority, not victory. Without its resolution the
 // published transaction remains ambiguous, rather than reporting a false abort.
 func (e *Engine) evaluateNacks(ptxn *pendingTxn, nacks []*pb.NackNotify) (map[string]Tip, error) {
-	groups := e.groupNacks(nacks)
+	groups := groupNacks(nacks)
 
 	verdicts, err := e.responseVerdicts(groups)
 	if err != nil {

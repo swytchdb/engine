@@ -110,7 +110,7 @@ func TestIntegration_FetchBetweenNodes(t *testing.T) {
 		[]LogReader{lr0, lr1},
 	)
 
-	data, err := pms[1].Fetch(&pb.EffectRef{NodeId: 0, Offset: 200})
+	data, err := pms[1].FetchFromAnyForKey("", &pb.EffectRef{NodeId: 0, Offset: 200}, effects.PreferPeers)
 	if err != nil {
 		t.Fatalf("fetch failed: %v", err)
 	}
@@ -134,9 +134,9 @@ func TestIntegration_FetchFromAny(t *testing.T) {
 		[]LogReader{lr0, lr1},
 	)
 
-	data, err := pms[1].FetchFromAny(&pb.EffectRef{NodeId: 0, Offset: 999}, effects.PreferPeers)
+	data, err := pms[1].FetchFromAnyForKey("", &pb.EffectRef{NodeId: 0, Offset: 999}, effects.PreferPeers)
 	if err != nil {
-		t.Fatalf("FetchFromAny failed: %v", err)
+		t.Fatalf("FetchFromAnyForKey failed: %v", err)
 	}
 
 	if string(data) != "found-it" {

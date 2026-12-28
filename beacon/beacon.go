@@ -59,7 +59,7 @@ type membershipPeers interface {
 	PeerIDs() []cluster.NodeId
 	WaitForAnyPeer(context.Context) error
 	WaitForInitialConnections(context.Context) error
-	ReplicateTo(*pb.OffsetNotify, []byte, cluster.NodeId) ([]*pb.NackNotify, error)
+	ReplicateTo(*pb.OffsetNotify, cluster.NodeId) ([]*pb.NackNotify, error)
 	UpdateTopology(*cluster.ClusterConfig)
 }
 

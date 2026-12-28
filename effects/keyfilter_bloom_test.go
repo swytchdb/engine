@@ -36,7 +36,7 @@ import (
 // markPeerFiltered gives peer an empty bulk filter, so its absence evidence
 // counts.
 func markPeerFiltered(e *Engine, peer pb.NodeID) {
-	e.cachePeerBulk(peer, &peerBulk{bloom: &BloomChain{}})
+	e.CachePeerBloomFilter(peer, (&BloomChain{}).marshal(), 0)
 }
 
 func TestBloomChainHasNoFalseNegativesAcrossSegments(t *testing.T) {
@@ -253,114 +253,31 @@ func TestOwnFilterVersionAdvancesOnlyOnChange(t *testing.T) {
 			t.Fatalf("snapshot lacks %q", k)
 		}
 	}
-
-	// Both formats share the version while the cuckoo filter is kept.
-	if _, cv := e.OwnKeyFilterSnapshot(); cv != v3 {
-		t.Fatalf("cuckoo snapshot at version %d, bloom at %d", cv, v3)
-	}
 }
 
-// Until every member runs keyFilterBloomVersion the node keeps its keys in a
-// CuckooChain too; then it drops it for good, and the BloomChain still holds
-// every key.
-func TestOwnCuckooRetiredOnceEveryMemberIsCurrent(t *testing.T) {
-	bc := &versionBroadcaster{}
-	e := newTestEngine(bc)
-
-	e.ownFilterAdd(logicalAddress("before"))
-	e.ClusterVersionsChanged()
-
-	if data, _ := e.OwnKeyFilterSnapshot(); data == nil {
-		t.Fatal("dropped the cuckoo filter while a member's version is unknown")
-	}
-
-	bc.minimum = "1.7.9"
-
-	e.ClusterVersionsChanged()
-
-	data, ver := e.OwnKeyFilterSnapshot()
-	if data == nil {
-		t.Fatal("dropped the cuckoo filter while a member is older")
-	}
-
-	var chain CuckooChain
-	if err := chain.UnmarshalBinary(data); err != nil || !chain.MaybeContains(wireKey(logicalAddress("before"))) || ver == 0 {
-		t.Fatalf("cuckoo filter lacks a key: %v", err)
-	}
-
-	bc.minimum = keyFilterBloomVersion
-
-	e.ClusterVersionsChanged()
-
-	if data, ver := e.OwnKeyFilterSnapshot(); data != nil || ver != 0 {
-		t.Fatal("kept the cuckoo filter once every member is current")
-	}
-
-	e.ownFilterAdd(logicalAddress("after"))
-
-	if n := e.ownCuckoo.residentBytes(); n != 0 {
-		t.Fatalf("retired cuckoo filter still holds %d bytes", n)
-	}
-
-	bloom, _ := e.OwnBloomFilterSnapshot()
-
-	decoded, err := unmarshalBloomChain(bloom)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, k := range []string{"before", "after"} {
-		if !decoded.MaybeContains(wireKey(logicalAddress(k))) {
-			t.Fatalf("bloom filter lacks %q", k)
-		}
-	}
-
-	// It stays retired: a later, older member cannot bring it back.
-	bc.minimum = "1.7.9"
-
-	e.ClusterVersionsChanged()
-
-	if data, _ := e.OwnKeyFilterSnapshot(); data != nil {
-		t.Fatal("rebuilt a cuckoo filter that cannot hold the earlier keys")
-	}
-}
-
-// A peer in compatibility mode sends both formats at one version; the Bloom
-// filter wins whichever arrives first, and only a newer version replaces it.
-func TestPeerBloomFilterSupersedesCuckooAtSameVersion(t *testing.T) {
+func TestPeerBloomFilterOnlyAcceptsNewerVersions(t *testing.T) {
 	peer := newTestEngine(nil)
 	for _, k := range []string{"alpha", "beta"} {
 		peer.ownFilterAdd(logicalAddress(k))
 	}
 
 	bloom, ver := peer.OwnBloomFilterSnapshot()
-	cuckoo, cver := peer.OwnKeyFilterSnapshot()
-
-	if cver != ver {
-		t.Fatalf("formats at versions %d and %d", cver, ver)
-	}
-
 	local := newTestEngine(nil)
 	local.NotePeerConnected(2)
 
 	bulk := func() *peerBulk { return local.peerFilters.Load().find(2).bulk.Load() }
 
-	local.CachePeerFilter(2, cuckoo, ver)
-
-	if b := bulk(); b == nil || b.cuckoo == nil {
-		t.Fatal("cuckoo bulk not applied")
-	}
-
 	local.CachePeerBloomFilter(2, bloom, ver)
 
-	if b := bulk(); b.bloom == nil {
-		t.Fatal("bloom filter did not replace the same version's cuckoo filter")
+	first := bulk()
+	if first == nil || first.bloom == nil {
+		t.Fatal("missing peer filter")
 	}
 
-	local.CachePeerFilter(2, cuckoo, ver)
+	local.CachePeerBloomFilter(2, (&BloomChain{}).marshal(), ver)
 
-	if b := bulk(); b.bloom == nil {
-		t.Fatal("same-version cuckoo filter replaced the bloom filter")
+	if bulk() != first {
+		t.Fatal("replaced a filter at the same version")
 	}
 
 	for _, k := range []string{"alpha", "beta"} {
@@ -380,11 +297,11 @@ func TestPeerBloomFilterSupersedesCuckooAtSameVersion(t *testing.T) {
 	}
 
 	peer.ownFilterAdd(logicalAddress("gamma"))
-	newer, nver := peer.OwnKeyFilterSnapshot()
-	local.CachePeerFilter(2, newer, nver)
+	newer, nver := peer.OwnBloomFilterSnapshot()
+	local.CachePeerBloomFilter(2, newer, nver)
 
-	if b := bulk(); b.cuckoo == nil || b.ver != nver {
-		t.Fatal("a newer cuckoo filter did not replace an older bloom filter")
+	if b := bulk(); b.bloom == nil || b.ver != nver {
+		t.Fatal("a newer bloom filter did not replace the old one")
 	}
 
 	if !local.clusterMaybeHasKey(logicalAddress("gamma")) {

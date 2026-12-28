@@ -20,10 +20,10 @@ type countedAncestryReader struct {
 	calls atomic.Int32
 }
 
-func (r *countedAncestryReader) ReadAncestry(key string, root effects.Tip, send func(*pb.AncestryResponse) error) error {
+func (r *countedAncestryReader) ReadFrontier(key string, roots, acquired []effects.Tip, send func(*pb.AncestryResponse) error) error {
 	r.calls.Add(1)
 
-	return r.EngineLogReader.ReadAncestry(key, root, send)
+	return r.EngineLogReader.ReadFrontier(key, roots, acquired, send)
 }
 
 func ancestryTestEngine(t *testing.T) *effects.Engine {
@@ -93,7 +93,7 @@ func TestAncestryTransferHolderFallbackStreamingAndAbsence(t *testing.T) {
 	// First holder misses; the next serves multiple generations, crossing a
 	// snapshot. The unrelated fourth node must never be queried.
 	for _, root := range []uint64{130} {
-		if err := pms[0].FetchAncestry(t.Context(), keytrie.LogicalAddress("k"), effects.Tip{42, root}, []pb.NodeID{1, 2}, have, receive); err != nil {
+		if err := pms[0].FetchMissingAncestry(t.Context(), keytrie.LogicalAddress("k"), effects.Tip{42, root}, []pb.NodeID{1, 2}, nil, have, receive); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -110,7 +110,7 @@ func TestAncestryTransferHolderFallbackStreamingAndAbsence(t *testing.T) {
 	clear(local)
 	local[effects.Tip{42, 125}] = true
 
-	if err := pms[0].FetchAncestry(t.Context(), keytrie.LogicalAddress("k"), effects.Tip{42, 130}, []pb.NodeID{2}, have, receive); err != nil {
+	if err := pms[0].FetchMissingAncestry(t.Context(), keytrie.LogicalAddress("k"), effects.Tip{42, 130}, []pb.NodeID{2}, nil, have, receive); err != nil {
 		t.Fatal(err)
 	}
 
@@ -119,14 +119,14 @@ func TestAncestryTransferHolderFallbackStreamingAndAbsence(t *testing.T) {
 	}
 
 	missing := effects.Tip{42, 999}
-	if err := pms[0].FetchAncestry(t.Context(), keytrie.LogicalAddress("k"), missing, []pb.NodeID{1, 2}, have, receive); !errors.Is(err, effects.ErrEffectNotFound) {
+	if err := pms[0].FetchMissingAncestry(t.Context(), keytrie.LogicalAddress("k"), missing, []pb.NodeID{1, 2}, nil, have, receive); !errors.Is(err, effects.ErrEffectNotFound) {
 		t.Fatal(err)
 	}
 	// A missing response cannot hide an unavailable holder, including when
 	// the CDN also responds with a missing-blob error.
 	pms[0].SetCDNFetcher(&recordingCDN{err: effects.ErrCDNBlobMissing})
 
-	err := pms[0].FetchAncestry(t.Context(), keytrie.LogicalAddress("k"), missing, []pb.NodeID{99, 1}, have, receive)
+	err := pms[0].FetchMissingAncestry(t.Context(), keytrie.LogicalAddress("k"), missing, []pb.NodeID{99, 1}, nil, have, receive)
 	if err == nil || errors.Is(err, effects.ErrEffectNotFound) || errors.Is(err, effects.ErrCDNBlobMissing) {
 		t.Fatalf("unavailable holder masked: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestAncestryResidentReaderScopesBindAndReportsBoundary(t *testing.T) {
 
 	var records []*pb.AncestryResponse
 
-	err := NewEngineLogReader(e.EffectCache()).ReadAncestry(keytrie.LogicalAddress("k"), root, func(r *pb.AncestryResponse) error {
+	err := NewEngineLogReader(e.EffectCache()).ReadFrontier(keytrie.LogicalAddress("k"), []effects.Tip{root}, nil, func(r *pb.AncestryResponse) error {
 		records = append(records, r)
 
 		return nil
@@ -164,7 +164,7 @@ func TestAncestryResidentReaderScopesBindAndReportsBoundary(t *testing.T) {
 
 func TestAncestryStreamCancellationAndTruncation(t *testing.T) {
 	tls := generateTestTLSConfig(t)
-	tls.NextProtos = []string{"swytch-cluster"}
+	tls.NextProtos = []string{clusterALPN}
 
 	listener, err := quic.ListenAddr("127.0.0.1:0", tls, clusterQUICConfig())
 	if err != nil {

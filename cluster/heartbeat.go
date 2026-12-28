@@ -36,18 +36,11 @@ import (
 	"github.com/swytchdb/engine/effects"
 )
 
-// Packet type prefixes for the UDP fast-path protocol.
-// 0x01 (heartbeat) and 0x02 (heartbeat ACK) were the legacy fixed-size
-// liveness packets, replaced by PacketTypeClockTick; reserved to avoid reuse.
+// Packet type prefixes. Retired packet numbers remain unassigned.
 const (
 	PacketTypeNotify      byte = 0x03
 	PacketTypeNotifyACK   byte = 0x04
-	PacketTypeNack        byte = 0x05
 	PacketTypeClockTick   byte = 0x06
-	PacketTypeKeyFilter   byte = 0x07
-	PacketTypeNodeVersion byte = 0x08
-	// PacketTypeBloomFilter carries a node's BloomChain key filter. Nodes
-	// older than the BloomChain drop it as an unknown packet type.
 	PacketTypeBloomFilter byte = 0x09
 )
 
@@ -60,9 +53,6 @@ const (
 	livenessCheckCeil  = 500 * time.Millisecond
 
 	clockTickVersion byte = 3
-
-	counterTickHeaderSize = 52
-	legacyTickHeaderSize  = 36
 
 	// tickHeaderSize = type(1) + version(1) + nodeID(8) + seq(8) +
 	// wallClock(8) + jumpNs(8) + count(2) + effect counters(16) + history echo(16).
@@ -100,10 +90,6 @@ type ObservedTick struct {
 // event. The implicit edge to the node's previous tick is Seq−1; the
 // cross-node edges are the Observed entries. See docs/design/clock.md.
 type ClockTick struct {
-	// Received wire version, used to select a compatible reply format.
-	// Zero denotes a locally constructed tick using the current version.
-	version byte
-
 	NodeID    NodeId
 	Seq       uint64
 	WallClock int64 // sender's wall clock, ns since epoch
@@ -229,7 +215,6 @@ func (hm *HeartbeatManager) SendTickTo(peerID NodeId) {
 
 	if ph := hm.healthTable.Get(peerID); ph != nil {
 		tick.MyCount, tick.YourCount, tick.History = hm.progress(peerID, ph)
-		tick.version = byte(ph.tickVersion.Load())
 	}
 
 	if err := hm.sendFunc(peerID, MarshalClockTick(tick)); err != nil {
@@ -272,12 +257,6 @@ func (hm *HeartbeatManager) ProcessInboundTick(peerID NodeId, tick *ClockTick) {
 	now := time.Now()
 
 	ph := hm.healthTable.GetOrCreate(peerID)
-	for old := ph.tickVersion.Load(); uint32(tick.version) > old; old = ph.tickVersion.Load() {
-		if ph.tickVersion.CompareAndSwap(old, uint32(tick.version)) {
-			break
-		}
-	}
-
 	advanceEffectCounter(&ph.peerSent, tick.MyCount)
 	advanceEffectCounter(&ph.peerProcessed, tick.YourCount)
 	RecordClockTickReceived(peerID)
@@ -487,7 +466,6 @@ func (hm *HeartbeatManager) sendTick() {
 		if ph := hm.healthTable.Get(peerID); ph != nil {
 			my, your, echo := hm.progress(peerID, ph)
 			putProgress(peerPacket, my, your, echo)
-			peerPacket = tickForVersion(peerPacket, byte(ph.tickVersion.Load()))
 		}
 
 		if err := hm.sendFunc(peerID, peerPacket); err != nil {
@@ -618,7 +596,7 @@ func MarshalClockTick(tick *ClockTick) []byte {
 		off += observedTickSize
 	}
 
-	return tickForVersion(buf, tick.version)
+	return buf
 }
 
 func putProgress(buf []byte, my, your uint64, echo effects.HistoryTick) {
@@ -628,71 +606,37 @@ func putProgress(buf []byte, my, your uint64, echo effects.HistoryTick) {
 	binary.LittleEndian.PutUint64(buf[60:68], uint64(echo.Wall))
 }
 
-// Older peers retain their original packet layout. They supply no safe
-// temporal echo, so they cannot advance reclamation until upgraded.
-func tickForVersion(packet []byte, version byte) []byte {
-	size := counterTickHeaderSize
-
-	switch version {
-	case 1:
-		size = legacyTickHeaderSize
-	case 2:
-	default:
-		return packet
-	}
-
-	packet[1] = version
-	copy(packet[size:], packet[tickHeaderSize:])
-
-	return packet[:len(packet)-(tickHeaderSize-size)]
-}
-
 // ParseClockTick parses a clock tick plaintext body (already Noise-decrypted).
 func ParseClockTick(body []byte) (*ClockTick, error) {
-	if len(body) < legacyTickHeaderSize {
-		return nil, fmt.Errorf("clock tick too short: %d < %d", len(body), legacyTickHeaderSize)
+	if len(body) < tickHeaderSize {
+		return nil, fmt.Errorf("clock tick too short: %d < %d", len(body), tickHeaderSize)
 	}
 
-	if body[1] > clockTickVersion || body[1] == 0 {
+	if body[1] != clockTickVersion {
 		return nil, fmt.Errorf("unsupported clock tick version: %d", body[1])
 	}
 
-	headerSize := tickHeaderSize
-
-	switch body[1] {
-	case 1:
-		headerSize = legacyTickHeaderSize
-	case 2:
-		headerSize = counterTickHeaderSize
-	}
-
 	count := int(binary.LittleEndian.Uint16(body[34:36]))
-	if want := headerSize + count*observedTickSize; len(body) != want {
+	if want := tickHeaderSize + count*observedTickSize; len(body) != want {
 		return nil, fmt.Errorf("clock tick length %d does not match %d observations (want %d)",
 			len(body), count, want)
 	}
 
 	tick := &ClockTick{
-		version:   body[1],
 		NodeID:    NodeId(binary.LittleEndian.Uint64(body[2:10])),
 		Seq:       binary.LittleEndian.Uint64(body[10:18]),
 		WallClock: int64(binary.LittleEndian.Uint64(body[18:26])),
 		JumpNs:    int64(binary.LittleEndian.Uint64(body[26:34])),
 	}
-	if body[1] >= 3 {
-		tick.History.Seq = binary.LittleEndian.Uint64(body[52:60])
-		tick.History.Wall = int64(binary.LittleEndian.Uint64(body[60:68]))
-	}
-
-	if body[1] >= 2 {
-		tick.MyCount = binary.LittleEndian.Uint64(body[36:44])
-		tick.YourCount = binary.LittleEndian.Uint64(body[44:52])
-	}
+	tick.MyCount = binary.LittleEndian.Uint64(body[36:44])
+	tick.YourCount = binary.LittleEndian.Uint64(body[44:52])
+	tick.History.Seq = binary.LittleEndian.Uint64(body[52:60])
+	tick.History.Wall = int64(binary.LittleEndian.Uint64(body[60:68]))
 
 	if count > 0 {
 		tick.Observed = make([]ObservedTick, count)
 
-		off := headerSize
+		off := tickHeaderSize
 		for i := range tick.Observed {
 			tick.Observed[i] = ObservedTick{
 				NodeID:     NodeId(binary.LittleEndian.Uint64(body[off : off+8])),

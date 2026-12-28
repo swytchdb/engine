@@ -17,7 +17,7 @@ func TestStateBearingVerdictPublication(t *testing.T) {
 		historicalTestWrite(t, e, map[string]string{"k": "before"}, false)
 	}
 
-	b := &batchBroadcaster{version: "dev"}
+	b := &batchBroadcaster{}
 	b.peerIDs = []pb.NodeID{77}
 	b.allRegionPeersReachable = true
 	e.SetBroadcaster(b)
@@ -115,7 +115,10 @@ func TestStateBearingVerdictFork(t *testing.T) {
 	}
 
 	outstanding := &pb.SubscriberSet{NodeIds: []uint64{77}}
-	if err := e.emitVerdict(key, map[string]pb.Verdict{id: pb.Verdict_WON}, nil, outstanding, true); err != nil {
+	decisions := map[string]pb.Verdict{id: pb.Verdict_WON}
+
+	view := e.verdictView([]string{key}, &pb.SnapshotEffect{TxnVerdicts: decisions, OutstandingSubscribers: outstanding})
+	if err := e.publishVerdict(key, decisions, outstanding, view, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -202,7 +205,12 @@ func (b *inspectVerdictBatch) stateAtBind(bind *pb.OffsetNotify) (*pb.ReducedEff
 	return view.materializeVerdict(key), nil
 }
 
-func (b *inspectVerdictBatch) ReplicateTransaction(bind *pb.OffsetNotify, body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *inspectVerdictBatch) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	bind, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	state, err := b.stateAtBind(bind)
 	if err != nil {
 		return nil, err
@@ -210,7 +218,7 @@ func (b *inspectVerdictBatch) ReplicateTransaction(bind *pb.OffsetNotify, body [
 
 	b.checked = state == nil
 
-	return b.batchBroadcaster.ReplicateTransaction(bind, body, records, target)
+	return b.batchBroadcaster.ReplicateTransaction(body, records, target)
 }
 
 func TestStateBearingVerdictPendingBind(t *testing.T) {
@@ -220,7 +228,7 @@ func TestStateBearingVerdictPendingBind(t *testing.T) {
 	preSubscribe(e, "k")
 	historicalTestWrite(t, e, map[string]string{"k": "before"}, false)
 	b := &inspectVerdictBatch{engine: e}
-	b.version = "dev"
+
 	b.peerIDs = []pb.NodeID{77}
 	b.allRegionPeersReachable = true
 	e.SetBroadcaster(b)

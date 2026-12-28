@@ -287,7 +287,7 @@ func TestSubscriptionPendingRestart(t *testing.T) {
 	}
 
 	e = durableTestEngine(t, dir)
-	g := &gatedBootstrapBroadcaster{peerIDs: []pb.NodeID{2}, allRegionPeersReachable: true, gates: [2]chan struct{}{make(chan struct{}), make(chan struct{})}}
+	g := &gatedBootstrapBroadcaster{peerIDs: []pb.NodeID{2}, allRegionPeersReachable: true, gate: make(chan struct{})}
 	e.SetBroadcaster(g)
 	before := e.nextOff.Load()
 
@@ -296,9 +296,7 @@ func TestSubscriptionPendingRestart(t *testing.T) {
 		go func() { done <- e.ensureSubscribedBlocking(k) }()
 	}
 
-	for _, gate := range g.gates {
-		close(gate)
-	}
+	close(g.gate)
 
 	for range cap(done) {
 		if err := <-done; err != nil {
@@ -307,7 +305,7 @@ func TestSubscriptionPendingRestart(t *testing.T) {
 	}
 
 	state, ok = e.subscriptions.Load(k)
-	if !ok || state.announcement != nil || g.rounds.Load() != 2 || before != e.nextOff.Load() {
+	if !ok || state.announcement != nil || g.rounds.Load() != 1 || before != e.nextOff.Load() {
 		t.Fatalf("discovery incomplete or duplicated: subscribed=%v rounds=%d", ok, g.rounds.Load())
 	}
 }

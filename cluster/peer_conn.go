@@ -128,16 +128,7 @@ func (pc *PeerConn) Stop() {
 	}
 }
 
-// Fetch opens a short-lived QUIC stream to request effect data from this peer.
-func (pc *PeerConn) Fetch(ctx context.Context, offset *pb.EffectRef) ([]byte, error) {
-	return fetchOverConn(ctx, pc.GetQuicConn(), &pb.FetchRequest{Ref: offset})
-}
-
-// fetchOverConn runs the fetch request/response protocol on an already-open
-// QUIC connection. Shared by PeerConn.Fetch (a connection we dialed) and the
-// PeerManager's inbound-connection fallback, so a peer we only have an inbound
-// connection to is still a valid fetch source — symmetric with the send path,
-// which already falls back to inboundConns in the notify transport.
+// fetchOverConn uses either a dialed or an accepted connection.
 func fetchOverConn(ctx context.Context, conn *quic.Conn, req *pb.FetchRequest) ([]byte, error) {
 	if conn == nil {
 		return nil, ErrPeerUnavailable
@@ -264,7 +255,7 @@ func (pc *PeerConn) dial(ctx context.Context) error {
 	// fall back to Noise-layer identity verification otherwise.
 	tlsCfg = tlsCfg.Clone()
 
-	tlsCfg.NextProtos = []string{"swytch-cluster"}
+	tlsCfg.NextProtos = []string{clusterALPN}
 	if tlsCfg.RootCAs == nil {
 		tlsCfg.InsecureSkipVerify = true
 	}

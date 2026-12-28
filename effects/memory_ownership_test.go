@@ -98,7 +98,7 @@ func TestMemoryClusterFiltersHaveIndependentBudget(t *testing.T) {
 		e.peerFilterAdd(pb.NodeID(123), logicalAddress(key))
 	}
 
-	e.OwnKeyFilterSnapshot()
+	e.OwnBloomFilterSnapshot()
 
 	after := e.MemoryStats()
 	if after.ResidentBytes != before.ResidentBytes {

@@ -21,9 +21,12 @@ type reorderedBatches struct {
 	intervene bool
 }
 
-func (b *reorderedBatches) MinimumVersion() string { return "1.8.0" }
+func (b *reorderedBatches) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	n, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
 
-func (b *reorderedBatches) ReplicateTransaction(n *pb.OffsetNotify, _ []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
 	peer := b.net.engines[target]
 
 	deliver := func() ([]*pb.NackNotify, error) { return peer.HandleTransaction(n, batchReceiver(records, nil)) }

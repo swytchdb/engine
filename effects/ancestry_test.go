@@ -14,13 +14,28 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 )
 
+// A single-record fixture serves just the requested vertex. Further
+// dependencies are separate requests so the fixture can fault each one.
+func fetchTestRecord(ctx context.Context, b Broadcaster, key string, root Tip, receive func(Tip, []byte, bool) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	data, err := b.FetchFromAnyForKey(key, toPbRef(root), PreferPeers)
+	if err != nil {
+		return err
+	}
+
+	return receive(root, data, false)
+}
+
 type ancestryBroadcaster struct {
 	mockBroadcaster
 
 	load func(string, Tip, []pb.NodeID, func(Tip) bool, func(Tip, []byte, bool) error) error
 }
 
-func (b *ancestryBroadcaster) FetchAncestry(_ context.Context, key string, root Tip, peers []pb.NodeID, have func(Tip) bool, receive func(Tip, []byte, bool) error) error {
+func (b *ancestryBroadcaster) FetchMissingAncestry(_ context.Context, key string, root Tip, peers []pb.NodeID, _ []Tip, have func(Tip) bool, receive func(Tip, []byte, bool) error) error {
 	return b.load(key, root, peers, have, receive)
 }
 
@@ -88,7 +103,7 @@ type waitingAncestry struct {
 	calls atomic.Int32
 }
 
-func (b *waitingAncestry) FetchAncestry(ctx context.Context, _ string, _ Tip, _ []pb.NodeID, _ func(Tip) bool, _ func(Tip, []byte, bool) error) error {
+func (b *waitingAncestry) FetchMissingAncestry(ctx context.Context, _ string, _ Tip, _ []pb.NodeID, _ []Tip, _ func(Tip) bool, _ func(Tip, []byte, bool) error) error {
 	b.calls.Add(1)
 	<-ctx.Done()
 
@@ -96,7 +111,7 @@ func (b *waitingAncestry) FetchAncestry(ctx context.Context, _ string, _ Tip, _ 
 }
 
 func TestAncestryIncomingBindAcrossKeys(t *testing.T) {
-	_, batch := captureTransactionBatch(t, "dev", 2)
+	_, batch := captureTransactionBatch(t, 2)
 	root := r(batch.bind.GetOrigin())
 
 	for _, first := range []string{"batch", "download"} {

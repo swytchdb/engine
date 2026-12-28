@@ -653,11 +653,6 @@ func (e *Engine) classifyNackWithOrder(order *nackOrder, ptxn *pendingTxn, key s
 		return false, "", nil
 	}
 
-	// Transactional effect without a bind: in-progress, not yet competing
-	if detail.GetIsTransactional() {
-		return false, "", nil
-	}
-
 	// Mixing transactional and non-transactional operations has no isolation
 	// guarantee. An unordered ordinary write does not defeat a published bind:
 	// reconstruction cannot derive that transaction loss from competing binds.

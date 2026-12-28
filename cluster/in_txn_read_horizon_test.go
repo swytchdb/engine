@@ -24,6 +24,7 @@
 package cluster
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -31,6 +32,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
@@ -59,14 +62,9 @@ import (
 type gatedPairedBus struct {
 	mu       sync.Mutex
 	engines  map[pb.NodeID]*effects.Engine
-	hold     map[pb.NodeID]bool           // hold snapshot deliveries to this peer
-	heldSnap map[pb.NodeID][]heldSnapshot // buffered (notify, data) per target
+	hold     map[pb.NodeID]bool               // hold snapshot deliveries to this peer
+	heldSnap map[pb.NodeID][]*pb.OffsetNotify // buffered notifications per target
 	t        *testing.T
-}
-
-type heldSnapshot struct {
-	notify *pb.OffsetNotify
-	data   []byte
 }
 
 func newGatedPairedBus(t *testing.T) *gatedPairedBus {
@@ -75,7 +73,7 @@ func newGatedPairedBus(t *testing.T) *gatedPairedBus {
 	return &gatedPairedBus{
 		engines:  make(map[pb.NodeID]*effects.Engine),
 		hold:     make(map[pb.NodeID]bool),
-		heldSnap: make(map[pb.NodeID][]heldSnapshot),
+		heldSnap: make(map[pb.NodeID][]*pb.OffsetNotify),
 		t:        t,
 	}
 }
@@ -109,7 +107,7 @@ func (b *gatedPairedBus) releaseHeldSnapshots(target pb.NodeID) {
 	}
 
 	for _, h := range held {
-		if _, err := dest.HandleRemote(h.notify); err != nil {
+		if _, err := dest.HandleRemote(h); err != nil {
 			slog.Warn("gatedPairedBus: HandleRemote on released snapshot failed",
 				"target", target, "error", err)
 		}
@@ -119,7 +117,7 @@ func (b *gatedPairedBus) releaseHeldSnapshots(target pb.NodeID) {
 // deliver routes a notify to `target`. Snapshot effects with a non-empty
 // TxnVerdicts map are subject to the hold gate; everything else goes
 // straight through.
-func (b *gatedPairedBus) deliver(target pb.NodeID, notify *pb.OffsetNotify, wireData []byte) ([]*pb.NackNotify, error) {
+func (b *gatedPairedBus) deliver(target pb.NodeID, notify *pb.OffsetNotify) ([]*pb.NackNotify, error) {
 	b.mu.Lock()
 
 	dest, ok := b.engines[target]
@@ -133,7 +131,7 @@ func (b *gatedPairedBus) deliver(target pb.NodeID, notify *pb.OffsetNotify, wire
 	// peek into the wire payload — notify.EffectData carries the
 	// [4-byte LE keyLen][key][protoData] tuple BuildOffsetNotify produced.
 	if shouldHold(notify, b.hold[target]) {
-		b.heldSnap[target] = append(b.heldSnap[target], heldSnapshot{notify: notify, data: wireData})
+		b.heldSnap[target] = append(b.heldSnap[target], notify)
 		slog.Debug("gatedPairedBus: holding snapshot delivery",
 			"target", target, "origin", notify.GetOrigin())
 		b.mu.Unlock()
@@ -202,76 +200,88 @@ func newGatedBroadcaster(bus *gatedPairedBus, self, peer pb.NodeID) *gatedBroadc
 }
 
 func (g *gatedBroadcaster) Broadcast(notify *pb.OffsetNotify) {
-	_, _ = g.bus.deliver(g.peer, notify, notify.GetEffectData())
+	_, _ = g.bus.deliver(g.peer, notify)
 }
 
-func (g *gatedBroadcaster) BroadcastWithData(notify *pb.OffsetNotify, _ []byte) {
-	// Notify already embeds EffectData via BuildOffsetNotify; the
-	// explicit data argument is the unwrapped proto bytes (a duplicate
-	// the peer can reconstruct from notify.EffectData). Routing through
-	// the wire-format payload keeps the receive path identical to the
-	// production transport.
-	_, _ = g.bus.deliver(g.peer, notify, notify.GetEffectData())
+func (g *gatedBroadcaster) BroadcastVerdict(notify *pb.OffsetNotify) {
+	g.Broadcast(notify)
 }
 
-func (g *gatedBroadcaster) Replicate(notify *pb.OffsetNotify, _ []byte) error {
-	_, err := g.bus.deliver(g.peer, notify, notify.GetEffectData())
+func (g *gatedBroadcaster) ReplicateAsync(notify *pb.OffsetNotify) func() error {
+	_, err := g.bus.deliver(g.peer, notify)
 
-	return err
+	return func() error { return err }
 }
 
-func (g *gatedBroadcaster) ReplicateMarshalled(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	return g.ReplicateTo(notify, notify.GetEffectData(), target)
+func (g *gatedBroadcaster) ReplicateTo(notify *pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	return g.bus.deliver(target, notify)
 }
 
-func (g *gatedBroadcaster) ReplicateTo(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	return g.bus.deliver(target, notify, notify.GetEffectData())
-}
-
-func (g *gatedBroadcaster) SendNack(_ *pb.NackNotify, _ pb.NodeID) {
-	// No-op: the in-process bus delivers NACKs synchronously as the
-	// ReplicateTo return value. An async SendNack path isn't exercised
-	// here.
-}
-
-func (g *gatedBroadcaster) FetchFromAny(ref *pb.EffectRef, _ effects.FetchHint) ([]byte, error) {
+func (g *gatedBroadcaster) destination(id pb.NodeID) *effects.Engine {
 	g.bus.mu.Lock()
-	peer, ok := g.bus.engines[g.peer]
-	g.bus.mu.Unlock()
+	defer g.bus.mu.Unlock()
 
-	if !ok {
-		return nil, fmt.Errorf("gatedBroadcaster: peer %v not registered", g.peer)
-	}
+	return g.bus.engines[id]
+}
 
-	cache := peer.EffectCache()
-	if cache == nil {
-		return nil, fmt.Errorf("gatedBroadcaster: peer %v has no effect cache", g.peer)
-	}
-
-	eff, ok := cache.Get(effects.Tip{ref.GetNodeId(), ref.GetOffset()})
-	if !ok {
-		return nil, fmt.Errorf("gatedBroadcaster: peer %v missing effect %+v", g.peer, ref)
-	}
-
-	data, err := effects.MarshalEffect(eff)
-	if err != nil {
+func (g *gatedBroadcaster) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	n := new(pb.OffsetNotify)
+	if err := proto.Unmarshal(body, n); err != nil {
 		return nil, err
 	}
-	// Wire format: [4-byte LE keyLen][key][protoData]
-	keyBytes := eff.GetKey()
-	wire := make([]byte, 4+len(keyBytes)+len(data))
-	wire[0] = byte(len(keyBytes))
-	wire[1] = byte(len(keyBytes) >> 8)
-	wire[2] = byte(len(keyBytes) >> 16)
-	wire[3] = byte(len(keyBytes) >> 24)
-	copy(wire[4:4+len(keyBytes)], keyBytes)
-	copy(wire[4+len(keyBytes):], data)
 
-	return wire, nil
+	return g.destination(target).HandleTransaction(n, func(accept func(*pb.FetchResponse) error) error {
+		for _, record := range records {
+			if err := accept(&pb.FetchResponse{Ref: record.GetOrigin(), EffectData: record.GetEffectData()}); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
 }
 
-func (g *gatedBroadcaster) Fetch(ref *pb.EffectRef) ([]byte, error) {
-	return g.FetchFromAny(ref, effects.PreferPeers)
+func (g *gatedBroadcaster) FetchFromAnyForKey(key string, ref *pb.EffectRef, _ effects.FetchHint) ([]byte, error) {
+	return NewEngineLogReader(g.destination(g.peer).EffectCache()).ReadEffectForKey(key, ref)
+}
+
+func (g *gatedBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify, peer NodeId, history bool, have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error) (*pb.NackNotify, error) {
+	dest := g.destination(peer)
+
+	var reply *pb.NackNotify
+
+	req := &pb.AncestryRequest{Key: []byte(key), Subscription: n, IncludeHistory: history}
+	err := serveAncestry(req, NewEngineLogReader(dest.EffectCache()), NewEngineEffectHandler(dest), func(r *pb.AncestryResponse) error {
+		if r.GetSubscription() != nil {
+			reply = r.GetSubscription()
+
+			return nil
+		}
+
+		tip := effects.Tip{r.GetRef().GetNodeId(), r.GetRef().GetOffset()}
+		if have(tip) && !r.GetIsRoot() {
+			return nil
+		}
+
+		return receive(tip, r.GetEffectData(), r.GetIsRoot())
+	})
+
+	return reply, err
+}
+
+func (g *gatedBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root effects.Tip, _ []NodeId, acquired []effects.Tip, have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error) error {
+	return NewEngineLogReader(g.destination(g.peer).EffectCache()).ReadFrontier(key, []effects.Tip{root}, acquired, func(r *pb.AncestryResponse) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		tip := effects.Tip{r.GetRef().GetNodeId(), r.GetRef().GetOffset()}
+		if have(tip) && !r.GetIsRoot() {
+			return nil
+		}
+
+		return receive(tip, r.GetEffectData(), r.GetIsRoot())
+	})
 }
 
 func (g *gatedBroadcaster) PeerIDs() []pb.NodeID          { return g.peers }
@@ -376,7 +386,7 @@ func replayHorizon(t *testing.T, mode string) {
 
 	// Wait briefly for the baseline broadcast to settle on B (B was the
 	// peer in A's broadcaster but A's flush is non-transactional, so the
-	// data effect went through BroadcastWithData which is synchronous in
+	// data effect went through Broadcast which is synchronous in
 	// our bus).
 	var baseIDs []string
 

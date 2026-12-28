@@ -50,7 +50,9 @@ func TestAdmissionHonorsReadBind(t *testing.T) {
 					}
 				}
 				observation := Tip{7, 100}
-				receive(observation, &pb.Effect{Key: []byte("k"), TxnId: "reader", Deps: toPbRefs([]Tip{base}), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}})
+
+				record := &pb.Effect{Key: []byte("k"), NodeId: observation[0], Hlc: sTs(100), ForkChoiceHash: ComputeForkChoiceHash(7, sTs(100)), TxnId: "reader", Deps: toPbRefs([]Tip{base}), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}}
+				defer pinTestRecord(t, e, observation, record)()
 
 				writer := e.NewContext()
 				writer.BeginTx()

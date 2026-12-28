@@ -24,6 +24,7 @@
 package effects
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -42,26 +43,18 @@ import (
 // --- mock broadcaster ---
 
 type mockBroadcaster struct {
-	mu               sync.Mutex
-	broadcasts       []*pb.OffsetNotify
-	replicates       []*pb.OffsetNotify
-	replicateErr     error
-	replicateToPeers []pb.NodeID // tracked ReplicateTo calls
-	peerIDs          []pb.NodeID
-	nackResponses    map[pb.NodeID]*pb.NackNotify // per-peer ReplicateTo NACK responses
-	sentNacks        []*pb.NackNotify
-	// nackTarget: if set, ReplicateTo sends an empty NACK to this engine
-	// for the key in the notify, simulating the full bootstrap protocol.
-	nackTarget *Engine
-
+	mu                      sync.Mutex
+	broadcasts              []*pb.OffsetNotify
+	replicates              []*pb.OffsetNotify
+	replicateErr            error
+	replicateToPeers        []pb.NodeID // tracked ReplicateTo calls
+	peerIDs                 []pb.NodeID
+	nackResponses           map[pb.NodeID]*pb.NackNotify // per-peer ReplicateTo NACK responses
 	allRegionPeersReachable bool
 }
 
-func (m *mockBroadcaster) BroadcastWithData(notify *pb.OffsetNotify, effectData []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.broadcasts = append(m.broadcasts, notify)
+func (m *mockBroadcaster) BroadcastVerdict(notify *pb.OffsetNotify) {
+	m.Broadcast(notify)
 }
 
 func (m *mockBroadcaster) Broadcast(notify *pb.OffsetNotify) {
@@ -71,20 +64,41 @@ func (m *mockBroadcaster) Broadcast(notify *pb.OffsetNotify) {
 	m.broadcasts = append(m.broadcasts, notify)
 }
 
-func (m *mockBroadcaster) Replicate(notify *pb.OffsetNotify, wireData []byte) error {
+func (m *mockBroadcaster) ReplicateAsync(notify *pb.OffsetNotify) func() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.replicates = append(m.replicates, notify)
 
-	return m.replicateErr
+	err := m.replicateErr
+
+	return func() error { return err }
 }
 
-func (m *mockBroadcaster) ReplicateMarshalled(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	return m.ReplicateTo(notify, notify.GetEffectData(), target)
+func (m *mockBroadcaster) ReplicateTransaction(body []byte, _ []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	n, err := decodeTestBind(body)
+	if err != nil {
+		return nil, err
+	}
+
+	return m.ReplicateTo(n, target)
 }
 
-func (m *mockBroadcaster) ReplicateTo(notify *pb.OffsetNotify, wireData []byte, targetNodeID pb.NodeID) ([]*pb.NackNotify, error) {
+func (m *mockBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify, peer pb.NodeID, _ bool,
+	_ func(Tip) bool, _ func(Tip, []byte, bool) error,
+) (*pb.NackNotify, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.replicateToPeers = append(m.replicateToPeers, peer)
+	if nack := m.nackResponses[peer]; nack != nil {
+		return nack, m.replicateErr
+	}
+
+	return &pb.NackNotify{Key: []byte(key), NotSubscribed: true}, m.replicateErr
+}
+
+func (m *mockBroadcaster) ReplicateTo(notify *pb.OffsetNotify, targetNodeID pb.NodeID) ([]*pb.NackNotify, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -100,34 +114,23 @@ func (m *mockBroadcaster) ReplicateTo(notify *pb.OffsetNotify, wireData []byte, 
 			return nil, m.replicateErr
 		}
 	}
-	// Simulate the bootstrap protocol: send an empty NACK back through
-	// the engine's HandleNack so subscription bootstrapping completes.
-	if m.nackTarget != nil && len(notify.GetKey()) != 0 {
-		_ = m.nackTarget.HandleNack(&pb.NackNotify{Key: notify.GetKey()})
-	}
 
 	return nil, m.replicateErr
 }
 
-func (m *mockBroadcaster) SendNack(nack *pb.NackNotify, targetNodeID pb.NodeID) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.sentNacks = append(m.sentNacks, nack)
+func (*mockBroadcaster) FetchFromAnyForKey(string, *pb.EffectRef, FetchHint) ([]byte, error) {
+	return nil, ErrEffectNotFound
 }
 
-func (m *mockBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
-	return nil, nil
+func (*mockBroadcaster) FetchMissingAncestry(context.Context, string, Tip, []pb.NodeID, []Tip, func(Tip) bool, func(Tip, []byte, bool) error) error {
+	return ErrEffectNotFound
 }
 
-func (m *mockBroadcaster) Fetch(ref *pb.EffectRef) ([]byte, error) {
-	return nil, nil
-}
 func (m *mockBroadcaster) PeerIDs() []pb.NodeID          { return m.peerIDs }
 func (m *mockBroadcaster) AllRegionPeersReachable() bool { return m.allRegionPeersReachable }
 func (m *mockBroadcaster) InMajorityPartition() bool     { return m.allRegionPeersReachable }
 
-// broadcastCount returns the number of BroadcastWithData/Broadcast calls,
+// broadcastCount returns the number of Broadcast/BroadcastVerdict calls,
 // safe to read while the async subscription announce goroutine is in flight.
 func (m *mockBroadcaster) broadcastCount() int {
 	m.mu.Lock()
@@ -334,7 +337,7 @@ func TestFlushSafeMode(t *testing.T) {
 	}
 
 	if len(bc.broadcasts) != 0 {
-		t.Fatal("should not call BroadcastWithData in safe mode")
+		t.Fatal("should not call Broadcast in safe mode")
 	}
 }
 
@@ -458,7 +461,7 @@ func TestFlushUnsafeMode(t *testing.T) {
 	}
 
 	if len(bc.broadcasts) != 1 {
-		t.Fatalf("expected 1 BroadcastWithData call, got %d", len(bc.broadcasts))
+		t.Fatalf("expected 1 Broadcast call, got %d", len(bc.broadcasts))
 	}
 
 	if len(bc.replicates) != 0 {
@@ -763,11 +766,10 @@ type txnMockBroadcaster struct {
 	replicateToCalls   []pb.NodeID // node IDs called
 }
 
-func (m *txnMockBroadcaster) ReplicateMarshalled(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	return m.ReplicateTo(notify, notify.GetEffectData(), target)
-}
+func (m *txnMockBroadcaster) ReplicateTransaction(_ []byte, _ []*pb.OffsetNotify, targetNodeID pb.NodeID) ([]*pb.NackNotify, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
-func (m *txnMockBroadcaster) ReplicateTo(notify *pb.OffsetNotify, wireData []byte, targetNodeID pb.NodeID) ([]*pb.NackNotify, error) {
 	m.replicateToCalls = append(m.replicateToCalls, targetNodeID)
 	if m.replicateToErr != nil {
 		return nil, m.replicateToErr
@@ -882,13 +884,11 @@ func TestFlushTx_NonTransactionalNack_Commits(t *testing.T) {
 	bc := &txnMockBroadcaster{
 		replicateToResults: map[pb.NodeID]*pb.NackNotify{
 			99: {
-				Key: []byte("k"),
+				Key: []byte(logicalAddress("k")),
 				TipDetails: []*pb.NackTipDetail{
 					{
-						Ref:        &pb.EffectRef{NodeId: 0, Offset: 700},
-						Hlc:        timestamppb.New(time.Unix(0, 150)),
-						IsData:     true,
-						Collection: pb.CollectionKind_SCALAR,
+						Ref:    &pb.EffectRef{NodeId: 0, Offset: 700},
+						IsData: true,
 					},
 				},
 			},
@@ -930,11 +930,10 @@ func TestFlushTx_FakeConflict_Commits(t *testing.T) {
 	bc := &txnMockBroadcaster{
 		replicateToResults: map[pb.NodeID]*pb.NackNotify{
 			99: {
-				Key: []byte("k"),
+				Key: []byte(logicalAddress("k")),
 				TipDetails: []*pb.NackTipDetail{
 					{
 						Ref:    &pb.EffectRef{NodeId: 0, Offset: 700},
-						Hlc:    timestamppb.New(time.Unix(0, 150)),
 						IsData: false, // MetaEffect — commutative, not a real conflict
 						IsBind: false,
 					},
@@ -1023,19 +1022,12 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	bc := &txnMockBroadcaster{
 		replicateToResults: map[pb.NodeID]*pb.NackNotify{
 			peerNodeID: {
-				Key: []byte(sharedKey),
+				Key: []byte(logicalAddress(sharedKey)),
 				TipDetails: []*pb.NackTipDetail{
 					{
 						Ref:                toPbRef(loserBindOffset),
-						Hlc:                timestamppb.New(time.Unix(0, 50)),
 						IsBind:             true,
-						IsTransactional:    true,
-						BindHlc:            timestamppb.New(time.Unix(0, 50)),
-						BindNodeId:         uint64(loserNodeID),
 						BindForkChoiceHash: loserHash,
-						BindConsumedTips: []*pb.KeyConsumedTips{
-							{Key: []byte(sharedKey), ConsumedTips: []*pb.EffectRef{}},
-						},
 					},
 				},
 			},
@@ -1152,9 +1144,11 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 			t.Fatalf("verdict on %q has dependencies %v, want defeated bind %v", loserOnlyKey, deps, loserBindOffset)
 		}
 
-		derived, err := e.proofVerdicts(tip, eff)
+		derived := make(verdictMap)
+
+		err := e.harvestProofVerdicts(tip, eff, derived)
 		if err != nil || derived[loserTxnID].verdict != pb.Verdict_LOST {
-			t.Fatalf("loser-only proof: verdicts=%v error=%v", derived, err)
+			t.Fatalf("loser-only snapshot: verdicts=%v error=%v", derived, err)
 		}
 
 		if !proto.Equal(snap.GetOutstandingSubscribers(), outstanding) || derived[loserTxnID].settled {
@@ -1233,7 +1227,7 @@ func TestFlushNonTx_Unchanged(t *testing.T) {
 	}
 }
 
-func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
+func TestHandleRemoteBind_ArrivalCannotOverrideForkChoice(t *testing.T) {
 	for _, localWins := range []bool{true, false} {
 		t.Run(fmt.Sprintf("localWins=%t", localWins), func(t *testing.T) {
 			log := newSnapshotLog()
@@ -1275,16 +1269,14 @@ func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
 			e.updateIndex(logicalAddress("k"), nil, localBind)
 			e.updateIndex(logicalAddress("k"), nil, remoteBind)
 
-			// Legacy senders may list our tentative tip even when our already
-			// published bind wins. Arrival alone cannot decide either outcome.
-			remote.GetTxnBind().AbortDeps = toPbRefs([]Tip{localTip})
+			// Arrival alone cannot decide either outcome.
 			e.handleRemoteBind(remote.GetTxnBind(), remoteBind, "remote")
 
 			assertPendingBind(t, e, ptxn)
 
 			if err := e.HandleNack(&pb.NackNotify{
-				Key: []byte("k"), Tips: toPbRefs([]Tip{remoteBind}),
-				TipDetails: []*pb.NackTipDetail{nackTipDetail(remoteBind, remote)},
+				Key: []byte(logicalAddress("k")), Tips: toPbRefs([]Tip{remoteBind}),
+				TipDetails: []*pb.NackTipDetail{nackCandidateDetail(remoteBind, remote)},
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -1349,9 +1341,9 @@ func TestHandleNack_NonTransactional_NoOp(t *testing.T) {
 
 	// No pending txns — HandleNack should be a no-op
 	nack := &pb.NackNotify{
-		Key: []byte("k"),
+		Key: []byte(logicalAddress("k")),
 		TipDetails: []*pb.NackTipDetail{
-			{Ref: &pb.EffectRef{NodeId: 0, Offset: 100}, IsData: true, Collection: pb.CollectionKind_SCALAR},
+			{Ref: &pb.EffectRef{NodeId: 0, Offset: 100}, IsData: true},
 		},
 	}
 
@@ -1373,13 +1365,11 @@ func TestHandleNack_TransactionalKey_DefersEvaluation(t *testing.T) {
 	e.pendingTxns.Store(ptxn.bindOffset, ptxn)
 
 	nack := &pb.NackNotify{
-		Key: []byte("k"),
+		Key: []byte(logicalAddress("k")),
 		TipDetails: []*pb.NackTipDetail{
 			{
-				Ref:        &pb.EffectRef{NodeId: 0, Offset: 700},
-				Hlc:        timestamppb.New(time.Unix(0, 150)),
-				IsData:     true,
-				Collection: pb.CollectionKind_SCALAR,
+				Ref:    &pb.EffectRef{NodeId: 0, Offset: 700},
+				IsData: true,
 			},
 		},
 	}
@@ -1502,8 +1492,6 @@ func TestSSI_ReadWriteConflict_Aborts(t *testing.T) {
 func TestSSI_SubscriberNACK_UnresolvedPriorityIsAmbiguous(t *testing.T) {
 	// Use the smallest possible hash (all zeros) to guarantee FWW victory
 	// against any real SHA-256 hash the engine will compute.
-	theirNode := pb.NodeID(0)
-	theirHLC := timestamppb.New(time.Unix(0, 11))
 	theirHash := make([]byte, 32) // all zeros — always lower than any real hash
 	bc := &txnMockBroadcaster{}
 	e := newTxnTestEngine(bc)
@@ -1532,34 +1520,16 @@ func TestSSI_SubscriberNACK_UnresolvedPriorityIsAmbiguous(t *testing.T) {
 	if err := setupCtx.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	// The setup write's offset is the shared causal base
-	setupTips := e.index.Contains("x")
-
-	var sharedBase []*pb.EffectRef
-
-	if setupTips != nil {
-		for _, t := range setupTips.Tips() {
-			sharedBase = append(sharedBase, toPbRef(t))
-		}
-	}
-
-	// Now configure the NACK response with shared consumed tips
+	// Advertise a higher-priority bind without making its records available.
 	bc.replicateToResults = map[pb.NodeID]*pb.NackNotify{
 		99: {
-			Key: []byte("x"),
+			Key: []byte(logicalAddress("x")),
 			TipDetails: []*pb.NackTipDetail{
 				{
 					Ref:                &pb.EffectRef{NodeId: 0, Offset: 700},
-					Hlc:                timestamppb.New(time.Unix(0, 50)),
 					IsData:             true,
 					IsBind:             true,
-					BindHlc:            theirHLC,
-					BindNodeId:         uint64(theirNode),
 					BindForkChoiceHash: theirHash,
-					Collection:         pb.CollectionKind_SCALAR,
-					BindConsumedTips: []*pb.KeyConsumedTips{
-						{Key: []byte("x"), ConsumedTips: sharedBase},
-					},
 				},
 			},
 		},
@@ -1777,7 +1747,7 @@ func TestFlushTx_ConsumesTips_LinearChain(t *testing.T) {
 				i, len(postTips.Tips()), postTips.Tips())
 		}
 
-		// Verify the tip is a verdict snapshot with evidence for the bind.
+		// The verdict retains the bind through its ordinary dependency.
 		snapshotOffset := postTips.Tips()[0]
 
 		cached, ok := e.effectCache.Get(snapshotOffset)
@@ -1785,8 +1755,8 @@ func TestFlushTx_ConsumesTips_LinearChain(t *testing.T) {
 			t.Fatalf("iteration %d: could not find snapshot at offset %v in effectCache", i, snapshotOffset)
 		}
 
-		if len(cached.GetSnapshot().GetEvidence().GetBinds()) != 1 {
-			t.Fatalf("iteration %d: tip at offset %v lacks bind evidence", i, snapshotOffset)
+		if cached.GetSnapshot() == nil || len(cached.GetDeps()) != 1 || bindAtTip(t, e, snapshotOffset).GetTxnBind() == nil {
+			t.Fatalf("iteration %d: tip at offset %v lacks a bind dependency", i, snapshotOffset)
 		}
 	}
 }

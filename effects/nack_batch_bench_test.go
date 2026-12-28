@@ -28,14 +28,14 @@ func BenchmarkIngestRepeatedNacks(b *testing.B) {
 
 			nacks := make([]*pb.NackNotify, peers)
 			for i := range nacks {
-				nacks[i] = &pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 128})}}}
+				nacks[i] = &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 128})}}}
 			}
 
 			b.ReportAllocs()
 			b.ResetTimer()
 
 			for range b.N {
-				_, _ = e.receiveFrontiers(advertisedFrontiers(e.groupNacks(nacks)))
+				_, _ = e.receiveFrontiers(advertisedFrontiers(groupNacks(nacks)))
 			}
 		})
 	}
@@ -58,7 +58,7 @@ func BenchmarkEvaluateRepeatedNacks(b *testing.B) {
 
 			nacks := make([]*pb.NackNotify, peers)
 			for i := range nacks {
-				nacks[i] = &pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{nackTipDetail(root, rootEff)}}
+				nacks[i] = &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{nackCandidateDetail(root, rootEff)}}
 			}
 
 			b.ReportAllocs()

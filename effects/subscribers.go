@@ -68,7 +68,7 @@ func (e *Engine) subscriptionProvider(key string, peers []pb.NodeID) int {
 		switch {
 		case slices.Contains(subscribers, peer):
 			rank = 3
-		case pf != nil && pf.maybeContains(h, wire):
+		case pf != nil && pf.maybeContains(h):
 			rank = 2
 		case pf == nil || !pf.hasBulk():
 			rank = 1
@@ -94,9 +94,8 @@ func (e *Engine) subscriptionProvider(key string, peers []pb.NodeID) int {
 
 type subscriptionReply struct {
 	peer     pb.NodeID
-	nacks    []*pb.NackNotify
+	nack     *pb.NackNotify
 	err      error
-	handoff  bool
 	provider bool
 	pins     []Tip
 }
@@ -110,7 +109,7 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 		return ErrAuthorityDropped
 	}
 
-	if _, ok := e.broadcaster.(SubscriptionFetcher); !ok {
+	if e.broadcaster == nil {
 		return ErrBootstrapIncomplete
 	}
 
@@ -128,7 +127,7 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 			continue
 		}
 
-		data, err := e.effectCache.MarshalEffect(sub)
+		data, err := MarshalEffect(sub)
 		if err != nil {
 			return err
 		}
@@ -136,7 +135,7 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 		notify := BuildOffsetNotify(e.nodeID, tip, sub, data, nil)
 
 		round := subscriptionRound{
-			discovery: &bootstrapCollector{key: key, causal: make(chan struct{})},
+			discovery: &bootstrapCollector{causal: make(chan struct{})},
 			history:   subscriptionHistory{key: key},
 			unsafe:    e.modeForKey(key) == UnsafeMode,
 		}
@@ -144,7 +143,7 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 
 		e.collectSubscription(key, notify, []pb.NodeID{peer}, &round)
 
-		if len(round.missing) != 0 || len(round.reprobe) != 0 || len(round.retry) != 0 {
+		if len(round.missing) != 0 || len(round.retry) != 0 {
 			return ErrBootstrapIncomplete
 		}
 
@@ -158,51 +157,32 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 	return nil
 }
 
-func (e *Engine) enrollPeer(key string, notify *pb.OffsetNotify, peer pb.NodeID, source SubscriptionFetcher, provider bool) subscriptionReply {
+func (e *Engine) enrollPeer(key string, notify *pb.OffsetNotify, peer pb.NodeID, provider bool) subscriptionReply {
 	reply := subscriptionReply{peer: peer, provider: provider}
-	if source != nil {
-		nack, err := source.SubscribeAncestry(key, notify, peer, provider,
-			func(tip Tip) bool { return e.effectCache.getVertex(tip) != nil },
-			func(tip Tip, data []byte, root bool) error {
-				if !provider {
-					return fmt.Errorf("unsolicited ancestry from peer %d", peer)
-				}
 
-				return e.receiveAncestry(tip, data, root, &reply.pins)
-			})
-		if err == nil && nack != nil {
-			reply.handoff = true
-			if !nack.GetNotSubscribed() {
-				reply.nacks = []*pb.NackNotify{nack}
+	reply.nack, reply.err = e.broadcaster.SubscribeAncestry(key, notify, peer, provider,
+		func(tip Tip) bool { return e.effectCache.getVertex(tip) != nil },
+		func(tip Tip, data []byte, root bool) error {
+			if !provider {
+				return fmt.Errorf("unsolicited ancestry from peer %d", peer)
 			}
 
-			return reply
-		}
-		// Old peer or interrupted stream. Retry the ordinary announcement
-		// and retain the second probe for this round.
+			return e.receiveAncestry(tip, data, root, &reply.pins)
+		})
+	if reply.err == nil && reply.nack == nil {
+		reply.err = ErrBootstrapIncomplete
 	}
 
-	reply.nacks, reply.err = e.broadcaster.ReplicateTo(notify, notify.GetEffectData(), peer)
-
 	return reply
-}
-
-func (e *Engine) collectPeerTips(key string, notify *pb.OffsetNotify, peers []pb.NodeID, tips []Tip) ([]Tip, []pb.NodeID) {
-	round := subscriptionRound{tips: tips}
-	e.collectSubscription(key, notify, peers, &round)
-
-	return round.tips, round.missing
 }
 
 // A round has a single consumer. Each peer sends one terminal reply, and
 // only the chosen provider transfers ownership of streamed evidence pins.
 type subscriptionRound struct {
-	discovery *bootstrapCollector // nil for a legacy probe
+	discovery *bootstrapCollector
 	unsafe    bool
-	reprobe   []pb.NodeID
 	missing   []pb.NodeID
 	history   subscriptionHistory
-	tips      []Tip // legacy replies awaiting the second probe
 	checked   map[Tip]bool
 	installed int
 	retry     []Tip
@@ -277,20 +257,12 @@ func (e *Engine) subscriptionHistoryAvailable(tips []Tip) bool {
 }
 
 func (e *Engine) collectSubscription(key string, notify *pb.OffsetNotify, peers []pb.NodeID, round *subscriptionRound) {
-	var source SubscriptionFetcher
-	if round.discovery != nil {
-		source, _ = e.broadcaster.(SubscriptionFetcher)
-	}
-
-	provider := -1
-	if source != nil {
-		provider = e.subscriptionProvider(key, peers)
-	}
+	provider := e.subscriptionProvider(key, peers)
 
 	replies := make(chan subscriptionReply, len(peers))
 	for i, peer := range peers {
 		go func() {
-			replies <- e.enrollPeer(key, notify, peer, source, i == provider)
+			replies <- e.enrollPeer(key, notify, peer, i == provider)
 		}()
 	}
 
@@ -324,10 +296,6 @@ func (e *Engine) collectSubscription(key string, notify *pb.OffsetNotify, peers 
 			left--
 		}
 
-		if !reply.handoff && round.discovery != nil {
-			round.reprobe = append(round.reprobe, reply.peer)
-		}
-
 		if reply.provider {
 			round.history.pins = reply.pins
 			waiting = false
@@ -335,27 +303,21 @@ func (e *Engine) collectSubscription(key string, notify *pb.OffsetNotify, peers 
 
 		if reply.err != nil {
 			round.missing = append(round.missing, reply.peer)
-		} else if len(reply.nacks) > 0 {
+		} else if nack := reply.nack; !nack.GetNotSubscribed() {
 			e.addPeerSubscriber(key, reply.peer)
+			e.storagePeerFrontier(key, reply.peer, nack)
 
 			var tips []Tip
 
-			for _, nack := range reply.nacks {
-				e.storagePeerFrontier(key, reply.peer, nack)
-
-				for _, ref := range nack.GetTips() {
-					if !reply.handoff || r(ref) != r(notify.GetOrigin()) {
-						tips = append(tips, r(ref))
-					}
+			for _, ref := range nack.GetTips() {
+				if r(ref) != r(notify.GetOrigin()) {
+					tips = append(tips, r(ref))
 				}
 			}
 
-			switch {
-			case !reply.handoff:
-				round.tips = append(round.tips, tips...)
-			case waiting && !e.subscriptionHistoryAvailable(tips):
+			if waiting && !e.subscriptionHistoryAvailable(tips) {
 				pending = append(pending, tips)
-			default:
+			} else {
 				round.handoff(e, key, tips)
 			}
 		}
@@ -535,15 +497,15 @@ func (e *Engine) canCertify(subscribers []pb.NodeID, responded map[uint64]bool) 
 
 // competitionOutstanding covers the whole adjudicated competition, not just
 // the committing bind's fan-out. Unknown membership cannot certify closure.
-func (e *Engine) competitionOutstanding(proof *pb.BindEvidence, responded map[uint64]bool) *pb.SubscriberSet {
-	if len(proof.GetBinds()) == 0 {
+func (e *Engine) competitionOutstanding(binds []Tip, responded map[uint64]bool) *pb.SubscriberSet {
+	if len(binds) == 0 {
 		return nil
 	}
 
 	required := make(map[uint64]bool)
 
-	for _, ref := range proof.GetBinds() {
-		eff, err := e.getEffect("", r(ref))
+	for _, tip := range binds {
+		eff, err := e.getEffect("", tip)
 
 		bind := eff.GetTxnBind()
 		if err != nil || bind.GetSubscribers() == nil {
@@ -596,16 +558,16 @@ func (e *Engine) outstandingAfterLoss(source Tip) *pb.SubscriberSet {
 
 // verdictOutstanding accounts for closure independently of retained evidence.
 // Predecessor snapshots already record their unanswered participants; carry
-// those forward even when the predecessor intentionally has no proof package.
+// those forward to the new verdict.
 func (e *Engine) verdictOutstanding(bind Tip, defeated map[string]Tip, sources []Tip, responded map[uint64]bool) *pb.SubscriberSet {
-	refs := make([]*pb.EffectRef, 0, 1+len(defeated))
+	binds := make([]Tip, 1, 1+len(defeated))
 
-	refs = append(refs, toPbRef(bind))
+	binds[0] = bind
 	for _, tip := range defeated {
-		refs = append(refs, toPbRef(tip))
+		binds = append(binds, tip)
 	}
 
-	outstanding := e.competitionOutstanding(&pb.BindEvidence{Binds: refs}, responded)
+	outstanding := e.competitionOutstanding(binds, responded)
 	if outstanding == nil {
 		return nil
 	}

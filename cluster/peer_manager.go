@@ -57,20 +57,11 @@ type KeyFilterProvider interface {
 	// NotePeerConnected marks a peer as connected-but-unfiltered until its
 	// bulk filter arrives.
 	NotePeerConnected(peer pb.NodeID)
-	// CachePeerFilter applies a peer's CuckooChain bulk filter
-	// (replace-if-newer).
-	CachePeerFilter(peer pb.NodeID, data []byte, version uint64)
-	// CachePeerBloomFilter applies a peer's BloomChain bulk filter
-	// (replace-if-newer, and over a CuckooChain of the same version).
+	// CachePeerBloomFilter replaces a peer's filter only with a newer snapshot.
 	CachePeerBloomFilter(peer pb.NodeID, data []byte, version uint64)
-	// OwnKeyFilterSnapshot returns the serialized local CuckooChain and its
-	// version, or nil and 0 once every member reads BloomChains.
-	OwnKeyFilterSnapshot() ([]byte, uint64)
 	// OwnBloomFilterSnapshot returns the serialized local BloomChain and its
 	// version.
 	OwnBloomFilterSnapshot() ([]byte, uint64)
-	// ClusterVersionsChanged reports that a member announced its version.
-	ClusterVersionsChanged()
 	// DropPeer forgets a departed peer's filter; on reconnect the peer
 	// re-enters as presumed-everything.
 	DropPeer(peer pb.NodeID)
@@ -83,16 +74,14 @@ type PeerManager struct {
 	// swaps pm.config under pm.mu; callers that only need THIS node's ID
 	// (which never changes for a given PeerManager) read selfID instead
 	// to avoid the lock.
-	selfID       NodeId
-	localVersion string            // immutable after construction, including topology updates
-	versions     map[NodeId]string // announced versions, protected by mu
-	peers        map[NodeId]*PeerConn
-	listener     *quic.Listener
-	handler      EffectHandler
-	logReader    LogReader
-	lisAddr      net.Addr // actual listening address after binding
-	serverTLS    *tls.Config
-	clientTLS    *tls.Config
+	selfID    NodeId
+	peers     map[NodeId]*PeerConn
+	listener  *quic.Listener
+	handler   EffectHandler
+	logReader LogReader
+	lisAddr   net.Addr // actual listening address after binding
+	serverTLS *tls.Config
+	clientTLS *tls.Config
 
 	// Own the QUIC transport and its socket so Stop can release the port
 	// synchronously; closing a ListenAddr listener alone does not wait for it.
@@ -136,11 +125,6 @@ type PeerManager struct {
 
 // NewPeerManager creates a new PeerManager from the cluster configuration.
 func NewPeerManager(config *ClusterConfig, handler EffectHandler, logReader LogReader) (*PeerManager, error) {
-	localVersion := config.Version
-	if localVersion == "" {
-		localVersion = Version
-	}
-
 	serverTLS, err := config.BuildTLSConfig()
 	if err != nil {
 		return nil, err
@@ -154,8 +138,6 @@ func NewPeerManager(config *ClusterConfig, handler EffectHandler, logReader LogR
 	return &PeerManager{
 		config:       config.snapshot(),
 		selfID:       config.NodeID,
-		localVersion: localVersion,
-		versions:     make(map[NodeId]string),
 		peers:        make(map[NodeId]*PeerConn),
 		handler:      handler,
 		logReader:    logReader,
@@ -264,11 +246,8 @@ func (pm *PeerManager) Start(ctx context.Context) error {
 				}
 
 				pm.sendKeyFilterTo(peerID)
-				pm.sendVersionTo(peerID)
 			},
 		)
-
-		pm.quicTransport.supportsNotifyStreams = pm.supportsNotifyStreams
 
 		// Start heartbeat manager
 		pm.heartbeat = NewHeartbeatManager(pm.config.NodeID, pm.healthTable, pm.config.Clock)
@@ -391,11 +370,7 @@ func (pm *PeerManager) SetKeyFilterProvider(p KeyFilterProvider) {
 	pm.keyFilter = p
 }
 
-// sendKeyFilterTo ships our own key filter to a peer whose connection just
-// came up: the BloomChain, which older peers drop, then the CuckooChain while
-// some member is older. Fire-and-forget: on loss the peer keeps treating us
-// as holding everything, which is safe (needless subscribes, never wrong
-// misses).
+// Until this snapshot arrives the peer conservatively asks us about every key.
 func (pm *PeerManager) sendKeyFilterTo(peerID NodeId) {
 	if pm.keyFilter == nil || pm.quicTransport == nil {
 		return
@@ -405,17 +380,6 @@ func (pm *PeerManager) sendKeyFilterTo(peerID NodeId) {
 		if err := pm.quicTransport.SendDirect(peerID, MarshalBloomFilterPacket(ver, b)); err != nil {
 			slog.Debug("failed to send bloom key filter", "peer", peerID, "error", err)
 		}
-	}
-
-	b, ver := pm.keyFilter.OwnKeyFilterSnapshot()
-	if b == nil && ver == 0 {
-		// Every member reads BloomChains, or the marshal failed: an older
-		// peer keeps the presumed-everything default.
-		return
-	}
-
-	if err := pm.quicTransport.SendDirect(peerID, MarshalKeyFilterPacket(ver, b)); err != nil {
-		slog.Debug("failed to send key filter", "peer", peerID, "error", err)
 	}
 }
 
@@ -498,59 +462,46 @@ func (pm *PeerManager) HealthTable() *PeerHealthTable {
 // SendOneWayTo dispatches a single OffsetNotify to one peer without
 // retransmits or ACK tracking. Used by the pub/sub router for fire-
 // and-forget ephemeral effects.
-func (pm *PeerManager) SendOneWayTo(notify *pb.OffsetNotify, wireData []byte, targetNodeID NodeId) error {
+func (pm *PeerManager) SendOneWayTo(notify *pb.OffsetNotify, targetNodeID NodeId) error {
 	if pm.replicator == nil {
 		return fmt.Errorf("replicator not initialized")
 	}
 
-	return pm.replicator.SendOneWay(notify, wireData, targetNodeID)
+	return pm.replicator.SendOneWay(notify, targetNodeID)
 }
 
 // Broadcast sends an OffsetNotify to all connected peers. Fire-and-forget.
 func (pm *PeerManager) Broadcast(notify *pb.OffsetNotify) {
-	pm.BroadcastWithData(notify, nil)
-}
-
-// BroadcastWithData sends an OffsetNotify to all connected peers.
-// Routes through the replicator when available.
-func (pm *PeerManager) BroadcastWithData(notify *pb.OffsetNotify, effectData []byte) {
 	if pm.replicator != nil {
-		pm.replicator.Replicate(notify, effectData)
+		pm.replicator.Replicate(notify)
 
 		return
 	}
 
-	slog.Warn("BroadcastWithData called without replicator — notifications not sent")
+	slog.Warn("Broadcast called without replicator — notifications not sent")
 }
 
 // BroadcastVerdict sends the verdict in the background after local publication.
-func (pm *PeerManager) BroadcastVerdict(notify *pb.OffsetNotify, effectData []byte) {
+func (pm *PeerManager) BroadcastVerdict(notify *pb.OffsetNotify) {
 	r := pm.replicator
 	if r == nil {
 		return
 	}
 
-	r.startWorker(func() { r.Replicate(notify, effectData) })
+	r.startWorker(func() { r.Replicate(notify) })
 }
 
-// Replicate sends the notification using first-ACK semantics for same-region peers.
-// Blocks until at least one same-region peer ACKs or all tracked peers give up.
-// Requires a started replicator. Returns nil on success or a replication error.
-func (pm *PeerManager) Replicate(notify *pb.OffsetNotify, wireData []byte) error {
-	return pm.ReplicateAsync(notify, wireData)()
-}
-
-// ReplicateAsync starts Replicate's first-ACK replication and returns a
+// ReplicateAsync starts first-ACK replication and returns a
 // function that waits for its result. The notify is admitted to the peers'
 // send queues before ReplicateAsync returns, so successive calls keep their
 // send order while their acknowledgement waits overlap.
-func (pm *PeerManager) ReplicateAsync(notify *pb.OffsetNotify, wireData []byte) func() error {
+func (pm *PeerManager) ReplicateAsync(notify *pb.OffsetNotify) func() error {
 	remoteCtx := tracing.ExtractFromBytes(notify.GetTraceContext())
 
 	_, waitSpan := tracing.Tracer().Start(remoteCtx, "replication.wait_ack",
 		trace.WithAttributes(attribute.String("effect.key", tracing.Key(string(notify.GetKey())))))
 
-	future := pm.replicator.Replicate(notify, wireData)
+	future := pm.replicator.Replicate(notify)
 
 	return func() error {
 		defer waitSpan.End()
@@ -653,7 +604,7 @@ func (pm *PeerManager) SetCDNFetcher(f CDNFetcher) {
 	pm.cdnFetcher = f
 }
 
-// FetchFromAny fetches effect bytes from peers or the CDN, in the order the
+// FetchFromAnyForKey fetches effect bytes from peers or the CDN, in the order the
 // hint names. The unpreferred source is a fallback tried only after the
 // preferred one actually failed — never raced: racing turned every cold-key
 // hydration into a per-effect CDN GET storm from one address, which the
@@ -663,12 +614,7 @@ func (pm *PeerManager) SetCDNFetcher(f CDNFetcher) {
 // generous cloud backstop instead: slow is not down for the cloud (a cold
 // origin legitimately takes seconds), and connection death is keepalive's
 // job to surface.
-func (pm *PeerManager) FetchFromAny(offset *pb.EffectRef, hint effects.FetchHint) ([]byte, error) {
-	return pm.FetchFromAnyForKey("", offset, hint)
-}
-
-// FetchFromAnyForKey supplies the full trie address only to peers. CDN
-// lookups remain content-addressed by the original effect reference.
+// Only peers use the optional trie address. CDN lookups use the effect reference.
 func (pm *PeerManager) FetchFromAnyForKey(key string, offset *pb.EffectRef, hint effects.FetchHint) ([]byte, error) {
 	token := pm.mu.RLock()
 	cdnFetcher := pm.cdnFetcher
@@ -834,29 +780,6 @@ func (pm *PeerManager) fetchFromConns(ctx context.Context, req *pb.FetchRequest,
 	return nil, ErrPeerUnavailable
 }
 
-// Fetch retrieves effect bytes from a specific peer by slot and offset.
-func (pm *PeerManager) Fetch(ref *pb.EffectRef) ([]byte, error) {
-	nodeID := NodeId(ref.GetNodeId())
-	token := pm.mu.RLock()
-	pc := pm.peers[nodeID]
-	pm.mu.RUnlock(token)
-
-	if pc == nil {
-		return nil, ErrPeerUnavailable
-	}
-
-	data, err := pc.Fetch(pm.ctx, ref)
-	if err != nil {
-		return nil, err
-	}
-
-	if len(data) == 0 {
-		return nil, errFetchNotFound
-	}
-
-	return data, nil
-}
-
 // UpdateTopology refreshes remote declarations. The local capabilities and
 // location are fixed at startup, even if a rejoining node reads an old roster.
 func (pm *PeerManager) UpdateTopology(newCfg *ClusterConfig) {
@@ -883,8 +806,6 @@ func (pm *PeerManager) UpdateTopology(newCfg *ClusterConfig) {
 	stops := make([]*PeerConn, 0, len(diff.Removed)+len(diff.Changed))
 
 	for _, removed := range diff.Removed {
-		delete(pm.versions, removed.ID)
-
 		if pc, ok := pm.peers[removed.ID]; ok {
 			slog.Info("disconnecting removed peer", "peer", removed.ID, "address", removed.Address)
 
@@ -906,8 +827,6 @@ func (pm *PeerManager) UpdateTopology(newCfg *ClusterConfig) {
 		if pc := pm.peers[changed.ID]; pc != nil && pc.addr == changed.Address {
 			continue
 		}
-
-		delete(pm.versions, changed.ID)
 
 		if pc, ok := pm.peers[changed.ID]; ok {
 			slog.Info("reconnecting peer with new config", "peer", changed.ID, "old_address", pc.addr, "new_address", changed.Address)
@@ -1021,62 +940,28 @@ func (pm *PeerManager) HandleClockTick(peerID NodeId, tick *ClockTick) {
 }
 
 // HandleNotify routes inbound notifications to the replicator.
-func (pm *PeerManager) HandleNotify(peerID NodeId, requestID uint64, notify *pb.OffsetNotify) {
-	pm.handleNotify(peerID, requestID, notify, nil)
-}
-
-func (pm *PeerManager) handleNotify(peerID NodeId, requestID uint64, notify *pb.OffsetNotify, done func()) {
+func (pm *PeerManager) HandleNotify(peerID NodeId, requestID uint64, notify *pb.OffsetNotify, done func()) {
 	if pm.replicator != nil {
-		pm.replicator.handleNotify(peerID, requestID, notify, done)
+		pm.replicator.HandleNotify(peerID, requestID, notify, done)
 	} else if done != nil {
 		done()
 	}
 }
 
 // HandleNotifyACK routes inbound ACKs to the replicator.
-func (pm *PeerManager) HandleNotifyACK(peerID NodeId, requestID uint64, status byte, credits uint32) {
+func (pm *PeerManager) HandleNotifyACK(peerID NodeId, requestID uint64, status byte) {
 	if pm.replicator != nil {
-		pm.replicator.HandleNotifyACK(peerID, requestID, status, credits)
+		pm.replicator.HandleNotifyACK(peerID, requestID, status)
 	}
 }
 
-func (pm *PeerManager) HandleNotifyACKWithData(peerID NodeId, requestID uint64, status byte, credits uint32, fullPacket []byte) {
+func (pm *PeerManager) HandleNotifyACKWithData(peerID NodeId, requestID uint64, status byte, fullPacket []byte) {
 	if pm.replicator != nil {
-		pm.replicator.HandleNotifyACKWithData(peerID, requestID, status, credits, fullPacket)
+		pm.replicator.HandleNotifyACKWithData(peerID, requestID, status, fullPacket)
 	}
 }
 
-// HandleNackNotify routes inbound NACKs to the effect handler.
-func (pm *PeerManager) HandleNackNotify(peerID NodeId, nack *pb.NackNotify) {
-	handlePeerNack(pm.handler, peerID, nack)
-}
-
-func handlePeerNack(h EffectHandler, peerID NodeId, nack *pb.NackNotify) {
-	if h != nil {
-		var err error
-		if handler, ok := h.(interface {
-			HandlePeerNack(NodeId, *pb.NackNotify) error
-		}); ok {
-			err = handler.HandlePeerNack(peerID, nack)
-		} else {
-			err = h.HandleNack(nack)
-		}
-
-		if err != nil {
-			slog.Debug("failed to handle NACK", "peer", peerID, "error", err)
-		}
-	}
-}
-
-// HandleKeyFilter routes an inbound bulk key filter to the engine's cache.
-func (pm *PeerManager) HandleKeyFilter(peerID NodeId, version uint64, filter []byte) {
-	if pm.keyFilter != nil {
-		pm.keyFilter.CachePeerFilter(peerID, filter, version)
-	}
-}
-
-// HandleBloomFilter is an optional PacketHandler extension routing an inbound
-// BloomChain bulk key filter to the engine's cache.
+// HandleBloomFilter routes the peer's bulk BloomChain to the engine.
 func (pm *PeerManager) HandleBloomFilter(peerID NodeId, version uint64, filter []byte) {
 	if pm.keyFilter != nil {
 		pm.keyFilter.CachePeerBloomFilter(peerID, filter, version)
@@ -1085,30 +970,12 @@ func (pm *PeerManager) HandleBloomFilter(peerID NodeId, version uint64, filter [
 
 // ReplicateTo sends a notification to a specific peer and waits for ACK or NACK.
 // Returns NackNotify slice on conflict, nil on ACK.
-func (pm *PeerManager) ReplicateTo(notify *pb.OffsetNotify, wireData []byte, targetNodeID NodeId) ([]*pb.NackNotify, error) {
+func (pm *PeerManager) ReplicateTo(notify *pb.OffsetNotify, targetNodeID NodeId) ([]*pb.NackNotify, error) {
 	if pm.replicator != nil {
-		return pm.replicator.ReplicateTo(notify, wireData, targetNodeID)
+		return pm.replicator.ReplicateTo(notify, targetNodeID)
 	}
 
 	return nil, nil
-}
-
-// ReplicateMarshalled sends a pre-marshalled notify body to a peer (see
-// Replicator.ReplicateMarshalled). Used by the bind fan-out so the body is
-// marshalled once for all subscribers.
-func (pm *PeerManager) ReplicateMarshalled(notify *pb.OffsetNotify, notifyBody []byte, targetNodeID NodeId) ([]*pb.NackNotify, error) {
-	if pm.replicator != nil {
-		return pm.replicator.ReplicateMarshalled(notify, notifyBody, targetNodeID)
-	}
-
-	return nil, nil
-}
-
-// SendNack sends an enriched NACK to a specific peer.
-func (pm *PeerManager) SendNack(nack *pb.NackNotify, targetNodeID NodeId) {
-	if pm.replicator != nil {
-		pm.replicator.SendNack(nack, targetNodeID)
-	}
 }
 
 // startServer creates and starts the QUIC listener on the local node's cluster address.
@@ -1126,7 +993,7 @@ func (pm *PeerManager) startServer() error {
 	}
 	// QUIC requires ALPN
 	tlsCfg = tlsCfg.Clone()
-	tlsCfg.NextProtos = []string{"swytch-cluster"}
+	tlsCfg.NextProtos = []string{clusterALPN}
 
 	conn, err := net.ListenPacket("udp", self.Address)
 	if err != nil {
@@ -1205,6 +1072,5 @@ func (pm *PeerManager) newPeerConnection(peer NodeConfig) *PeerConn {
 		}
 
 		pm.sendKeyFilterTo(peer.ID)
-		pm.sendVersionTo(peer.ID)
 	})
 }

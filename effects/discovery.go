@@ -25,7 +25,7 @@ func (e *Engine) returningHolders(key string, since uint64) []pb.NodeID {
 
 		pf := filters.find(peer)
 
-		return pf != nil && pf.hasBulk() && !pf.maybeContains(h, wire)
+		return pf != nil && pf.hasBulk() && !pf.maybeContains(h)
 	})
 }
 
@@ -62,10 +62,10 @@ func (e *Engine) acquireInterrupted(key string, state *subscriptionState, throug
 
 		e.effectCache.holdAdmission(key)
 
-		// The probe shares the notification reply namespace but is never
+		// The probe has a request identity but is never
 		// published, persisted or added to either participant's frontier.
 		origin := e.nextOffset()
-		b := &bootstrapCollector{key: key, done: make(chan struct{})}
+		b := &bootstrapCollector{done: make(chan struct{})}
 		state.discovery.Store(b)
 		e.pendingBootstraps.Store(origin, b)
 		state.bootstrapMu.Unlock()
@@ -107,7 +107,7 @@ func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) err
 		}},
 	}
 
-	data, err := e.effectCache.MarshalEffect(eff)
+	data, err := MarshalEffect(eff)
 	if err != nil {
 		return err
 	}
@@ -117,8 +117,14 @@ func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) err
 
 	for _, peer := range peers {
 		go func() {
-			nacks, err := e.broadcaster.ReplicateTo(notify, notify.GetEffectData(), peer)
-			replies <- subscriptionReply{peer: peer, nacks: nacks, err: err}
+			nacks, err := e.broadcaster.ReplicateTo(notify, peer)
+			if err != nil || len(nacks) != 1 || nacks[0] == nil {
+				replies <- subscriptionReply{peer: peer, err: ErrBootstrapIncomplete}
+
+				return
+			}
+
+			replies <- subscriptionReply{peer: peer, nack: nacks[0]}
 		}()
 	}
 
@@ -127,14 +133,14 @@ func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) err
 
 	for range peers {
 		reply := <-replies
-		if reply.err != nil || len(reply.nacks) != 1 {
+		if reply.err != nil {
 			err = ErrBootstrapIncomplete
 
 			continue
 		}
 
-		nack := reply.nacks[0]
-		if r(nack.GetConflicting()) != origin || string(nack.GetKey()) != wireKey(key) {
+		nack := reply.nack
+		if r(nack.GetConflicting()) != origin || string(nack.GetKey()) != key {
 			err = ErrBootstrapIncomplete
 
 			continue

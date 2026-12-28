@@ -39,7 +39,7 @@ func BenchmarkNackWinningBind(b *testing.B) {
 	}
 
 	ours := &pendingTxn{txnID: "ours", forkChoiceHash: []byte{1}, bindOffset: Tip{1, 1}, keys: []pendingTxnKey{{key: logicalAddress("key"), newTip: Tip{1, 2}}}}
-	detail := nackTipDetail(tip, eff)
+	detail := nackCandidateDetail(tip, eff)
 
 	b.ReportAllocs()
 

@@ -24,7 +24,7 @@ func TestMVCCViewOption(t *testing.T) {
 		{"disabled-with-observations", ContextWith(MvccViewOff, EmitReadObservations), "new"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := NewEngine(EngineConfig{DefaultMode: SafeMode, BuildVersion: "dev"})
+			e := NewEngine(EngineConfig{DefaultMode: SafeMode})
 
 			t.Cleanup(func() {
 				if err := e.Close(); err != nil {
@@ -71,7 +71,7 @@ func TestMVCCViewOption(t *testing.T) {
 }
 
 func TestMVCCBlindWriteDefersReadViewAndConflictCheck(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: SafeMode, BuildVersion: "dev"})
+	e := NewEngine(EngineConfig{DefaultMode: SafeMode})
 
 	t.Cleanup(func() { _ = e.Close() })
 	historicalTestWrite(t, e, map[string]string{"k": "base"}, true)
@@ -114,7 +114,7 @@ func TestMVCCBlindWriteDefersReadViewAndConflictCheck(t *testing.T) {
 func TestMVCCCompletedBindSelectsOnlyAccessedFrontiers(t *testing.T) {
 	for _, width := range []int{2, 128} {
 		t.Run(fmt.Sprint(width), func(t *testing.T) {
-			e := NewEngine(EngineConfig{DefaultMode: SafeMode, BuildVersion: "dev"})
+			e := NewEngine(EngineConfig{DefaultMode: SafeMode})
 
 			t.Cleanup(func() { _ = e.Close() })
 
@@ -253,7 +253,7 @@ func TestMVCCReconstructionStillRequiresValueHistory(t *testing.T) {
 func TestMVCCHistoricalBindRetreatsToConsumedTips(t *testing.T) {
 	for _, first := range []string{"a", "b"} {
 		t.Run(first, func(t *testing.T) {
-			e := NewEngine(EngineConfig{DefaultMode: SafeMode, BuildVersion: "dev"})
+			e := NewEngine(EngineConfig{DefaultMode: SafeMode})
 
 			t.Cleanup(func() { _ = e.Close() })
 

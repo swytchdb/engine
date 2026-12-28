@@ -40,8 +40,17 @@ type linkedBroadcaster struct {
 	peer *Engine
 }
 
-func (b *linkedBroadcaster) ReplicateTo(notify *pb.OffsetNotify, data []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	_, _ = b.mockBroadcaster.ReplicateTo(notify, data, target)
+func (b *linkedBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify, peer pb.NodeID, history bool, have func(Tip) bool, receive func(Tip, []byte, bool) error) (*pb.NackNotify, error) {
+	reply, err := b.mockBroadcaster.SubscribeAncestry(key, n, peer, history, have, receive)
+	if b.peer == nil {
+		return reply, err
+	}
+
+	return subscribeTestPeer(b.peer, key, n, history, have, receive)
+}
+
+func (b *linkedBroadcaster) ReplicateTo(notify *pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	_, _ = b.mockBroadcaster.ReplicateTo(notify, target)
 	if b.peer != nil {
 		return b.peer.HandleRemote(notify)
 	}
@@ -49,8 +58,10 @@ func (b *linkedBroadcaster) ReplicateTo(notify *pb.OffsetNotify, data []byte, ta
 	return nil, nil
 }
 
-func (b *linkedBroadcaster) BroadcastWithData(notify *pb.OffsetNotify, data []byte) {
-	b.mockBroadcaster.BroadcastWithData(notify, data)
+func (b *linkedBroadcaster) BroadcastVerdict(n *pb.OffsetNotify) { b.Broadcast(n) }
+
+func (b *linkedBroadcaster) Broadcast(notify *pb.OffsetNotify) {
+	b.mockBroadcaster.Broadcast(notify)
 
 	if b.peer != nil {
 		if _, err := b.peer.HandleRemote(notify); err != nil {
@@ -265,13 +276,13 @@ func TestOwnFilterPopulatedOnWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	data, ver := e.OwnKeyFilterSnapshot()
+	data, ver := e.OwnBloomFilterSnapshot()
 	if len(data) == 0 || ver == 0 {
 		t.Fatalf("own filter should be populated after a write: bytes=%d ver=%d", len(data), ver)
 	}
 
-	var chain CuckooChain
-	if err := chain.UnmarshalBinary(data); err != nil {
+	chain, err := unmarshalBloomChain(data)
+	if err != nil {
 		t.Fatalf("own filter did not round-trip: %v", err)
 	}
 
@@ -298,11 +309,11 @@ func TestPeerFilterBulkPropagation(t *testing.T) {
 		}
 	}
 
-	data, ver := peer.OwnKeyFilterSnapshot()
+	data, ver := peer.OwnBloomFilterSnapshot()
 
 	// Local node receives that bulk filter at connection establishment.
 	local := newTestEngine(nil)
-	local.CachePeerFilter(pb.NodeID(2), data, ver)
+	local.CachePeerBloomFilter(pb.NodeID(2), data, ver)
 
 	for _, k := range []string{"alpha", "beta", "gamma"} {
 		if !local.clusterMaybeHasKey(logicalAddress(k)) {
@@ -315,7 +326,7 @@ func TestPeerFilterBulkPropagation(t *testing.T) {
 	}
 
 	// A stale (older-version) bulk must not be re-applied.
-	local.CachePeerFilter(pb.NodeID(2), data, ver-1)
+	local.CachePeerBloomFilter(pb.NodeID(2), data, ver-1)
 }
 
 // TestUnfilteredPeerPresumedToHoldEverything: a connected peer whose bulk
@@ -332,8 +343,8 @@ func TestUnfilteredPeerPresumedToHoldEverything(t *testing.T) {
 
 	// An empty filter is a legitimate "I hold nothing" statement.
 	fresh := newTestEngine(nil)
-	data, ver := fresh.OwnKeyFilterSnapshot()
-	local.CachePeerFilter(pb.NodeID(2), data, ver)
+	data, ver := fresh.OwnBloomFilterSnapshot()
+	local.CachePeerBloomFilter(pb.NodeID(2), data, ver)
 
 	if local.clusterMaybeHasKey(logicalAddress("anything-at-all")) {
 		t.Fatal("an empty bulk filter must release the presumed-everything default")
@@ -363,16 +374,16 @@ func TestPeerFilterBulkReplacePreservesRealtime(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	data, ver := peer.OwnKeyFilterSnapshot()
+	data, ver := peer.OwnBloomFilterSnapshot()
 
 	local := newTestEngine(nil)
-	local.CachePeerFilter(pb.NodeID(2), data, ver)
+	local.CachePeerBloomFilter(pb.NodeID(2), data, ver)
 	// A real-time announcement arrives for a key not yet in any bulk.
 	local.peerFilterAdd(pb.NodeID(2), logicalAddress("realtime-key"))
 
 	// A newer bulk arrives (still only contains bulk-key). It must replace the
 	// old bulk without dropping the real-time key.
-	local.CachePeerFilter(pb.NodeID(2), data, ver+10)
+	local.CachePeerBloomFilter(pb.NodeID(2), data, ver+10)
 
 	if !local.clusterMaybeHasKey(logicalAddress("bulk-key")) {
 		t.Fatal("bulk key lost after bulk replace")
@@ -380,28 +391,5 @@ func TestPeerFilterBulkReplacePreservesRealtime(t *testing.T) {
 
 	if !local.clusterMaybeHasKey(logicalAddress("realtime-key")) {
 		t.Fatal("real-time key lost after bulk replace")
-	}
-}
-
-// TestEnrichedNackCarriesNoFilter: bulk filters ride connection
-// establishment, not NACKs — no key inspects the NACK path.
-func TestEnrichedNackCarriesNoFilter(t *testing.T) {
-	e := newTestEngine(&mockBroadcaster{})
-
-	ctx := e.NewContext()
-	if err := ctx.Emit(dataEffect("advertised")); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := ctx.Flush(); err != nil {
-		t.Fatal(err)
-	}
-
-	if nack := e.buildEnrichedNack(logicalAddress("advertised"), nil, nil); len(nack.GetNodeKeyFilter()) != 0 {
-		t.Fatal("NACKs must not carry the bulk filter")
-	}
-
-	if nack := e.buildEnrichedNack(logicalAddress("__swytch:members"), nil, nil); len(nack.GetNodeKeyFilter()) != 0 {
-		t.Fatal("membership NACKs must not carry the bulk filter either")
 	}
 }

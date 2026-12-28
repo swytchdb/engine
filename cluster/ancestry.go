@@ -18,18 +18,8 @@ const streamTypeAncestry byte = 0x05
 // Keep requests small even when a provider supplied a large graph.
 const maxAcquiredTips = 64
 
-type ancestryReader interface {
-	ReadAncestry(string, effects.Tip, func(*pb.AncestryResponse) error) error
-}
-
-// ReadAncestry streams resident ancestry through its missing boundaries. No
-// network loads or frontier publication happen on the serving node. QUIC
-// backpressure bounds buffered bytes; each frame retains the normal size limit.
-func (r *EngineLogReader) ReadAncestry(key string, root effects.Tip, send func(*pb.AncestryResponse) error) error {
-	return r.readFrontier(key, []effects.Tip{root}, nil, send)
-}
-
-func (r *EngineLogReader) readFrontier(key string, roots, acquired []effects.Tip, send func(*pb.AncestryResponse) error) error {
+// ReadFrontier streams one projection of the retained graph for all requested roots.
+func (r *EngineLogReader) ReadFrontier(key string, roots, acquired []effects.Tip, send func(*pb.AncestryResponse) error) error {
 	if r.effectCache == nil {
 		return fmt.Errorf("effect cache not initialized")
 	}
@@ -68,14 +58,6 @@ func (r *EngineLogReader) readFrontier(key string, roots, acquired []effects.Tip
 	return errors.Join(sendErr, loadErr)
 }
 
-type subscriptionHandler interface {
-	HandleSubscriptionInternal(string, *pb.OffsetNotify) (*pb.NackNotify, error)
-}
-
-type frontierReader interface {
-	readFrontier(string, []effects.Tip, []effects.Tip, func(*pb.AncestryResponse) error) error
-}
-
 // serveAncestry handles both an ordinary root request and a subscription
 // whose roots are determined by the receiver after enrollment.
 func serveAncestry(req *pb.AncestryRequest, reader LogReader, handler EffectHandler, send func(*pb.AncestryResponse) error) error {
@@ -85,36 +67,29 @@ func serveAncestry(req *pb.AncestryRequest, reader LogReader, handler EffectHand
 	}
 
 	if root != nil {
-		source, ok := reader.(ancestryReader)
-		if !ok {
+		if reader == nil {
 			return fmt.Errorf("resident ancestry reader unavailable")
 		}
 
 		tip := effects.Tip{root.GetNodeId(), root.GetOffset()}
+		known := req.GetAcquired()[:min(maxAcquiredTips, len(req.GetAcquired()))]
 
-		if incremental, ok := reader.(frontierReader); ok && len(req.GetAcquired()) != 0 {
-			known := req.GetAcquired()[:min(maxAcquiredTips, len(req.GetAcquired()))]
-
-			acquired := make([]effects.Tip, 0, len(known))
-			for _, ref := range known {
-				id := effects.Tip{ref.GetNodeId(), ref.GetOffset()}
-				if id != tip {
-					acquired = append(acquired, id)
-				}
+		acquired := make([]effects.Tip, 0, len(known))
+		for _, ref := range known {
+			id := effects.Tip{ref.GetNodeId(), ref.GetOffset()}
+			if id != tip {
+				acquired = append(acquired, id)
 			}
-
-			return incremental.readFrontier(key, []effects.Tip{tip}, acquired, send)
 		}
 
-		return source.ReadAncestry(key, tip, send)
+		return reader.ReadFrontier(key, []effects.Tip{tip}, acquired, send)
 	}
 
-	h, ok := handler.(subscriptionHandler)
-	if !ok {
+	if handler == nil {
 		return fmt.Errorf("subscription handoff unavailable")
 	}
 
-	reply, err := h.HandleSubscriptionInternal(key, sub)
+	reply, err := handler.HandleSubscriptionInternal(key, sub)
 	if err != nil {
 		return err
 	}
@@ -127,8 +102,7 @@ func serveAncestry(req *pb.AncestryRequest, reader LogReader, handler EffectHand
 		return nil
 	}
 
-	source, ok := reader.(frontierReader)
-	if !ok {
+	if reader == nil {
 		return fmt.Errorf("subscription ancestry reader unavailable")
 	}
 
@@ -140,7 +114,7 @@ func serveAncestry(req *pb.AncestryRequest, reader LogReader, handler EffectHand
 		}
 	}
 
-	return source.readFrontier(key, roots, nil, send)
+	return reader.ReadFrontier(key, roots, nil, send)
 }
 
 func handleAncestryStream(stream *quic.Stream, reader LogReader, handler EffectHandler) {
@@ -258,7 +232,7 @@ func exchangeAncestry(ctx context.Context, conn *quic.Conn, req *pb.AncestryRequ
 			if count == 0 {
 				reply = resp.GetSubscription()
 				if reply == nil || resp.GetDone() || resp.GetRef() != nil ||
-					!bytes.Equal(reply.GetKey(), sub.GetKey()) || reply.GetConflicting() == nil ||
+					!bytes.Equal(reply.GetKey(), req.GetKey()) || reply.GetConflicting() == nil ||
 					reply.GetConflicting().GetNodeId() != sub.GetOrigin().GetNodeId() ||
 					reply.GetConflicting().GetOffset() != sub.GetOrigin().GetOffset() ||
 					(reply.GetNotSubscribed() && len(reply.GetTips()) != 0) {
@@ -354,16 +328,8 @@ func (pm *PeerManager) ancestryConn(peer NodeId) *quic.Conn {
 	return conn
 }
 
-// FetchAncestry streams one selected holder's available closure, with one
-// fallback peer. Subscription replication reconciles further divergence.
-func (pm *PeerManager) FetchAncestry(ctx context.Context, key string, root effects.Tip, peers []pb.NodeID,
-	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error,
-) error {
-	return pm.FetchMissingAncestry(ctx, key, root, peers, nil, have, receive)
-}
-
-// FetchMissingAncestry requests a branch after another holder supplied
-// evidence. A peer can skip shared subgraphs without issuing a new round.
+// FetchMissingAncestry streams a branch from a selected holder, skipping
+// subgraphs already supplied in the same round. Try one alternate holder.
 func (pm *PeerManager) FetchMissingAncestry(ctx context.Context, key string, root effects.Tip, peers []pb.NodeID, acquired []effects.Tip,
 	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error,
 ) error {

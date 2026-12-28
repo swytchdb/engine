@@ -143,42 +143,7 @@ func (h *EngineEffectHandler) HandleReplicationNacks(sent *pb.OffsetNotify, nack
 	return h.engine.HandleReplicationNacks(sent, nacks)
 }
 
-func (h *EngineEffectHandler) HandlePeerNack(peer NodeId, nack *pb.NackNotify) error {
-	if !h.accept() {
-		return errQuiesced
-	}
-	defer h.ingress.RUnlock()
-
-	if h.engine != nil {
-		return h.engine.HandlePeerNack(peer, nack)
-	}
-
-	return nil
-}
-
-// HandleNack forwards NACKs to the engine.
-func (h *EngineEffectHandler) HandleNack(nack *pb.NackNotify) error {
-	if !h.accept() {
-		return errQuiesced
-	}
-	defer h.ingress.RUnlock()
-
-	if h.engine != nil {
-		return h.engine.HandleNack(nack)
-	}
-
-	return nil
-}
-
-// EngineLogReader adapts the engine's effect cache to the LogReader
-// interface. Previously lived in the redis package; shared here.
-//
-// Wire format produced by ReadEffect:
-//
-//	[4 bytes LE keyLen][keyLen bytes of key][proto-marshalled effect]
-//
-// The receiver reconstructs the full log entry including the key,
-// which is stored separately from the effect data in the log.
+// EngineLogReader serves locally retained effects to peers.
 type EngineLogReader struct {
 	effectCache *effects.VertexPool
 }
@@ -186,12 +151,6 @@ type EngineLogReader struct {
 // NewEngineLogReader wraps an effect pool.
 func NewEngineLogReader(pool *effects.VertexPool) *EngineLogReader {
 	return &EngineLogReader{effectCache: pool}
-}
-
-// ReadEffect looks the effect up in the cache and returns it in wire
-// format.
-func (r *EngineLogReader) ReadEffect(ref *pb.EffectRef) ([]byte, error) {
-	return r.ReadEffectForKey("", ref)
 }
 
 // ReadEffectForKey permits one local graph load, never another peer fetch.

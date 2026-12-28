@@ -235,7 +235,7 @@ func TestPeerFiltersReleaseDepartedStorage(t *testing.T) {
 		t.Fatalf("departures retained peer storage: len=%d cap=%d unknown=%d", len(set.peers), cap(set.peers), set.unfiltered)
 	}
 
-	if !set.peers[0].maybeContains(hashKey("retained"), "retained") {
+	if !set.peers[0].maybeContains(hashKey("retained")) {
 		t.Fatal("shrinking storage lost the remaining peer's filter")
 	}
 

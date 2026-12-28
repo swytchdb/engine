@@ -68,7 +68,7 @@ func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 
 	e.index.Insert(key, nil, keytrie.NewTipSet(base))
 
-	// Simulate the individual notification from a legacy sender.
+	// The foreign batch holds a private record while the local writer commits.
 	foreignEff := &pb.Effect{
 		Key:            []byte(key),
 		Hlc:            sTs(200),
@@ -84,17 +84,7 @@ func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 		}},
 	}
 
-	foreignData, err := MarshalEffect(foreignEff)
-	if err != nil {
-		t.Fatalf("MarshalEffect(foreign): %v", err)
-	}
-
-	foreignNotify := BuildOffsetNotify(
-		pb.NodeID(foreign[0]), foreign, foreignEff, foreignData, nil,
-	)
-	if _, err := e.HandleRemote(foreignNotify); err != nil {
-		t.Fatalf("HandleRemote(foreign in-flight tip): %v", err)
-	}
+	defer pinTestRecord(t, e, foreign, foreignEff)()
 
 	if idx := e.index.Contains(key); idx.Len() != 1 || !idx.Contains(base) {
 		t.Fatalf("unbound record changed the published base: %v", idx.Tips())

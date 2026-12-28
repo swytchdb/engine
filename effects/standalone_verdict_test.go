@@ -16,8 +16,8 @@ func bindAtTip(t *testing.T, e *Engine, tip Tip) *pb.Effect {
 		t.Fatal(err)
 	}
 
-	if snap := eff.GetSnapshot(); snap != nil {
-		refs := snap.GetEvidence().GetBinds()
+	if eff.GetSnapshot() != nil {
+		refs := eff.GetDeps()
 		if len(refs) != 1 {
 			t.Fatalf("expected one committed bind at %v, got %v", tip, refs)
 		}
@@ -91,13 +91,15 @@ func TestFlushTx_StandaloneEmitsVerdictSnapshots(t *testing.T) {
 						t.Fatalf("%s: missing WON verdict for %s: %v", key, txnID, snap)
 					}
 
-					if len(snap.GetEvidence().GetBinds()) != 1 {
-						t.Fatalf("%s: missing bind evidence: %v", key, snap)
+					if snap.GetEvidence() != nil || len(eff.GetDeps()) != 1 || bindAtTip(t, e, tips[0]).GetTxnId() != txnID {
+						t.Fatalf("%s: expected one committed bind dependency at %v", key, tips[0])
 					}
 
-					verdicts, err := e.proofVerdicts(tips[0], eff)
+					verdicts := make(verdictMap)
+
+					err = e.harvestProofVerdicts(tips[0], eff, verdicts)
 					if err != nil || !verdicts[txnID].proven || verdicts[txnID].verdict != pb.Verdict_WON {
-						t.Fatalf("%s: cannot recompute verdict: %v, %v", key, verdicts, err)
+						t.Fatalf("%s: cannot read verdict: %v, %v", key, verdicts, err)
 					}
 
 					got, _, _, err := e.GetSnapshot(key)

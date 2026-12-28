@@ -10,7 +10,7 @@ import (
 func contradictoryVerdictNack(t *testing.T, e *Engine) *pb.NackNotify {
 	t.Helper()
 
-	nack := &pb.NackNotify{Key: []byte("evidence"), Conflicting: toPbRef(Tip{42, 100})}
+	nack := &pb.NackNotify{Key: []byte(logicalAddress("evidence")), Conflicting: toPbRef(Tip{42, 100})}
 
 	for i, outcome := range []pb.Verdict{pb.Verdict_WON, pb.Verdict_LOST} {
 		owner := Tip{99, uint64(i + 1)}

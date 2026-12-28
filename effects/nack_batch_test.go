@@ -1,6 +1,7 @@
 package effects
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"sync/atomic"
@@ -30,7 +31,7 @@ func (p *discoveryReplyPeer) RecoveredSince(since uint64) []pb.NodeID {
 	return slices.Clone(p.peerIDs)
 }
 
-func (p *discoveryReplyPeer) ReplicateTo(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
+func (p *discoveryReplyPeer) ReplicateTo(n *pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
 	return p.probe(n)
 }
 
@@ -62,7 +63,7 @@ func TestDiscoveryDistinctProbeOrigins(t *testing.T) {
 		e, _ := newDiscoveryReader(t, func(n *pb.OffsetNotify) ([]*pb.NackNotify, error) {
 			origins = append(origins, r(n.GetOrigin()))
 
-			return []*pb.NackNotify{{Conflicting: n.GetOrigin(), Key: n.GetKey()}}, nil
+			return []*pb.NackNotify{{Conflicting: n.GetOrigin(), Key: []byte(logicalAddress(string(n.GetKey())))}}, nil
 		})
 
 		for _, key := range []string{"leaf-a", "leaf-b"} {
@@ -87,7 +88,7 @@ func TestDiscoverySharesWorkWithoutCoveringALaterReturn(t *testing.T) {
 				<-release
 			}
 
-			return []*pb.NackNotify{{Conflicting: n.GetOrigin(), Key: n.GetKey()}}, nil
+			return []*pb.NackNotify{{Conflicting: n.GetOrigin(), Key: []byte(logicalAddress(string(n.GetKey())))}}, nil
 		})
 		read := func() {
 			if _, _, _, err := e.GetSnapshot("leaf-a"); err != nil {
@@ -141,11 +142,11 @@ func TestDiscoveryRequiresMatchingFrontier(t *testing.T) {
 		case 1:
 			return nil, nil
 		case 2:
-			return []*pb.NackNotify{{Conflicting: n.GetOrigin(), Key: []byte("leaf-b")}}, nil
+			return []*pb.NackNotify{{Conflicting: n.GetOrigin(), Key: []byte(logicalAddress("leaf-b"))}}, nil
 		case 3:
-			return []*pb.NackNotify{{Conflicting: toPbRef(Tip{7, 42}), Key: n.GetKey()}}, nil
+			return []*pb.NackNotify{{Conflicting: toPbRef(Tip{7, 42}), Key: []byte(logicalAddress(string(n.GetKey())))}}, nil
 		default:
-			return []*pb.NackNotify{{Conflicting: n.GetOrigin(), Key: n.GetKey()}}, nil
+			return []*pb.NackNotify{{Conflicting: n.GetOrigin(), Key: []byte(logicalAddress(string(n.GetKey())))}}, nil
 		}
 	})
 
@@ -167,36 +168,32 @@ func TestDiscoveryRequiresMatchingFrontier(t *testing.T) {
 }
 
 func TestDiscoveryNackCannotCrossKeys(t *testing.T) {
-	e := newTestEngine(nil)
-	preSubscribe(e, "leaf-a", "leaf-b")
+	tip := Tip{7, 1}
 
-	origin, tip := e.nextOffset(), Tip{7, 1}
+	e, _ := newDiscoveryReader(t, func(n *pb.OffsetNotify) ([]*pb.NackNotify, error) {
+		return []*pb.NackNotify{{Key: []byte(logicalAddress("leaf-a")), Conflicting: n.GetOrigin(), Tips: toPbRefs([]Tip{tip})}}, nil
+	})
 	if err := e.effectCache.Put(tip, residentScalarSet("leaf-a", "a")); err != nil {
 		t.Fatal(err)
 	}
 
-	bc := &bootstrapCollector{key: logicalAddress("leaf-b")}
-	e.pendingBootstraps.Store(origin, bc)
-
-	reply := e.buildSubscriptionNack(logicalAddress("leaf-a"), toPbRef(origin), []Tip{tip})
-	if err := e.HandlePeerNack(7, reply); err == nil {
-		t.Fatal("accepted another leaf's discovery response")
+	if _, _, _, err := e.GetSnapshot("leaf-b"); !errors.Is(err, ErrBootstrapIncomplete) {
+		t.Fatalf("mismatched discovery reply: %v", err)
 	}
 
-	if e.index.ContainsInternal(bc.key).Contains(tip) {
-		t.Fatal("another leaf's tip reached the collector or frontier")
+	if e.index.Contains("leaf-b").Contains(tip) {
+		t.Fatal("another leaf's tip reached the frontier")
 	}
 }
 
 func TestNackBatchKeepsKeysAndRicherDetails(t *testing.T) {
-	e := newTestEngine(nil)
 	ref := toPbRef(Tip{7, 1})
-	first := &pb.NackNotify{Key: []byte("a"), TipDetails: []*pb.NackTipDetail{{Ref: ref}}}
-	rich := &pb.NackNotify{Key: []byte("a"), TipDetails: []*pb.NackTipDetail{{Ref: ref, IsBind: true, Deps: toPbRefs([]Tip{{7, 2}})}}}
-	other := &pb.NackNotify{Key: []byte("b"), TipDetails: rich.GetTipDetails()}
+	first := &pb.NackNotify{Key: []byte(logicalAddress("a")), TipDetails: []*pb.NackTipDetail{{Ref: ref}}}
+	rich := &pb.NackNotify{Key: []byte(logicalAddress("a")), TipDetails: []*pb.NackTipDetail{{Ref: ref, IsBind: true, Deps: toPbRefs([]Tip{{7, 2}})}}}
+	other := &pb.NackNotify{Key: []byte(logicalAddress("b")), TipDetails: rich.GetTipDetails()}
 	before := proto.Clone(first)
 
-	groups := e.groupNacks([]*pb.NackNotify{first, rich, rich, first, other})
+	groups := groupNacks([]*pb.NackNotify{first, rich, rich, first, other})
 	if len(groups) != 2 || groups[0].key != logicalAddress("a") || groups[1].key != logicalAddress("b") {
 		t.Fatalf("key projections were merged: %v", groups)
 	}
@@ -217,11 +214,22 @@ type batchReplyBroadcaster struct {
 	fetch func(*pb.EffectRef) ([]byte, error)
 }
 
-func (b *batchReplyBroadcaster) ReplicateMarshalled(n *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *batchReplyBroadcaster) ReplicateTransaction(body []byte, _ []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	n, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	return b.reply(n, target)
 }
 
-func (b *batchReplyBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *batchReplyBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
+}
+
+func (b *batchReplyBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	return b.fetch(ref)
 }
 
@@ -258,7 +266,7 @@ func TestFlushTxDefersNackIngestionUntilFanoutCompletes(t *testing.T) {
 			return nil, nil
 		}
 
-		nack := &pb.NackNotify{Key: []byte("k"), Conflicting: n.GetOrigin(), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 1}), IsData: true}}}
+		nack := &pb.NackNotify{Key: []byte(logicalAddress("k")), Conflicting: n.GetOrigin(), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 1}), IsData: true}}}
 
 		close(received)
 
@@ -301,7 +309,7 @@ func TestFlushTxDefersNackIngestionUntilFanoutCompletes(t *testing.T) {
 		t.Fatalf("duplicate tracked replies caused %d fetches, want 1", got)
 	}
 
-	if err := e.HandleNack(&pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 2})}}}); err != nil {
+	if err := e.HandleNack(&pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 2})}}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -329,14 +337,14 @@ func TestNackBatchDoesNotRepeatMissingAncestry(t *testing.T) {
 			return nil, ErrEffectNotFound
 		}
 		e.broadcaster = b
-		nack := &pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 2})}}}
+		nack := &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 2})}}}
 
 		nacks := make([]*pb.NackNotify, copies)
 		for i := range nacks {
 			nacks[i] = nack
 		}
 
-		_, _ = e.receiveFrontiers(advertisedFrontiers(e.groupNacks(nacks)))
+		_, _ = e.receiveFrontiers(advertisedFrontiers(groupNacks(nacks)))
 
 		counts = append(counts, calls)
 
@@ -362,11 +370,11 @@ func TestNackCandidatesDeduplicateAcrossPeerWrappers(t *testing.T) {
 	for range 4 {
 		wrapper := log.putEffect(&pb.Effect{Key: []byte("k"), Deps: toPbRefs([]Tip{bind}), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}})
 		wrapperEff, _ := e.effectCache.Get(wrapper)
-		nacks = append(nacks, &pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{nackTipDetail(wrapper, wrapperEff)}})
+		nacks = append(nacks, &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{nackCandidateDetail(wrapper, wrapperEff)}})
 	}
 
-	nacks = append(nacks, &pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{nackTipDetail(bind, eff)}})
-	groups := e.groupNacks(nacks)
+	nacks = append(nacks, &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{nackCandidateDetail(bind, eff)}})
+	groups := groupNacks(nacks)
 
 	candidates, _, err := e.nackCandidates(ptxn, groups[0].key, groups[0].details)
 	if err != nil || len(candidates) != 1 || r(candidates[0].GetRef()) != bind {
@@ -386,7 +394,7 @@ func TestNackBatchDoesNotTurnMissingPriorityEvidenceIntoAbort(t *testing.T) {
 	e := newSnapshotEngine(log)
 	bind := closureBind(log, "competitor", 1, []string{"k"}, nil)
 	eff, _ := e.effectCache.Get(bind)
-	nack := &pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{nackTipDetail(bind, eff)}}
+	nack := &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{nackCandidateDetail(bind, eff)}}
 	// Extending the actual advertised hash gives us strictly lower priority.
 	ptxn := &pendingTxn{txnID: "local", forkChoiceHash: append(slices.Clone(nack.GetTipDetails()[0].GetBindForkChoiceHash()), 0), keys: []pendingTxnKey{{key: logicalAddress("k")}}}
 	if _, err := e.evaluateNacks(ptxn, []*pb.NackNotify{nack, nack, nack, nack}); !errors.Is(err, ErrTxnAmbiguous) {
@@ -401,10 +409,10 @@ type keyedNackBroadcaster struct {
 	loads []Tip
 }
 
-func (b *keyedNackBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
-	b.t.Fatalf("unkeyed fetch of %v", r(ref))
-
-	return nil, ErrEffectNotFound
+func (b *keyedNackBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
 }
 
 func (b *keyedNackBroadcaster) FetchFromAnyForKey(key string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
@@ -438,9 +446,8 @@ func TestNackCollectsAvailableHistoryOnce(t *testing.T) {
 	e.broadcaster = b
 
 	nack := &pb.NackNotify{
-		Key:         []byte("k"),
-		TipDetails:  []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 3}), IsData: true}},
-		CausalChain: toPbRefs([]Tip{{7, 3}, {7, 2}, {7, 1}}), // older sender
+		Key:        []byte(logicalAddress("k")),
+		TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 3}), IsData: true}},
 	}
 	for range 2 {
 		if err := e.HandleNack(nack); err != nil {

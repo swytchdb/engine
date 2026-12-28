@@ -17,14 +17,19 @@ type predicatePriorityBroadcaster struct {
 	replied   chan struct{}
 }
 
-func (b *predicatePriorityBroadcaster) ReplicateMarshalled(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *predicatePriorityBroadcaster) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
+	n, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	b.sent <- n
 
 	if !<-b.allow {
 		return nil, errors.New("injected bind delivery failure")
 	}
 
-	ns, err := b.peer.HandleRemote(n)
+	ns, err := b.peer.HandleTransaction(n, batchReceiver(records, nil))
 
 	b.responses = ns
 	if b.replied != nil {

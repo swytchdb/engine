@@ -12,108 +12,104 @@ import (
 )
 
 func TestBootstrapCompletedBindDoesNotRecoverOtherKeys(t *testing.T) {
-	for _, version := range []string{"dev", "1.7.9"} {
-		for _, completion := range []string{"closed", "outstanding", "unknown"} {
-			t.Run(version+"/"+completion, func(t *testing.T) {
-				source := newTxnTestEngine(nil)
-				defer func() { _ = source.Close() }()
+	for _, completion := range []string{"closed", "outstanding", "unknown"} {
+		t.Run(completion, func(t *testing.T) {
+			source := newTxnTestEngine(nil)
+			defer func() { _ = source.Close() }()
 
-				source.buildVersion = version
+			c := source.NewContext()
+			c.BeginTx()
 
-				c := source.NewContext()
-				c.BeginTx()
-
-				for _, key := range []string{"wanted", "other"} {
-					if err := c.Emit(scalarSet(key, "value")); err != nil {
-						t.Fatal(err)
-					}
-				}
-
-				if err := c.Flush(); err != nil {
+			for _, key := range []string{"wanted", "other"} {
+				if err := c.Emit(scalarSet(key, "value")); err != nil {
 					t.Fatal(err)
 				}
+			}
 
-				owner := source.index.Contains("wanted").Tips()[0]
-				verdict, _ := source.effectCache.Get(owner)
-				verdict = proto.Clone(verdict).(*pb.Effect)
+			if err := c.Flush(); err != nil {
+				t.Fatal(err)
+			}
 
-				switch completion {
-				case "outstanding":
-					verdict.GetSnapshot().OutstandingSubscribers = &pb.SubscriberSet{NodeIds: []uint64{3}}
-				case "unknown":
-					verdict.GetSnapshot().OutstandingSubscribers = nil
+			owner := source.index.Contains("wanted").Tips()[0]
+			verdict, _ := source.effectCache.Get(owner)
+			verdict = proto.Clone(verdict).(*pb.Effect)
+
+			switch completion {
+			case "outstanding":
+				verdict.GetSnapshot().OutstandingSubscribers = &pb.SubscriberSet{NodeIds: []uint64{3}}
+			case "unknown":
+				verdict.GetSnapshot().OutstandingSubscribers = nil
+			}
+
+			unavailable := Tip{123, 456}
+			otherLoads := 0
+			transport := errors.New("other key history unavailable")
+			bc := &cutBroadcaster{
+				peerIDs: []pb.NodeID{source.nodeID}, allRegionPeersReachable: true,
+				nackResponses: map[pb.NodeID]*pb.NackNotify{source.nodeID: {Key: []byte(logicalAddress("wanted")), Tips: toPbRefs([]Tip{owner})}},
+			}
+			bc.load = func(tip Tip) ([]byte, error) {
+				if tip == unavailable {
+					otherLoads++
+
+					return nil, transport
 				}
 
-				unavailable := Tip{123, 456}
-				otherLoads := 0
-				transport := errors.New("other key history unavailable")
-				bc := &cutBroadcaster{
-					peerIDs: []pb.NodeID{source.nodeID}, allRegionPeersReachable: true,
-					nackResponses: map[pb.NodeID]*pb.NackNotify{source.nodeID: {Key: []byte("wanted"), Tips: toPbRefs([]Tip{owner})}},
-				}
-				bc.load = func(tip Tip) ([]byte, error) {
-					if tip == unavailable {
-						otherLoads++
-
-						return nil, transport
-					}
-
-					eff, ok := source.effectCache.Get(tip)
-					if !ok {
-						return nil, ErrEffectNotFound
-					}
-
-					if tip == owner {
-						eff = verdict
-					}
-
-					data, err := source.effectCache.MarshalEffect(eff)
-					if err != nil {
-						return nil, err
-					}
-
-					wire := binary.LittleEndian.AppendUint32(nil, uint32(len(eff.GetKey())))
-					wire = append(wire, eff.GetKey()...)
-
-					return append(wire, data...), nil
+				eff, ok := source.effectCache.Get(tip)
+				if !ok {
+					return nil, ErrEffectNotFound
 				}
 
-				receiver := newTxnTestEngine(bc)
-				defer func() { _ = receiver.Close() }()
-
-				receiver.nodeID = source.nodeID + 1
-				preSubscribe(receiver, "other")
-				receiver.updateIndex(logicalAddress("other"), nil, unavailable)
-
-				if completion != "closed" {
-					// Use the bootstrap ingestion step directly so an expected
-					// failure does not start the background bootstrap retry timer.
-					preSubscribe(receiver, "wanted")
-
-					installed, _ := receiver.walkAndInstall(logicalAddress("wanted"), []Tip{owner})
-					if installed != 0 || otherLoads == 0 {
-						t.Fatalf("open competition bypassed other history: installed=%d loads=%d", installed, otherLoads)
-					}
-
-					return
+				if tip == owner {
+					eff = verdict
 				}
 
-				if err := receiver.ensureSubscribedBlocking(logicalAddress("wanted")); err != nil {
-					t.Fatal(err)
+				data, err := source.effectCache.MarshalEffect(eff)
+				if err != nil {
+					return nil, err
 				}
 
-				value, _, _, err := receiver.GetSnapshot("wanted")
-				if err != nil || string(value.GetScalar().GetRaw()) != "value" {
-					t.Fatalf("bootstrap value=%v error=%v", value, err)
+				wire := binary.LittleEndian.AppendUint32(nil, uint32(len(eff.GetKey())))
+				wire = append(wire, eff.GetKey()...)
+
+				return append(wire, data...), nil
+			}
+
+			receiver := newTxnTestEngine(bc)
+			defer func() { _ = receiver.Close() }()
+
+			receiver.nodeID = source.nodeID + 1
+			preSubscribe(receiver, "other")
+			receiver.updateIndex(logicalAddress("other"), nil, unavailable)
+
+			if completion != "closed" {
+				// Use the bootstrap ingestion step directly so an expected
+				// failure does not start the background bootstrap retry timer.
+				preSubscribe(receiver, "wanted")
+
+				installed, _ := receiver.walkAndInstall(logicalAddress("wanted"), []Tip{owner})
+				if installed != 0 || otherLoads == 0 {
+					t.Fatalf("open competition bypassed other history: installed=%d loads=%d", installed, otherLoads)
 				}
 
-				if otherLoads != 0 {
-					t.Fatalf("completed bind reopened other key %d times", otherLoads)
-				}
+				return
+			}
 
-				requireCutTips(t, receiver.index.Contains("other").Tips(), []Tip{unavailable})
-			})
-		}
+			if err := receiver.ensureSubscribedBlocking(logicalAddress("wanted")); err != nil {
+				t.Fatal(err)
+			}
+
+			value, _, _, err := receiver.GetSnapshot("wanted")
+			if err != nil || string(value.GetScalar().GetRaw()) != "value" {
+				t.Fatalf("bootstrap value=%v error=%v", value, err)
+			}
+
+			if otherLoads != 0 {
+				t.Fatalf("completed bind reopened other key %d times", otherLoads)
+			}
+
+			requireCutTips(t, receiver.index.Contains("other").Tips(), []Tip{unavailable})
+		})
 	}
 }
 

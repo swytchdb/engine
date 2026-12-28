@@ -21,29 +21,32 @@ type crossKeyDeliveryLink struct {
 	verdicts          []*pb.OffsetNotify
 }
 
-func (l *crossKeyDeliveryLink) MinimumVersion() string { return "1.8.0" }
+func (l *crossKeyDeliveryLink) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
+	n, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
 
-func (l *crossKeyDeliveryLink) ReplicateTransaction(n *pb.OffsetNotify, _ []byte, records []*pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
 	close(l.sent)
 	<-l.deliver
 
 	return l.peer.HandleTransaction(n, batchReceiver(records, nil))
 }
 
-func (l *crossKeyDeliveryLink) Replicate(n *pb.OffsetNotify, _ []byte) error {
+func (l *crossKeyDeliveryLink) ReplicateAsync(n *pb.OffsetNotify) func() error {
 	_, err := l.peer.HandleRemote(n)
 
-	return err
+	return func() error { return err }
 }
 
-func (l *crossKeyDeliveryLink) BroadcastWithData(n *pb.OffsetNotify, _ []byte) {
+func (l *crossKeyDeliveryLink) Broadcast(n *pb.OffsetNotify) {
 	if _, err := l.peer.HandleRemote(n); err != nil {
 		l.t.Errorf("broadcast: %v", err)
 	}
 }
 
 // Model independent async per-key deliveries. No verdict is lost.
-func (l *crossKeyDeliveryLink) BroadcastVerdict(n *pb.OffsetNotify, _ []byte) {
+func (l *crossKeyDeliveryLink) BroadcastVerdict(n *pb.OffsetNotify) {
 	l.verdicts = append(l.verdicts, n)
 }
 

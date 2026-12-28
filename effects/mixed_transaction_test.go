@@ -16,20 +16,25 @@ type mixedWriteBroadcaster struct {
 	responses  []*pb.NackNotify
 }
 
-func (b *mixedWriteBroadcaster) Replicate(n *pb.OffsetNotify, _ []byte) error {
+func (b *mixedWriteBroadcaster) ReplicateAsync(n *pb.OffsetNotify) func() error {
 	_, err := b.peer.HandleRemote(n)
 
-	return err
+	return func() error { return err }
 }
 
-func (b *mixedWriteBroadcaster) ReplicateMarshalled(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *mixedWriteBroadcaster) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
+	n, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	if b.beforeBind != nil {
 		if err := b.beforeBind(n); err != nil {
 			return nil, err
 		}
 	}
 
-	nacks, err := b.peer.HandleRemote(n)
+	nacks, err := b.peer.HandleTransaction(n, batchReceiver(records, nil))
 	b.responses = nacks
 
 	return nacks, err

@@ -1,6 +1,7 @@
 package effects
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -299,7 +300,7 @@ func TestBoundaryAuditNackWireAlias(t *testing.T) {
 	}
 
 	reply := e.buildEnrichedNack(application, toPbRef(tip), nil)
-	if got := e.nackKey(reply); got != application {
+	if got := string(reply.GetKey()); got != application {
 		t.Fatalf("NACK for application key resolved to different internal key: got=%x want=%x", got, application)
 	}
 }
@@ -377,6 +378,12 @@ type replicationAddressProbe struct {
 	tips []Tip
 }
 
+func (b *replicationAddressProbe) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
+}
+
 func (b *replicationAddressProbe) FetchFromAnyForKey(key string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	b.keys = append(b.keys, key)
 	b.tips = append(b.tips, r(ref))
@@ -394,8 +401,7 @@ func TestReplicationNackUsesSentAddressWithoutResidentOrigin(t *testing.T) {
 
 		b := &replicationAddressProbe{}
 		e.SetBroadcaster(b)
-		// Both graphs have identical wire keys. Only the original request
-		// carries the address. Its effect is deliberately absent from the pool.
+		// Both graphs have identical wire keys. The sent effect is absent from the pool.
 		origin := Tip{uint64(e.nodeID), 123456}
 		other := Tip{7, 42}
 		eff := addressedValue(key, "value")
@@ -408,10 +414,17 @@ func TestReplicationNackUsesSentAddressWithoutResidentOrigin(t *testing.T) {
 		sent := BuildOffsetNotify(e.nodeID, origin, eff, data, nil)
 
 		reply := &pb.NackNotify{
-			Key: []byte(internal), Conflicting: toPbRef(origin),
+			Key: []byte(key), Conflicting: toPbRef(origin),
 			Tips:       toPbRefs([]Tip{origin, other}),
 			TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(origin)}, {Ref: toPbRef(other)}},
 		}
+		if key != internal {
+			wrong := &pb.NackNotify{Key: []byte(internal), Conflicting: toPbRef(origin), Tips: reply.GetTips()}
+			if err := e.HandleReplicationNacks(sent, []*pb.NackNotify{wrong}); err == nil {
+				t.Fatal("accepted a reply for another address")
+			}
+		}
+
 		if err := e.HandleReplicationNacks(sent, []*pb.NackNotify{reply}); err != nil {
 			t.Fatal(err)
 		}

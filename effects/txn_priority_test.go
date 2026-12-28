@@ -130,7 +130,7 @@ func checkBindResponseWaitsForPriorityEvidence(t *testing.T) {
 	errs := make(chan error, 1)
 
 	go func() {
-		nacks, err := e.HandleRemote(&pb.OffsetNotify{Key: []byte("ab"), Origin: toPbRef(ref), EffectData: wire})
+		nacks, err := e.HandleRemote(BuildOffsetNotify(node, ref, incoming, wire, nil))
 		result <- nacks
 
 		errs <- err
@@ -210,8 +210,14 @@ type priorityTestBroadcaster struct {
 	node pb.NodeID
 }
 
-func (b *priorityTestBroadcaster) BroadcastWithData(*pb.OffsetNotify, []byte) {}
-func (b *priorityTestBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *priorityTestBroadcaster) Broadcast(*pb.OffsetNotify) {}
+func (b *priorityTestBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
+	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
+) error {
+	return fetchTestRecord(ctx, b, key, root, receive)
+}
+
+func (b *priorityTestBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	if e := b.net.engines[pb.NodeID(ref.GetNodeId())]; e != nil {
 		if eff, ok := e.effectCache.Get(r(ref)); ok {
 			data, err := e.effectCache.MarshalEffect(eff)
@@ -231,7 +237,12 @@ func (b *priorityTestBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) (
 	return nil, fmt.Errorf("missing effect %v", ref)
 }
 
-func (b *priorityTestBroadcaster) ReplicateMarshalled(n *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *priorityTestBroadcaster) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	n, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	b.net.mu.Lock()
 
 	b.net.published[b.node] = r(n.GetOrigin())
@@ -267,7 +278,7 @@ func (b *priorityTestBroadcaster) ReplicateMarshalled(n *pb.OffsetNotify, _ []by
 		}
 	}
 
-	return b.net.engines[target].HandleRemote(n)
+	return b.net.engines[target].HandleTransaction(n, batchReceiver(records, nil))
 }
 
 func TestPriorityChainCommitsDisjointEnds(t *testing.T) {

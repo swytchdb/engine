@@ -24,7 +24,6 @@
 package effects
 
 import (
-	"bytes"
 	"strings"
 	"testing"
 
@@ -128,7 +127,7 @@ func TestInternalAddressTransport(t *testing.T) {
 	}
 }
 
-func TestApplicationAddressAndLegacyTransport(t *testing.T) {
+func TestApplicationAddressWithImplicitAndExplicitKey(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
 		e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
 
@@ -167,7 +166,7 @@ func TestApplicationAddressAndLegacyTransport(t *testing.T) {
 	}
 }
 
-func TestLogicalBindWireCompatibility(t *testing.T) {
+func TestLogicalBindWireAddresses(t *testing.T) {
 	effect := &pb.Effect{Key: []byte("a"), IKey: []byte(logicalAddress("a")), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{Keys: []*pb.TransactionalBindEffect_KeyBind{
 		{Key: []byte(logicalAddress("a"))}, {Key: []byte(logicalAddress("\x00b"))},
 	}}}}
@@ -177,13 +176,13 @@ func TestLogicalBindWireCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	old := new(pb.Effect)
-	if err := proto.Unmarshal(encoded, old); err != nil {
+	wire := new(pb.Effect)
+	if err := proto.Unmarshal(encoded, wire); err != nil {
 		t.Fatal(err)
 	}
 
-	if len(old.GetIKey()) != 0 || !bytes.Equal(old.GetTxnBind().GetKeys()[0].GetKey(), []byte("a")) || !bytes.Equal(old.GetTxnBind().GetKeys()[1].GetKey(), []byte("\x00b")) {
-		t.Fatalf("logical bind changed wire key identities: %v", old)
+	if !proto.Equal(wire, effect) {
+		t.Fatalf("logical bind lost its trie addresses: %v", wire)
 	}
 
 	decoded := new(pb.Effect)

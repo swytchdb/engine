@@ -46,28 +46,6 @@ func MarshalEffect(eff *pb.Effect) ([]byte, error) {
 }
 
 func effectForWire(eff *pb.Effect) *pb.Effect {
-	if len(eff.GetIKey()) != 0 && len(eff.GetTxnBind().GetKeys()) != 0 {
-		if logicalOnlyBind(eff) {
-			eff = proto.Clone(eff).(*pb.Effect)
-
-			eff.IKey = nil
-			for _, kb := range eff.GetTxnBind().GetKeys() {
-				kb.Key = kb.GetKey()[1:]
-			}
-		} else if eff.GetIKey()[0] == 0 {
-			// Legacy peers cannot interpret canonical keys in a mixed bind. Select
-			// its internal envelope only at serialization, leaving engine identity alone.
-			eff = proto.Clone(eff).(*pb.Effect)
-			for _, kb := range eff.GetTxnBind().GetKeys() {
-				if len(kb.GetKey()) != 0 && kb.GetKey()[0] != 0 {
-					eff.Key, eff.IKey = kb.GetKey(), kb.GetKey()
-
-					break
-				}
-			}
-		}
-	}
-
 	state := eff.GetSnapshot().GetState()
 	if needsKeyEncoding(state) {
 		clone := proto.Clone(eff).(*pb.Effect)
@@ -86,7 +64,7 @@ func effectForWire(eff *pb.Effect) *pb.Effect {
 	return eff
 }
 
-// Legacy partition maps were sent verbatim. Lexical partitions can carry
+// Lexical partitions can carry
 // arbitrary binary element IDs in NetRemoves, just like root collections.
 func needsKeyEncoding(state *pb.ReducedEffect) bool {
 	if len(state.GetNetAdds()) > 0 || len(state.GetNetRemoves()) > 0 {
@@ -174,15 +152,4 @@ func desanitizeReducedKeys(r *pb.ReducedEffect) {
 
 		r.NetRemoves = out
 	}
-}
-
-// logicalOnlyBind is a transport compatibility decision, never an engine-key policy.
-func logicalOnlyBind(eff *pb.Effect) bool {
-	for _, kb := range eff.GetTxnBind().GetKeys() {
-		if len(kb.GetKey()) == 0 || kb.GetKey()[0] != 0 {
-			return false
-		}
-	}
-
-	return true
 }

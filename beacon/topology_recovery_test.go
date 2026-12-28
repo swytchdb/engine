@@ -141,7 +141,7 @@ type membershipFetchFault struct {
 	wire      []byte
 }
 
-func (p *membershipFetchFault) FetchFromAny(_ *pb.EffectRef, _ effects.FetchHint) ([]byte, error) {
+func (p *membershipFetchFault) FetchFromAnyForKey(_ string, _ *pb.EffectRef, _ effects.FetchHint) ([]byte, error) {
 	if !p.available.Load() {
 		signal(p.failed)
 

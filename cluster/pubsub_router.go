@@ -93,7 +93,7 @@ type LocalPubSubBroker interface {
 // Exported so tests can supply a mock without spinning up QUIC.
 type RouterTransport interface {
 	PeerIDs() []NodeId
-	SendOneWayTo(notify *pb.OffsetNotify, wireData []byte, peerID NodeId) error
+	SendOneWayTo(notify *pb.OffsetNotify, peerID NodeId) error
 }
 
 // PubSubRouter owns the per-peer subscription table and bridges the
@@ -276,7 +276,7 @@ func (r *PubSubRouter) RouteMessage(channel string, payload []byte) int {
 	sent := 0
 
 	for _, peerID := range targets {
-		if err := r.transport.SendOneWayTo(notify, notify.GetEffectData(), peerID); err != nil {
+		if err := r.transport.SendOneWayTo(notify, peerID); err != nil {
 			slog.Debug("pubsub router: one-way send failed",
 				"peer", peerID, "channel", channel, "error", err)
 
@@ -405,7 +405,7 @@ func (r *PubSubRouter) sendAnnounce(routingKey []byte, unsubscribe bool, peers .
 	}
 
 	for _, peerID := range peers {
-		if err := r.transport.SendOneWayTo(notify, notify.GetEffectData(), peerID); err != nil {
+		if err := r.transport.SendOneWayTo(notify, peerID); err != nil {
 			slog.Debug("pubsub router: announce send failed",
 				"peer", peerID, "unsubscribe", unsubscribe, "error", err)
 		}

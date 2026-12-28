@@ -16,7 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Count the same payload at each holder for both protocols: serialized
+// Count the payload at each holder including serialized
 // frontier replies and effect wire bytes, excluding transport framing.
 type bootstrapEndpoint struct {
 	*EngineEffectHandler
@@ -25,7 +25,6 @@ type bootstrapEndpoint struct {
 	afterCapture func(*pb.NackNotify)
 	beforeNotify func(*pb.OffsetNotify)
 	interrupt    atomic.Bool
-	legacy       bool
 	replyBytes   atomic.Int64
 	records      atomic.Int64
 	snapshots    atomic.Int64
@@ -57,12 +56,8 @@ func (h *bootstrapEndpoint) HandleOffsetNotify(n *pb.OffsetNotify) ([]*pb.NackNo
 	return replies, err
 }
 
-func (h *bootstrapEndpoint) ReadAncestry(key string, root effects.Tip, send func(*pb.AncestryResponse) error) error {
-	return h.readFrontier(key, []effects.Tip{root}, nil, send)
-}
-
-func (h *bootstrapEndpoint) readFrontier(key string, roots, acquired []effects.Tip, send func(*pb.AncestryResponse) error) error {
-	return h.EngineLogReader.readFrontier(key, roots, acquired, func(resp *pb.AncestryResponse) error {
+func (h *bootstrapEndpoint) ReadFrontier(key string, roots, acquired []effects.Tip, send func(*pb.AncestryResponse) error) error {
+	return h.EngineLogReader.ReadFrontier(key, roots, acquired, func(resp *pb.AncestryResponse) error {
 		h.replyBytes.Add(int64(len(resp.GetEffectData())))
 
 		if len(resp.GetEffectData()) > 0 {
@@ -106,7 +101,7 @@ func (b *bootstrapLink) halfRTT(peer NodeId) time.Duration {
 	return b.rtts[peer] / 2
 }
 
-func (b *bootstrapLink) ReplicateTo(n *pb.OffsetNotify, data []byte, peer NodeId) ([]*pb.NackNotify, error) {
+func (b *bootstrapLink) ReplicateTo(n *pb.OffsetNotify, peer NodeId) ([]*pb.NackNotify, error) {
 	b.probes.Add(1)
 
 	if b.offline == peer {
@@ -116,7 +111,7 @@ func (b *bootstrapLink) ReplicateTo(n *pb.OffsetNotify, data []byte, peer NodeId
 	time.Sleep(b.halfRTT(peer))
 	defer time.Sleep(b.halfRTT(peer))
 
-	return b.PeerManager.ReplicateTo(n, data, peer)
+	return b.PeerManager.ReplicateTo(n, peer)
 }
 
 func (b *bootstrapLink) SubscribeAncestry(key string, n *pb.OffsetNotify, peer NodeId, history bool,
@@ -142,12 +137,6 @@ func (b *bootstrapLink) SubscribeAncestry(key string, n *pb.OffsetNotify, peer N
 	return b.PeerManager.SubscribeAncestry(key, n, peer, history, have, receive)
 }
 
-func (b *bootstrapLink) FetchAncestry(ctx context.Context, key string, root effects.Tip, peers []NodeId,
-	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error,
-) error {
-	return b.FetchMissingAncestry(ctx, key, root, peers, nil, have, receive)
-}
-
 func (b *bootstrapLink) FetchMissingAncestry(ctx context.Context, key string, root effects.Tip, peers []NodeId, acquired []effects.Tip,
 	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error,
 ) error {
@@ -167,11 +156,6 @@ func (b *bootstrapLink) FetchMissingAncestry(ctx context.Context, key string, ro
 	}
 
 	return b.PeerManager.FetchMissingAncestry(ctx, key, root, peers, acquired, have, receive)
-}
-
-type legacyBootstrapLink struct {
-	effects.Broadcaster
-	effects.AncestryFetcher
 }
 
 type bootstrapNode struct {
@@ -213,7 +197,7 @@ func newBootstrapNode(t testing.TB, cfg effects.EngineConfig) *bootstrapNode {
 	return &bootstrapNode{Engine: e, server: h, link: &bootstrapLink{}}
 }
 
-func connectBootstrapNodes(t testing.TB, nodes []*bootstrapNode, legacy bool) {
+func connectBootstrapNodes(t testing.TB, nodes []*bootstrapNode) {
 	t.Helper()
 
 	ids := make([]NodeId, len(nodes))
@@ -222,20 +206,13 @@ func connectBootstrapNodes(t testing.TB, nodes []*bootstrapNode, legacy bool) {
 	readers := make([]LogReader, len(nodes))
 	for i, node := range nodes {
 		ids[i], handlers[i], readers[i] = node.NodeID(), node.server, node.server
-		if node.server.legacy {
-			handlers[i] = struct{ EffectHandler }{node.server}
-		}
 	}
 
 	startConfiguredNNodeCluster(t, handlers, readers, func(i int, pm *PeerManager) {
 		link := nodes[i].link
 		link.PeerManager = pm
 
-		if legacy {
-			nodes[i].SetBroadcaster(legacyBootstrapLink{link, link})
-		} else {
-			nodes[i].SetBroadcaster(link)
-		}
+		nodes[i].SetBroadcaster(link)
 	}, ids...)
 
 	for _, node := range nodes {
@@ -340,7 +317,7 @@ func TestSubscriptionOneProvider(t *testing.T) {
 			a, b, c := nodes[0], nodes[1], nodes[2]
 			key := "counter\x00a"
 			seedBootstrapKey(t, a, b, key)
-			connectBootstrapNodes(t, nodes, false)
+			connectBootstrapNodes(t, nodes)
 
 			if err := c.Subscribe(key); err != nil {
 				t.Fatal(err)
@@ -349,7 +326,7 @@ func TestSubscriptionOneProvider(t *testing.T) {
 			c.assertValue(t, key, 1)
 
 			if got := c.traffic(); got != [4]int64{2, 1, 0, 0} {
-				t.Fatalf("enrollments, providers, legacy probes, fetches = %v", got)
+				t.Fatalf("enrollments, providers, direct probes, fetches = %v", got)
 			}
 
 			if (a.server.records.Load() == 0) == (b.server.records.Load() == 0) {
@@ -382,23 +359,21 @@ func TestSubscriptionOneProvider(t *testing.T) {
 // cannot improve the latency distribution. ns/op includes the join.
 func BenchmarkSubscriptionBootstrap(b *testing.B) {
 	for _, rtt := range []time.Duration{0, 5 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond} {
-		for _, path := range []string{"legacy", "handoff"} {
-			b.Run(fmt.Sprintf("%s/RTT=%dms", path, rtt.Milliseconds()), func(b *testing.B) {
-				benchmarkSubscription(b, path == "legacy", rtt, rtt)
-			})
-		}
+		b.Run(fmt.Sprintf("RTT=%dms", rtt.Milliseconds()), func(b *testing.B) {
+			benchmarkSubscription(b, rtt, rtt)
+		})
 	}
 }
 
 func BenchmarkSubscriptionAsymmetric(b *testing.B) {
 	for _, slow := range []time.Duration{20 * time.Millisecond, 80 * time.Millisecond} {
 		b.Run(fmt.Sprintf("2ms-%dms", slow.Milliseconds()), func(b *testing.B) {
-			benchmarkSubscription(b, false, 2*time.Millisecond, slow)
+			benchmarkSubscription(b, 2*time.Millisecond, slow)
 		})
 	}
 }
 
-func benchmarkSubscription(b *testing.B, legacy bool, near, far time.Duration) {
+func benchmarkSubscription(b *testing.B, near, far time.Duration) {
 	nodes := bootstrapNodes(b, 3, effects.UnsafeMode)
 	a, other, c := nodes[0], nodes[1], nodes[2]
 	c.link.rtts = map[NodeId]time.Duration{a.NodeID(): near, other.NodeID(): far}
@@ -409,7 +384,7 @@ func benchmarkSubscription(b *testing.B, legacy bool, near, far time.Duration) {
 		seedBootstrapKey(b, a, other, keys[i])
 	}
 
-	connectBootstrapNodes(b, nodes, legacy)
+	connectBootstrapNodes(b, nodes)
 
 	times := make([]time.Duration, b.N)
 	full := make([]time.Duration, b.N)
@@ -446,7 +421,7 @@ func benchmarkSubscription(b *testing.B, legacy bool, near, far time.Duration) {
 		b.Fatalf("warm reads generated traffic: %v -> %v", cold, warm)
 	}
 
-	if !legacy && cold != [4]int64{2 * int64(b.N), int64(b.N), 0, 0} {
+	if cold != [4]int64{2 * int64(b.N), int64(b.N), 0, 0} {
 		b.Fatalf("discovery repeated: %v across %d keys", cold, b.N)
 	}
 
@@ -463,7 +438,7 @@ func benchmarkSubscription(b *testing.B, legacy bool, near, far time.Duration) {
 		b.ReportMetric(float64(full[i])/float64(time.Millisecond), fmt.Sprintf("full-p%d-ms", p))
 	}
 
-	for i, metric := range []string{"enrollments", "providers", "legacy-probes", "fetches"} {
+	for i, metric := range []string{"enrollments", "providers", "direct-probes", "fetches"} {
 		b.ReportMetric(float64(cold[i])/float64(b.N), metric+"/key")
 	}
 
@@ -547,7 +522,7 @@ func TestSubscriptionHandoffConcurrentWrite(t *testing.T) {
 				}
 			}
 
-			connectBootstrapNodes(t, nodes, false)
+			connectBootstrapNodes(t, nodes)
 
 			const waiters = 8
 
@@ -618,7 +593,7 @@ func TestSubscriptionIndependentHolderBranch(t *testing.T) {
 	seedBootstrapKey(t, a, b, key)
 	a.increment(t, key, 2, false)
 	b.increment(t, key, 4, false)
-	connectBootstrapNodes(t, nodes, false)
+	connectBootstrapNodes(t, nodes)
 
 	if err := c.Subscribe(key); err != nil {
 		t.Fatal(err)
@@ -667,7 +642,7 @@ func TestSubscriptionSimultaneousJoins(t *testing.T) {
 		}
 	}
 
-	connectBootstrapNodes(t, nodes, false)
+	connectBootstrapNodes(t, nodes)
 
 	done := make(chan error, 2)
 
@@ -719,7 +694,7 @@ func TestSubscriptionInterruptedHistory(t *testing.T) {
 	a.increment(t, key, 2, false)
 	a.server.interrupt.Store(true)
 
-	connectBootstrapNodes(t, nodes, false)
+	connectBootstrapNodes(t, nodes)
 
 	if err := c.Subscribe(key); err != nil {
 		t.Fatal(err)
@@ -727,7 +702,7 @@ func TestSubscriptionInterruptedHistory(t *testing.T) {
 
 	c.assertValue(t, key, 3)
 
-	if c.link.probes.Load() != 2 || c.link.fetches.Load() == 0 {
+	if c.link.enrollments.Load() != 2 || c.link.probes.Load() != 0 {
 		t.Fatalf("partial history incorrectly completed enrollment: %v", c.traffic())
 	}
 }
@@ -750,7 +725,7 @@ func TestSubscriptionMistakenProvider(t *testing.T) {
 	captured, release := holdBootstrapReply(a)
 	defer release()
 
-	connectBootstrapNodes(t, nodes, false)
+	connectBootstrapNodes(t, nodes)
 
 	observed := make(chan error, 1)
 	go func() { observed <- observeBootstrap(c, key) }()
@@ -798,7 +773,7 @@ func TestSubscriptionColdHolderAndRestart(t *testing.T) {
 		a := newBootstrapNode(t, source)
 		c := newBootstrapNode(t, cfg)
 		before := a.DiskReads()
-		connectBootstrapNodes(t, []*bootstrapNode{a, c}, false)
+		connectBootstrapNodes(t, []*bootstrapNode{a, c})
 
 		if err := c.Subscribe(key); err != nil {
 			t.Fatal(err)
@@ -838,7 +813,7 @@ func TestSubscriptionUnavailableHolder(t *testing.T) {
 				}
 			})
 
-			connectBootstrapNodes(t, nodes, false)
+			connectBootstrapNodes(t, nodes)
 
 			err := c.Subscribe(key)
 			if mode == effects.UnsafeMode {
@@ -877,26 +852,5 @@ func TestSubscriptionUnavailableHolder(t *testing.T) {
 				t.Fatal("resuming discovery minted a second subscription")
 			}
 		})
-	}
-}
-
-func TestSubscriptionLegacyHolder(t *testing.T) {
-	nodes := bootstrapNodes(t, 3, effects.SafeMode)
-	a, b, c := nodes[0], nodes[1], nodes[2]
-	key := "legacy"
-	seedBootstrapKey(t, a, b, key)
-	a.server.legacy = true
-	c.prefer(a)
-	connectBootstrapNodes(t, nodes, false)
-
-	if err := c.Subscribe(key); err != nil {
-		t.Fatal(err)
-	}
-
-	c.assertValue(t, key, 1)
-
-	// Only the legacy holder needs its pre-enrollment frontier rechecked.
-	if c.link.probes.Load() != 2 || c.link.fetches.Load() != 1 {
-		t.Fatalf("expected only legacy enrollment, re-probe and fetch: %v", c.traffic())
 	}
 }
