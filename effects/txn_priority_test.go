@@ -31,6 +31,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -90,6 +91,10 @@ func TestNackPriorityEvidenceAcrossKeys(t *testing.T) {
 }
 
 func TestBindResponseWaitsForPriorityEvidence(t *testing.T) {
+	synctest.Test(t, checkBindResponseWaitsForPriorityEvidence)
+}
+
+func checkBindResponseWaitsForPriorityEvidence(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	base := log.putEffect(scalarSet("ab", "base"))
@@ -131,15 +136,10 @@ func TestBindResponseWaitsForPriorityEvidence(t *testing.T) {
 		errs <- err
 	}()
 
-	deadline := time.After(time.Second)
+	synctest.Wait()
 
-	for !e.index.Contains("ab").Contains(ref) {
-		select {
-		case <-deadline:
-			t.Fatal("bind was not installed before waiting")
-		default:
-			time.Sleep(time.Millisecond)
-		}
+	if !e.index.Contains("ab").Contains(ref) {
+		t.Fatal("bind was not installed before waiting")
 	}
 
 	select {
@@ -147,22 +147,21 @@ func TestBindResponseWaitsForPriorityEvidence(t *testing.T) {
 		t.Fatal("response preceded B's evaluation")
 	default:
 	}
+
 	// A new arrival/publication must remain possible while B waits for C.
-	unlocked := make(chan struct{})
-
-	go func() { lock := e.takeNodeLock(); lock.release(); close(unlocked) }()
-
-	select {
-	case <-unlocked:
-	case <-time.After(time.Second):
+	if !e.nodeMu.TryLock() {
 		t.Fatal("priority wait held nodeMu")
 	}
+	e.nodeMu.Unlock()
 
-	b.finish(txnStateAborted)
+	// The responder already captured B. Removing B from the registry
+	// must not release that responder before the evidence is ready.
+	e.pendingTxns.Delete(b.bindOffset)
+	synctest.Wait()
 
 	select {
 	case <-result:
-		t.Fatal("local finish is not evidence publication")
+		t.Fatal("response preceded publication of B's evidence")
 	default:
 	}
 
@@ -171,6 +170,7 @@ func TestBindResponseWaitsForPriorityEvidence(t *testing.T) {
 	}}})
 	b.responses = []*pb.NackNotify{e.buildEnrichedNack(logicalAddress("bc"), toPbRef(b.bindOffset), []Tip{proof})}
 	close(b.resolved)
+	synctest.Wait()
 
 	select {
 	case nacks := <-result:
@@ -189,7 +189,7 @@ func TestBindResponseWaitsForPriorityEvidence(t *testing.T) {
 		if !found {
 			t.Fatal("B did not forward C's evidence on the unrelated key")
 		}
-	case <-time.After(time.Second):
+	default:
 		t.Fatal("response did not resume after evidence publication")
 	}
 }

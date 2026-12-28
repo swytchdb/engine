@@ -3226,7 +3226,6 @@ func TestIsRealConflict_TransitiveReachMakesSequential(t *testing.T) {
 		keys: []pendingTxnKey{
 			{key: logicalAddress("el-1"), newTip: xData, collection: pb.CollectionKind_ORDERED},
 		},
-		done: make(chan struct{}),
 	}
 
 	detail := &pb.NackTipDetail{

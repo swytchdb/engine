@@ -60,7 +60,6 @@ func newTestPendingTxn(keys ...pendingTxnKey) *pendingTxn {
 		forkChoiceHash: ComputeForkChoiceHash(1, timestamppb.New(txnHLC)),
 		bindOffset:     Tip{1, 9999},
 		keys:           keys,
-		done:           make(chan struct{}),
 	}
 }
 
@@ -288,58 +287,6 @@ func TestIsRealConflict_InProgressTx_NotConflict(t *testing.T) {
 	}
 }
 
-func TestCommitAbortPendingTxn(t *testing.T) {
-	ptxn := newTestPendingTxn()
-
-	// Commit should succeed
-	if !ptxn.finish(txnStateCommitted) {
-		t.Fatal("first commit should succeed")
-	}
-
-	// Channel should be closed
-	select {
-	case <-ptxn.done:
-	default:
-		t.Fatal("done channel should be closed after commit")
-	}
-
-	if ptxn.state.Load() != txnStateCommitted {
-		t.Fatal("state should be committed")
-	}
-
-	// Second commit should fail (already committed)
-	if ptxn.finish(txnStateCommitted) {
-		t.Fatal("second commit should fail")
-	}
-
-	// Abort should also fail
-	if ptxn.finish(txnStateAborted) {
-		t.Fatal("abort after commit should fail")
-	}
-}
-
-func TestAbortThenCommit(t *testing.T) {
-	ptxn := newTestPendingTxn()
-
-	if !ptxn.finish(txnStateAborted) {
-		t.Fatal("first abort should succeed")
-	}
-
-	select {
-	case <-ptxn.done:
-	default:
-		t.Fatal("done channel should be closed after abort")
-	}
-
-	if ptxn.state.Load() != txnStateAborted {
-		t.Fatal("state should be aborted")
-	}
-
-	if ptxn.finish(txnStateCommitted) {
-		t.Fatal("commit after abort should fail")
-	}
-}
-
 func TestIsRealConflict_SubscriptionEffect_NotConflict(t *testing.T) {
 	ptxn := newTestPendingTxn(pendingTxnKey{
 		key:        logicalAddress("k"),
@@ -438,7 +385,6 @@ func TestDefeatedCompetitor_TheirBindReachableViaDeps_NotDefeated(t *testing.T) 
 		keys: []pendingTxnKey{
 			{key: logicalAddress("k"), newTip: ourTip},
 		},
-		done: make(chan struct{}),
 	}
 
 	detail := &pb.NackTipDetail{
@@ -493,7 +439,6 @@ func TestDefeatedCompetitor_DetailDepsReferenceOurNewTip_StillCompetes(t *testin
 		keys: []pendingTxnKey{
 			{key: logicalAddress("k"), newTip: Tip{42, 500}},
 		},
-		done: make(chan struct{}),
 	}
 
 	detail := &pb.NackTipDetail{
@@ -562,7 +507,6 @@ func TestDefeatedCompetitor_ConcurrentHigherHash_Defeated(t *testing.T) {
 		keys: []pendingTxnKey{
 			{key: logicalAddress("k"), newTip: Tip{42, 199}},
 		},
-		done: make(chan struct{}),
 	}
 
 	detail := &pb.NackTipDetail{

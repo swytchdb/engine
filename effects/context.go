@@ -1352,6 +1352,8 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		c.reset()
 
 		if ptxn != nil && ptxn.bindOffset != (Tip{}) {
+			// Responders that captured this bind can now use its evidence,
+			// even after its removal from pendingTxns.
 			close(ptxn.resolved)
 
 			for _, pk := range ptxn.keys {
@@ -1512,7 +1514,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		originNode:     c.engine.nodeID,
 		forkChoiceHash: bindHash,
 		keys:           pendingKeys,
-		done:           make(chan struct{}),
 		resolved:       make(chan struct{}),
 	}
 
@@ -1597,6 +1598,12 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	}
 
 	// Step 5: Replicate to the frozen bind-time subscribers.
+	const (
+		txnStateCommitted uint32 = 1
+		txnStateAborted   uint32 = 2
+		txnStateAmbiguous uint32 = 3
+	)
+
 	decision := txnStateCommitted
 	responded := map[uint64]bool{uint64(c.engine.nodeID): true}
 
@@ -1711,9 +1718,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 					outcomes = map[string]pb.Verdict{winner: pb.Verdict_WON, c.txnID: pb.Verdict_LOST}
 					outstanding = c.engine.outstandingAfterLoss(known[winner].snapshotTip)
 				}
-			} else if certErr == nil && c.engine.canCertify(subscribers, responded) {
-				decision = txnStateCommitted
-			} else {
+			} else if certErr != nil || !c.engine.canCertify(subscribers, responded) {
 				decision = txnStateAmbiguous
 			}
 
@@ -1824,10 +1829,8 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 			}
 		}
 	}
-	// Evidence ownership must be published before local completion and
-	// before deferred priority responses can use this outcome.
-	ptxn.finish(decision)
 
+	// Publish verdict evidence before changing visibility.
 	if horizonRegistered {
 		if decision == txnStateCommitted {
 			c.engine.horizon.MakeVisible(c.txnID)
@@ -1836,18 +1839,14 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		}
 	}
 
-	// Step 6: Process result
-	state := ptxn.state.Load()
-
 	c.engine.pendingTxns.Delete(bindOffset)
 
-	if state != txnStateCommitted {
-		if state == txnStateAmbiguous {
-			slog.Debug("Flush: transaction outcome unknown", "bind_offset", bindOffset)
+	switch decision {
+	case txnStateAmbiguous:
+		slog.Debug("Flush: transaction outcome unknown", "bind_offset", bindOffset)
 
-			return ErrTxnAmbiguous
-		}
-
+		return ErrTxnAmbiguous
+	case txnStateAborted:
 		slog.Debug("Flush: transaction aborted", "bind_offset", bindOffset)
 
 		// Check serialization escalation (only if no leader already active)
@@ -1859,11 +1858,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 			}
 		}
 
-		if abortErr != nil {
-			return abortErr
-		}
-
-		return ErrTxnAborted
+		return abortErr
 	}
 
 	slog.Debug("Flush: transaction committed", "bind_offset", bindOffset)

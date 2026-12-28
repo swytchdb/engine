@@ -2,46 +2,10 @@ package effects
 
 import (
 	"context"
-	"sync"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
-
-func TestPendingTxnConcurrentDecision(t *testing.T) {
-	for range 100 {
-		txn := &pendingTxn{done: make(chan struct{})}
-		start := make(chan struct{})
-		winners := make(chan uint32, 3)
-
-		var wg sync.WaitGroup
-		for _, state := range []uint32{txnStateCommitted, txnStateAborted, txnStateAmbiguous} {
-			wg.Go(func() {
-				<-start
-
-				if txn.finish(state) {
-					winners <- state
-				}
-			})
-		}
-
-		close(start)
-		wg.Wait()
-
-		if len(winners) != 1 {
-			t.Fatalf("got %d terminal decisions", len(winners))
-		}
-
-		select {
-		case <-txn.done:
-			if got, want := txn.state.Load(), <-winners; got != want {
-				t.Fatalf("published state %d differs from winning decision %d", got, want)
-			}
-		default:
-			t.Fatal("terminal decision did not wake waiters")
-		}
-	}
-}
 
 func TestSnapshotReadViewCapturedAbsence(t *testing.T) {
 	e := newSnapshotEngine(newSnapshotLog())

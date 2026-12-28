@@ -25,7 +25,6 @@ package effects
 
 import (
 	"errors"
-	"sync/atomic"
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -76,15 +75,8 @@ var ErrAuthorityDropped = errors.New("authority dropped: not subscribed to this 
 // key before escalating to serialized coordination.
 const DefaultSerializationThreshold = 3
 
-// txnState constants for pendingTxn.state.
-const (
-	txnStatePending   uint32 = 0
-	txnStateCommitted uint32 = 1
-	txnStateAborted   uint32 = 2
-	txnStateAmbiguous uint32 = 3
-)
-
-// pendingTxn tracks a transaction awaiting NACK resolution.
+// pendingTxn shares a published bind and its evidence with priority responders.
+// Only the flushing context decides the transaction's outcome.
 type pendingTxn struct {
 	txnID          string // transaction ID (matches TxnId on emitted effects)
 	txnHLC         time.Time
@@ -92,8 +84,6 @@ type pendingTxn struct {
 	forkChoiceHash []byte           // precomputed ForkChoiceHash(originNode, txnHLC)
 	bindOffset     Tip              // offset of the TransactionalBindEffect
 	keys           []pendingTxnKey  // read-only after creation
-	state          atomic.Uint32    // txnState*
-	done           chan struct{}    // closed on decision
 	resolved       chan struct{}    // closed after evaluation and evidence publication
 	responses      []*pb.NackNotify // immutable once resolved closes
 	proofSources   []Tip            // predecessor snapshots actually used in resolution
@@ -705,17 +695,4 @@ func findPendingKey(ptxn *pendingTxn, key string) *pendingTxnKey {
 	}
 
 	return nil
-}
-
-// finish publishes one terminal decision and wakes waiters exactly once.
-// Ambiguous ends the local wait without claiming commit or abort; an already
-// recorded decision always takes priority over a later attempt.
-func (ptxn *pendingTxn) finish(state uint32) bool {
-	if ptxn.state.CompareAndSwap(txnStatePending, state) {
-		close(ptxn.done)
-
-		return true
-	}
-
-	return false
 }

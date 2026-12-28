@@ -1356,8 +1356,8 @@ func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
 			remote, remoteBind, _ := makeBind("remote", 2, remoteStamp)
 			ptxn := &pendingTxn{
 				txnID: "local", bindOffset: localBind, forkChoiceHash: local.GetForkChoiceHash(),
-				keys: []pendingTxnKey{{key: logicalAddress("k"), newTip: localTip, consumedTips: []Tip{base}}},
-				done: make(chan struct{}),
+				keys:     []pendingTxnKey{{key: logicalAddress("k"), newTip: localTip, consumedTips: []Tip{base}}},
+				resolved: make(chan struct{}),
 			}
 			e.pendingTxns.Store(localBind, ptxn)
 			e.updateIndex(logicalAddress("k"), nil, localBind)
@@ -1368,9 +1368,7 @@ func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
 			remote.GetTxnBind().AbortDeps = toPbRefs([]Tip{localTip})
 			e.handleRemoteBind(remote.GetTxnBind(), remoteBind, "remote")
 
-			if ptxn.state.Load() != txnStatePending {
-				t.Fatal("abort_deps decided the transaction before bind conflict classification")
-			}
+			assertPendingBind(t, e, ptxn)
 
 			if err := e.HandleNack(&pb.NackNotify{
 				Key: []byte("k"), Tips: toPbRefs([]Tip{remoteBind}),
@@ -1379,9 +1377,8 @@ func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if ptxn.state.Load() != txnStatePending {
-				t.Fatal("asynchronous NACK evaluated before priority was established")
-			}
+			assertPendingBind(t, e, ptxn)
+
 			// Supply the winner's evidence before evaluating the tracked
 			// response. A bare competing hash is only a priority relation.
 			proof := log.putEffect(&pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
@@ -1421,6 +1418,20 @@ func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
 	}
 }
 
+func assertPendingBind(t *testing.T, e *Engine, txn *pendingTxn) {
+	t.Helper()
+
+	if got, ok := e.pendingTxns.Load(txn.bindOffset); !ok || got != txn {
+		t.Fatal("incoming evidence retired the local bind before certification")
+	}
+
+	select {
+	case <-txn.resolved:
+		t.Fatal("incoming evidence released priority responders before certification")
+	default:
+	}
+}
+
 func TestHandleNack_NonTransactional_NoOp(t *testing.T) {
 	e := newTxnTestEngine(nil)
 
@@ -1447,9 +1458,9 @@ func TestHandleNack_TransactionalKey_DefersEvaluation(t *testing.T) {
 		keys: []pendingTxnKey{
 			{key: logicalAddress("k"), newTip: Tip{42, 500}, collection: pb.CollectionKind_SCALAR},
 		},
-		done: make(chan struct{}),
+		resolved: make(chan struct{}),
 	}
-	e.pendingTxns.Store(Tip{42, 9999}, ptxn)
+	e.pendingTxns.Store(ptxn.bindOffset, ptxn)
 
 	nack := &pb.NackNotify{
 		Key: []byte("k"),
@@ -1467,9 +1478,7 @@ func TestHandleNack_TransactionalKey_DefersEvaluation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if ptxn.state.Load() != txnStatePending {
-		t.Fatal("asynchronous NACK must not evaluate before all subscriber responses")
-	}
+	assertPendingBind(t, e, ptxn)
 
 	if _, err := e.evaluateNacks(ptxn, []*pb.NackNotify{nack}); err != nil {
 		t.Fatalf("completed responses must not treat non-transactional data as a defeated bind: %v", err)

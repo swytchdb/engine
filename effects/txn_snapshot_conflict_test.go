@@ -144,7 +144,6 @@ func testSnapshotConflict(t *testing.T, relation string, ourWins bool, depth int
 	ptxn := &pendingTxn{
 		txnID: "ours", bindOffset: ours, forkChoiceHash: ComputeForkChoiceHash(ourNode, ourHLC),
 		keys: []pendingTxnKey{{key: logicalAddress("k"), newTip: ourData, collection: pb.CollectionKind_SCALAR}},
-		done: make(chan struct{}),
 	}
 	nack := e.buildEnrichedNack(logicalAddress("k"), toPbRef(ours), []Tip{peer})
 
