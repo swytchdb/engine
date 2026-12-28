@@ -181,7 +181,7 @@ func checkBindResponseWaitsForPriorityEvidence(t *testing.T) {
 		found := false
 
 		for _, n := range nacks {
-			if string(n.GetKey()) == "bc" {
+			if string(n.GetKey()) == logicalAddress("bc") && slices.Contains(appendRefs(nil, n.GetTips()), proof) {
 				found = true
 			}
 		}

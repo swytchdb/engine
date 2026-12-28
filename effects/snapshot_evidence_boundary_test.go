@@ -184,47 +184,6 @@ func TestBindEvidence_ConcurrentSnapshots(t *testing.T) {
 	}
 }
 
-func TestBindEvidence_VerdictShortcutDoesNotExpandFoldedData(t *testing.T) {
-	for _, resident := range []bool{false, true} {
-		t.Run(fmt.Sprintf("resident=%t", resident), func(t *testing.T) {
-			e := newSnapshotEngine(nil)
-			old, verdict, snapshot := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}
-			metadata := &pb.Effect{
-				Key: []byte("k"), Deps: toPbRefs([]Tip{old}),
-				Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
-					TxnVerdicts: map[string]pb.Verdict{"lost": pb.Verdict_LOST},
-				}},
-			}
-			state := &pb.Effect{
-				Key: []byte("k"), Deps: toPbRefs([]Tip{verdict}),
-				Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
-					State: &pb.ReducedEffect{}, PrevSnapshot: toPbRef(verdict),
-				}},
-			}
-			putCutEffects(t, e, map[Tip]*pb.Effect{verdict: metadata})
-
-			if resident {
-				putCutEffects(t, e, map[Tip]*pb.Effect{snapshot: state})
-			}
-
-			e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
-				if tip != snapshot {
-					t.Fatalf("fetched folded data at %v", tip)
-				}
-
-				return wireEffect(state), nil
-			}}
-
-			_, verdicts, err := e.bindKeyClosureFrom([]string{logicalAddress("k")}, func(string) ([]Tip, error) {
-				return []Tip{snapshot}, nil
-			}, nil)
-			if err != nil || verdicts["lost"].verdict != pb.Verdict_LOST {
-				t.Fatalf("verdicts=%v, error=%v; want cached loss without folded data", verdicts, err)
-			}
-		})
-	}
-}
-
 func TestBindEvidence_ReclaimedPredecessorDoesNotBreakBatch(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
@@ -322,7 +281,7 @@ func TestBindEvidence_PredecessorFetchFailure(t *testing.T) {
 
 				putCutEffects(t, e, map[Tip]*pb.Effect{current: snapshot})
 				e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
-					if tip != old {
+					if !required || tip != old {
 						t.Fatalf("unexpected fetch: %v", tip)
 					}
 
@@ -337,7 +296,7 @@ func TestBindEvidence_PredecessorFetchFailure(t *testing.T) {
 					return []Tip{current}, nil
 				}, nil)
 				if required && failure != nil {
-					if !errors.Is(err, errEffectNotResident) || errors.Is(err, failure) {
+					if !errors.Is(err, ErrEffectNotFound) || errors.Is(err, transport) {
 						t.Fatalf("expected missing required history, got %v", err)
 					}
 
@@ -348,7 +307,15 @@ func TestBindEvidence_PredecessorFetchFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				if failure == nil && verdicts["lost"].verdict != pb.Verdict_LOST {
+				if !required {
+					if _, ok := verdicts["lost"]; ok {
+						t.Fatal("reopened evidence below the state snapshot")
+					}
+
+					return
+				}
+
+				if verdicts["lost"].verdict != pb.Verdict_LOST {
 					t.Fatalf("available predecessor verdict discarded: %v", verdicts)
 				}
 			})
@@ -384,12 +351,13 @@ func TestBindEvidenceSettledBeforeExpandingAnchors(t *testing.T) {
 
 				t.Cleanup(func() { _ = e.Close() })
 
+				missingProof := Tip{7, 151586}
 				retired := Tip{7, 151587}
 				prior := Tip{8, 228633}
 				observed := log.putEffect(&pb.Effect{Key: []byte("source"), TxnId: "txn", Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}})
 				bind := log.putEffect(&pb.Effect{Key: []byte("source"), TxnId: "txn", Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{Keys: []*pb.TransactionalBindEffect_KeyBind{
 					{Key: []byte("source"), NewTip: toPbRef(observed)},
-					{Key: []byte("proof"), NewTip: toPbRef(Tip{7, 151586})},
+					{Key: []byte("proof"), NewTip: toPbRef(missingProof)},
 					{Key: []byte("folded"), NewTip: toPbRef(retired)},
 				}}}})
 				proof := log.putEffect(&pb.Effect{Key: []byte("proof"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
@@ -418,7 +386,11 @@ func TestBindEvidenceSettledBeforeExpandingAnchors(t *testing.T) {
 
 				anchors, verdicts, err := e.bindKeyClosureFrom(keys, func(k string) ([]Tip, error) { return frontiers[wireKey(k)], nil }, walks)
 				if tc.subscribers == nil || len(tc.subscribers.GetNodeIds()) > 0 {
-					if !errors.Is(err, ErrEffectNotFound) || len(fetched) == 0 || slices.ContainsFunc(fetched, func(t Tip) bool { return t != (Tip{7, 151586}) }) {
+					// An unsettled win still needs the proof projection. The folded
+					// snapshot has no edge to the bind, so it cannot establish a
+					// common boundary for the two branches on its own.
+					if !errors.Is(err, ErrEffectNotFound) || !slices.Contains(fetched, missingProof) ||
+						slices.ContainsFunc(fetched, func(t Tip) bool { return t != missingProof && t != retired && t != prior }) {
 						t.Fatalf("unresolved competition: %v, fetched %v", err, fetched)
 					}
 

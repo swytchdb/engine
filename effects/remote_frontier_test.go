@@ -31,7 +31,7 @@ func TestOrdinaryReplyReportsPublishedFrontier(t *testing.T) {
 			return
 		}
 
-		if len(replies) != 1 || string(replies[0].GetKey()) != "k" || r(replies[0].GetConflicting()) != tip {
+		if len(replies) != 1 || string(replies[0].GetKey()) != logicalAddress("k") || r(replies[0].GetConflicting()) != tip {
 			t.Fatalf("delivery %v: expected evidence for %v, got %v", tip, want, replies)
 		}
 

@@ -83,7 +83,7 @@ func (e *Engine) installBindFrontiers(frontiers ingestedFrontiers) error {
 	op := newClosureOperation(e, make(map[Tip]error))
 	defer op.release()
 
-	op.recordProgress = true
+	op.bindReceipt = true
 
 	return op.publishBatchChecked(frontiers, true)
 }
@@ -166,7 +166,7 @@ type closureOperation struct {
 	bootstrap        *subscriptionHistory
 	validateArrival  func() error // bootstrap requires a reconstructible arrival before publication
 	readOnly         bool         // do not reserve vertices for frontier publication
-	recordProgress   bool         // strict bind publication still records successful receipt; cloud does not
+	bindReceipt      bool         // strict bind publication still records successful receipt; cloud does not
 	subscriptionOnly bool         // membership publication only needs its own key
 	attempted        map[Tip]error
 	pins             []Tip                       // downloaded ancestry held through publication
@@ -343,7 +343,7 @@ func (op *closureOperation) publish(key string, arrivals []Tip, failOnError bool
 
 func (op *closureOperation) noteProgress(live []Tip, failOnError bool) {
 	e := op.engine
-	if (!failOnError || op.recordProgress) && len(live) == 1 && e.effectCache != nil {
+	if (!failOnError || op.bindReceipt) && len(live) == 1 && e.effectCache != nil {
 		if _, ok := e.broadcaster.(historyProgressProvider); ok {
 			tip := live[0]
 			eff, _ := e.effectCache.Get(tip)
@@ -637,7 +637,8 @@ const (
 	closureLive
 	closureOwned
 	closureConsumed
-	closurePrivate // An unbound record supplied as a standalone seed.
+	closurePrivate  // An unbound record supplied as a standalone seed.
+	closureBoundTip // Direct data of a bind being admitted on this key.
 )
 
 // Cuts express connected membership, never dominance or downward expansion.
@@ -1024,6 +1025,12 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 				}
 
 				j := w.intern(dep)
+
+				if expandBind && op.bindReceipt {
+					if _, admitted := op.admitted[key][tip]; admitted {
+						w.visits[j].flags |= closureBoundTip
+					}
+				}
 				// Only this genuine downward edge establishes consumption.
 				w.visits[j].flags &^= closureLive | closurePrivate
 				w.visits[j].flags |= closureConsumed
@@ -1096,7 +1103,9 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 					err = fmt.Errorf("effect %v reclaimed during frontier closure", tip)
 				}
 
-				if !errors.Is(err, ErrEffectNotFound) && !errors.Is(err, ErrCDNBlobMissing) {
+				// Exhaustion may end older history, but cannot supply the
+				// new tip explicitly promised by an incoming bind.
+				if w.visits[i].flags&closureBoundTip != 0 || !errors.Is(err, errAncestryAbsent) && !errors.Is(err, ErrCDNBlobMissing) {
 					if w.failures == nil {
 						w.failures = make(map[int]error)
 					}
@@ -1143,11 +1152,11 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 
 		missing, err := e.fetchFrontierAncestry(key, w.visits[best].tip, &op.pins, op.bootstrap)
 		for _, tip := range missing {
-			attempted[tip] = ErrEffectNotFound
+			attempted[tip] = errAncestryAbsent
 		}
 
 		if err == nil && resident(best) == nil {
-			if absent := attempted[w.visits[best].tip]; errors.Is(absent, ErrEffectNotFound) {
+			if absent := attempted[w.visits[best].tip]; errors.Is(absent, errAncestryAbsent) {
 				err = absent
 			} else {
 				err = fmt.Errorf("effect %v reclaimed during frontier closure", w.visits[best].tip)

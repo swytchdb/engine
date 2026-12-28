@@ -43,7 +43,7 @@ func TestStorageRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer e.Close()
+			defer func() { _ = e.Close() }() // Early exits only need cleanup. The test checks Close below.
 
 			missing, tip := Tip{7, 11}, Tip{7, 12}
 			v := residentCutEffect(tip, missing)
@@ -69,7 +69,7 @@ func TestStorageRecovery(t *testing.T) {
 			requireCutTips(t, peer.calls, []Tip{missing})
 
 			if mode == "unavailable" {
-				if !errors.Is(err, graphstore.ErrIncomplete) || !errors.Is(err, errEffectNotResident) {
+				if !errors.Is(err, graphstore.ErrIncomplete) || !errors.Is(err, ErrEffectNotFound) {
 					t.Fatalf("missing persistence or acquisition error: %v", err)
 				}
 

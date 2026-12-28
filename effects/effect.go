@@ -542,9 +542,10 @@ var ErrCloudUnavailable = errors.New("cloud unavailable")
 // the absent history is needed to produce a value.
 var ErrCDNBlobMissing = errors.New("cdn blob missing")
 
-// ErrEffectNotFound is a peer's definitive empty fetch response. An unreachable
-// peer must return a transport error instead; closure cannot exhaust that path.
-var ErrEffectNotFound = errors.New("effect not found on peer")
+// ErrEffectNotFound means a lookup returned no effect for the requested ID.
+// A peer fetch reports this only on a definitive empty response. An engine
+// lookup reports it when no provider supplied the record.
+var ErrEffectNotFound = errors.New("effect not found")
 
 // NormalizeCloudTipCandidates reduces Cloud's marker candidates to the
 // maximal tips of the effect DAG. Cloud's tips directory is an index: stale
@@ -1395,7 +1396,7 @@ func (e *Engine) receiveFrontiers(frontiers ingestedFrontiers) (verdictMap, erro
 func (e *Engine) frontierRoot(key string, tip Tip, pins *[]Tip) (*pb.Effect, error) {
 	eff := Hooks.ApplyGetEffect(e, key, tip)
 	if eff == nil {
-		return nil, fmt.Errorf("frontier %v: %w", tip, errEffectNotResident)
+		return nil, fmt.Errorf("frontier %v: %w", tip, ErrEffectNotFound)
 	}
 
 	if e.effectCache != nil {

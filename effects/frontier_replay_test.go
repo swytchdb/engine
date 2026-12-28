@@ -188,8 +188,7 @@ func TestClosureReplayAfterReadmission(t *testing.T) {
 	}
 }
 
-// Route notifications to a real engine. Interrupt only the first request
-// for the selected dependency, leaving concurrent deliveries free to finish.
+// Hold the initial download and fail all fallback lookups until recovery.
 type replayPeer struct {
 	mockBroadcaster
 
@@ -197,7 +196,7 @@ type replayPeer struct {
 	sent             chan *pb.OffsetNotify
 	gate             Tip
 	started, release chan struct{}
-	first            atomic.Bool
+	first, recovered atomic.Bool
 }
 
 func (p *replayPeer) PeerIDs() []pb.NodeID {
@@ -234,9 +233,11 @@ func (b *replayPeer) FetchMissingAncestry(ctx context.Context, key string, root 
 
 func (p *replayPeer) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
 	id := Tip{ref.GetNodeId(), ref.GetOffset()}
-	if id == p.gate && p.first.CompareAndSwap(false, true) {
-		close(p.started)
-		<-p.release
+	if id == p.gate && !p.recovered.Load() {
+		if p.first.CompareAndSwap(false, true) {
+			close(p.started)
+			<-p.release
+		}
 
 		return nil, context.DeadlineExceeded
 	}
@@ -364,7 +365,14 @@ func TestReplayDuringFailedAcquisition(t *testing.T) {
 						requireFrontier(t, b, r(n.GetOrigin()))
 					}
 				}
+
 				if overlap {
+					// Supply X by ordinary replication while its download is blocked.
+					// Otherwise Y joins that download and waits for our release.
+					if _, err := b.HandleRemote(x); err != nil {
+						t.Fatal(err)
+					}
+
 					deliver()
 				}
 
@@ -383,6 +391,7 @@ func TestReplayDuringFailedAcquisition(t *testing.T) {
 					}
 
 					checkPrivate()
+					wire.recovered.Store(true)
 					deliver()
 				}
 

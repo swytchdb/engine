@@ -66,7 +66,7 @@ func TestUpdateSafetyRulesPreservesSystemKeyException(t *testing.T) {
 
 func TestBoundaryAuditSafetyPolicy(t *testing.T) {
 	e := effects.NewEngine(effects.EngineConfig{})
-	defer e.Close()
+	defer closeTestEngine(t, e)
 
 	UpdateSafetyRules(e, SafeMode, []KeyRangeRule{{Pattern: "main", Mode: UnsafeMode}})
 

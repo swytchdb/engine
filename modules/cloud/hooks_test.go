@@ -34,6 +34,14 @@ func attachTestClient(t *testing.T, cs *CloudSync) {
 	t.Cleanup(func() { clients.CompareAndDelete(cs.engine, cs) })
 }
 
+func closeTestEngine(t *testing.T, e *effects.Engine) {
+	t.Helper()
+
+	if err := e.Close(); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestCloudHooks(t *testing.T) {
 	resetHooks(t)
 
@@ -144,13 +152,13 @@ func TestCloudEngineLifecycle(t *testing.T) {
 	})
 
 	plain := effects.NewEngine(effects.EngineConfig{})
-	defer plain.Close()
+	defer closeTestEngine(t, plain)
 
 	e, err := effects.OpenEngine(t.Context(), effects.EngineConfig{Modules: []any{Config{ConnectionSecret: "test-secret", Version: "test"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer e.Close()
+	defer closeTestEngine(t, e)
 
 	cs := ForEngine(e)
 	if cs == nil || ForEngine(plain) != nil {
@@ -239,7 +247,7 @@ func TestGraphstoreBeforeCloud(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer e.Close()
+	defer closeTestEngine(t, e)
 
 	if _, ok := e.EffectCache().Get(id); ok || id == (effects.Tip{}) {
 		t.Fatal("expected a cold effect")

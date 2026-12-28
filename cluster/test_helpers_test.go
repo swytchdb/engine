@@ -160,7 +160,7 @@ func (r *staticLogReader) ReadEffectForKey(_ string, ref *pb.EffectRef) ([]byte,
 
 	d, ok := r.data[key]
 	if !ok {
-		return nil, ErrPeerUnavailable
+		return nil, effects.ErrEffectNotFound
 	}
 
 	return d, nil

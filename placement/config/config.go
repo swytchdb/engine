@@ -88,8 +88,13 @@ func (d *Domains) SetPath(name string, path placement.Path) error {
 }
 
 func (d *Domains) paths() []placement.Path {
-	var paths []placement.Path
-	for _, name := range d.Names().Values() {
+	names := d.Names().Values()
+	if len(names) == 0 {
+		return nil
+	}
+
+	paths := make([]placement.Path, 0, len(names))
+	for _, name := range names {
 		paths = append(paths, d.record(name).Values())
 	}
 

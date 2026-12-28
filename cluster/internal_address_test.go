@@ -55,8 +55,15 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if string(decoded.GetKey()) != address {
-		t.Fatal("mixed bind exposed an application wire identity")
+	// Logical addresses sort before graph addresses, regardless of emit order.
+	canonical := keytrie.LogicalAddress("counter")
+	if string(decoded.GetKey()) != "counter" || string(decoded.GetIKey()) != canonical {
+		t.Fatalf("mixed bind key = %q, address = %q", decoded.GetKey(), decoded.GetIKey())
+	}
+
+	keys := decoded.GetTxnBind().GetKeys()
+	if len(keys) != 2 || string(keys[0].GetKey()) != canonical || string(keys[1].GetKey()) != address {
+		t.Fatalf("unexpected bind projections: %v", keys)
 	}
 
 	visited := make(map[effects.Tip]bool)

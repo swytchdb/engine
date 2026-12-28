@@ -10,6 +10,14 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 )
 
+func closeTestEngine(t *testing.T, e *effects.Engine) {
+	t.Helper()
+
+	if err := e.Close(); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestDecisionsWithoutEngine(t *testing.T) {
 	t.Cleanup(Hooks.Reset)
 
@@ -73,7 +81,7 @@ func TestGlobalPolicyIndependentConfigurations(t *testing.T) {
 	a := effects.NewEngine(effects.EngineConfig{Modules: []any{Config{DefaultMode: UnsafeMode}}})
 
 	b := effects.NewEngine(effects.EngineConfig{})
-	defer b.Close()
+	defer closeTestEngine(t, b)
 
 	key := keytrie.LogicalAddress("tenant:1")
 	if !effects.Hooks.ApplyCanTrustNegativeLookup(a, key) || effects.Hooks.ApplyCanTrustNegativeLookup(b, key) {
@@ -132,7 +140,7 @@ func TestFactDefaults(t *testing.T) {
 	t.Cleanup(Hooks.Reset)
 
 	e := effects.NewEngine(effects.EngineConfig{})
-	defer e.Close()
+	defer closeTestEngine(t, e)
 
 	e.SetBroadcaster(unexpectedTransport{})
 	defer e.SetBroadcaster(nil)

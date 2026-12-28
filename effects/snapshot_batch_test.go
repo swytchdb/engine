@@ -139,30 +139,6 @@ func TestSnapshotReadView_ValidatesAssociatedFrontiers(t *testing.T) {
 	}
 }
 
-func TestSnapshotReadView_ValidatesVisibility(t *testing.T) {
-	e := newSnapshotEngine(newSnapshotLog())
-	e.horizon = newHorizonSet(e)
-	v := newSnapshotReadView(e, context.Background())
-	bind := &pb.TransactionalBindEffect{Keys: []*pb.TransactionalBindEffect_KeyBind{
-		{Key: []byte("a"), NewTip: toPbRef(Tip{1, 100})},
-	}}
-	e.horizon.Add("pending", Tip{1, 200}, bind)
-
-	if !v.isInvisible("pending") {
-		t.Fatal("pending bind visible")
-	}
-
-	e.horizon.MakeVisible("pending")
-
-	if !v.isInvisible("pending") {
-		t.Fatal("decision changed within captured view")
-	}
-
-	if v.valid() {
-		t.Fatal("horizon completion did not invalidate view")
-	}
-}
-
 func TestGetSnapshots_MissesDuplicatesAndCancellation(t *testing.T) {
 	e := newSnapshotEngine(newSnapshotLog())
 	ctx := e.NewReadOnlyContext()

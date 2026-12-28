@@ -11,6 +11,7 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
 	"github.com/swytchdb/engine/modules/policy"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -100,7 +101,7 @@ func testMembershipSnapshotUpdatesTopology(t *testing.T, path string) {
 		}
 
 		if err := rt.Engine.HandleNack(&pb.NackNotify{
-			Key: eff.GetKey(), TipDetails: []*pb.NackTipDetail{{
+			Key: keytrie.LogicalAddressBytes(eff.GetKey()), TipDetails: []*pb.NackTipDetail{{
 				Ref: &pb.EffectRef{NodeId: offset[0], Offset: offset[1]},
 			}},
 		}); err != nil {

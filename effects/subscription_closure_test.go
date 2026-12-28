@@ -90,9 +90,7 @@ func TestSubscriptionNackDoesNotExpandBind(t *testing.T) {
 				eff := &pb.Effect{
 					Key: []byte(wireKey(key)), NodeId: arrival[0], Hlc: sTs(77),
 					ForkChoiceHash: ComputeForkChoiceHash(pb.NodeID(arrival[0]), sTs(77)),
-					// This dependency differs from the receiver's initial tip.
-					// Membership must still produce only one bootstrap reply.
-					Deps: toPbRefs([]Tip{owner}),
+					// An independent announcement leaves the bind on the frontier.
 					Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{
 						SubscriberNodeId: arrival[0], Discovery: discovery,
 					}},
@@ -113,13 +111,20 @@ func TestSubscriptionNackDoesNotExpandBind(t *testing.T) {
 				}
 
 				nack := nacks[0]
-				if len(nack.GetTips()) != 1 || r(nack.GetTips()[0]) != bind {
-					t.Fatalf("lost advertised bind: %v", nack.GetTips())
+
+				want := []Tip{bind}
+				if !discovery {
+					want = append(want, arrival)
 				}
 
-				if len(nack.GetTipDetails()) != 1 || r(nack.GetTipDetails()[0].GetRef()) != bind {
-					t.Fatalf("lost asynchronous ingestion reference: %v", nack.GetTipDetails())
+				requireCutTips(t, appendRefs(nil, nack.GetTips()), want)
+
+				var details []Tip
+				for _, detail := range nack.GetTipDetails() {
+					details = append(details, r(detail.GetRef()))
 				}
+
+				requireCutTips(t, details, want)
 
 				// The wire reply needs one key and its frontier references,
 				// regardless of the number of keys in the advertised bind.
@@ -231,9 +236,11 @@ func TestMembershipReceiptPreservesTipsWithoutFetchingHistory(t *testing.T) {
 
 			requireCutTips(t, e.index.Contains("k").Tips(), []Tip{data, arrival})
 
-			if len(nacks) != 1 || len(nacks[0].GetTips()) != 1 || r(nacks[0].GetTips()[0]) != data {
-				t.Fatalf("expected pre-arrival tip, got %v", nacks)
+			if len(nacks) != 1 {
+				t.Fatalf("expected one membership reply, got %v", nacks)
 			}
+
+			requireCutTips(t, appendRefs(nil, nacks[0].GetTips()), []Tip{data, arrival})
 
 			if peers := e.PeerSubscribers("k"); (!leave && (len(peers) != 1 || peers[0] != 77)) || (leave && len(peers) != 0) {
 				t.Fatalf("unexpected peers %v", peers)

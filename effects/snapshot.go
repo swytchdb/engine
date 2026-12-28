@@ -2356,7 +2356,7 @@ func (e *Engine) getEffect(key string, offset Tip) (*pb.Effect, error) {
 func (e *Engine) getEffectWithPins(key string, offset Tip, pins *[]Tip) (*pb.Effect, error) {
 	eff := Hooks.ApplyGetEffect(e, key, offset)
 	if eff == nil {
-		return nil, fmt.Errorf("effect %v: %w", offset, errEffectNotResident)
+		return nil, fmt.Errorf("effect %v: %w", offset, ErrEffectNotFound)
 	}
 
 	return e.retainEffect(offset, eff, pins)

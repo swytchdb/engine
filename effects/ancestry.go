@@ -2,6 +2,7 @@ package effects
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -223,6 +224,10 @@ func (e *Engine) receivedEffect(tip Tip) {
 	}
 }
 
+// Only an explicit missing response from the ancestry transport can end
+// an older branch. A nil result from the provider chain proves no boundary.
+var errAncestryAbsent = fmt.Errorf("ancestry response: %w", ErrEffectNotFound)
+
 func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip, bootstrap *subscriptionHistory) ([]Tip, error) {
 	if e.broadcaster == nil || key == "" || e.effectCache == nil {
 		_, err := e.getEffectWithPins(key, root, pins)
@@ -299,6 +304,10 @@ func (e *Engine) downloadAncestry(load *ancestryLoad, key string, root Tip, pins
 		if eff := Hooks.ApplyGetEffect(e, key, root); eff != nil {
 			return nil, e.putIngested(root, eff, pins)
 		}
+	}
+
+	if errors.Is(err, ErrEffectNotFound) {
+		return missing, errAncestryAbsent
 	}
 
 	return missing, err

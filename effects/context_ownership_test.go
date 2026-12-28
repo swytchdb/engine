@@ -65,7 +65,7 @@ func TestTransactionOwnsBorrowedElementIDs(t *testing.T) {
 
 	defer c.Abort()
 
-	var tips []Tip
+	tips := make([]Tip, 0, 2)
 
 	id := []byte("field1")
 	for _, field := range []string{"field1", "field2"} {

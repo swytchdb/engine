@@ -376,3 +376,23 @@ func TestGetEffectPeerComposition(t *testing.T) {
 		t.Fatalf("peer calls = %d, filter inputs = %v", calls, seen)
 	}
 }
+
+func TestMissingRequiredEffectIsNotAnAncestryBoundary(t *testing.T) {
+	e := NewEngine(EngineConfig{})
+	defer closeTestEngine(t, e)
+
+	key, tip := logicalAddress("k"), Tip{7, 42}
+	if eff, err := e.getEffect(key, tip); eff != nil || !errors.Is(err, ErrEffectNotFound) {
+		t.Fatalf("required effect: got %v, %v", eff, err)
+	}
+
+	if eff, err := e.frontierRoot(key, tip, nil); eff != nil || !errors.Is(err, ErrEffectNotFound) {
+		t.Fatalf("required frontier: got %v, %v", eff, err)
+	}
+
+	// No provider supplied the record and no holder confirmed a boundary.
+	_, complete, err := e.closeIngestedFrontier(key, []Tip{tip}, make(map[Tip]error))
+	if complete || !errors.Is(err, ErrEffectNotFound) {
+		t.Fatalf("missing root: complete=%v err=%v", complete, err)
+	}
+}

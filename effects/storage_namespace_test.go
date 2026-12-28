@@ -57,6 +57,11 @@ func TestUpgradeFreezesLegacyStorageNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Preserve the writer's identity and offset reservation across the upgrade.
+	if err := (&participant{ID: 7, Reserved: offsetRange}).write(filepath.Join(dir, "graphs")); err != nil {
+		t.Fatal(err)
+	}
+
 	e := durableTestEngine(t, dir)
 	if got := durableValue(t, e, "active"); got != "current" {
 		t.Fatalf("active graph after upgrade = %q", got)

@@ -1367,7 +1367,7 @@ func TestHandleRemote_SubscriptionEffect_SendsNack(t *testing.T) {
 	}
 
 	nack := nacks[0]
-	if string(nack.GetKey()) != "k" {
+	if string(nack.GetKey()) != logicalAddress("k") {
 		t.Fatalf("expected NACK for key 'k', got %q", nack.GetKey())
 	}
 

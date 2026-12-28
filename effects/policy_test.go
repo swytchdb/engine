@@ -33,7 +33,7 @@ func TestWithoutPolicy(t *testing.T) {
 	}
 
 	e := NewEngine(EngineConfig{Broadcaster: &mockBroadcaster{allRegionPeersReachable: false}})
-	defer e.Close()
+	defer closeTestEngine(t, e)
 
 	tx := e.NewContext()
 	tx.BeginTx()
@@ -76,7 +76,7 @@ func TestSubscriptionEnrollmentVeto(t *testing.T) {
 	Hooks.MaySubscribe.Add(1, func(*Engine, string, SubscriptionStage, error) error { return denied })
 
 	e := NewEngine(EngineConfig{})
-	defer e.Close()
+	defer closeTestEngine(t, e)
 
 	if err := e.Subscribe("x"); !errors.Is(err, denied) {
 		t.Fatalf("subscribe: %v", err)

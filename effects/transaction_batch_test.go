@@ -262,8 +262,51 @@ func TestBindClosureFailureIsNotAcceptance(t *testing.T) {
 	t.Cleanup(func() { _ = e.Close() })
 	preSubscribe(e, "batch:0")
 
-	if _, err := e.HandleRemote(b.bind); err == nil {
-		t.Fatal("bind with unavailable data was accepted")
+	if _, err := e.HandleRemote(b.bind); !errors.Is(err, ErrEffectNotFound) {
+		t.Fatalf("missing bound tip: got %v, want ErrEffectNotFound", err)
+	}
+
+	if e.index.Contains("batch:0").Contains(r(b.bind.GetOrigin())) {
+		t.Fatal("published bind without its bound tip")
+	}
+
+	// A failed bare delivery must leave the complete transfer retryable.
+	if _, err := e.HandleTransaction(b.bind, batchReceiver(b.records, nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	if !e.index.Contains("batch:0").Contains(r(b.bind.GetOrigin())) {
+		t.Fatal("complete retry did not publish the bind")
+	}
+}
+
+func TestMissingBoundTipPreventsPartialPublication(t *testing.T) {
+	_, b := captureTransactionBatch(t, 2)
+	e := newTestEngine(&mockBroadcaster{})
+
+	t.Cleanup(func() { _ = e.Close() })
+	preSubscribe(e, "batch:0", "batch:1")
+
+	// The first projection closes successfully. Only the second is missing.
+	for _, record := range b.records {
+		eff, err := parseWireEffect(record.GetEffectData())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if string(eff.GetKey()) == "batch:0" {
+			defer pinTestRecord(t, e, r(record.GetOrigin()), eff)()
+		}
+	}
+
+	if _, err := e.HandleRemote(b.bind); !errors.Is(err, ErrEffectNotFound) {
+		t.Fatalf("missing second projection: %v", err)
+	}
+
+	for _, key := range []string{"batch:0", "batch:1"} {
+		if e.index.Contains(key).Contains(r(b.bind.GetOrigin())) {
+			t.Fatalf("partial bind published on %s", key)
+		}
 	}
 }
 

@@ -366,9 +366,11 @@ func (e *Engine) nackCandidatesWithVerdicts(order *nackOrder, ptxn *pendingTxn, 
 }
 
 func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, verdicts verdictMap) (map[string]Tip, error) {
+	const certificationStage = "certification"
+
 	ptxn.proofSources = nil
 	if verdicts[ptxn.txnID].verdict == pb.Verdict_LOST {
-		return nil, &TxnAbortError{Stage: "certification", Reason: "recorded_loss", TxnID: ptxn.txnID, Evidence: verdicts[ptxn.txnID].snapshotTip}
+		return nil, &TxnAbortError{Stage: certificationStage, Reason: "recorded_loss", TxnID: ptxn.txnID, Evidence: verdicts[ptxn.txnID].snapshotTip}
 	}
 
 	type candidate struct {
@@ -402,7 +404,7 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 	}
 
 	if verdicts[ptxn.txnID].verdict == pb.Verdict_LOST {
-		return nil, &TxnAbortError{Stage: "certification", Reason: "recorded_loss", TxnID: ptxn.txnID, Evidence: verdicts[ptxn.txnID].snapshotTip}
+		return nil, &TxnAbortError{Stage: certificationStage, Reason: "recorded_loss", TxnID: ptxn.txnID, Evidence: verdicts[ptxn.txnID].snapshotTip}
 	}
 
 	// A conflicting decision is sufficient to lose, even if another
@@ -434,7 +436,7 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 				reason = "settled_winner"
 			}
 
-			return nil, &TxnAbortError{Stage: "certification", Reason: reason, TxnID: ptxn.txnID, CompetingTxn: c.txn, Evidence: r(c.detail.GetRef())}
+			return nil, &TxnAbortError{Stage: certificationStage, Reason: reason, TxnID: ptxn.txnID, CompetingTxn: c.txn, Evidence: r(c.detail.GetRef())}
 		}
 	}
 
