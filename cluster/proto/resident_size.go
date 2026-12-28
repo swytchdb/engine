@@ -72,8 +72,6 @@ func (x *Effect) EstimatedResidentBytes() int64 {
 		n += memsize.Alloc(int64(unsafe.Sizeof(*value))) + value.Snapshot.residentBytes()
 	case *Effect_Subscription:
 		n += memsize.Alloc(int64(unsafe.Sizeof(*value))) + value.Subscription.residentBytes()
-	case *Effect_Serialization:
-		n += memsize.Alloc(int64(unsafe.Sizeof(*value))) + value.Serialization.residentBytes()
 	case *Effect_Noop:
 		n += memsize.Alloc(int64(unsafe.Sizeof(*value))) + value.Noop.residentBytes()
 	case *Effect_Observation:
@@ -196,14 +194,6 @@ func (x *SubscriptionEffect) residentBytes() int64 {
 	return memsize.Alloc(int64(unsafe.Sizeof(*x))) + sliceBytes(x.unknownFields)
 }
 
-func (x *SerializationEffect) residentBytes() int64 {
-	if x == nil {
-		return 0
-	}
-
-	return memsize.Alloc(int64(unsafe.Sizeof(*x))) + sliceBytes(x.unknownFields)
-}
-
 func (x *NoopEffect) residentBytes() int64 {
 	if x == nil {
 		return 0
@@ -319,9 +309,6 @@ func (x *ReducedEffect) residentBytes() int64 {
 	n += timestampBytes(x.GetExpiresAt())
 
 	n += mapBytes(x.GetSubscribers())
-	if x.SerializationLeader != nil {
-		n += 8
-	}
 
 	n += sliceBytes(x.GetForkChoiceHash())
 

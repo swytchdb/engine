@@ -107,9 +107,6 @@ type PeerManager struct {
 	// CDN fetch for racing against peer fetch
 	cdnFetcher CDNFetcher
 
-	// Forward handler for adaptive serialization (§5)
-	forwardHandler ForwardHandler
-
 	onPeerAdded   func(NodeId)
 	onPeerRemoved func(NodeId)
 
@@ -648,26 +645,6 @@ func (pm *PeerManager) RecordHistoryProcessed(peer NodeId, counter uint64) {
 	}
 }
 
-// SetForwardHandler sets the handler for forwarded transactions (adaptive serialization).
-// Must be called before any forwarded transactions are received.
-func (pm *PeerManager) SetForwardHandler(h ForwardHandler) {
-	pm.forwardHandler = h
-}
-
-// ForwardTransaction sends a transaction to a specific peer for execution.
-// Used by adaptive serialization to route operations through the leader.
-func (pm *PeerManager) ForwardTransaction(ctx context.Context, targetNodeID NodeId, tx *pb.ForwardedTransaction) (*pb.ForwardedResponse, error) {
-	token := pm.mu.RLock()
-	pc := pm.peers[targetNodeID]
-	pm.mu.RUnlock(token)
-
-	if pc == nil {
-		return nil, ErrPeerUnavailable
-	}
-
-	return pc.ForwardTransaction(ctx, tx)
-}
-
 // SetCDNFetcher sets the CDN fetcher for racing CDN against peer fetch.
 func (pm *PeerManager) SetCDNFetcher(f CDNFetcher) {
 	pm.mu.Lock()
@@ -1200,7 +1177,7 @@ func (pm *PeerManager) acceptLoop() {
 }
 
 // dispatchConnStreams spawns the two stream-acceptor goroutines on a
-// QUIC connection — bidirectional streams (fetch, forward) and
+// QUIC connection — bidirectional streams (fetch, ancestry) and
 // unidirectional streams (notify, heartbeat, ACK/NACK). Called for
 // every connection we participate in, regardless of who dialed: QUIC
 // is symmetric so return traffic can arrive on either side's conn,
@@ -1210,7 +1187,7 @@ func (pm *PeerManager) acceptLoop() {
 // which is A's outbound-to-B from A's POV — and nobody on A was
 // calling AcceptUniStream on it).
 func (pm *PeerManager) dispatchConnStreams(conn *quic.Conn) {
-	go acceptStreams(conn, pm.logReader, pm.handler, pm.forwardHandler)
+	go acceptStreams(conn, pm.logReader, pm.handler)
 
 	if pm.quicTransport != nil {
 		go pm.quicTransport.AcceptUniStreams(conn)

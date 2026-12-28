@@ -52,7 +52,8 @@ enum EffectType {
   EFFECT_TYPE_TXN_BIND = 3;
   EFFECT_TYPE_SNAPSHOT = 4; // materialized state — the billable snapshot storage
   EFFECT_TYPE_SUBSCRIPTION = 5;
-  EFFECT_TYPE_SERIALIZATION = 6;
+  reserved 6;
+  reserved "EFFECT_TYPE_SERIALIZATION";
   EFFECT_TYPE_NOOP = 7;
   EFFECT_TYPE_OBSERVATION = 8;
   EFFECT_TYPE_ROW_WRITE = 9;

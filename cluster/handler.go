@@ -38,14 +38,6 @@ type EffectHandler interface {
 	HandleNack(nack *pb.NackNotify) error
 }
 
-// ForwardHandler executes forwarded transactions received from other nodes
-// via the adaptive serialization mechanism (§5). The serialization leader
-// receives the full transaction, executes it locally, and returns the
-// raw RESP wire bytes.
-type ForwardHandler interface {
-	HandleForwardedTransaction(tx *pb.ForwardedTransaction) *pb.ForwardedResponse
-}
-
 // LogReader reads effect data from the local log by offset.
 // The redis package provides the concrete implementation at startup.
 //

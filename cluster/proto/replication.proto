@@ -19,7 +19,7 @@ enum MergeRule {
   ADDITIVE_INT = 1;      // Sum int64 deltas (INCR)
   ADDITIVE_FLOAT = 2;    // Sum float64 deltas (INCRBYFLOAT, ZINCRBY)
   MAX_INT = 3;           // Take maximum (HLL registers)
-  FIRST_WRITE_WINS = 4;  // Lower HLC wins (serialization request/release)
+  FIRST_WRITE_WINS = 4;  // Keep the first write in reduction order
   LEXICAL = 6;           // ORDERED or KEYED upserts/removals by unique ID, in unsigned byte order
   LATCH = 7;             // Supply a default when the addressed value is absent in the causal past
   MAX_BYTES = 5;         // Element-wise max of raw byte arrays (HLL registers)
@@ -169,8 +169,8 @@ message ReducedEffect {
   // Subscription tracking
   map<uint64, bool> subscribers = 22;
 
-  // Serialization leader (absent = no serialization active)
-  optional uint64 serialization_leader = 23;
+  reserved 23;
+  reserved "serialization_leader";
 
   // Fork-choice hash propagated from the tip effect during reduction
   bytes fork_choice_hash = 24;
@@ -341,13 +341,6 @@ message PubSubMessage {
   bytes payload = 2;
 }
 
-// SerializationEffect requests or releases per-key serialized coordination.
-// FWW among themselves, commutative with data effects.
-message SerializationEffect {
-  uint64 leader_node_id = 1;
-  bool release = 2;  // false = request serialization, true = release
-}
-
 // Inline proof payload, encoded with the normal Effect wire encoding. Packages
 // are dependency-first and deduplicated; only explicit evidence edges are
 // followed, never the payloads' ordinary value ancestry.
@@ -358,6 +351,9 @@ message EvidenceRecord {
 
 // Effect is the top-level envelope stored in the log and sent over the wire.
 message Effect {
+  reserved 16;
+  reserved "serialization";
+
   // Identity & causality
   bytes key = 1;
   google.protobuf.Timestamp hlc = 2;
@@ -385,7 +381,6 @@ message Effect {
     TransactionalBindEffect txn_bind = 13;
     SnapshotEffect snapshot = 14;
     SubscriptionEffect subscription = 15;
-    SerializationEffect serialization = 16;
     NoopEffect noop = 17;
     ObservationEffect observation = 18;
     RowWriteEffect row_write = 19;
@@ -452,27 +447,6 @@ message NackNotify {
   repeated EffectRef causal_chain = 6; // all effect refs from tips to LCA snapshot; lets receiver bulk-fetch
   bytes node_key_filter = 7;         // responder's own per-node cuckoo filter of keys it holds (for free read-misses)
   uint64 filter_version = 8;         // monotonic version of node_key_filter; cache replace-if-newer
-}
-
-// ForwardedTransaction carries an entire transaction to be executed on
-// the serialization leader. The leader executes all commands atomically
-// and returns the raw RESP wire bytes.
-message ForwardedTransaction {
-  repeated ForwardedCommand commands = 1;
-  repeated bytes watched_keys = 2;   // WATCH keys if any
-  uint64 origin_node = 3;
-  string authorized_user = 5;        // already-authenticated user from origin node (for ACL enforcement)
-}
-
-message ForwardedCommand {
-  bytes command_name = 1;
-  repeated bytes args = 2;
-}
-
-message ForwardedResponse {
-  bytes resp_data = 1;          // raw RESP wire bytes for entire tx result
-  bool error = 2;
-  string error_message = 3;
 }
 
 service Replication {

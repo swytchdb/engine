@@ -1218,8 +1218,6 @@ func (d *dag) encode(tips []Tip) string {
 			kind = 'U'
 		case eff.GetTxnBind() != nil:
 			kind = 'B'
-		case eff.GetSerialization() != nil:
-			kind = 'X'
 		}
 
 		fmt.Fprintf(&b, "%d:%d:%c:%d:", off[0], off[1], kind, val)

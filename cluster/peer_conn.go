@@ -42,13 +42,12 @@ const (
 	backoffBase = 100 * time.Millisecond
 	backoffCap  = 10 * time.Second
 
-	// Bidirectional request types; notifications use QUIC uni-streams.
-	streamTypeFetch   byte = 0x02
-	streamTypeForward byte = 0x04
+	// Bidirectional fetch request; notifications use QUIC uni-streams.
+	streamTypeFetch byte = 0x02
 )
 
 // PeerConn manages a single QUIC connection to a peer node.
-// Used for fetch, forward, and notification transport.
+// Used for fetch and notification transport.
 type PeerConn struct {
 	nodeID    NodeId
 	addr      string
@@ -140,34 +139,13 @@ func (pc *PeerConn) Fetch(ctx context.Context, offset *pb.EffectRef) ([]byte, er
 // connection to is still a valid fetch source — symmetric with the send path,
 // which already falls back to inboundConns in the notify transport.
 func fetchOverConn(ctx context.Context, conn *quic.Conn, req *pb.FetchRequest) ([]byte, error) {
-	resp := &pb.FetchResponse{}
-	if err := requestOverConn(ctx, conn, streamTypeFetch, req, resp); err != nil {
-		return nil, err
-	}
-
-	return resp.GetEffectData(), nil
-}
-
-// ForwardTransaction opens a QUIC stream to forward a transaction to this peer
-// (the serialization leader). Returns the leader's response.
-func (pc *PeerConn) ForwardTransaction(ctx context.Context, tx *pb.ForwardedTransaction) (*pb.ForwardedResponse, error) {
-	resp := &pb.ForwardedResponse{}
-	if err := requestOverConn(ctx, pc.GetQuicConn(), streamTypeForward, tx, resp); err != nil {
-		return nil, err
-	}
-
-	return resp, nil
-}
-
-// requestOverConn owns the shared fetch/forward stream lifecycle and framing.
-func requestOverConn(ctx context.Context, conn *quic.Conn, streamType byte, request, response proto.Message) error {
 	if conn == nil {
-		return ErrPeerUnavailable
+		return nil, ErrPeerUnavailable
 	}
 
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		return fmt.Errorf("open stream: %w", err)
+		return nil, fmt.Errorf("open stream: %w", err)
 	}
 	defer stream.CancelRead(0)
 
@@ -180,24 +158,25 @@ func requestOverConn(ctx context.Context, conn *quic.Conn, streamType byte, requ
 	defer stop()
 
 	// Write stream type prefix
-	if _, err := stream.Write([]byte{streamType}); err != nil {
-		return fmt.Errorf("write stream type: %w", err)
+	if _, err := stream.Write([]byte{streamTypeFetch}); err != nil {
+		return nil, fmt.Errorf("write stream type: %w", err)
 	}
 
-	if err := writeMessage(stream, request); err != nil {
-		return fmt.Errorf("write request: %w", err)
+	if err := writeMessage(stream, req); err != nil {
+		return nil, fmt.Errorf("write request: %w", err)
 	}
 
 	// Close write side to signal we're done sending
 	if err := stream.Close(); err != nil {
-		return fmt.Errorf("close write side: %w", err)
+		return nil, fmt.Errorf("close write side: %w", err)
 	}
 
-	if err := readMessage(stream, response); err != nil {
-		return fmt.Errorf("read response: %w", err)
+	resp := &pb.FetchResponse{}
+	if err := readMessage(stream, resp); err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
 	}
 
-	return nil
+	return resp.GetEffectData(), nil
 }
 
 // IsStreamReady returns true if the QUIC connection is established.

@@ -130,7 +130,7 @@ type ClockStats struct {
 
 // peerClockStats holds the raw per-peer observation windows. All methods are
 // safe for concurrent use; pushes arrive from transport goroutines while
-// liveness checks and leader selection read concurrently.
+// liveness checks and subscription routing read concurrently.
 type peerClockStats struct {
 	mu sync.Mutex
 

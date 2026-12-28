@@ -82,10 +82,10 @@ func (e *Engine) residentMemory() MemoryStats {
 
 	s.CachedDagBytes = e.cachedDagBytes.Load()
 	s.SubscriberBytes = e.subscriberBytes.Load()
-	// These maps shrink with xsync. Charge per-entry bucket slack plus state/
-	// channel headers. Pending transaction contents and transport/read buffers
+	// Charge the subscription map for bucket slack, state and channel headers.
+	// Pending transaction contents and transport/read buffers
 	// use transient headroom and Go's collector, rather than cache eviction.
-	s.MetadataBytes = int64(unsafe.Sizeof(*e)) + int64(e.subscriptions.Size())*256 + int64(e.serializationState.Size())*128
+	s.MetadataBytes = int64(unsafe.Sizeof(*e)) + int64(e.subscriptions.Size())*256
 	e.releaseMu.Lock()
 
 	// Queue storage is maintenance overhead. Only primary state still owned by

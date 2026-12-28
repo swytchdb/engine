@@ -454,13 +454,3 @@ func (r *Runtime) stop(leave bool) error {
 
 	return departure
 }
-
-// SetForwardHandler wires the transport's ForwardHandler into the
-// peer manager so serialization-mode forwarding can dispatch
-// cross-node commands back into the transport for execution. Safe to
-// call on a single-node Runtime — a no-op in that case.
-func (r *Runtime) SetForwardHandler(h cluster.ForwardHandler) {
-	if r.PeerManager != nil {
-		r.PeerManager.SetForwardHandler(h)
-	}
-}

@@ -420,8 +420,8 @@ func filterSnapshotAt(result *pb.ReducedEffect, now time.Time) *pb.ReducedEffect
 		result.GetTypeTag() != pb.ValueType_TYPE_STREAM {
 		return nil
 	}
-	// Empty snapshot — either a metadata-only effect (subscription /
-	// serialization, Op=UNKNOWN_OP) or a SCALAR DEL tombstone produced
+	// Empty snapshot — either a metadata-only effect
+	// (Op=UNKNOWN_OP) or a SCALAR DEL tombstone produced
 	// by ReduceChain (Op=REMOVE_OP with no data fields, kept around for
 	// causal continuity). Both are non-existent from the data perspective.
 	if result.GetScalar() == nil && len(result.GetNetAdds()) == 0 && len(result.GetOrderedElements()) == 0 &&
@@ -722,11 +722,6 @@ func (e *Engine) reconstructLocal(key string) (*pb.ReducedEffect, []Tip, int, er
 		// particular, membership observers must retain their last valid view.
 		return nil, nil, 0, err
 	}
-
-	// Sync serialization state from reconstruction result before filtering
-	// strips metadata-only snapshots. This populates the in-memory map so
-	// the handler can do fast lookups without a full snapshot.
-	e.updateSerializationState(key, result)
 
 	// Targeted filter: surface a metadata-only ReducedEffect as nil so
 	// callers don't see a "key exists" signal driven by the originator's

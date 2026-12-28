@@ -58,8 +58,7 @@ type EngineConfig struct {
 	// Location is the startup path from region to the most specific domain.
 	// A nil path defaults to ["earth"].
 	Location      []string
-	Broadcaster   Broadcaster     // nil for standalone
-	RTTProvider   PeerRTTProvider // nil disables RTT-based leader selection
+	Broadcaster   Broadcaster // nil for standalone
 	DefaultMode   SafetyMode
 	KeyRangeRules []KeyRangeRule
 	// MemoryLimit is the owned resident cache budget (0 = unbounded). It does

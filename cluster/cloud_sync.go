@@ -824,8 +824,6 @@ func cloudEffectType(eff *pb.Effect) dp.EffectType {
 		return dp.EffectType_EFFECT_TYPE_SNAPSHOT
 	case eff.GetSubscription() != nil:
 		return dp.EffectType_EFFECT_TYPE_SUBSCRIPTION
-	case eff.GetSerialization() != nil:
-		return dp.EffectType_EFFECT_TYPE_SERIALIZATION
 	case eff.GetNoop() != nil:
 		return dp.EffectType_EFFECT_TYPE_NOOP
 	case eff.GetObservation() != nil:

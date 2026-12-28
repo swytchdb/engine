@@ -27,7 +27,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -115,7 +114,6 @@ func newSnapshotEngine(log *snapshotLog) *Engine {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
@@ -1218,7 +1216,6 @@ func TestSubscriptionBootstrap_FetchesRemoteState(t *testing.T) {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
 	remoteEngine.safety.Store(&safetyMap{defaultMode: UnsafeMode})
@@ -1259,7 +1256,6 @@ func TestSubscriptionBootstrap_FetchesRemoteState(t *testing.T) {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
 	localEngine.safety.Store(&safetyMap{defaultMode: UnsafeMode})
@@ -1363,7 +1359,6 @@ func TestHandleRemote_SubscriptionEffect_SendsNack(t *testing.T) {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
 	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
@@ -1426,7 +1421,6 @@ func TestHandleRemote_SubscriptionEffect_NoAuthority_EmptyAck(t *testing.T) {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
 	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
@@ -1477,7 +1471,6 @@ func TestHandleRemote_TxnBind_AuthorityViaNonCanonicalKey(t *testing.T) {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
 	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})

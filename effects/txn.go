@@ -71,10 +71,6 @@ var ErrBootstrapIncomplete = errors.New("bootstrap incomplete: some peers unreac
 // to accept the write.
 var ErrAuthorityDropped = errors.New("authority dropped: not subscribed to this key")
 
-// DefaultSerializationThreshold is the number of consecutive aborts on a
-// key before escalating to serialized coordination.
-const DefaultSerializationThreshold = 3
-
 // pendingTxn shares a published bind and its evidence with priority responders.
 // Only the flushing context decides the transaction's outcome.
 type pendingTxn struct {
@@ -617,7 +613,7 @@ func (order *nackOrder) ordered(ptxn *pendingTxn, detail *pb.NackTipDetail) bool
 func (e *Engine) classifyNackWithOrder(order *nackOrder, ptxn *pendingTxn, key string, detail *pb.NackTipDetail, verdicts verdictMap) (conflict bool, defeated string, err error) {
 	// Commutative effects: never conflict
 	if !detail.GetIsData() && !detail.GetIsBind() {
-		// MetaEffect, SubscriptionEffect, SerializationEffect, NoopEffect
+		// MetaEffect, SubscriptionEffect, NoopEffect
 		return false, "", nil
 	}
 

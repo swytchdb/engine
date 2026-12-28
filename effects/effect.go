@@ -116,16 +116,12 @@ type Engine struct {
 
 	// Local subscriptions and their bootstrap state.
 	subscriptions *xsync.Map[string, *subscriptionState]
+	rttProvider   PeerRTTProvider
 
 	safety atomic.Pointer[safetyMap]
 
 	// Transaction state
-	pendingTxns   *xsync.Map[keytrie.EffectRef, *pendingTxn]
-	txAbortCounts *xsync.Map[string, *atomic.Int32]
-
-	// Adaptive serialization state (§5)
-	rttProvider        PeerRTTProvider
-	serializationState *xsync.Map[string, *keySerializationState]
+	pendingTxns *xsync.Map[keytrie.EffectRef, *pendingTxn]
 
 	// Subscription bootstrapping: request reference → *bootstrapCollector
 	pendingBootstraps *xsync.Map[Tip, *bootstrapCollector]
@@ -234,9 +230,6 @@ type Engine struct {
 	horizon *HorizonSet
 
 	nodeMu sync.Mutex // bind publication / response ordering; see takeNodeLock
-
-	serializationStop chan struct{}
-	serializationWg   sync.WaitGroup
 }
 
 // subscriptionState tracks a subscription's readiness.
@@ -384,19 +377,16 @@ func (sm *safetyMap) modeForKey(key string) SafetyMode {
 // newEngine initializes in-memory structures. OpenEngine owns startup/recovery.
 func newEngine(cfg EngineConfig) *Engine {
 	e := &Engine{
-		index:              keytrie.NewCritbit[leafState](),
-		broadcaster:        cfg.Broadcaster,
-		nodeID:             pb.NewNodeID(),
-		capabilities:       slices.Clone(cfg.Capabilities),
-		location:           slices.Clone(cfg.Location),
-		clock:              crdt.NewHLC(),
-		rttProvider:        cfg.RTTProvider,
-		serializationState: xsync.NewMap[string, *keySerializationState](),
-		subscriptions:      xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:        xsync.NewMap[keytrie.EffectRef, *pendingTxn](),
-		txAbortCounts:      xsync.NewMap[string, *atomic.Int32](),
-		pendingBootstraps:  xsync.NewMap[Tip, *bootstrapCollector](),
-		effectCache:        newVertexPool(),
+		index:             keytrie.NewCritbit[leafState](),
+		broadcaster:       cfg.Broadcaster,
+		nodeID:            pb.NewNodeID(),
+		capabilities:      slices.Clone(cfg.Capabilities),
+		location:          slices.Clone(cfg.Location),
+		clock:             crdt.NewHLC(),
+		subscriptions:     xsync.NewMap[string, *subscriptionState](),
+		pendingTxns:       xsync.NewMap[keytrie.EffectRef, *pendingTxn](),
+		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
+		effectCache:       newVertexPool(),
 
 		compressValues: cfg.CompressValues,
 	}
@@ -441,7 +431,6 @@ func newEngine(cfg EngineConfig) *Engine {
 	}
 
 	e.retireOwnCuckoo()
-	e.startSerializationRelease()
 
 	return e
 }
@@ -576,7 +565,7 @@ func (e *Engine) SetBroadcaster(b Broadcaster) {
 	e.retireOwnCuckoo()
 }
 
-// SetRTTProvider supplies heartbeat measurements for subscription routing and leader selection.
+// SetRTTProvider supplies heartbeat measurements for subscription routing and peer recovery.
 func (e *Engine) SetRTTProvider(p PeerRTTProvider) {
 	e.rttProvider = p
 }
@@ -2042,11 +2031,6 @@ func (e *Engine) CloseWithDisconnect(disconnect func()) error {
 		return nil
 	}
 
-	if e.serializationStop != nil {
-		close(e.serializationStop)
-		e.serializationWg.Wait()
-	}
-
 	if e.memGovStop != nil {
 		close(e.memGovStop)
 		e.memGovWg.Wait()
@@ -2106,24 +2090,4 @@ func (e *Engine) storeWireData(offset Tip, wireData []byte, pins *[]Tip) error {
 	}
 
 	return e.putIngested(offset, eff, pins)
-}
-
-// incrementAbortCount increments the abort counter for a key and returns
-// true if the serialization threshold has been exceeded.
-func (e *Engine) incrementAbortCount(key string) bool {
-	if !adaptiveSerializationEnabled {
-		return false
-	}
-
-	counter, _ := e.txAbortCounts.LoadOrStore(key, &atomic.Int32{})
-	count := counter.Add(1)
-
-	return int(count) >= DefaultSerializationThreshold
-}
-
-// resetAbortCount resets the abort counter for a key on successful commit.
-func (e *Engine) resetAbortCount(key string) {
-	if counter, ok := e.txAbortCounts.Load(key); ok {
-		counter.Store(0)
-	}
 }

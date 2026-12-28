@@ -24,7 +24,6 @@
 package cluster
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -278,9 +277,6 @@ func (g *gatedBroadcaster) Fetch(ref *pb.EffectRef) ([]byte, error) {
 func (g *gatedBroadcaster) PeerIDs() []pb.NodeID          { return g.peers }
 func (g *gatedBroadcaster) AllRegionPeersReachable() bool { return true }
 func (g *gatedBroadcaster) InMajorityPartition() bool     { return true }
-func (g *gatedBroadcaster) ForwardTransaction(_ context.Context, _ pb.NodeID, _ *pb.ForwardedTransaction) (*pb.ForwardedResponse, error) {
-	return nil, fmt.Errorf("gatedBroadcaster: ForwardTransaction not implemented")
-}
 
 // ---------- the test ----------
 

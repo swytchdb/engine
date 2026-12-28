@@ -34,7 +34,7 @@ import (
 )
 
 // handleStream dispatches an incoming QUIC bidirectional stream based on its type prefix.
-func handleStream(stream *quic.Stream, logReader LogReader, handler EffectHandler, forwardHandler ForwardHandler) {
+func handleStream(stream *quic.Stream, logReader LogReader, handler EffectHandler) {
 	defer func() {
 		if err := stream.Close(); err != nil {
 			slog.Debug("failed to close QUIC stream", "error", err)
@@ -54,8 +54,6 @@ func handleStream(stream *quic.Stream, logReader LogReader, handler EffectHandle
 		handleFetchStream(stream, logReader)
 	case streamTypeAncestry:
 		handleAncestryStream(stream, logReader, handler)
-	case streamTypeForward:
-		handleForwardStream(stream, forwardHandler)
 	default:
 		slog.Warn("unknown stream type", "type", typeBuf[0])
 	}
@@ -128,40 +126,15 @@ func handleFetchStream(stream *quic.Stream, logReader LogReader) {
 	}
 }
 
-// handleForwardStream reads a ForwardedTransaction, executes it via the
-// ForwardHandler, and writes the ForwardedResponse back on the stream.
-func handleForwardStream(stream *quic.Stream, handler ForwardHandler) {
-	if handler == nil {
-		slog.Warn("received forward stream but no ForwardHandler configured")
-
-		resp := &pb.ForwardedResponse{Error: true, ErrorMessage: "forwarding not supported"}
-		_ = writeMessage(stream, resp)
-
-		return
-	}
-
-	req := &pb.ForwardedTransaction{}
-	if err := readMessage(stream, req); err != nil {
-		slog.Debug("failed to read forwarded transaction", "error", err)
-
-		return
-	}
-
-	resp := handler.HandleForwardedTransaction(req)
-	if err := writeMessage(stream, resp); err != nil {
-		slog.Debug("failed to write forwarded response", "error", err)
-	}
-}
-
 // acceptStreams accepts incoming QUIC bidirectional streams on a connection and dispatches them.
-func acceptStreams(conn *quic.Conn, logReader LogReader, handler EffectHandler, forwardHandler ForwardHandler) {
+func acceptStreams(conn *quic.Conn, logReader LogReader, handler EffectHandler) {
 	for {
 		stream, err := conn.AcceptStream(conn.Context())
 		if err != nil {
 			return // connection closed
 		}
 
-		go handleStream(stream, logReader, handler, forwardHandler)
+		go handleStream(stream, logReader, handler)
 	}
 }
 

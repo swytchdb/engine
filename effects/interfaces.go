@@ -60,9 +60,6 @@ type Broadcaster interface {
 	// majority of same-region nodes (including itself). Used by SafeMode
 	// to block transactions when in a minority partition.
 	InMajorityPartition() bool
-	// ForwardTransaction sends a transaction to a specific peer for execution
-	// (adaptive serialization §5). Returns the leader's response.
-	ForwardTransaction(ctx context.Context, targetNodeID pb.NodeID, tx *pb.ForwardedTransaction) (*pb.ForwardedResponse, error)
 }
 
 // A keyed fetch can recover an evicted effect on a peer. Callers with no

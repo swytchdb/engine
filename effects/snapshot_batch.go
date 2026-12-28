@@ -248,10 +248,6 @@ func (e *Engine) GetSnapshotsInternal(ctx context.Context, keys []string) ([]*pb
 			return nil, readErr
 		}
 
-		for i, key := range keys {
-			e.updateSerializationState(key, results[i])
-		}
-
 		return results, nil
 	}
 }

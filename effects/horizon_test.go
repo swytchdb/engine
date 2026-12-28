@@ -25,7 +25,6 @@ package effects
 
 import (
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -45,7 +44,6 @@ func newHorizonTestEngine() *Engine {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
 	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
@@ -90,7 +88,6 @@ func TestHorizonSet_StandaloneEngineNilHorizon(t *testing.T) {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
 	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})

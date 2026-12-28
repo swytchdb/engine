@@ -24,12 +24,10 @@
 package effects
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,9 +126,6 @@ func (m *mockBroadcaster) Fetch(ref *pb.EffectRef) ([]byte, error) {
 func (m *mockBroadcaster) PeerIDs() []pb.NodeID          { return m.peerIDs }
 func (m *mockBroadcaster) AllRegionPeersReachable() bool { return m.allRegionPeersReachable }
 func (m *mockBroadcaster) InMajorityPartition() bool     { return m.allRegionPeersReachable }
-func (m *mockBroadcaster) ForwardTransaction(_ context.Context, _ pb.NodeID, _ *pb.ForwardedTransaction) (*pb.ForwardedResponse, error) {
-	return nil, fmt.Errorf("not implemented")
-}
 
 // broadcastCount returns the number of BroadcastWithData/Broadcast calls,
 // safe to read while the async subscription announce goroutine is in flight.
@@ -177,7 +172,6 @@ func newTestEngine(bc Broadcaster) *Engine {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 		effectCache:       newVertexPool(),
 	}
@@ -810,7 +804,6 @@ func newTxnTestEngine(bc Broadcaster) *Engine {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 		effectCache:       newVertexPool(),
 	}
@@ -1237,87 +1230,6 @@ func TestFlushNonTx_Unchanged(t *testing.T) {
 
 	if len(bc.broadcasts) != 2 {
 		t.Fatalf("expected 2 broadcasts, got %d", len(bc.broadcasts))
-	}
-}
-
-func TestFlushTx_SerializationEscalation_AfterNAborts(t *testing.T) {
-	if !adaptiveSerializationEnabled {
-		t.Skip("adaptive serialization disabled")
-	}
-
-	bc := &txnMockBroadcaster{
-		replicateToResults: map[pb.NodeID]*pb.NackNotify{
-			99: {
-				Key: []byte("k"),
-				TipDetails: []*pb.NackTipDetail{
-					{
-						Ref:        &pb.EffectRef{NodeId: 0, Offset: 700},
-						Hlc:        timestamppb.New(time.Unix(0, 150)),
-						IsData:     true,
-						Collection: pb.CollectionKind_SCALAR,
-					},
-				},
-			},
-		},
-	}
-	e := newTxnTestEngine(bc)
-
-	// Add subscriber
-	subCtx := e.NewContext()
-
-	subEff := &pb.Effect{
-		Key: []byte("k"),
-		Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{
-			SubscriberNodeId: 99,
-		}},
-	}
-	if err := subCtx.Emit(subEff); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := subCtx.Flush(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Abort DefaultSerializationThreshold times
-	for i := range DefaultSerializationThreshold {
-		ctx := e.NewContext()
-		ctx.BeginTx()
-
-		if err := ctx.Emit(dataEffect("k")); err != nil {
-			t.Fatal(err)
-		}
-
-		err := ctx.Flush()
-		if !errors.Is(err, ErrTxnAborted) {
-			t.Fatalf("iteration %d: expected ErrTxnAborted, got %v", i, err)
-		}
-	}
-
-	// After N aborts, a SerializationEffect should have been emitted.
-	// Check via the index: the serialization effect should be a tip for key "k".
-	tips := e.index.Contains("k")
-	if tips == nil {
-		t.Fatal("expected index entry for key k after serialization escalation")
-	}
-
-	found := false
-
-	for _, off := range tips.Tips() {
-		cached, ok := e.effectCache.Get(off)
-		if !ok {
-			continue
-		}
-
-		if cached.GetSerialization() != nil {
-			found = true
-
-			break
-		}
-	}
-
-	if !found {
-		t.Fatal("expected SerializationEffect after consecutive aborts")
 	}
 }
 

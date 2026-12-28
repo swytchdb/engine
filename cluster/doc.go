@@ -24,7 +24,7 @@
 // Package cluster connects engine instances and replicates their effects.
 //
 // PeerManager owns topology and connection lifecycle. PeerConn maintains one
-// outbound connection and shares fetch/forward framing through requestOverConn.
+// outbound connection. Both inbound and outbound connections serve fetches.
 // QUICNotifyTransport carries notifications and dispatches incoming packets;
 // Replicator owns acknowledgement, retry, and completion policy, depending only
 // on NotificationTransport for delivery. replication_request.go owns request

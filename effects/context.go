@@ -1015,7 +1015,7 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 
 // ownEffectBytes copies the []byte fields of eff that can alias
 // caller-pooled memory. Engine-built kinds (TxnBind, Snapshot,
-// Subscription, Serialization, Noop) own their memory already — a
+// Subscription, Noop) own their memory already — a
 // Snapshot's ReducedEffect may share slices with cached effects, but
 // cache memory is immutable and never recycled, so aliasing it is safe.
 func ownEffectBytes(eff *pb.Effect) {
@@ -1849,23 +1849,10 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	case txnStateAborted:
 		slog.Debug("Flush: transaction aborted", "bind_offset", bindOffset)
 
-		// Check serialization escalation (only if no leader already active)
-		for _, pk := range ptxn.keys {
-			if c.engine.CheckSerializationLeaderInternal(pk.key) == nil && c.engine.incrementAbortCount(pk.key) {
-				slog.Info("adaptive serialization: abort threshold exceeded",
-					"key", pk.key, "threshold", DefaultSerializationThreshold)
-				c.emitSerializationEffect(pk.key)
-			}
-		}
-
 		return abortErr
 	}
 
 	slog.Debug("Flush: transaction committed", "bind_offset", bindOffset)
-
-	for _, pk := range ptxn.keys {
-		c.engine.resetAbortCount(pk.key)
-	}
 
 	// Fire notification callbacks after successful commit
 	for key, ck := range c.keys {
@@ -1893,47 +1880,7 @@ func (c *Context) rejectAdmission(key string, check *observationCheck, stage str
 	slog.Debug("flushTx: observation invalidated, aborting", "key", key, "txn", c.txnID,
 		"competing_txn", check.competingTxn)
 
-	for key := range c.keys {
-		if check.competingTxn != "" && c.engine.CheckSerializationLeaderInternal(key) == nil && c.engine.incrementAbortCount(key) {
-			slog.Info("adaptive serialization: abort threshold exceeded", "key", key, "threshold", DefaultSerializationThreshold)
-			c.emitSerializationEffect(key)
-		}
-	}
-
 	return check.abort
-}
-
-// emitSerializationEffect emits a serialization request for a key without
-// a transaction so it becomes visible immediately, even under contention.
-// The leader is selected using RTT measurements when available.
-func (c *Context) emitSerializationEffect(key string) {
-	if !adaptiveSerializationEnabled {
-		return
-	}
-
-	leader := c.engine.selectSerializationLeader(key)
-
-	slog.Info("adaptive serialization: requesting leader",
-		"key", key, "leader", leader, "self", c.engine.nodeID)
-
-	ctx := c.engine.NewContext()
-
-	address := []byte(key)
-	if err := ctx.Emit(&pb.Effect{
-		Key: keytrie.WireKeyBytes(address), IKey: address,
-		Kind: &pb.Effect_Serialization{Serialization: &pb.SerializationEffect{
-			LeaderNodeId: uint64(leader),
-		}},
-	}); err != nil {
-		slog.Error("failed to emit serialization effect", "key", key, "error", err)
-
-		return
-	}
-
-	if err := ctx.Flush(); err != nil {
-		slog.Debug("serialization effect flush failed",
-			"key", key, "error", err)
-	}
 }
 
 // reset clears the context for reuse.

@@ -24,7 +24,6 @@
 package effects
 
 import (
-	"sync/atomic"
 	"testing"
 
 	"github.com/puzpuzpuz/xsync/v4"
@@ -48,7 +47,6 @@ func newTestEngineForEphemeral(t *testing.T) *Engine {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
 	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})

@@ -25,7 +25,6 @@ package effects
 
 import (
 	"sort"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -274,7 +273,6 @@ func newSnapshotEngineWithHorizon(log *snapshotLog) *Engine {
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
 	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
