@@ -190,7 +190,7 @@ func newClosureOperation(e *Engine, attempted map[Tip]error) *closureOperation {
 		cas: e.index.InsertInternal,
 	}
 	if e.effectCache != nil {
-		op.evictionEpoch = e.effectCache.evictionEpoch.Load()
+		op.evictionEpoch = e.effectCache.EvictionEpoch()
 	}
 
 	return op
@@ -241,24 +241,9 @@ func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex
 		return false, true
 	}
 
-	pool := op.engine.effectCache
-
-	shard := pool.lockAdmission(key)
-	defer pool.unlockAdmission(shard)
-
-	v.creationMu.Lock()
-	defer v.creationMu.Unlock()
-
-	if v.refs.Load() < 0 {
-		return false, false
-	}
-
-	if shard.entries[key].owns(tip) {
-		return true, true
-	}
-
-	if !v.hasAddress(key) {
-		return false, true
+	owned, reserved, live := op.engine.effectCache.ReserveForPublication(key, tip, v)
+	if !reserved {
+		return owned, live
 	}
 
 	if op.adoptions == nil {
@@ -271,13 +256,11 @@ func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex
 
 	op.adoptions[key][tip] = struct{}{}
 
-	v.refs.Add(1)
-
 	return false, true
 }
 
 func (op *closureOperation) release() {
-	op.engine.effectCache.releaseEvidence(op.pins)
+	op.engine.effectCache.ReleaseEvidence(op.pins)
 	op.pins = nil
 	op.resetDiscovery()
 
@@ -301,7 +284,7 @@ func (op *closureOperation) resetDiscovery() {
 
 	for _, tips := range op.adoptions {
 		for tip := range tips {
-			op.engine.effectCache.decref(tip)
+			op.engine.effectCache.Decref(tip)
 		}
 	}
 
@@ -328,18 +311,18 @@ func (op *closureOperation) coveredReplay(key string, tip Tip) *keytrie.TipSet {
 	}
 
 	current := e.index.ContainsInternal(key)
-	if current.Len() == 0 || !p.ownsCreation(key, tip) || !op.serves(key) {
+	if current.Len() == 0 || !p.OwnsCreation(key, tip) || !op.serves(key) {
 		return nil
 	}
 
 	for _, head := range current.Tips() {
-		v := p.getVertex(head)
-		if v == nil || !v.explored.Load() || head != tip && !p.ownsCreation(key, head) {
+		v := p.GetVertex(head)
+		if v == nil || !v.Explored() || head != tip && !p.OwnsCreation(key, head) {
 			return nil
 		}
 	}
 
-	if op.evictionEpoch != p.evictionEpoch.Load() || e.index.ContainsInternal(key) != current {
+	if op.evictionEpoch != p.EvictionEpoch() || e.index.ContainsInternal(key) != current {
 		return nil
 	}
 
@@ -392,7 +375,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		var discovered []discoveredBind
 
 		visitBind := func(tip Tip, v *vertex) {
-			eff := v.eff
+			eff := v.Effect()
 			if op.subscriptionOnly || op.resolved(eff.GetTxnId()) {
 				return
 			}
@@ -423,8 +406,8 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		op.completed = worker.completed
 		// A completion on a different path may arrive after its bind.
 		for _, candidate := range discovered {
-			tip, eff := candidate.tip, candidate.v.eff
-			if candidate.v.explored.Load() || op.resolved(eff.GetTxnId()) {
+			tip, eff := candidate.tip, candidate.v.Effect()
+			if candidate.v.Explored() || op.resolved(eff.GetTxnId()) {
 				continue
 			}
 
@@ -445,7 +428,6 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 
 			// Associated discovery starts at the projection already in hand.
 			// Only explicitly admitted frontiers publish the bind itself.
-			noFetch := candidate.v.root()
 
 			for _, kb := range bind.GetKeys() {
 				other := bindKeyString(kb)
@@ -475,7 +457,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 					op.pendingEvidence = make(map[string][]closureProjection)
 				}
 
-				op.pendingEvidence[other] = append(op.pendingEvidence[other], closureProjection{tip, dep, noFetch})
+				op.pendingEvidence[other] = append(op.pendingEvidence[other], closureProjection{tip, dep, candidate.v.RootFor(other)})
 			}
 		}
 
@@ -483,10 +465,10 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 	}
 
 	for {
-		if e.effectCache != nil && op.evictionEpoch != e.effectCache.evictionEpoch.Load() {
+		if e.effectCache != nil && op.evictionEpoch != e.effectCache.EvictionEpoch() {
 			op.resetDiscovery()
 			clear(op.pendingEvidence)
-			op.evictionEpoch = e.effectCache.evictionEpoch.Load()
+			op.evictionEpoch = e.effectCache.EvictionEpoch()
 		}
 
 		current := e.index.ContainsInternal(key)
@@ -552,10 +534,10 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			}
 		}
 
-		e.effectCache.holdAdmission(key)
+		e.effectCache.HoldAdmission(key)
 
-		if e.effectCache != nil && op.evictionEpoch != e.effectCache.evictionEpoch.Load() || e.index.ContainsInternal(key) != current {
-			e.effectCache.finishPublication(key)
+		if e.effectCache != nil && op.evictionEpoch != e.effectCache.EvictionEpoch() || e.index.ContainsInternal(key) != current {
+			e.effectCache.FinishPublication(key)
 
 			continue
 		}
@@ -577,7 +559,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 
 				_, pinned := op.adoptions[key][tip]
 
-				return pinned && e.effectCache.ownsCreation(key, tip)
+				return pinned && e.effectCache.OwnsCreation(key, tip)
 			})
 		}
 
@@ -586,7 +568,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		changed := current.Len() != next.Len() || !current.ContainsAll(live)
 		if changed {
 			if _, ok := op.cas(key, current, next); !ok {
-				e.effectCache.finishPublication(key)
+				e.effectCache.FinishPublication(key)
 
 				if e.index.Closed() {
 					return nil, false, errors.Join(err, errors.New("engine closed"))
@@ -602,8 +584,8 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		}
 
 		for tip := range op.adoptions[key] {
-			e.effectCache.acquireCreation(key, tip)
-			e.effectCache.decref(tip)
+			e.effectCache.AcquireCreation(key, tip)
+			e.effectCache.Decref(tip)
 		}
 
 		delete(op.adoptions, key)
@@ -612,7 +594,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			op.work[key].rememberExploration()
 		}
 
-		e.effectCache.finishPublication(key)
+		e.effectCache.FinishPublication(key)
 
 		if changed {
 			if complete && !op.subscriptionOnly {
@@ -745,7 +727,7 @@ func (w *closureWork) rememberExploration() {
 	for i := range w.visits {
 		visit := &w.visits[i]
 		if visit.flags&(closureExpanded|closureNoFetch) == closureExpanded && visit.vertex != nil {
-			visit.vertex.explored.Store(true)
+			visit.vertex.MarkExplored()
 		}
 	}
 }
@@ -777,20 +759,20 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 		visit := &w.visits[i]
 
 		v := visit.vertex
-		if v == nil || v.refs.Load() < 0 {
+		if v == nil || v.References() < 0 {
 			if e.effectCache == nil {
 				return nil
 			}
 
 			visit.flags &^= closureOwned
-			v = e.effectCache.getVertex(visit.tip)
+			v = e.effectCache.GetVertex(visit.tip)
 			visit.vertex = v
 		}
 
 		// A legacy advertisement can still name a private transaction record.
 		// Only a real dependency or an already indexed legacy observation
 		// permits traversal of this record.
-		if !op.readOnly && v != nil && visit.flags&closureLive != 0 && transactionRecord(v.eff) &&
+		if !op.readOnly && v != nil && visit.flags&closureLive != 0 && transactionRecord(v.Effect()) &&
 			!e.index.ContainsInternal(key).Contains(visit.tip) {
 			visit.flags &^= closureLive
 			visit.flags |= closurePrivate
@@ -818,16 +800,16 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 			return nil
 		}
 
-		return e.effectCache.getVertex(tip)
+		return e.effectCache.GetVertex(tip)
 	}
 	compare := func(a, b Tip) int {
 		var ah, bh []byte
 		if v := compareVertex(a); v != nil {
-			ah = v.eff.GetForkChoiceHash()
+			ah = v.Effect().GetForkChoiceHash()
 		}
 
 		if v := compareVertex(b); v != nil {
-			bh = v.eff.GetForkChoiceHash()
+			bh = v.Effect().GetForkChoiceHash()
 		}
 
 		if order := bytes.Compare(ah, bh); order != 0 {
@@ -996,30 +978,30 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 
 			w.visits[i].flags |= closureExpanded
 
-			op.noteCompletion(v.eff.GetSnapshot())
+			op.noteCompletion(v.Effect().GetSnapshot())
 			// An explored vertex may still need adoption after eviction or a
 			// new subscription. Follow this key without reopening the other keys.
-			explored := !op.subscriptionOnly && !op.readOnly && v.explored.Load()
+			explored := !op.subscriptionOnly && !op.readOnly && v.Explored()
 
 			needsOwnership := owns && w.visits[i].flags&(closureOwned|closureNoFetch) == 0
 			if explored && !needsOwnership && !op.binds[tip] {
 				continue
 			}
 
-			deps := v.eff.GetDeps()
+			deps := v.Effect().GetDeps()
 
-			expandBind := v.eff.GetTxnBind() != nil
+			expandBind := v.Effect().GetTxnBind() != nil
 			if expandBind {
 				deps = nil
 
-				if ref := v.bindKeys[key].GetNewTip(); ref != nil {
+				if ref := v.Bind(key).GetNewTip(); ref != nil {
 					deps = []*pb.EffectRef{ref}
 				} else if explored && !needsOwnership {
 					continue
 				}
 			}
 
-			if v.root() {
+			if v.RootFor(key) {
 				w.visits[i].flags |= closureNoFetch
 			}
 

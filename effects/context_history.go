@@ -312,7 +312,7 @@ func (c *Context) publishPending(state *contextKey) *pb.Effect {
 		}
 
 		if change.tip != (Tip{}) && change.pool != nil {
-			eff := change.pool.acquireCreation(change.key, change.tip)
+			eff := change.pool.AcquireCreation(change.key, change.tip)
 			if change.tip == last && !change.published {
 				head = eff
 			}
@@ -356,10 +356,10 @@ func clearContextAppends(previous, after *contextKey) {
 func releaseContextHistory(change *contextChange) {
 	for change != nil && change.refs.Add(-1) == 0 {
 		if change.tip != (Tip{}) && change.pool != nil {
-			change.pool.decref(change.tip)
+			change.pool.Decref(change.tip)
 
 			if change.before == nil {
-				change.pool.finishPublication(change.key)
+				change.pool.FinishPublication(change.key)
 			}
 		}
 

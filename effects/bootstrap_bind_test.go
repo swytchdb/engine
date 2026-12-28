@@ -169,8 +169,8 @@ func TestBootstrapFindsCompletionAfterBind(t *testing.T) {
 	bind := r(snapshot.GetDeps()[0])
 	// Make the verdict arrive through a different, initially missing path.
 	// Seeing the resident bind first must not open its other key histories.
-	e.effectCache.decrefChainNode(key, owner)
-	e.effectCache.drainReclaim()
+	e.effectCache.DecrefChainNode(key, owner)
+	e.effectCache.DrainReclaim()
 	e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 		if tip != owner {
 			t.Fatalf("unexpected fetch %v", tip)

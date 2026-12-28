@@ -206,7 +206,7 @@ func TestTransactionPreparationFailure(t *testing.T) {
 				t.Error("failed preparation published a read or a membership change")
 			}
 
-			e.effectCache.drainReclaim()
+			e.effectCache.DrainReclaim()
 
 			for _, tip := range private {
 				if _, ok := e.effectCache.Get(tip); ok {
@@ -314,7 +314,7 @@ func TestTransactionRecordsAreOnlyDependencies(t *testing.T) {
 			}
 			deliver()
 
-			if got := e.index.Contains("k").Tips(); !slices.Equal(got, base) || e.effectCache.ownsCreation(key, tip) {
+			if got := e.index.Contains("k").Tips(); !slices.Equal(got, base) || e.effectCache.OwnsCreation(key, tip) {
 				t.Fatalf("standalone record changed index or ownership: %v", got)
 			}
 
@@ -327,7 +327,7 @@ func TestTransactionRecordsAreOnlyDependencies(t *testing.T) {
 
 			deliver()
 
-			if got := e.index.Contains("k").Tips(); !slices.Equal(got, []Tip{bind}) || !e.effectCache.ownsCreation(key, tip) {
+			if got := e.index.Contains("k").Tips(); !slices.Equal(got, []Tip{bind}) || !e.effectCache.OwnsCreation(key, tip) {
 				t.Fatalf("bind failed to adopt record, or replay changed frontier: %v", got)
 			}
 		})

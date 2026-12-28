@@ -79,7 +79,7 @@ func TestLosersOnKey_ConcurrentHistory(t *testing.T) {
 			const writers, rounds = 16, 8
 
 			e, tips := concurrentHistory(100, writers, rounds, merge)
-			before := e.effectCache.hits.Load()
+			before := e.effectCache.lookupHits()
 
 			losers, _, choiceErr := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, false)
 			if choiceErr != nil {
@@ -87,7 +87,7 @@ func TestLosersOnKey_ConcurrentHistory(t *testing.T) {
 			}
 			// Bound history reads structurally, rather than using a timing
 			// assertion. Rebuilding per-candidate ancestry exceeds this bound.
-			if reads := e.effectCache.hits.Load() - before; reads > 10*(100+writers*rounds) {
+			if reads := e.effectCache.lookupHits() - before; reads > 10*(100+writers*rounds) {
 				t.Fatalf("repeated history traversal: %d effect reads", reads)
 			}
 

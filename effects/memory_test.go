@@ -252,7 +252,7 @@ func TestMemoryRuntimeFootprintDoesNotBlockWrites(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 
 	for {
-		if _, present := e.effectCache.m.Load(marker); !present {
+		if _, present := e.effectCache.Lookup(marker); !present {
 			break
 		}
 
@@ -367,7 +367,7 @@ func TestMemoryConcurrentPublicationAndEviction(t *testing.T) {
 		}
 
 		ls := &leafState{}
-		d := &dag{topoOrder: []Tip{id}, nodes: map[Tip]*vertex{id: e.effectCache.getVertex(id)}}
+		d := &dag{topoOrder: []Tip{id}, nodes: map[Tip]*vertex{id: e.effectCache.GetVertex(id)}}
 
 		var wg sync.WaitGroup
 		for range 8 {
@@ -379,7 +379,7 @@ func TestMemoryConcurrentPublicationAndEviction(t *testing.T) {
 		e.releaseChainRefs(logicalAddress(key), []Tip{id}, ls)
 		e.reclaimUnreferenced()
 
-		if e.cachedDagBytes.Load() != 0 || e.effectCache.vertexBytes.Load() != 0 {
+		if e.cachedDagBytes.Load() != 0 || e.effectCache.ResidentBytes() != 0 {
 			t.Fatal("racing publication/eviction leaked accounting")
 		}
 	}

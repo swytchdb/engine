@@ -44,7 +44,7 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 
 	defer func() {
 		for tip := range records {
-			e.effectCache.decref(tip)
+			e.effectCache.Decref(tip)
 		}
 	}()
 

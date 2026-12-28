@@ -41,7 +41,7 @@ func TestCreationRefs_ConcurrentReleaseAndReclaim(t *testing.T) {
 		defer close(stopped)
 
 		for {
-			p.drainReclaim()
+			p.DrainReclaim()
 
 			select {
 			case <-done:
@@ -63,7 +63,7 @@ func TestCreationRefs_ConcurrentReleaseAndReclaim(t *testing.T) {
 					return
 				}
 
-				p.decrefChainNode(logicalAddress("key"), tip)
+				p.DecrefChainNode(logicalAddress("key"), tip)
 			}
 		})
 	}
@@ -71,9 +71,9 @@ func TestCreationRefs_ConcurrentReleaseAndReclaim(t *testing.T) {
 	writers.Wait()
 	close(done)
 	<-stopped
-	p.drainReclaim()
+	p.DrainReclaim()
 
-	if p.EntryCount() != 0 || p.vertexBytes.Load() != 0 {
+	if p.EntryCount() != 0 || p.ResidentBytes() != 0 {
 		t.Fatal("concurrent release and reclamation retained vertices or accounting")
 	}
 }
@@ -155,7 +155,7 @@ func TestPublishedBindOwnsOnlySubscribedKeys(t *testing.T) {
 
 			e.reclaimUnreferenced()
 
-			if e.effectCache.ownsCreation(addr, tip) || e.effectCache.getVertex(tip) == nil {
+			if e.effectCache.OwnsCreation(addr, tip) || e.effectCache.GetVertex(tip) == nil {
 				t.Fatal("receipt should only pin the bind")
 			}
 
@@ -163,10 +163,10 @@ func TestPublishedBindOwnsOnlySubscribedKeys(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			e.effectCache.releaseEvidence(pins)
+			e.effectCache.ReleaseEvidence(pins)
 			e.reclaimUnreferenced()
 
-			if !e.index.ContainsInternal(addr).Contains(tip) || !e.effectCache.ownsCreation(addr, tip) {
+			if !e.index.ContainsInternal(addr).Contains(tip) || !e.effectCache.OwnsCreation(addr, tip) {
 				t.Fatal("published projection lacks ownership")
 			}
 
@@ -216,8 +216,8 @@ func TestCreationRefs_ConcurrentReacquireAndRelease(t *testing.T) {
 					return
 				}
 
-				e.effectCache.decrefChainNode(logicalAddress(key), tip)
-				e.effectCache.decrefChainNode(logicalAddress(key), tip)
+				e.effectCache.DecrefChainNode(logicalAddress(key), tip)
+				e.effectCache.DecrefChainNode(logicalAddress(key), tip)
 			}
 		})
 	}

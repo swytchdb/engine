@@ -86,12 +86,12 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		t.Fatal("emitted history has no dependencies")
 	}
 
-	v, ok := reader.effectCache.m.Load(newest)
+	v, ok := reader.effectCache.Lookup(newest)
 	if !ok {
 		t.Fatal("fetched effect missing from cache")
 	}
 
-	if got := v.temporal.Load(); got != temporalReceiptObserved {
+	if got := v.Temporal(); got != temporalReceiptObserved {
 		t.Fatalf("expected receipt with dependencies still missing, got %b", got)
 	}
 
@@ -100,7 +100,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 	}
 
 	initialEvidence := reader.clockEvidence()
-	initialHits := reader.effectCache.hits.Load()
+	initialHits := reader.effectCache.lookupHits()
 
 	const repeats = 100
 	for range repeats {
@@ -109,7 +109,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		}
 	}
 
-	if got := reader.effectCache.hits.Load() - initialHits; got != repeats {
+	if got := reader.effectCache.lookupHits() - initialHits; got != repeats {
 		t.Fatalf("cache hits walked dependencies: %d lookups for %d reads", got, repeats)
 	}
 
@@ -126,10 +126,10 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 	beforeCompletion := clockReads.Load()
 
 	for _, tip := range d.topoOrder {
-		reader.observeTemporal(tip, d.nodes[tip].effect(), false)
+		reader.observeTemporal(tip, d.nodes[tip].Effect(), false)
 	}
 
-	if got := v.temporal.Load(); got != temporalDepsObserved|temporalReceiptObserved {
+	if got := v.Temporal(); got != temporalDepsObserved|temporalReceiptObserved {
 		t.Fatalf("prepared history did not complete observation: %b", got)
 	}
 
@@ -149,7 +149,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 
 	stableEvidence := reader.clockEvidence()
 	stableReceipts := clockReads.Load()
-	stableHits := reader.effectCache.hits.Load()
+	stableHits := reader.effectCache.lookupHits()
 
 	var wg sync.WaitGroup
 	for range 8 {
@@ -170,7 +170,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 
 	wg.Wait()
 
-	if reader.effectCache.hits.Load() != stableHits || clockReads.Load() != stableReceipts || reader.clockEvidence() != stableEvidence {
+	if reader.effectCache.lookupHits() != stableHits || clockReads.Load() != stableReceipts || reader.clockEvidence() != stableEvidence {
 		t.Fatal("completed observation repeated dependency/receipt work")
 	}
 }

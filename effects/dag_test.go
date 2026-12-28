@@ -1017,7 +1017,7 @@ func TestCompaction_SnapshotAppearsInDAG(t *testing.T) {
 	hasSnapshot := false
 
 	for _, v := range d.nodes {
-		if v.effect().GetSnapshot() != nil {
+		if v.Effect().GetSnapshot() != nil {
 			hasSnapshot = true
 
 			break
@@ -1153,7 +1153,7 @@ func TestCompaction_BeaconPattern(t *testing.T) {
 	hasSnapshot := false
 
 	for _, v := range d.nodes {
-		if v.effect().GetSnapshot() != nil {
+		if v.Effect().GetSnapshot() != nil {
 			hasSnapshot = true
 
 			break

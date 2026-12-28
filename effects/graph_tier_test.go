@@ -14,7 +14,7 @@ import (
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/internal/graphstore"
+	"github.com/swytchdb/engine/modules/graphstore"
 )
 
 func TestGraphPublicationGapDiagnostics(t *testing.T) {
@@ -154,7 +154,7 @@ func TestGraphPublicationDiskOnlyAncestor(t *testing.T) {
 			coldTestKey(t, e, "k")
 
 			base := e.index.ContainsInternal(key).Tips()[0]
-			if old == base || e.effectCache.getVertex(old) != nil {
+			if old == base || e.effectCache.GetVertex(old) != nil {
 				t.Fatal("expected an evicted predecessor below the published tip")
 			}
 
@@ -190,7 +190,7 @@ func TestGraphPublicationDiskOnlyAncestor(t *testing.T) {
 				}
 			}
 
-			if e.effectCache.getVertex(old) != nil {
+			if e.effectCache.GetVertex(old) != nil {
 				t.Fatal("publication readmitted the evicted history")
 			}
 
@@ -529,18 +529,18 @@ func TestHydratedKeyAcquiresResidentBind(t *testing.T) {
 		bind *pb.Effect
 	)
 
-	e.effectCache.m.Range(func(tip Tip, v *vertex) bool {
-		if v.eff.GetTxnBind() == nil {
+	e.effectCache.Range(func(tip Tip, v *vertex) bool {
+		if v.Effect().GetTxnBind() == nil {
 			return true
 		}
 
-		id, bind = tip, v.eff
+		id, bind = tip, v.Effect()
 
 		return false
 	})
 
 	key := logicalAddress("b")
-	if bind == nil || e.effectCache.ownsCreation(key, id) {
+	if bind == nil || e.effectCache.OwnsCreation(key, id) {
 		t.Fatal("expected bind resident on a with b evicted")
 	}
 
@@ -548,7 +548,7 @@ func TestHydratedKeyAcquiresResidentBind(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !e.effectCache.ownsCreation(key, id) {
+	if !e.effectCache.OwnsCreation(key, id) {
 		t.Fatal("hydrated key did not acquire the bind")
 	}
 
@@ -645,8 +645,8 @@ func TestGraphDurabilityIndependentCompaction(t *testing.T) {
 
 	var shared Tip
 
-	e.effectCache.m.Range(func(id Tip, v *vertex) bool {
-		if v.eff.GetTxnBind() != nil {
+	e.effectCache.Range(func(id Tip, v *vertex) bool {
+		if v.Effect().GetTxnBind() != nil {
 			shared = id
 		}
 
@@ -941,8 +941,8 @@ func TestColdCacheReaderWinsRefCounts(t *testing.T) {
 		t.Helper()
 
 		for id, want := range map[Tip]int32{a: ar, b: br, c: cr} {
-			v := p.getVertex(id)
-			if v == nil || v.refs.Load() != want {
+			v := p.GetVertex(id)
+			if v == nil || v.References() != want {
 				t.Fatalf("tip %v expected %d refs, got %+v", id, want, v)
 			}
 		}
@@ -970,14 +970,14 @@ func TestColdCacheReaderWinsRefCounts(t *testing.T) {
 	}
 
 	check(0, 1, 0)
-	p.drainReclaim()
+	p.DrainReclaim()
 
-	if p.EntryCount() != 1 || p.getVertex(b) == nil {
+	if p.EntryCount() != 1 || p.GetVertex(b) == nil {
 		t.Fatal("incorrect survivors")
 	}
 
-	p.decrefChainNode(string(p.getVertex(b).eff.GetIKey()), b)
-	p.drainReclaim()
+	p.DecrefChainNode(string(p.GetVertex(b).Effect().GetIKey()), b)
+	p.DrainReclaim()
 
 	if p.EntryCount() != 0 {
 		t.Fatal("vertex leak")

@@ -124,7 +124,7 @@ func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
 	// The donor owns both projections. Receipt on this engine pins the
 	// same records until each key actually publishes its projection.
 	var pins []Tip
-	defer func() { e.effectCache.releaseEvidence(pins) }()
+	defer func() { e.effectCache.ReleaseEvidence(pins) }()
 
 	for tip, eff := range records {
 		if err := e.putIngested(tip, eff, &pins); err != nil {

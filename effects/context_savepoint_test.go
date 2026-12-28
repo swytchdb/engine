@@ -105,7 +105,7 @@ func TestRolledBackReadOwnsOnlyItsMarker(t *testing.T) {
 	tx.RestoreSavepoint(empty)
 	tx.RestoreSavepoint(retained)
 
-	e.effectCache.drainReclaim()
+	e.effectCache.DrainReclaim()
 
 	for _, tip := range []Tip{discarded, write} {
 		if _, ok := e.effectCache.Get(tip); ok {
@@ -291,13 +291,13 @@ func TestSavepointRollbackReclaimsOnlyDiscardedEffects(t *testing.T) {
 	c.RestoreSavepoint(saved)
 
 	for _, tip := range discarded {
-		v := e.effectCache.getVertex(tip)
-		if v == nil || v.refs.Load() != 0 {
+		v := e.effectCache.GetVertex(tip)
+		if v == nil || v.References() != 0 {
 			t.Fatalf("discarded effect still owned: %v, %v", tip, v)
 		}
 	}
 
-	e.effectCache.drainReclaim()
+	e.effectCache.DrainReclaim()
 
 	if e.effectCache.EntryCount() != 1 {
 		t.Fatalf("retained %d vertices, want one", e.effectCache.EntryCount())
@@ -311,7 +311,7 @@ func TestSavepointRollbackReclaimsOnlyDiscardedEffects(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.effectCache.drainReclaim()
+	e.effectCache.DrainReclaim()
 
 	if got := e.index.Contains("keep").Tips(); !slices.Equal(got, []Tip{first}) {
 		t.Fatalf("wrong committed tips: %v", got)
@@ -350,7 +350,7 @@ func TestPendingHistoryReclaimsOnAbortAndFailedFlush(t *testing.T) {
 				}
 			}
 
-			e.effectCache.drainReclaim()
+			e.effectCache.DrainReclaim()
 
 			if got := e.effectCache.EntryCount(); got != 0 {
 				t.Fatalf("%s left %d unpublished vertices", failure, got)
@@ -374,7 +374,7 @@ func TestSavepointRetainsEffectsAcrossAbortAndRepublication(t *testing.T) {
 
 	saved := c.TakeSavepoint()
 	c.Abort()
-	e.effectCache.drainReclaim()
+	e.effectCache.DrainReclaim()
 
 	if e.effectCache.EntryCount() != len(tips) {
 		t.Fatal("abort reclaimed a retained savepoint")
@@ -388,10 +388,10 @@ func TestSavepointRetainsEffectsAcrossAbortAndRepublication(t *testing.T) {
 	// Model compaction/eviction releasing the indexed chain's ownership while
 	// the retained savepoint still holds its independent pins.
 	for _, tip := range tips {
-		e.effectCache.decrefChainNode(logicalAddress("key"), tip)
+		e.effectCache.DecrefChainNode(logicalAddress("key"), tip)
 	}
 
-	e.effectCache.drainReclaim()
+	e.effectCache.DrainReclaim()
 
 	if e.effectCache.EntryCount() != len(tips) {
 		t.Fatal("published savepoint lost its pins")
@@ -404,8 +404,8 @@ func TestSavepointRetainsEffectsAcrossAbortAndRepublication(t *testing.T) {
 	}
 
 	for _, tip := range tips {
-		v := e.effectCache.getVertex(tip)
-		if v == nil || !e.effectCache.ownsCreation(logicalAddress("key"), tip) {
+		v := e.effectCache.GetVertex(tip)
+		if v == nil || !e.effectCache.OwnsCreation(logicalAddress("key"), tip) {
 			t.Fatalf("restoring published history did not reacquire key ownership: %v", tip)
 		}
 	}
@@ -424,7 +424,7 @@ func TestUnreachableSavepointReleasesHistory(t *testing.T) {
 
 		saved := c.TakeSavepoint()
 		c.Abort()
-		e.effectCache.drainReclaim()
+		e.effectCache.DrainReclaim()
 
 		if e.effectCache.EntryCount() != 10 {
 			t.Fatal("live savepoint was reclaimed")
@@ -437,7 +437,7 @@ func TestUnreachableSavepointReleasesHistory(t *testing.T) {
 	for e.effectCache.EntryCount() != 0 && time.Now().Before(deadline) {
 		runtime.GC()
 		runtime.Gosched()
-		e.effectCache.drainReclaim()
+		e.effectCache.DrainReclaim()
 		time.Sleep(time.Millisecond)
 	}
 
@@ -565,7 +565,7 @@ func TestCopiedAndZeroSavepoints(t *testing.T) {
 	c.Abort()
 	runtime.GC()
 	runtime.Gosched()
-	e.effectCache.drainReclaim()
+	e.effectCache.DrainReclaim()
 	c.RestoreSavepoint(&copied)
 
 	if _, ok := e.effectCache.Get(tip); !ok {

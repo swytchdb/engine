@@ -48,7 +48,7 @@ func BenchmarkProtoMemoryChurn(b *testing.B) {
 				p.Incref(tip)
 			}
 
-			p.drainReclaim()
+			p.DrainReclaim()
 			b.ReportAllocs()
 
 			next := uint64(resident) + 1
@@ -59,7 +59,7 @@ func BenchmarkProtoMemoryChurn(b *testing.B) {
 
 				p.Incref(Tip{1, next})
 				p.Decref(Tip{1, next - uint64(resident)})
-				p.drainReclaim()
+				p.DrainReclaim()
 
 				next++
 			}
@@ -99,7 +99,7 @@ func TestMemoryProtobufSharedSnapshotBuffer(t *testing.T) {
 		t.Fatal("missing snapshot")
 	}
 
-	p.drainReclaim()
+	p.DrainReclaim()
 
 	if p.Bytes()-baseline != shared-first {
 		t.Fatal("first release changed the snapshot's charge")
@@ -118,7 +118,7 @@ func TestMemoryProtobufSharedSnapshotBuffer(t *testing.T) {
 	}
 
 	p.Decref(Tip{1, 2})
-	p.drainReclaim()
+	p.DrainReclaim()
 
 	if p.Bytes() != baseline {
 		t.Fatalf("last release left a charge: %d", p.Bytes()-baseline)
@@ -146,7 +146,7 @@ func TestMemoryProtobufCapacityAndUnknownFields(t *testing.T) {
 		t.Fatal("only charged slice length")
 	}
 
-	p.drainReclaim()
+	p.DrainReclaim()
 
 	if p.Bytes() != baseline {
 		t.Fatal("vertex charge remained after reclamation")
@@ -170,8 +170,8 @@ func TestMemoryConcurrentDuplicatePut(t *testing.T) {
 	}
 
 	wg.Wait()
-	p.decrefChainNode(logicalAddress("key"), Tip{1, 1})
-	p.drainReclaim()
+	p.DecrefChainNode(logicalAddress("key"), Tip{1, 1})
+	p.DrainReclaim()
 
 	if p.Bytes() != baseline {
 		t.Fatalf("duplicate publication leaked accounting: %d", p.Bytes()-baseline)

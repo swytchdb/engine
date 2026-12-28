@@ -438,11 +438,11 @@ func TestDrainReclaim_QueueDrivenReclaim(t *testing.T) {
 		t.Fatalf("PutSized: %v", err)
 	}
 
-	p.incref(dropTip) // refs=2 (adoption)
-	p.decref(dropTip) // refs=1, no enqueue
-	p.decref(dropTip) // refs=0, enqueue
+	p.Incref(dropTip) // refs=2 (adoption)
+	p.Decref(dropTip) // refs=1, no enqueue
+	p.Decref(dropTip) // refs=0, enqueue
 
-	if freed := p.drainReclaim(); freed == 0 {
+	if freed := p.DrainReclaim(); freed == 0 {
 		t.Fatal("drainReclaim freed nothing; queued refs==0 candidates were not reclaimed")
 	}
 
@@ -464,7 +464,7 @@ func TestDrainReclaim_QueueDrivenReclaim(t *testing.T) {
 
 	// A second drain with nothing queued must be a no-op (and must not block on
 	// the empty UMPSCQueue).
-	if freed := p.drainReclaim(); freed != 0 {
+	if freed := p.DrainReclaim(); freed != 0 {
 		t.Fatalf("second drainReclaim freed %d bytes; expected an empty-queue no-op", freed)
 	}
 }
@@ -496,8 +496,8 @@ func TestPublishSubdag_PinFailureAbortsPublish(t *testing.T) {
 	// The rollback must leave the resident vertex at its creation ref alone:
 	// releasing that one ref must make it reclaimable. A leaked pin keeps it
 	// resident; a double rollback panics decref's underflow check.
-	p.decref(resident)
-	p.drainReclaim()
+	p.Decref(resident)
+	p.DrainReclaim()
 
 	if _, ok := p.Get(resident); ok {
 		t.Fatal("pin rollback left an extra ref on the resident vertex")
@@ -528,8 +528,8 @@ func TestPublishSubdag_EvictedLeafRefusesPublish(t *testing.T) {
 		t.Fatal("publish displaced the evicted-leaf sentinel")
 	}
 
-	p.decref(tip) // creation ref; if the publish leaked its pin, refs never reach 0
-	p.drainReclaim()
+	p.Decref(tip) // creation ref; if the publish leaked its pin, refs never reach 0
+	p.DrainReclaim()
 
 	if _, ok := p.Get(tip); ok {
 		t.Fatal("racing publish pinned a vertex on an evicted leaf (ref leaked)")

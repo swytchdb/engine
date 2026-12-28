@@ -91,7 +91,7 @@ func TestClosureEnumeratesSharedBindOnce(t *testing.T) {
 
 func TestClosureReusesAssociatedDiscoveryAcrossOperations(t *testing.T) {
 	e, keys, bind, _ := replicationClosureFixture(t, 2)
-	resident := e.effectCache.getVertex(bind)
+	resident := e.effectCache.GetVertex(bind)
 	scans := 0
 
 	for i, key := range keys {
@@ -110,7 +110,7 @@ func TestClosureReusesAssociatedDiscoveryAcrossOperations(t *testing.T) {
 
 		requireCutTips(t, e.index.Contains(key).Tips(), []Tip{bind})
 
-		if resident == nil || e.effectCache.getVertex(bind) != resident {
+		if resident == nil || e.effectCache.GetVertex(bind) != resident {
 			t.Fatal("bind changed residency")
 		}
 
@@ -139,7 +139,7 @@ func TestClosureRechecksQueuedBind(t *testing.T) {
 		})
 	}
 	x, y := snapshot("x"), snapshot("y")
-	v := e.effectCache.getVertex(bind)
+	v := e.effectCache.GetVertex(bind)
 
 	op := newClosureOperation(e, make(map[Tip]error))
 	defer op.release()
@@ -148,7 +148,7 @@ func TestClosureRechecksQueuedBind(t *testing.T) {
 	// in that interval and count actual enumerations across both handlers.
 	scans := 0
 	op.observeBind = func(Tip) { scans++ }
-	projected := r(v.eff.GetTxnBind().GetKeys()[0].GetNewTip())
+	projected := r(v.Effect().GetTxnBind().GetKeys()[0].GetNewTip())
 	otherFinished := false
 
 	op.observe = func(tip Tip, ref *pb.EffectRef) {
@@ -166,11 +166,11 @@ func TestClosureRechecksQueuedBind(t *testing.T) {
 			t.Fatalf("y complete=%t err=%v", complete, err)
 		}
 
-		if e.effectCache.getVertex(bind) != v {
+		if e.effectCache.GetVertex(bind) != v {
 			t.Fatal("bind changed residency")
 		}
 
-		if vertices[r(v.eff.GetTxnBind().GetKeys()[1].GetNewTip())] == 0 {
+		if vertices[r(v.Effect().GetTxnBind().GetKeys()[1].GetNewTip())] == 0 {
 			t.Fatal("y skipped its projection")
 		}
 

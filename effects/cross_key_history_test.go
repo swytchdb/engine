@@ -103,14 +103,14 @@ func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 	f := newCrossKeyHistory(t, false)
 	p := f.engine.effectCache
 
-	shared := p.getVertex(f.shared)
-	if got := shared.refs.Load(); got != 2 {
+	shared := p.GetVertex(f.shared)
+	if got := shared.References(); got != 2 {
 		t.Fatalf("shared bind has %d refs before compaction, want one per key", got)
 	}
 
 	f.compact(t)
 
-	if p.getVertex(f.shared) != shared || shared.refs.Load() != 2 || !p.ownsCreation(logicalAddress("el-4"), f.data4) {
+	if p.GetVertex(f.shared) != shared || shared.References() != 2 || !p.OwnsCreation(logicalAddress("el-4"), f.data4) {
 		t.Fatal("unresolved el-0 bind lost its el-4 projection")
 	}
 
@@ -122,11 +122,11 @@ func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 	f.settle(t)
 	f.compact(t)
 
-	if p.getVertex(f.shared) != shared || shared.refs.Load() != 1 {
+	if p.GetVertex(f.shared) != shared || shared.References() != 1 {
 		t.Fatal("el-4 compaction did not preserve el-0's reference to the shared bind")
 	}
 
-	if !p.ownsCreation(logicalAddress("el-0"), f.shared) || p.ownsCreation(logicalAddress("el-4"), f.shared) {
+	if !p.OwnsCreation(logicalAddress("el-0"), f.shared) || p.OwnsCreation(logicalAddress("el-4"), f.shared) {
 		t.Fatal("expected only el-0 to own the shared bind")
 	}
 
@@ -519,7 +519,7 @@ func TestCompactionPreservesColdSiblingProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !e.EvictResident("el-0") || e.effectCache.ownsCreation(logicalAddress("el-0"), f.shared) {
+	if !e.EvictResident("el-0") || e.effectCache.OwnsCreation(logicalAddress("el-0"), f.shared) {
 		t.Fatal("expected el-0 to relinquish resident ownership")
 	}
 
@@ -529,7 +529,7 @@ func TestCompactionPreservesColdSiblingProjection(t *testing.T) {
 		t.Fatal("reclamation hydrated the sibling")
 	}
 
-	if !e.effectCache.ownsCreation(logicalAddress("el-4"), f.data4) {
+	if !e.effectCache.OwnsCreation(logicalAddress("el-4"), f.data4) {
 		t.Fatal("reclaimed the table projection needed by a cold sibling")
 	}
 

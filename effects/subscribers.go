@@ -139,7 +139,7 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 			history:   subscriptionHistory{key: key},
 			unsafe:    e.modeForKey(key) == UnsafeMode,
 		}
-		defer func() { e.effectCache.releaseEvidence(round.history.pins) }()
+		defer func() { e.effectCache.ReleaseEvidence(round.history.pins) }()
 
 		e.collectSubscription(key, notify, []pb.NodeID{peer}, &round)
 
@@ -161,7 +161,7 @@ func (e *Engine) enrollPeer(key string, notify *pb.OffsetNotify, peer pb.NodeID,
 	reply := subscriptionReply{peer: peer, provider: provider}
 
 	reply.nack, reply.err = e.broadcaster.SubscribeAncestry(key, notify, peer, provider,
-		func(tip Tip) bool { return e.effectCache.getVertex(tip) != nil },
+		func(tip Tip) bool { return e.effectCache.GetVertex(tip) != nil },
 		func(tip Tip, data []byte, root bool) error {
 			if !provider {
 				return fmt.Errorf("unsolicited ancestry from peer %d", peer)
@@ -247,8 +247,8 @@ func (e *Engine) notifySubscriptionProgress(key string) {
 // installation still has to verify coverage of this projection.
 func (e *Engine) subscriptionHistoryAvailable(tips []Tip) bool {
 	for _, tip := range tips {
-		v := e.effectCache.getVertex(tip)
-		if v == nil || !v.explored.Load() {
+		v := e.effectCache.GetVertex(tip)
+		if v == nil || !v.Explored() {
 			return false
 		}
 	}

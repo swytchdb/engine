@@ -52,8 +52,8 @@ func TestGraphBackfillDoesNotAcquireOtherKeys(t *testing.T) {
 				bindWire := wireEffect(bindEffect)
 
 				if !resident {
-					e.effectCache.decrefChainNode(key, bind)
-					e.effectCache.decrefChainNode(other, bind)
+					e.effectCache.DecrefChainNode(key, bind)
+					e.effectCache.DecrefChainNode(other, bind)
 					e.reclaimUnreferenced()
 
 					if _, ok := e.effectCache.Get(bind); ok {

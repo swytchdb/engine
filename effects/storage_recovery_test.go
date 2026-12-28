@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/internal/graphstore"
+	"github.com/swytchdb/engine/modules/graphstore"
 )
 
 type storagePeer struct {

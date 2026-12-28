@@ -1,4 +1,4 @@
-package effects
+package vertexpool
 
 import (
 	"hash/maphash"
@@ -14,15 +14,15 @@ var admissionSeed = maphash.MakeSeed()
 
 type admissionShard struct {
 	mu       sync.Mutex
-	entries  map[string]*keyAdmission
+	entries  map[string]*Admission
 	capacity int
 }
 
-func (p *VertexPool) shard(key string) *admissionShard {
+func (p *Pool) shard(key string) *admissionShard {
 	return &p.admissionShards[maphash.String(admissionSeed, key)%uint64(len(p.admissionShards))]
 }
 
-func (p *VertexPool) lockAdmission(key string) *admissionShard {
+func (p *Pool) lockAdmission(key string) *admissionShard {
 	s := p.shard(key)
 	p.admissionGate.RLock()
 	s.mu.Lock()
@@ -31,7 +31,7 @@ func (p *VertexPool) lockAdmission(key string) *admissionShard {
 }
 
 // A multi-key bind holds the gate exclusively and needs no shard locks.
-func (p *VertexPool) unlockAdmission(s *admissionShard) {
+func (p *Pool) unlockAdmission(s *admissionShard) {
 	if s == nil {
 		p.admissionGate.Unlock()
 
@@ -44,7 +44,7 @@ func (p *VertexPool) unlockAdmission(s *admissionShard) {
 // Each live admission holds one reference per distinct vertex. Detaching the
 // admission transfers its references to the governor without visiting history.
 // The usual single-vertex key needs no separate map.
-type keyAdmission struct {
+type Admission struct {
 	writers   int
 	snapshots int // owned state snapshots, counted with their creation references
 	capacity  int
@@ -53,7 +53,7 @@ type keyAdmission struct {
 	more      map[Tip]struct{}
 }
 
-func (a *keyAdmission) owns(t Tip) bool {
+func (a *Admission) owns(t Tip) bool {
 	if a == nil {
 		return false
 	}
@@ -97,7 +97,7 @@ func ownershipMapBytes(n int, width int64) int64 {
 	return memsize.Map(n, width)
 }
 
-func (p *VertexPool) removeOwnerLocked(key string, a *keyAdmission, t Tip) {
+func (p *Pool) removeOwnerLocked(key string, a *Admission, t Tip) {
 	if a.hasFirst && a.first == t {
 		a.hasFirst = false
 	} else {
@@ -108,7 +108,7 @@ func (p *VertexPool) removeOwnerLocked(key string, a *keyAdmission, t Tip) {
 	p.forgetEmptyLocked(key, a)
 }
 
-func (p *VertexPool) forgetEmptyLocked(key string, a *keyAdmission) {
+func (p *Pool) forgetEmptyLocked(key string, a *Admission) {
 	if a.writers == 0 && !a.hasFirst && len(a.more) == 0 {
 		p.forgetAdmissionLocked(key)
 		p.vertexBytes.Add(-admissionSize(key))
@@ -116,24 +116,24 @@ func (p *VertexPool) forgetEmptyLocked(key string, a *keyAdmission) {
 }
 
 func admissionSize(key string) int64 {
-	return memsize.Alloc(int64(unsafe.Sizeof(keyAdmission{}))) + memsize.Alloc(int64(len(key)))
+	return memsize.Alloc(int64(unsafe.Sizeof(Admission{}))) + memsize.Alloc(int64(len(key)))
 }
 
-func (p *VertexPool) forgetAdmissionLocked(key string) {
+func (p *Pool) forgetAdmissionLocked(key string) {
 	s := p.shard(key)
 	delete(s.entries, key)
 	p.vertexBytes.Add(resizeOwnershipMap(&s.entries, &s.capacity, 24))
 }
 
-func (p *VertexPool) admissionLocked(key string) *keyAdmission {
+func (p *Pool) admissionLocked(key string) *Admission {
 	s := p.shard(key)
 
 	a := s.entries[key]
 	if a == nil {
-		a = &keyAdmission{}
+		a = &Admission{}
 
 		if s.entries == nil {
-			s.entries = make(map[string]*keyAdmission)
+			s.entries = make(map[string]*Admission)
 		}
 
 		s.entries[strings.Clone(key)] = a
@@ -143,9 +143,9 @@ func (p *VertexPool) admissionLocked(key string) *keyAdmission {
 	return a
 }
 
-func (p *VertexPool) addOwnerLocked(key string, t Tip, v *vertex) {
+func (p *Pool) addOwnerLocked(key string, t Tip, v *Vertex) {
 	a := p.admissionLocked(key)
-	if snapshotStateFor(v.eff, "") != nil {
+	if v.sharedSnapshot() {
 		a.snapshots++
 	}
 
@@ -164,7 +164,7 @@ func (p *VertexPool) addOwnerLocked(key string, t Tip, v *vertex) {
 	p.vertexBytes.Add(resizeOwnershipMap(&a.more, &a.capacity, 16))
 }
 
-func (p *VertexPool) ownsCreation(key string, t Tip) bool {
+func (p *Pool) OwnsCreation(key string, t Tip) bool {
 	s := p.lockAdmission(key)
 	defer p.unlockAdmission(s)
 
@@ -173,7 +173,7 @@ func (p *VertexPool) ownsCreation(key string, t Tip) bool {
 
 // A publisher that has selected dependencies keeps the admission live until
 // its frontier is installed. Other keys can still be evicted during publication.
-func (p *VertexPool) holdAdmission(key string) {
+func (p *Pool) HoldAdmission(key string) {
 	if p == nil {
 		return
 	}
@@ -183,7 +183,7 @@ func (p *VertexPool) holdAdmission(key string) {
 	p.unlockAdmission(s)
 }
 
-func (p *VertexPool) finishPublication(key string) {
+func (p *Pool) FinishPublication(key string) {
 	if p == nil {
 		return
 	}
@@ -197,7 +197,7 @@ func (p *VertexPool) finishPublication(key string) {
 
 // A cut requires a common state snapshot and its predecessor. Skip the
 // proof while a publisher may still need unindexed history.
-func (p *VertexPool) canReclaim(key string) bool {
+func (p *Pool) CanReclaim(key string) bool {
 	s := p.lockAdmission(key)
 	defer p.unlockAdmission(s)
 
@@ -206,9 +206,9 @@ func (p *VertexPool) canReclaim(key string) bool {
 	return a != nil && a.writers == 0 && a.snapshots >= 2
 }
 
-func (e *Engine) detachAdmission(key string) (*keyAdmission, bool) {
-	p := e.effectCache
-
+// DetachAdmission transfers key ownership for deferred release. If provided,
+// onDetach runs under the existing admission lock before the key is removed.
+func (p *Pool) DetachAdmission(key string, onDetach func(string)) (*Admission, bool) {
 	s := p.lockAdmission(key)
 	defer p.unlockAdmission(s)
 
@@ -217,7 +217,9 @@ func (e *Engine) detachAdmission(key string) (*keyAdmission, bool) {
 		return nil, false
 	}
 
-	e.dropSubscription(key)
+	if onDetach != nil {
+		onDetach(key)
+	}
 	// Detach in constant time under the trie lock. The governor can shrink
 	// the active map after this batch has left the eviction path.
 	delete(s.entries, key)
@@ -226,7 +228,7 @@ func (e *Engine) detachAdmission(key string) (*keyAdmission, bool) {
 	return a, true
 }
 
-func (p *VertexPool) releaseAdmission(key string, a *keyAdmission) {
+func (p *Pool) ReleaseAdmission(key string, a *Admission) {
 	s := p.lockAdmission(key)
 	p.vertexBytes.Add(resizeOwnershipMap(&s.entries, &s.capacity, 24))
 	p.unlockAdmission(s)
@@ -244,4 +246,30 @@ func (p *VertexPool) releaseAdmission(key string, a *keyAdmission) {
 	}
 
 	p.vertexBytes.Add(-admissionSize(key) - ownershipMapBytes(a.capacity, 16))
+}
+
+// ReserveForPublication pins an addressed vertex unless the key already owns it.
+// A successful reservation must be released by the caller after publication.
+func (pool *Pool) ReserveForPublication(key string, tip Tip, v *Vertex) (owned, reserved, live bool) {
+	shard := pool.lockAdmission(key)
+	defer pool.unlockAdmission(shard)
+
+	v.creationMu.Lock()
+	defer v.creationMu.Unlock()
+
+	if v.refs.Load() < 0 {
+		return false, false, false
+	}
+
+	if shard.entries[key].owns(tip) {
+		return true, false, true
+	}
+
+	if !v.HasAddress(key) {
+		return false, false, true
+	}
+
+	v.refs.Add(1)
+
+	return false, true, true
 }

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/swytchdb/engine/internal/graphstore"
+	"github.com/swytchdb/engine/modules/graphstore"
 )
 
 type policySample []StoragePeerProgress

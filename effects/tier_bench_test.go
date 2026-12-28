@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/swytchdb/engine/internal/graphstore"
+	"github.com/swytchdb/engine/modules/graphstore"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
@@ -375,8 +375,8 @@ func runTierBench(b *testing.B, w tierWork, on bool) {
 					break
 				}
 
-				if v := e.effectCache.getVertex(id); v != nil && !v.root() {
-					for dep := range keyDeps(addr, v.eff) {
+				if v := e.effectCache.GetVertex(id); v != nil && !v.Root() {
+					for dep := range keyDeps(addr, v.Effect()) {
 						stack = append(stack, r(dep))
 					}
 				}
@@ -387,8 +387,8 @@ func runTierBench(b *testing.B, w tierWork, on bool) {
 			}
 			// Verify identities and immutable application bytes.
 			for _, r := range records {
-				if v := e.effectCache.getVertex(r.ID); v != nil {
-					data, err := e.effectCache.MarshalEffect(v.eff)
+				if v := e.effectCache.GetVertex(r.ID); v != nil {
+					data, err := e.effectCache.MarshalEffect(v.Effect())
 					if err != nil || !bytes.Equal(data, r.Data) {
 						b.Fatalf("durable effect mismatch %v", r.ID)
 					}

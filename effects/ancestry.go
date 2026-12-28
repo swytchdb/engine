@@ -86,11 +86,11 @@ func (p *VertexPool) visitAncestry(key string, stack, acquired []Tip, visit func
 
 		seen[tip] = struct{}{}
 
-		v := p.getVertex(tip)
+		v := p.GetVertex(tip)
 		if v == nil && load != nil {
 			err = load(key)
 			load = nil
-			v = p.getVertex(tip)
+			v = p.GetVertex(tip)
 		}
 
 		if v == nil && err != nil {
@@ -102,8 +102,8 @@ func (p *VertexPool) visitAncestry(key string, stack, acquired []Tip, visit func
 		isRoot := false
 
 		if v != nil {
-			eff = v.eff
-			isRoot = v.root()
+			eff = v.Effect()
+			isRoot = v.RootFor(key)
 		}
 
 		if !visit(tip, eff, isRoot) {
@@ -234,7 +234,7 @@ func (p *VertexPool) getWithPins(tip Tip, pins *[]Tip) *pb.Effect {
 	}
 
 	if pins != nil {
-		if !p.incref(tip) {
+		if !p.Incref(tip) {
 			return nil
 		}
 
@@ -248,16 +248,16 @@ func (p *VertexPool) getWithPins(tip Tip, pins *[]Tip) *pb.Effect {
 // acquisition path. A cold graph still owns the history on disk. A peer may
 // lack the very edge that proves we have already consumed the incoming tip.
 func (e *Engine) localFrontierRecord(key string, tip Tip, pins *[]Tip) (*pb.Effect, error) {
-	if eff := e.effectCache.getWithPins(tip, pins); eff != nil || e.tier == nil || key == "" {
+	eff := Hooks.getBefore(e, key, tip, graphPriority+1)
+	if eff == nil || pins == nil {
 		return eff, nil
 	}
-
-	// Keep the existing bounded wait when peers can supply a slow local read.
-	if err := e.hydrate(key, e.broadcaster != nil); err != nil && e.broadcaster == nil {
-		return nil, err
+	// Take a caller pin independently of any ownership acquired by hydration.
+	if cached := e.effectCache.getWithPins(tip, pins); cached != nil {
+		return cached, nil
 	}
 
-	return e.effectCache.getWithPins(tip, pins), nil
+	return eff, e.putIngested(tip, eff, pins)
 }
 
 func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip, bootstrap *subscriptionHistory) ([]Tip, error) {
@@ -273,7 +273,7 @@ func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip, bootst
 		return nil, err
 	}
 
-	for e.effectCache.getVertex(root) == nil {
+	for e.effectCache.GetVertex(root) == nil {
 		// CloseWithDisconnect drains registered discovery before saving
 		// the participant. It still owns the transport for this work.
 		if e.closed.Load() && bootstrap == nil {
@@ -285,7 +285,7 @@ func (e *Engine) fetchFrontierAncestry(key string, root Tip, pins *[]Tip, bootst
 			<-load.ctx.Done()
 			// A failed fetch using a different projection says nothing about
 			// our key's holders. A failed batch has no key and also retries.
-			if cause := context.Cause(load.ctx); load.key == key && cause != context.Canceled && e.effectCache.getVertex(root) == nil {
+			if cause := context.Cause(load.ctx); load.key == key && cause != context.Canceled && e.effectCache.GetVertex(root) == nil {
 				return nil, cause
 			}
 
@@ -312,13 +312,13 @@ func (e *Engine) downloadAncestry(load *ancestryLoad, key string, root Tip, pins
 
 	peers := e.ancestryPeers(key, root, source)
 	// Receipt may have won the race with registration or peer selection.
-	if e.effectCache.getVertex(root) != nil {
+	if e.effectCache.GetVertex(root) != nil {
 		return nil, nil
 	}
 
 	var missing []Tip
 
-	have := func(tip Tip) bool { return e.effectCache.getVertex(tip) != nil }
+	have := func(tip Tip) bool { return e.effectCache.GetVertex(tip) != nil }
 	receive := func(tip Tip, data []byte, isRoot bool) error {
 		if len(data) == 0 && !isRoot {
 			missing = append(missing, tip)
@@ -331,12 +331,12 @@ func (e *Engine) downloadAncestry(load *ancestryLoad, key string, root Tip, pins
 
 	// Ordinary replication can satisfy the root before the stream replies.
 	// Only a complete ancestry stream may report missing boundaries.
-	if load.ctx.Err() != nil && e.effectCache.getVertex(root) != nil {
+	if load.ctx.Err() != nil && e.effectCache.GetVertex(root) != nil {
 		return nil, nil
 	}
 
 	if err != nil && load.ctx.Err() == nil && !have(root) {
-		if eff := Hooks.ApplyGetEffect(e, key, root); eff != nil {
+		if eff := Hooks.getAfterDisk(e, key, root); eff != nil {
 			return nil, e.putIngested(root, eff, pins)
 		}
 	}
@@ -354,8 +354,8 @@ func (e *Engine) receiveAncestry(tip Tip, data []byte, isRoot bool, pins *[]Tip)
 	}
 
 	if isRoot {
-		if v := e.effectCache.getVertex(tip); v != nil {
-			v.markRoot()
+		if v := e.effectCache.GetVertex(tip); v != nil {
+			v.MarkRoot()
 		}
 	}
 

@@ -26,9 +26,9 @@ package effects
 import (
 	"fmt"
 	"iter"
-	"slices"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/modules/vertexpool"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -208,46 +208,7 @@ func (e *Engine) harvestProofVerdicts(tip Tip, eff *pb.Effect, verdicts verdictM
 	return nil
 }
 
-func uniqueEvidence(eff *pb.Effect) []Tip {
-	proof := eff.GetSnapshot().GetEvidence()
-
-	refs := slices.Concat(proof.GetBinds(), proof.GetDeps())
-	if len(refs) == 0 {
-		return nil
-	}
-
-	seen := make(map[Tip]bool, len(refs))
-
-	tips := make([]Tip, 0, len(refs))
-	for _, ref := range refs {
-		tip := r(ref)
-		if !seen[tip] {
-			seen[tip] = true
-			tips = append(tips, tip)
-		}
-	}
-
-	return tips
-}
-
-func (p *VertexPool) releaseEvidence(tips []Tip) {
-	for _, tip := range tips {
-		p.Decref(tip)
-	}
-}
-
-func (p *VertexPool) pinEvidence(owner Tip, eff *pb.Effect) ([]Tip, error) {
-	tips := uniqueEvidence(eff)
-	for i, tip := range tips {
-		if tip == (Tip{}) || tip == owner || !p.Incref(tip) {
-			p.releaseEvidence(tips[:i])
-
-			return nil, fmt.Errorf("snapshot %v: evidence %v is not resident or is self-referential", owner, tip)
-		}
-	}
-
-	return tips, nil
-}
+func uniqueEvidence(eff *pb.Effect) []Tip { return vertexpool.UniqueEvidence(eff) }
 
 // MarshalEffect preserves proof references on recovered snapshots. New verdicts
 // never generate proof graphs. Each recovered record precedes its owner and
@@ -264,7 +225,7 @@ func (p *VertexPool) MarshalEffect(eff *pb.Effect) ([]byte, error) {
 	seen := make(map[Tip]uint8)
 
 	var pins []Tip
-	defer func() { p.releaseEvidence(pins) }()
+	defer func() { p.ReleaseEvidence(pins) }()
 
 	var (
 		records []*pb.EvidenceRecord
@@ -319,7 +280,7 @@ func (p *VertexPool) MarshalEffect(eff *pb.Effect) ([]byte, error) {
 func (p *VertexPool) installEvidencePackage(owner Tip, eff *pb.Effect) (*pb.Effect, func(), error) {
 	var pins []Tip
 
-	release := func() { p.releaseEvidence(pins) }
+	release := func() { p.ReleaseEvidence(pins) }
 
 	for _, record := range eff.GetEvidencePackage() {
 		tip := r(record.GetRef())

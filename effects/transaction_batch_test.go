@@ -108,7 +108,7 @@ func pinTestRecord(t *testing.T, e *Engine, tip Tip, eff *pb.Effect) func() {
 		t.Fatal(err)
 	}
 
-	return func() { e.effectCache.decref(tip) }
+	return func() { e.effectCache.Decref(tip) }
 }
 
 func batchReceiver(records []*pb.OffsetNotify, end error) TransactionReceiver {

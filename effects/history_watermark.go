@@ -170,7 +170,7 @@ func (d *dag) recordHistoryProcessed() {
 	if d.lcaTip != (Tip{}) {
 		// The common snapshot covers every branch of this read. An arbitrary
 		// visited effect could be on just one branch of an unresolved fork.
-		d.engine.recordHistoryProcessed(d.lcaTip, d.nodes[d.lcaTip].effect())
+		d.engine.recordHistoryProcessed(d.lcaTip, d.nodes[d.lcaTip].Effect())
 	}
 }
 

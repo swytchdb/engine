@@ -70,7 +70,7 @@ func BenchmarkFrontierPublication(b *testing.B) {
 					defer closeTestEngine(b, e)
 
 					before, misses, _ := e.effectCache.Stats()
-					start := e.effectCache.vertexBytes.Load()
+					start := e.effectCache.ResidentBytes()
 					// Exclude chain construction from replay measurements.
 					arrivals, expansions = 0, 0
 
@@ -82,14 +82,14 @@ func BenchmarkFrontierPublication(b *testing.B) {
 
 					after, missed, _ := e.effectCache.Stats()
 					hits = int64(after - before + missed - misses)
-					retained = e.effectCache.vertexBytes.Load() - start
+					retained = e.effectCache.ResidentBytes() - start
 				} else {
 					for b.Loop() {
 						e := build()
 						count, missed, _ := e.effectCache.Stats()
 						hits += int64(count + missed)
 
-						retained += e.effectCache.vertexBytes.Load()
+						retained += e.effectCache.ResidentBytes()
 						if err := e.Close(); err != nil {
 							b.Fatal(err)
 						}

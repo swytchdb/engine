@@ -130,7 +130,7 @@ func TestAncestryIncomingBindAcrossKeys(t *testing.T) {
 				fetch := func(key string) {
 					wg.Go(func() {
 						_, err := e.fetchFrontierAncestry(logicalAddress(key), root, nil, nil)
-						if err != nil || e.effectCache.getVertex(root) == nil {
+						if err != nil || e.effectCache.GetVertex(root) == nil {
 							t.Errorf("bind unavailable after acquisition: %v", err)
 						}
 					})
@@ -278,7 +278,7 @@ func TestAncestryRootEvidenceSuppressesSubsequentFetches(t *testing.T) {
 				}
 			}
 
-			source.getVertex(cut).markRoot()
+			source.GetVertex(cut).MarkRoot()
 			putCutEffects(t, e, map[Tip]*pb.Effect{tip: cutEffect(tip, middle)})
 
 			if alreadyResident {
@@ -320,11 +320,11 @@ func TestAncestryRootEvidenceSuppressesSubsequentFetches(t *testing.T) {
 				t.Fatalf("requests=%d records=%d", calls, records)
 			}
 
-			if !e.effectCache.getVertex(cut).root() {
+			if !e.effectCache.GetVertex(cut).Root() {
 				t.Fatal("remote root evidence was lost")
 			}
 
-			if e.effectCache.getVertex(tip).root() || e.effectCache.getVertex(middle).root() {
+			if e.effectCache.GetVertex(tip).Root() || e.effectCache.GetVertex(middle).Root() {
 				t.Fatal("marked history above the cut as root")
 			}
 		})
@@ -349,7 +349,7 @@ func TestAncestryRootStillProcessesResidentHistory(t *testing.T) {
 			putCutEffects(t, e, map[Tip]*pb.Effect{
 				cut: snapshot, middle: cutEffect(middle, old), old: cutEffect(old, missing),
 			})
-			e.effectCache.getVertex(cut).markRoot()
+			e.effectCache.GetVertex(cut).MarkRoot()
 
 			e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 				t.Errorf("fetched below root: %v", tip)

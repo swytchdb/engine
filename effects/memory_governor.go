@@ -286,7 +286,7 @@ func (e *Engine) drainPendingReleases() {
 
 	for _, ek := range batch {
 		e.releaseLeafState(ek.key, ek.ls)
-		e.effectCache.releaseAdmission(ek.key, ek.admission)
+		e.effectCache.ReleaseAdmission(ek.key, ek.admission)
 
 		if ek.ownedKey {
 			e.releaseKey(ek.key)
@@ -315,7 +315,7 @@ func (e *Engine) reclaimUnreferenced() {
 
 	e.drainPendingReleases()
 
-	total := e.effectCache.drainReclaim()
+	total := e.effectCache.DrainReclaim()
 	if total > 0 {
 		slog.Debug("vertex pool: reclaimed unreferenced effects",
 			"vertex_overhead_bytes", total, "pool_resident_bytes", e.effectCache.Bytes())

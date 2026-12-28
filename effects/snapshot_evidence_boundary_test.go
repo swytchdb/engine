@@ -461,7 +461,7 @@ func TestBindEvidenceRetiredProjection(t *testing.T) {
 		f.compact(t)
 
 		e := f.engine
-		if e.effectCache.ownsCreation(logicalAddress("el-4"), f.shared) {
+		if e.effectCache.OwnsCreation(logicalAddress("el-4"), f.shared) {
 			t.Fatal("projection still owned")
 		}
 
@@ -487,7 +487,7 @@ func TestBindEvidenceRetiredProjection(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				if e.effectCache.ownsCreation(logicalAddress("el-4"), f.shared) {
+				if e.effectCache.OwnsCreation(logicalAddress("el-4"), f.shared) {
 					t.Fatal("redelivery restored a retired projection")
 				}
 			}

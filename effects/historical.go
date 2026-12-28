@@ -60,7 +60,7 @@ func (e *Engine) historicalFrontier(ctx context.Context, key string, tips []Tip,
 
 		var v *vertex
 		if e.effectCache != nil {
-			v = e.effectCache.getVertex(t)
+			v = e.effectCache.GetVertex(t)
 		}
 
 		if v == nil {
@@ -70,7 +70,7 @@ func (e *Engine) historicalFrontier(ctx context.Context, key string, tips []Tip,
 			}
 
 			if e.effectCache != nil {
-				v = e.effectCache.getVertex(t)
+				v = e.effectCache.GetVertex(t)
 			}
 
 			if v == nil {
@@ -78,11 +78,11 @@ func (e *Engine) historicalFrontier(ctx context.Context, key string, tips []Tip,
 			}
 		}
 		// Cross-key observations carry causality, not this key's value.
-		if !v.hasAddress(key) {
+		if !v.HasAddress(key) {
 			continue
 		}
 
-		eff := v.eff
+		eff := v.Effect()
 
 		include, err := member(t, eff)
 		if err != nil {
@@ -96,7 +96,7 @@ func (e *Engine) historicalFrontier(ctx context.Context, key string, tips []Tip,
 		}
 
 		if eff.GetTxnBind() != nil {
-			stack = appendRefs(stack, v.bindKeys[key].GetConsumedTips())
+			stack = appendRefs(stack, v.Bind(key).GetConsumedTips())
 		} else {
 			stack = appendRefs(stack, eff.GetDeps())
 		}

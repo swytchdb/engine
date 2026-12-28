@@ -296,10 +296,10 @@ func TestFrontierCutReclaimedParentIsAnEstablishedJoin(t *testing.T) {
 	// Retire payloads from the established region while X survives. Its
 	// reverse link remains evidence; it does not own the retired parent.
 	for _, tip := range []Tip{middle, old} {
-		e.effectCache.decref(tip)
+		e.effectCache.Decref(tip)
 	}
 
-	e.effectCache.drainReclaim()
+	e.effectCache.DrainReclaim()
 
 	incoming := Tip{8, 1}
 	putCutEffects(t, e, map[Tip]*pb.Effect{incoming: cutEffect(incoming, x)})
@@ -345,8 +345,8 @@ func TestFrontierCutSharedBindNavigationStaysOnItsKey(t *testing.T) {
 			e.installIngestedTips(logicalAddress("k"), kTip, separate)
 
 			if reclaim {
-				e.effectCache.decref(otherTip)
-				e.effectCache.drainReclaim()
+				e.effectCache.Decref(otherTip)
+				e.effectCache.DrainReclaim()
 			}
 
 			incoming := Tip{11, 1}
@@ -671,9 +671,9 @@ func TestFrontierCutReclaimedWhileOpening(t *testing.T) {
 				}
 				// Only the new branch needs middle. It is still a borrowed
 				// acquisition until the publisher follows the edge and pins it.
-				e.effectCache.drainReclaim()
+				e.effectCache.DrainReclaim()
 
-				if e.effectCache.getVertex(middle) != nil {
+				if e.effectCache.GetVertex(middle) != nil {
 					t.Fatal("middle still resident")
 				}
 

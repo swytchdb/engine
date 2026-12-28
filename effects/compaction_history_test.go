@@ -192,7 +192,7 @@ func TestCompactionRequiresSubscriberEvidence(t *testing.T) {
 
 			e.reclaimUnreferenced()
 
-			if v := e.effectCache.getVertex(cut); v == nil || v.root() != tc.reclaimOld {
+			if v := e.effectCache.GetVertex(cut); v == nil || v.Root() != tc.reclaimOld {
 				t.Fatalf("retained snapshot root marker does not match reclamation: %v", tc.reclaimOld)
 			}
 
@@ -394,7 +394,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			}
 			read()
 
-			if e.effectCache.getVertex(previous).root() {
+			if e.effectCache.GetVertex(previous).Root() {
 				t.Fatal("released below an in-use frontier")
 			}
 
@@ -408,7 +408,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 				read()
 
 				after, _, _ := e.effectCache.Stats()
-				if after-before >= prefix || e.effectCache.getVertex(previous).root() {
+				if after-before >= prefix || e.effectCache.GetVertex(previous).Root() {
 					t.Fatalf("%s reconsidered the blocked cut: %d loads", reason, after-before)
 				}
 			}
@@ -471,7 +471,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			receiveCutEffects(t, e, map[Tip]*pb.Effect{arrival: eff})
 			e.installIngestedTips(key, arrival)
 
-			if !e.effectCache.getVertex(previous).root() {
+			if !e.effectCache.GetVertex(previous).Root() {
 				t.Fatal("next publication did not advance the boundary after retention ended")
 			}
 		})
@@ -899,7 +899,7 @@ func TestCompactionRetainsCommonSnapshotsDuringRejoin(t *testing.T) {
 					retained = common
 				}
 
-				if v := e.effectCache.getVertex(retained); v == nil || !v.root() {
+				if v := e.effectCache.GetVertex(retained); v == nil || !v.Root() {
 					t.Fatalf("missing retained common boundary %v", retained)
 				}
 
@@ -910,7 +910,7 @@ func TestCompactionRetainsCommonSnapshotsDuringRejoin(t *testing.T) {
 				}
 
 				for _, tip := range []Tip{leftSnapshot, rightSnapshot} {
-					if e.effectCache.getVertex(tip).root() {
+					if e.effectCache.GetVertex(tip).Root() {
 						t.Fatalf("branch snapshot marked as root: %v", tip)
 					}
 				}

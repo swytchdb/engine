@@ -128,7 +128,7 @@ func TestClosureConcurrentAncestorAndDescendant(t *testing.T) {
 			requireFrontier(t, e, descendant)
 
 			for _, tip := range []Tip{base, ancestor, descendant} {
-				if refs := e.effectCache.getVertex(tip).refs.Load(); refs != 1 {
+				if refs := e.effectCache.GetVertex(tip).References(); refs != 1 {
 					t.Errorf("%v retained %d references", tip, refs)
 				}
 			}
@@ -147,10 +147,10 @@ func TestClosureReplayAfterReadmission(t *testing.T) {
 	putCutEffects(t, e, map[Tip]*pb.Effect{old: cutEffect(old), latest: cutEffect(latest, old)})
 	e.installIngestedTips(key, latest)
 
-	if !e.effectCache.incref(old) {
+	if !e.effectCache.Incref(old) {
 		t.Fatal("failed to hold old payload")
 	}
-	defer e.effectCache.decref(old)
+	defer e.effectCache.Decref(old)
 
 	op := newClosureOperation(e, make(map[Tip]error))
 	defer op.release()
@@ -170,8 +170,8 @@ func TestClosureReplayAfterReadmission(t *testing.T) {
 				t.Fatal("admission unexpectedly held")
 			}
 
-			e.effectCache.releaseAdmission(key, a)
-			e.effectCache.drainReclaim()
+			e.effectCache.ReleaseAdmission(key, a)
+			e.effectCache.DrainReclaim()
 			preSubscribe(e, "k")
 		}
 
@@ -183,7 +183,7 @@ func TestClosureReplayAfterReadmission(t *testing.T) {
 
 	requireFrontier(t, e, old)
 
-	if !evicted || !e.effectCache.ownsCreation(key, old) {
+	if !evicted || !e.effectCache.OwnsCreation(key, old) {
 		t.Fatal("did not adopt the surviving record in the new admission")
 	}
 }
@@ -338,7 +338,7 @@ func TestReplayDuringFailedAcquisition(t *testing.T) {
 				checkPrivate := func() {
 					t.Helper()
 
-					if b.effectCache.ownsCreation(logicalAddress("k"), id) || b.index.Contains("k").Contains(id) {
+					if b.effectCache.OwnsCreation(logicalAddress("k"), id) || b.index.Contains("k").Contains(id) {
 						t.Fatal("interrupted acquisition already owned or published Y")
 					}
 				}
@@ -356,7 +356,7 @@ func TestReplayDuringFailedAcquisition(t *testing.T) {
 						t.Fatal(err)
 					}
 
-					if !b.effectCache.ownsCreation(logicalAddress("k"), id) {
+					if !b.effectCache.OwnsCreation(logicalAddress("k"), id) {
 						t.Fatal("ordinary publication failed to adopt Y")
 					}
 

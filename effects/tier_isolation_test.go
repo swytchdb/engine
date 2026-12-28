@@ -15,8 +15,8 @@ import (
 	"unsafe"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/internal/graphstore"
 	"github.com/swytchdb/engine/memsize"
+	"github.com/swytchdb/engine/modules/graphstore"
 	"google.golang.org/protobuf/proto"
 )
 

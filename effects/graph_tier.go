@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,8 +16,8 @@ import (
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/internal/graphstore"
 	"github.com/swytchdb/engine/keytrie"
+	"github.com/swytchdb/engine/modules/graphstore"
 )
 
 type diskTier struct {
@@ -140,7 +142,10 @@ func (e *Engine) openGraphTier(ctx context.Context, dir string, forceStart bool)
 	slog.Info("durable inventory restored", "node_id", e.nodeID, "registered", e.Registered(), "graphs", graphs, "local_subscriptions", e.subscriptions.Size())
 
 	e.effectCache.loadGraph = e.loadColdGraph
-	e.index.SetFrontierObserver(e.observeStorageFrontier)
+	e.index.SetFrontierObserver(func(key string, ls *leafState, deleted bool) {
+		Hooks.OnStorageFrontier.Run(func(cb func(*Engine, string, bool)) { cb(e, key, deleted) })
+		e.observeStorageFrontier(key, ls, deleted)
+	})
 	e.setStoragePeerSource(e.broadcaster)
 
 	return nil
@@ -327,7 +332,7 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 			continue
 		}
 
-		v := e.effectCache.getVertex(id)
+		v := e.effectCache.GetVertex(id)
 		if v == nil && stored == nil && !legacy {
 			// A resident bind can lead into a nonresident projection. Read
 			// only this key's published generation, once, without re-admission.
@@ -347,7 +352,7 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 			root bool
 		)
 		if v != nil {
-			eff, root = v.eff, v.root()
+			eff, root = v.Effect(), v.RootFor(key)
 		} else if data, ok := stored[id]; ok {
 			if !full {
 				// Appending retains the published records in place.
@@ -358,7 +363,7 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 			if err := UnmarshalEffect(data, eff); err != nil {
 				return err
 			}
-		} else if step.foreign && (!e.effectCache.ownsCreation(key, step.successor) || stored[step.successor] != nil) {
+		} else if step.foreign && (!e.effectCache.OwnsCreation(key, step.successor) || stored[step.successor] != nil) {
 			delete(seen, id) // a separate path can still require this record
 			// A locally published decision on an unowned projection only
 			// attests to the outcome. It does not claim the previous value.
@@ -400,7 +405,7 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 		boundary := root || legacy && snapshotStateFor(eff, "") != nil
 		losses.observe(eff)
 
-		foreign := v != nil && losses.rejected(eff) && len(v.bindKeys[key].GetConsumedTips()) > 0 &&
+		foreign := v != nil && losses.rejected(eff) && len(v.Bind(key).GetConsumedTips()) > 0 &&
 			!e.isServed([]byte(key))
 		for ref := range losses.deps(key, eff) {
 			child := r(ref)
@@ -415,11 +420,11 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 					continue
 				}
 			} else if boundary {
-				if e.effectCache.getVertex(child) == nil || !e.effectCache.ownsCreation(key, child) {
+				if e.effectCache.GetVertex(child) == nil || !e.effectCache.OwnsCreation(key, child) {
 					// Migrated graphs stay resident and skip readGraph. Preserve
 					// the same retained boundary for their next publication.
 					if legacy && !root {
-						v.markRoot()
+						v.MarkRoot()
 					}
 
 					continue
@@ -444,6 +449,7 @@ func (e *Engine) writeGraphRecords(key string, tips, base []Tip, full, legacy bo
 // Only an active transition has a completion. An eviction never waits for a
 // loader, and a resident lookup never takes the transition mutex.
 type tierChange struct {
+	records map[Tip]*pb.Effect
 	done    chan struct{}
 	loading bool
 	err     error
@@ -467,6 +473,12 @@ func (e *Engine) tryHydrate(key string) {
 func (e *Engine) loadColdGraph(key string) error { return e.hydrate(key, false) }
 
 func (e *Engine) hydrate(key string, peers bool) error {
+	_, err := e.recoverGraph(key, peers)
+
+	return err
+}
+
+func (e *Engine) recoverGraph(key string, peers bool) (map[Tip]*pb.Effect, error) {
 	t := e.tier
 
 	ls := e.index.LoadDataInternal(key)
@@ -475,7 +487,7 @@ func (e *Engine) hydrate(key string, peers bool) error {
 		if !ls.cold.Load() {
 			t.mu.Unlock()
 
-			return nil
+			return nil, nil
 		}
 
 		change := t.active[ls]
@@ -485,7 +497,7 @@ func (e *Engine) hydrate(key string, peers bool) error {
 			if peers && len(t.active) >= 16 {
 				t.mu.Unlock()
 
-				return graphstore.ErrBusy
+				return nil, graphstore.ErrBusy
 			}
 
 			change = &tierChange{done: make(chan struct{}), loading: true}
@@ -495,8 +507,14 @@ func (e *Engine) hydrate(key string, peers bool) error {
 
 		if owner {
 			read := func() {
-				err := e.readGraph(key, ls)
-				if err != nil && t.readFailures.Add(1) == 1 {
+				records, err := e.readGraph(key, ls)
+				change.records = records
+
+				if err == nil {
+					Hooks.onGraphHydrated.Run(func(notify func(*Engine, *leafState, iter.Seq[Tip])) {
+						notify(e, ls, maps.Keys(records))
+					})
+				} else if t.readFailures.Add(1) == 1 {
 					slog.Warn("disk history unavailable", "key", key, "error", err)
 				}
 
@@ -505,7 +523,7 @@ func (e *Engine) hydrate(key string, peers bool) error {
 			if !peers {
 				read()
 
-				return change.err
+				return change.records, change.err
 			}
 
 			go read()
@@ -518,43 +536,42 @@ func (e *Engine) hydrate(key string, peers bool) error {
 			case <-change.done:
 				timer.Stop()
 			case <-timer.C:
-				return graphstore.ErrBusy
+				return nil, graphstore.ErrBusy
 			}
 		} else {
 			<-change.done
 		}
 
 		if change.loading {
-			return change.err
+			return change.records, change.err
 		}
 	}
 
-	return nil
+	return nil, nil
 }
 
-func (e *Engine) readGraph(key string, ls *leafState) error {
-	// Keep the immutable object returned by the pool until ordinary admission
-	// associates it with this key, even if its previous owner is evicted.
+func (e *Engine) readGraph(key string, ls *leafState) (map[Tip]*pb.Effect, error) {
+	// Retain answers from earlier providers for the duration of this read.
 	ids := make(map[Tip]*pb.Effect)
 
 	records, _, err := e.tier.store.ReadWithResident(e.tier.storageAddress(key), func(id Tip) bool {
-		eff, ok := e.effectCache.Get(id)
-		if ok {
+		eff := Hooks.getBefore(e, key, id, graphPriority)
+		if eff != nil {
 			ids[id] = eff
 		}
 
-		return ok
+		return eff != nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if e.index.LoadDataInternal(key) != ls {
-		return errors.New("key removed during disk read")
+		return nil, errors.New("key removed during disk read")
 	}
 
 	if len(records) == 0 {
-		return fmt.Errorf("disk history unavailable for %q", key)
+		return nil, fmt.Errorf("disk history unavailable for %q", key)
 	}
 	// The package's identities identify dependencies outside the retained
 	// bottom, even when another key still owns a shared dependency in the pool.
@@ -565,7 +582,7 @@ func (e *Engine) readGraph(key string, ls *leafState) error {
 		if eff == nil {
 			eff = new(pb.Effect)
 			if err := UnmarshalEffect(rec.Data, eff); err != nil {
-				return err
+				return nil, err
 			}
 
 			ids[rec.ID] = eff
@@ -574,36 +591,32 @@ func (e *Engine) readGraph(key string, ls *leafState) error {
 		losses.observe(eff)
 	}
 
-	owns := func(k []byte) bool { return string(k) == key }
-
 	for _, rec := range records {
 		eff := ids[rec.ID]
-		if err := e.effectCache.put(rec.ID, eff, true, owns); err != nil {
-			return err
-		}
+		root := retainedRoot(key, eff, ids, losses)
+		Hooks.RunHydrateEffect(e, rec.ID, eff, root, key)
+	}
 
-		// A rejected proposal is not a physical reclamation boundary.
-		if losses.rejected(eff) {
-			if v := e.effectCache.getVertex(rec.ID); v != nil && len(v.bindKeys[key].GetConsumedTips()) > 0 {
-				continue
-			}
-		}
+	return ids, nil
+}
 
-		for ref := range keyDeps(key, eff) {
-			if _, ok := ids[r(ref)]; !ok {
-				if v := e.effectCache.getVertex(rec.ID); v != nil {
-					v.markRoot()
-				}
-
-				break
+// A rejected proposal is not a physical reclamation boundary.
+func retainedRoot(key string, eff *pb.Effect, ids map[Tip]*pb.Effect, losses recordedLosses) bool {
+	if losses.rejected(eff) {
+		for _, kb := range eff.GetTxnBind().GetKeys() {
+			if bindKeyString(kb) == key && len(kb.GetConsumedTips()) > 0 {
+				return false
 			}
 		}
 	}
 
-	ls.cold.Store(false)
-	e.wakeMemoryGovernor()
+	for ref := range keyDeps(key, eff) {
+		if _, ok := ids[r(ref)]; !ok {
+			return true
+		}
+	}
 
-	return nil
+	return false
 }
 
 func (e *Engine) evictGraph(key string, ls *leafState) bool {
@@ -645,7 +658,7 @@ func (e *Engine) evictGraph(key string, ls *leafState) bool {
 
 	e.releaseResidentSubdag(ls, ls.subdag.Load())
 	e.releaseChainRefs(key, current.Tips(), nil)
-	e.effectCache.recordColdEviction()
+	e.effectCache.RecordColdEviction()
 	t.finish(ls, change, nil)
 
 	return true
@@ -660,7 +673,7 @@ func (e *Engine) releaseResidentSubdag(ls *leafState, cs *cachedDag) bool {
 	e.cachedDagBytes.Add(-cs.bytes)
 
 	for _, id := range cs.topoOrder {
-		e.effectCache.decref(id)
+		e.effectCache.Decref(id)
 	}
 
 	return true

@@ -98,8 +98,8 @@ func TestSnapshotEvidenceReconstructsPriorityChainWithoutLabels(t *testing.T) {
 }
 
 func drainEvidence(p *VertexPool) {
-	for p.reclaimPending.Load() != 0 {
-		p.drainReclaim()
+	for p.PendingReclaims() != 0 {
+		p.DrainReclaim()
 	}
 }
 
@@ -119,7 +119,7 @@ func TestSnapshotEvidenceOwnership(t *testing.T) {
 
 	drainEvidence(p)
 
-	if got := p.getVertex(proof).refs.Load(); got != 2 {
+	if got := p.GetVertex(proof).References(); got != 2 {
 		t.Fatalf("evidence refs=%d, want one per snapshot vertex", got)
 	}
 
@@ -127,18 +127,18 @@ func TestSnapshotEvidenceOwnership(t *testing.T) {
 		t.Fatal("pin first snapshot")
 	}
 
-	p.decrefChainNode(logicalAddress("k"), first)
-	p.decrefChainNode(logicalAddress("k"), second)
+	p.DecrefChainNode(logicalAddress("k"), first)
+	p.DecrefChainNode(logicalAddress("k"), second)
 	drainEvidence(p)
 
-	if got := p.getVertex(proof).refs.Load(); got != 1 {
+	if got := p.GetVertex(proof).References(); got != 1 {
 		t.Fatalf("evidence refs after key release=%d, want independent snapshot pin to keep one", got)
 	}
 
 	p.Decref(first)
 	drainEvidence(p)
 
-	if p.EntryCount() != 0 || p.vertexBytes.Load() != 0 {
+	if p.EntryCount() != 0 || p.ResidentBytes() != 0 {
 		t.Fatal("snapshot reclamation leaked its proof or accounting")
 	}
 }
@@ -218,7 +218,7 @@ reclaim:
 		case <-done:
 			break reclaim
 		default:
-			e.effectCache.drainReclaim()
+			e.effectCache.DrainReclaim()
 		}
 	}
 
@@ -235,11 +235,11 @@ reclaim:
 		t.Fatal("receiving proof subscribed to the foreign key")
 	}
 
-	if got := e.effectCache.getVertex(proof).refs.Load(); got != 2 {
+	if got := e.effectCache.GetVertex(proof).References(); got != 2 {
 		t.Fatalf("duplicate package installation added evidence ownership: %d", got)
 	}
 
-	e.effectCache.decrefChainNode(logicalAddress("k"), owner)
+	e.effectCache.DecrefChainNode(logicalAddress("k"), owner)
 	drainEvidence(e.effectCache)
 
 	if e.effectCache.EntryCount() != 0 {
@@ -322,7 +322,7 @@ func TestSnapshotEvidenceMalformedPackageRollsBack(t *testing.T) {
 
 	drainEvidence(p)
 
-	if p.EntryCount() != 0 || p.vertexBytes.Load() != 0 {
+	if p.EntryCount() != 0 || p.ResidentBytes() != 0 {
 		t.Fatal("failed package retained partial ownership")
 	}
 }
@@ -339,7 +339,7 @@ func TestSnapshotEvidenceDurabilityKeepsProofOutOfFrontiers(t *testing.T) {
 		t.Fatal("proof became foreign value frontier after restart")
 	}
 
-	if v := e.effectCache.getVertex(member); v == nil || v.refs.Load() != 1 {
+	if v := e.effectCache.GetVertex(member); v == nil || v.References() != 1 {
 		t.Fatal("proof ownership not restored")
 	}
 

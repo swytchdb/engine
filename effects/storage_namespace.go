@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/swytchdb/engine/internal/graphstore"
 	"github.com/swytchdb/engine/keytrie"
+	"github.com/swytchdb/engine/modules/graphstore"
 )
 
 // Older stores placed application graphs in a numbered namespace. Freeze that
@@ -34,7 +34,7 @@ func (e *Engine) loadStorageNamespace(dir string) error {
 			e.ownFilterAdd(key)
 
 			ls, _ := e.index.LoadOrStoreDataInternal(key, &leafState{})
-			if err := e.readGraph(key, ls); err != nil {
+			if _, err := e.readGraph(key, ls); err != nil {
 				return err
 			}
 

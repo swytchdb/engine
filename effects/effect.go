@@ -683,11 +683,11 @@ func (e *Engine) InstallCloudTipsInternal(key string, tips []Tip, sidecar []Clou
 
 // mintVerdict publishes the verdict locally before notifying peers.
 func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Effect) (Tip, error) {
-	e.effectCache.holdAdmission(key)
+	e.effectCache.HoldAdmission(key)
 
 	data, err := MarshalEffect(eff)
 	if err != nil {
-		e.effectCache.finishPublication(key)
+		e.effectCache.FinishPublication(key)
 
 		return Tip{}, err
 	}
@@ -695,7 +695,7 @@ func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Eff
 	offset := e.nextOffset()
 	if e.effectCache != nil {
 		if err := e.effectCache.Put(offset, eff); err != nil {
-			e.effectCache.finishPublication(key)
+			e.effectCache.FinishPublication(key)
 
 			return Tip{}, err
 		}
@@ -709,7 +709,7 @@ func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Eff
 		e.broadcaster.BroadcastVerdict(notify)
 	}
 
-	e.effectCache.finishPublication(key)
+	e.effectCache.FinishPublication(key)
 	e.reclaimPublished(key)
 
 	return offset, nil
@@ -1164,15 +1164,15 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 	// Membership announcements publish directly, without a closure walk.
 	membership := emptySubscription(eff)
 	if membership {
-		e.effectCache.holdAdmission(key)
-		defer e.effectCache.finishPublication(key)
+		e.effectCache.HoldAdmission(key)
+		defer e.effectCache.FinishPublication(key)
 	}
 
 	pins := make([]Tip, 0, 1)
 	if err := e.putIngested(r(notify.GetOrigin()), eff, &pins); err != nil {
 		return nil, err
 	}
-	defer e.effectCache.releaseEvidence(pins)
+	defer e.effectCache.ReleaseEvidence(pins)
 
 	// Verdict-snapshot arrival ends horizon wait for every txn it adjudicates.
 	e.applySnapshotVerdicts(eff)
@@ -1230,7 +1230,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 	} else if canonicalIndexable && membership {
 		// Subscribe and unsubscribe consume no data tips. Publish exactly as
 		// for a local subscription, without trying to join unrelated history.
-		e.effectCache.acquireCreation(key, r(notify.GetOrigin()))
+		e.effectCache.AcquireCreation(key, r(notify.GetOrigin()))
 		e.updateIndex(key, nil, r(notify.GetOrigin()))
 	} else if canonicalIndexable {
 		incoming := r(notify.GetOrigin())
@@ -1406,7 +1406,7 @@ func (e *Engine) receiveFrontiers(frontiers ingestedFrontiers) (verdictMap, erro
 		err  error
 		pins []Tip
 	)
-	defer func() { e.effectCache.releaseEvidence(pins) }()
+	defer func() { e.effectCache.ReleaseEvidence(pins) }()
 
 	for key, tips := range frontiers {
 		_, subscribed := e.subscriptions.Load(key)
@@ -1694,7 +1694,7 @@ func (e *Engine) onLeafEvicted(key string, _ []Tip, _ *leafState) {
 	// Count the real cold-key eviction here (once per victim) — the bounded
 	// sweep chose this key under memory pressure. Distinct from the vertex
 	// reclaim churn delete() counts.
-	e.effectCache.recordColdEviction()
+	e.effectCache.RecordColdEviction()
 
 	// Async: the unsubscribe broadcast is network I/O and must not run under
 	// the sweep lock. Future reads re-subscribe and bootstrap fresh.
@@ -1733,7 +1733,7 @@ func (e *Engine) releaseChainRefs(key string, tips []Tip, ls *leafState) {
 
 		visited[t] = struct{}{}
 
-		eff, ok := e.effectCache.decrefChainNode(key, t)
+		eff, ok := e.effectCache.DecrefChainNode(key, t)
 		if !ok {
 			continue // not resident — nothing below to release
 		}
@@ -1754,7 +1754,7 @@ func (e *Engine) releaseLeafState(key string, ls *leafState) {
 			e.cachedDagBytes.Add(-cs.bytes)
 
 			for _, tip := range cs.topoOrder {
-				e.effectCache.decref(tip)
+				e.effectCache.Decref(tip)
 			}
 		}
 
@@ -1823,8 +1823,8 @@ func (e *Engine) announceUnsubscribe(key string, leaving bool) error {
 			e.fireLocalEffect(offset, unsub)
 
 			if e.effectCache != nil {
-				e.effectCache.decrefChainNode(key, offset)
-				e.effectCache.decref(offset)
+				e.effectCache.DecrefChainNode(key, offset)
+				e.effectCache.Decref(offset)
 			}
 
 			notify := BuildOffsetNotify(e.nodeID, offset, unsub, data, nil)

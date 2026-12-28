@@ -10,12 +10,12 @@ func TestBindExplorationEndsWithResidency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	v := p.getVertex(tip)
-	v.explored.Store(true)
-	p.decrefChainNode(logicalAddress("k"), tip)
-	p.drainReclaim()
+	v := p.GetVertex(tip)
+	v.MarkExplored()
+	p.DecrefChainNode(logicalAddress("k"), tip)
+	p.DrainReclaim()
 
-	if p.vertexBytes.Load() != 0 || p.EntryCount() != 0 {
+	if p.ResidentBytes() != 0 || p.EntryCount() != 0 {
 		t.Fatal("reclamation retained vertex memory")
 	}
 
@@ -23,7 +23,13 @@ func TestBindExplorationEndsWithResidency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if p.getVertex(tip).explored.Load() {
+	if p.GetVertex(tip).Explored() {
 		t.Fatal("new residency inherited exploration")
 	}
+}
+
+func (p *VertexPool) lookupHits() uint64 {
+	hits, _, _ := p.Stats()
+
+	return hits
 }

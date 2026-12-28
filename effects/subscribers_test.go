@@ -76,7 +76,7 @@ func TestCollectSubscriptionReportsMissingPeersAndDiscardsFailedReplies(t *testi
 
 		round := subscriptionRound{discovery: &bootstrapCollector{causal: make(chan struct{})}, unsafe: true, history: subscriptionHistory{key: key}}
 		e.collectSubscription(key, &pb.OffsetNotify{}, peers, &round)
-		e.effectCache.releaseEvidence(round.history.pins)
+		e.effectCache.ReleaseEvidence(round.history.pins)
 
 		if !slices.Equal(round.missing, []pb.NodeID{4}) || len(round.checked) != 2 || !round.checked[Tip{3, 10}] || !round.checked[Tip{3, 11}] {
 			t.Fatalf("unexpected replies: missing %v, checked %v", round.missing, round.checked)

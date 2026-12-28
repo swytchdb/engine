@@ -33,6 +33,16 @@ func (f *Filter[T]) Add(priority int, cb T) {
 	f.callbacks = cbs
 }
 
+// All iterates registrations in execution order. Callers can stop at a
+// priority boundary when a lookup must remain local.
+func (f *Filter[T]) All(yield func(int, T) bool) {
+	for _, cb := range f.callbacks {
+		if !yield(cb.priority, cb.f) {
+			return
+		}
+	}
+}
+
 func (f *Filter[T]) Run(invoke func(T)) {
 	for _, cb := range f.callbacks {
 		invoke(cb.f)

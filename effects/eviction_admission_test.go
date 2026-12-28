@@ -109,9 +109,9 @@ func TestDeferredReleaseAfterReadmission(t *testing.T) {
 			refs := func(id uint64, want int32) {
 				t.Helper()
 
-				v := e.effectCache.getVertex(Tip{7, id})
+				v := e.effectCache.GetVertex(Tip{7, id})
 				if want == 0 && v != nil {
-					t.Fatalf("vertex %d survived reclamation with %d refs", id, v.refs.Load())
+					t.Fatalf("vertex %d survived reclamation with %d refs", id, v.References())
 				}
 
 				if v == nil {
@@ -122,7 +122,7 @@ func TestDeferredReleaseAfterReadmission(t *testing.T) {
 					return
 				}
 
-				if got := v.refs.Load(); got != want {
+				if got := v.References(); got != want {
 					t.Fatalf("vertex %d has %d refs, want %d", id, got, want)
 				}
 			}
@@ -165,7 +165,7 @@ func TestDeferredReleaseAfterReadmission(t *testing.T) {
 			}
 
 			e.drainPendingReleases()
-			e.effectCache.drainReclaim()
+			e.effectCache.DrainReclaim()
 
 			if shape == "disjoint" {
 				refs(1, 0)

@@ -335,37 +335,3 @@ func BenchmarkDurabilityEngineRecovery(b *testing.B) {
 		}
 	}
 }
-
-func TestDurabilityReingestionWinsConcurrentReclaim(t *testing.T) {
-	e := durableTestEngine(t, t.TempDir())
-	p := e.effectCache
-
-	for i := range 256 {
-		tip := Tip{71, uint64(i) * 64}
-
-		eff := residentScalarSet("race", "value")
-		if err := p.PutSizedCache(tip, eff, 10); err != nil {
-			t.Fatal(err)
-		}
-
-		v, _ := p.m.Load(tip)
-		start := make(chan struct{})
-		done := make(chan error, 2)
-
-		go func() { <-start; p.claimAndDelete(tip, v); done <- nil }()
-		go func() { <-start; done <- p.Put(tip, eff) }()
-
-		close(start)
-
-		for range 2 {
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-		}
-
-		v, ok := p.m.Load(tip)
-		if !ok || v.refs.Load() < 1 {
-			t.Fatalf("successful re-ingestion lost to reclaim: %v", tip)
-		}
-	}
-}

@@ -145,7 +145,7 @@ func TestHistoricalBindAcrossCompactedGapStaysOffFrontier(t *testing.T) {
 			child.Hlc = sTs(42)
 			child.ForkChoiceHash = ComputeForkChoiceHash(pb.NodeID(child.GetNodeId()), child.GetHlc())
 			putCutEffects(t, e, map[Tip]*pb.Effect{cut: snapshot, arrival: child})
-			e.effectCache.getVertex(cut).markRoot()
+			e.effectCache.GetVertex(cut).MarkRoot()
 			e.index.Insert("a", nil, keytrie.NewTipSet(cut))
 
 			if path == "nack" {

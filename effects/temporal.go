@@ -122,9 +122,9 @@ func (e *Engine) observeTemporal(tip Tip, eff *pb.Effect, receipt bool) {
 
 	var observed uint32
 
-	v, _ := e.effectCache.m.Load(tip)
+	v, _ := e.effectCache.Lookup(tip)
 	if v != nil {
-		observed = v.temporal.Load()
+		observed = v.Temporal()
 	}
 
 	receipt = receipt && eff.GetNodeId() != uint64(e.nodeID) && observed&temporalReceiptObserved == 0
@@ -175,7 +175,7 @@ func (e *Engine) observeTemporal(tip Tip, eff *pb.Effect, receipt bool) {
 	if v != nil && completed != 0 {
 		// Publish completion after merging. Concurrent observers may repeat
 		// work, but never skip evidence that is still waiting to publish.
-		v.temporal.Or(completed)
+		v.MarkTemporal(completed)
 	}
 }
 

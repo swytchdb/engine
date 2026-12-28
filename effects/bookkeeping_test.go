@@ -24,7 +24,6 @@
 package effects
 
 import (
-	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -116,65 +115,6 @@ func TestHorizonMergedGroupNotifiesLiveKeysOnce(t *testing.T) {
 
 	if !slices.Equal(notified, []string{"k1", "k2"}) || !e.horizon.Empty() {
 		t.Fatalf("merged promotion: notified %v, empty %v", notified, e.horizon.Empty())
-	}
-}
-
-func TestCreationOwnershipReleasesCapacity(t *testing.T) {
-	p := newVertexPool()
-
-	bind := &pb.TransactionalBindEffect{}
-	for i := range 128 {
-		bind.Keys = append(bind.Keys, &pb.TransactionalBindEffect_KeyBind{Key: []byte(logicalAddress(fmt.Sprintf("key-%d", i)))})
-	}
-	// Repeated key declarations must still take only one ownership reference.
-	bind.Keys = append(bind.Keys, bind.GetKeys()[0])
-	eff := &pb.Effect{IKey: []byte(logicalAddress("")), Kind: &pb.Effect_TxnBind{TxnBind: bind}}
-
-	tip := Tip{1, 1}
-	if err := p.Put(tip, eff); err != nil {
-		t.Fatal(err)
-	}
-
-	if !p.Incref(tip) {
-		t.Fatal("failed to pin vertex")
-	}
-
-	v, _ := p.m.Load(tip)
-	if v.refs.Load() != 129 {
-		t.Fatalf("duplicate key acquired ownership: %d refs", v.refs.Load())
-	}
-
-	for _, key := range bind.GetKeys()[:127] {
-		p.decrefChainNode(string(key.GetKey()), tip)
-	}
-
-	var count, capacity int
-	for i := range p.admissionShards {
-		count += len(p.admissionShards[i].entries)
-		capacity += p.admissionShards[i].capacity
-	}
-
-	if count != 1 || capacity > 8 {
-		t.Fatalf("one remaining owner retained %d entries and capacity %d", count, capacity)
-	}
-
-	p.decrefChainNode(string(bind.GetKeys()[127].GetKey()), tip)
-
-	for i := range p.admissionShards {
-		if s := &p.admissionShards[i]; s.entries != nil || s.capacity != 0 {
-			t.Fatal("released ownership retained shard storage")
-		}
-	}
-
-	if v.refs.Load() != 1 {
-		t.Fatal("released ownership retained storage or consumed the independent pin")
-	}
-
-	p.Decref(tip)
-	p.drainReclaim()
-
-	if p.EntryCount() != 0 || p.vertexBytes.Load() != 0 {
-		t.Fatal("released vertex retained storage or accounting")
 	}
 }
 

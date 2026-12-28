@@ -5,10 +5,11 @@ import (
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/modules/graphstore"
 )
 
 func TestModuleHooks(t *testing.T) {
-	defer Hooks.Reset()
+	defer restoreStorageHooks()
 
 	var (
 		opened *Engine
@@ -53,7 +54,7 @@ func TestModuleHooks(t *testing.T) {
 }
 
 func TestGetEffectHook(t *testing.T) {
-	defer Hooks.Reset()
+	defer restoreStorageHooks()
 
 	key := logicalAddress("k")
 	calls := make(map[Tip]int)
@@ -96,7 +97,7 @@ func TestGetEffectHook(t *testing.T) {
 	}
 
 	ancestor := Tip{7, 3}
-	if _, err := e.fetchFrontierAncestry(key, ancestor, nil, nil); err != nil || calls[ancestor] != 1 || e.effectCache.getVertex(ancestor) == nil {
+	if _, err := e.fetchFrontierAncestry(key, ancestor, nil, nil); err != nil || calls[ancestor] != 1 || e.effectCache.GetVertex(ancestor) == nil {
 		t.Fatalf("ancestry fallback: %v calls=%v", err, calls)
 	}
 }
@@ -107,7 +108,7 @@ func TestGetEffectColdGraphBeforeHooks(t *testing.T) {
 
 		return nil
 	})
-	t.Cleanup(Hooks.Reset)
+	t.Cleanup(restoreStorageHooks)
 	e := durableTestEngine(t, t.TempDir())
 	stopMemoryGovernorForTest(e)
 	durableSet(t, e, "k", "v")
@@ -116,11 +117,209 @@ func TestGetEffectColdGraphBeforeHooks(t *testing.T) {
 	tip := e.index.ContainsInternal(key).Tips()[0]
 	coldTestKey(t, e, "k")
 
-	if e.effectCache.getVertex(tip) != nil {
+	if e.effectCache.GetVertex(tip) != nil {
 		t.Fatal("expected cold tip")
 	}
 
 	if eff, err := e.getEffect(key, tip); err != nil || eff == nil {
 		t.Fatalf("disk lookup: %v %v", eff, err)
+	}
+}
+
+func restoreStorageHooks() {
+	Hooks.Reset()
+	RegisterVertexPool()
+	RegisterGraphstore()
+}
+
+func TestGraphstoreHydratesHistoryWithoutPublication(t *testing.T) {
+	t.Cleanup(restoreStorageHooks)
+	e := durableTestEngine(t, t.TempDir())
+	stopMemoryGovernorForTest(e)
+
+	key := logicalAddress("k")
+
+	durableSet(t, e, "k", "first")
+	first := e.index.ContainsInternal(key).Tips()[0]
+	durableSet(t, e, "k", "second")
+	last := e.index.ContainsInternal(key).Tips()[0]
+	coldTestKey(t, e, "k")
+
+	seen := make(map[Tip]int)
+
+	Hooks.HydrateEffect.Add(10, func(engine *Engine, id Tip, eff *pb.Effect, root bool, keys ...string) {
+		if engine != e || len(keys) != 1 || keys[0] != key || eff == nil {
+			t.Errorf("unexpected hydration: %v %v", id, keys)
+		}
+
+		seen[id]++
+	})
+
+	fail := func(*Engine, Tip, *pb.Effect) { t.Error("recovery announced new history") }
+	Hooks.OnLocalMint.Add(10, fail)
+	Hooks.OnLocalEffect.Add(10, fail)
+	Hooks.OnStorageFrontier.Add(10, func(*Engine, string, bool) { t.Error("recovery changed a frontier") })
+
+	before := e.DiskReads()
+	if got := Hooks.ApplyGetEffect(e, key, last); got == nil || string(got.GetData().GetRaw()) != "second" {
+		t.Fatalf("requested effect = %v", got)
+	}
+
+	if seen[first] != 1 || seen[last] != 1 || e.DiskReads() != before+1 {
+		t.Fatalf("hydrated %v, disk reads %d", seen, e.DiskReads()-before)
+	}
+
+	if got := Hooks.ApplyGetEffect(e, key, first); got == nil || string(got.GetData().GetRaw()) != "first" || e.DiskReads() != before+1 {
+		t.Fatalf("sibling history not retained: %v", got)
+	}
+}
+
+func TestHydrateEffectBindOwnershipAndRoot(t *testing.T) {
+	e := NewEngine(EngineConfig{})
+	defer closeTestEngine(t, e)
+
+	a, b, c := logicalAddress("a"), logicalAddress("b"), logicalAddress("c")
+	id := Tip{7, 42}
+
+	bind := &pb.TransactionalBindEffect{}
+	for i, key := range []string{a, b, c} {
+		bind.Keys = append(bind.Keys, &pb.TransactionalBindEffect_KeyBind{Key: []byte(key), NewTip: toPbRef(Tip{7, uint64(i + 1)})})
+	}
+
+	eff := &pb.Effect{Kind: &pb.Effect_TxnBind{TxnBind: bind}}
+	Hooks.RunHydrateEffect(e, id, eff, true, a, b)
+
+	if !e.effectCache.OwnsCreation(a, id) || !e.effectCache.OwnsCreation(b, id) || e.effectCache.OwnsCreation(c, id) {
+		t.Fatal("hydration must acquire only the supplied keys")
+	}
+
+	Hooks.RunHydrateEffect(e, id, eff, false, c)
+
+	if !e.effectCache.OwnsCreation(c, id) {
+		t.Fatal("missing third ownership")
+	}
+
+	for _, key := range []string{a, b, c} {
+		visited := false
+
+		e.effectCache.VisitAncestryInternal(key, id, func(_ Tip, _ *pb.Effect, root bool) bool {
+			visited = true
+
+			if root != (key != c) {
+				t.Errorf("root for %q = %v", key, root)
+			}
+
+			return false
+		})
+
+		if !visited {
+			t.Fatal("no hydrated bind")
+		}
+	}
+}
+
+func TestHydrationCacheFailureDoesNotVetoAcquisition(t *testing.T) {
+	t.Cleanup(restoreStorageHooks)
+	e := durableTestEngine(t, t.TempDir())
+	stopMemoryGovernorForTest(e)
+
+	key := logicalAddress("k")
+
+	durableSet(t, e, "k", "requested")
+	requested := e.index.ContainsInternal(key).Tips()[0]
+	coldTestKey(t, e, "k")
+
+	// The snapshot decodes successfully but the pool cannot pin its missing proof.
+	rejected := Tip{7, 42}
+	snapshot := &pb.Effect{IKey: []byte(key), Key: []byte("k"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
+		Evidence: &pb.BindEvidence{Deps: []*pb.EffectRef{{NodeId: 7, Offset: 41}}},
+	}}}
+
+	body, err := MarshalEffect(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := MarshalEffect(residentScalarSet("k", "requested"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done, err := e.tier.store.UpdateKey(e.tier.storageAddress(key), true, func(_ string, tips []Tip, _ bool) (*graphstore.Update, error) {
+		return &graphstore.Update{Tips: tips, Replace: true, WriteRecords: func(emit func(graphstore.Record) error, _ graphstore.SharedEmitter) error {
+			if err := emit(graphstore.Record{ID: rejected, Data: body}); err != nil {
+				return err
+			}
+
+			return emit(graphstore.Record{ID: requested, Data: data})
+		}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := done.Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	seen := map[Tip]int{}
+
+	Hooks.HydrateEffect.Add(10, func(_ *Engine, id Tip, _ *pb.Effect, _ bool, _ ...string) { seen[id]++ })
+
+	before := e.StorageStats().ReadFailures
+
+	got := Hooks.ApplyGetEffect(e, key, requested)
+	if string(got.GetData().GetRaw()) != "requested" || seen[rejected] != 1 || seen[requested] != 1 {
+		t.Fatalf("got %v, later observer saw %v", got, seen)
+	}
+
+	if _, ok := e.effectCache.Get(rejected); ok {
+		t.Fatal("pool accepted snapshot without its proof")
+	}
+
+	if _, ok := e.effectCache.Get(requested); !ok {
+		t.Fatal("pool did not receive subsequent record")
+	}
+
+	if !e.index.LoadDataInternal(key).cold.Load() {
+		t.Fatal("partial cache marked resident")
+	}
+
+	if got := Hooks.ApplyGetEffect(e, key, rejected); got.GetSnapshot() == nil {
+		t.Fatal("could not retrieve the uncached snapshot again")
+	}
+
+	if e.StorageStats().ReadFailures != before {
+		t.Fatal("cache rejection counted as disk failure")
+	}
+}
+
+func TestGraphstoreWithoutHydrationConsumers(t *testing.T) {
+	dir := t.TempDir()
+	writer := durableTestEngine(t, dir)
+	durableSet(t, writer, "k", "disk")
+
+	key := logicalAddress("k")
+	tip := writer.index.ContainsInternal(key).Tips()[0]
+	closeTestEngine(t, writer)
+
+	Hooks.Reset()
+	t.Cleanup(restoreStorageHooks)
+	RegisterGraphstore()
+
+	reader := durableTestEngine(t, dir)
+	stopMemoryGovernorForTest(reader)
+
+	// A provider must be able to answer again without anybody retaining
+	// the result of the first acquisition.
+	for range 2 {
+		got := Hooks.ApplyGetEffect(reader, key, tip)
+		if string(got.GetData().GetRaw()) != "disk" {
+			t.Fatalf("disk lookup without consumers returned %v", got)
+		}
+	}
+
+	if _, ok := reader.effectCache.Get(tip); ok {
+		t.Fatal("graphstore populated an unregistered pool")
 	}
 }

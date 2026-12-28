@@ -60,7 +60,7 @@ func (e *Engine) acquireInterrupted(key string, state *subscriptionState, throug
 			return nil
 		}
 
-		e.effectCache.holdAdmission(key)
+		e.effectCache.HoldAdmission(key)
 
 		// The probe has a request identity but is never
 		// published, persisted or added to either participant's frontier.
@@ -83,7 +83,7 @@ func (e *Engine) acquireInterrupted(key string, state *subscriptionState, throug
 			state.covered.Store(through)
 		}
 
-		e.effectCache.finishPublication(key)
+		e.effectCache.FinishPublication(key)
 		state.discovery.Store(nil)
 		close(b.done)
 		e.pendingBootstraps.Delete(origin)
@@ -129,7 +129,7 @@ func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) err
 	}
 
 	round := subscriptionRound{history: subscriptionHistory{key: key}}
-	defer func() { e.effectCache.releaseEvidence(round.history.pins) }()
+	defer func() { e.effectCache.ReleaseEvidence(round.history.pins) }()
 
 	for range peers {
 		reply := <-replies

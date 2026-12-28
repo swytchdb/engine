@@ -780,11 +780,11 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	// or rollback. A retained savepoint can replay that change after Flush.
 	retainAdmission := !exists
 	if retainAdmission {
-		c.engine.effectCache.holdAdmission(key)
+		c.engine.effectCache.HoldAdmission(key)
 
 		defer func() {
 			if retainAdmission {
-				c.engine.effectCache.finishPublication(key)
+				c.engine.effectCache.FinishPublication(key)
 			}
 		}()
 	}

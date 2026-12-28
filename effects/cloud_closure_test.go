@@ -202,7 +202,7 @@ func TestInstallCloudTipsRetriesStreamingClosure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if calls != 2 || !e.effectCache.getVertex(dep).root() {
+	if calls != 2 || !e.effectCache.GetVertex(dep).Root() {
 		t.Fatalf("stream retry did not retain the remote boundary: calls=%d", calls)
 	}
 

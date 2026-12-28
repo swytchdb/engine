@@ -87,7 +87,7 @@ func TestCausalIndex_AllSmallDAGs(t *testing.T) {
 
 		for range 2 {
 			index := newCausalIndex(e, logicalAddress("k"))
-			before := e.effectCache.hits.Load()
+			before := e.effectCache.lookupHits()
 			chains := index.candidateChains(selected)
 
 			for i, from := range tips {
@@ -116,7 +116,7 @@ func TestCausalIndex_AllSmallDAGs(t *testing.T) {
 				}
 			}
 
-			if got := e.effectCache.hits.Load() - before; got != vertices {
+			if got := e.effectCache.lookupHits() - before; got != vertices {
 				t.Fatalf("fetched %d vertices, want exactly %d", got, vertices)
 			}
 

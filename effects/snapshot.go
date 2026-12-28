@@ -188,7 +188,7 @@ func (e *Engine) materializeSubdag(cs *cachedDag) (map[Tip]*vertex, bool) {
 
 	nodes := make(map[Tip]*vertex, len(cs.topoOrder))
 	for _, tip := range cs.topoOrder {
-		v := e.effectCache.getVertex(tip)
+		v := e.effectCache.GetVertex(tip)
 		if v == nil {
 			return nil, false
 		}
@@ -220,9 +220,9 @@ func (e *Engine) materializeSubdag(cs *cachedDag) (map[Tip]*vertex, bool) {
 func (e *Engine) publishSubdag(ls *leafState, d *dag, tips []Tip) {
 	if e.effectCache != nil {
 		for i, tip := range d.topoOrder {
-			if !e.effectCache.incref(tip) {
+			if !e.effectCache.Incref(tip) {
 				for _, taken := range d.topoOrder[:i] {
-					e.effectCache.decref(taken)
+					e.effectCache.Decref(taken)
 				}
 
 				return
@@ -248,7 +248,7 @@ func (e *Engine) publishSubdag(ls *leafState, d *dag, tips []Tip) {
 		// publish here would pin vertices no release walk will ever visit.
 		if e.effectCache != nil {
 			for _, tip := range d.topoOrder {
-				e.effectCache.decref(tip)
+				e.effectCache.Decref(tip)
 			}
 		}
 
@@ -257,7 +257,7 @@ func (e *Engine) publishSubdag(ls *leafState, d *dag, tips []Tip) {
 
 	if e.effectCache != nil && old != nil {
 		for _, tip := range old.topoOrder {
-			e.effectCache.decref(tip)
+			e.effectCache.Decref(tip)
 		}
 	}
 
@@ -619,7 +619,7 @@ func (e *Engine) awaitSubscription(key string, state *subscriptionState, unsafe 
 	case state.announcement != nil && mode != subscriptionOrdinary:
 		// Upgrade the original announcement once, owning the caller's
 		// potentially borrowed key until all late replies have arrived.
-		e.effectCache.holdAdmission(key)
+		e.effectCache.HoldAdmission(key)
 
 		return e.startBootstrap(strings.Clone(key), state, state.announcement, unsafe, mode)
 	default:
@@ -791,12 +791,12 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	// Callers on the Redis hot path may borrow key from a pooled command
 	// buffer. A new subscription outlives that command, so own the map/trie key
 	// before publishing any state.
-	e.effectCache.holdAdmission(key)
+	e.effectCache.HoldAdmission(key)
 
 	transferred := false
 	defer func() {
 		if !transferred {
-			e.effectCache.finishPublication(key)
+			e.effectCache.FinishPublication(key)
 		}
 	}()
 
@@ -930,7 +930,7 @@ func (e *Engine) startBootstrap(key string, state *subscriptionState, notify *pb
 			e.failBootstrap(key, state)
 		}
 
-		e.effectCache.finishPublication(key)
+		e.effectCache.FinishPublication(key)
 		e.pendingBootstraps.Delete(origin)
 	}
 
@@ -979,7 +979,7 @@ func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *b
 	}
 
 	round := subscriptionRound{discovery: b, unsafe: unsafe, history: subscriptionHistory{key: key}}
-	defer func() { e.effectCache.releaseEvidence(round.history.pins) }()
+	defer func() { e.effectCache.ReleaseEvidence(round.history.pins) }()
 
 	deadline := time.Now().Add(30 * time.Second)
 
@@ -1006,7 +1006,7 @@ func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *b
 		}
 		// Sessions may still be opening after a restart. Discard any
 		// incomplete transfer before the next attempt.
-		e.effectCache.releaseEvidence(round.history.pins)
+		e.effectCache.ReleaseEvidence(round.history.pins)
 		round.history.pins = nil
 
 		time.Sleep(500 * time.Millisecond)
@@ -1129,8 +1129,8 @@ func (e *Engine) installBootstrapTip(key string, tip Tip, history *subscriptionH
 	// Closure can finish at an absent history boundary. The advertised
 	// root itself must be available before bootstrap publishes it.
 	op.validateArrival = func() error {
-		v := e.effectCache.getVertex(tip)
-		if v != nil && transactionRecord(v.eff) {
+		v := e.effectCache.GetVertex(tip)
+		if v != nil && transactionRecord(v.Effect()) {
 			return fmt.Errorf("bootstrap tip %v is an unbound transaction record", tip)
 		}
 
@@ -1205,7 +1205,7 @@ func (d *dag) effectiveReadTips(tips []Tip, invisible map[Tip]struct{}) ([]Tip, 
 		return eff.GetTxnId() != "" && eff.GetNoop() == nil && eff.GetTxnBind() == nil
 	}
 	for _, t := range tips {
-		if !hidden(t, d.nodes[t].effect()) {
+		if !hidden(t, d.nodes[t].Effect()) {
 			continue
 		}
 
@@ -1376,7 +1376,7 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 		dependsOnInvisible = make(map[Tip]struct{})
 
 		for _, t := range d.topoOrder {
-			eff := d.nodes[t].effect()
+			eff := d.nodes[t].Effect()
 			if txID != "" && view != nil {
 				e.observeTemporal(t, eff, false)
 			}
@@ -1387,7 +1387,7 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 				continue
 			}
 
-			for ref := range d.nodes[t].valueDeps(key, nil) {
+			for ref := range valueDeps(d.nodes[t], key, nil) {
 				if _, ok := dependsOnInvisible[r(ref)]; ok {
 					dependsOnInvisible[t] = struct{}{}
 
@@ -1401,7 +1401,7 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 
 	var fold latchFold
 	if d.foldLatches {
-		fold.ancestry = &causalIndex{key: key, ids: make(map[Tip]int), load: func(t Tip) (*pb.Effect, error) { return d.nodes[t].effect(), nil }}
+		fold.ancestry = &causalIndex{key: key, ids: make(map[Tip]int), load: func(t Tip) (*pb.Effect, error) { return d.nodes[t].Effect(), nil }}
 	}
 
 	apply := func(tip Tip, batch []*pb.Effect) {
@@ -1537,7 +1537,7 @@ func (d *dag) bindEvidence(tips []Tip) (evidenceGraph, error) {
 	// Only the suffix is evidence. Missing records outside it are irrelevant.
 	nodes := make(evidenceGraph, len(d.topoOrder))
 	for _, tip := range d.topoOrder {
-		nodes[tip] = d.nodes[tip].effect()
+		nodes[tip] = d.nodes[tip].Effect()
 		if nodes[tip] == nil {
 			err = errEffectNotResident
 		}
@@ -1560,7 +1560,7 @@ func (e *Engine) walkBindEvidenceAt(key string, tips []Tip, visit func(Tip, *pb.
 	var nodes evidenceGraph
 
 	load := func(t Tip) *pb.Effect {
-		if eff := d.nodes[t].effect(); eff != nil {
+		if eff := d.nodes[t].Effect(); eff != nil {
 			return eff
 		}
 
@@ -2224,7 +2224,7 @@ func (d *dag) boundValueEffects(invisible map[Tip]struct{}) map[Tip][]*pb.Effect
 			continue
 		}
 
-		eff := d.nodes[tip].effect()
+		eff := d.nodes[tip].Effect()
 		if eff.GetTxnBind() != nil {
 			if _, blocked := invisible[tip]; blocked {
 				continue
@@ -2239,8 +2239,8 @@ func (d *dag) boundValueEffects(invisible map[Tip]struct{}) map[Tip][]*pb.Effect
 				batches = make(map[Tip][]*pb.Effect)
 			}
 
-			for ref := range d.nodes[tip].valueDeps(d.key, nil) {
-				if dep := d.nodes[r(ref)].effect(); dep != nil && dep.GetTxnId() == eff.GetTxnId() {
+			for ref := range valueDeps(d.nodes[tip], d.key, nil) {
+				if dep := d.nodes[r(ref)].Effect(); dep != nil && dep.GetTxnId() == eff.GetTxnId() {
 					owners[r(ref)] = tip
 				}
 			}
@@ -2258,7 +2258,7 @@ func (d *dag) boundValueEffects(invisible map[Tip]struct{}) map[Tip][]*pb.Effect
 		}
 
 		for _, dep := range eff.GetDeps() {
-			if parent := d.nodes[r(dep)].effect(); parent != nil && parent.GetTxnId() == eff.GetTxnId() {
+			if parent := d.nodes[r(dep)].Effect(); parent != nil && parent.GetTxnId() == eff.GetTxnId() {
 				owners[r(dep)] = bind
 			}
 		}
@@ -2378,7 +2378,7 @@ func (e *Engine) getEffectWithPins(key string, offset Tip, pins *[]Tip) (*pb.Eff
 // including on standalone engines without a peer transport.
 func (e *Engine) fetchEffect(key string, tip Tip, hint FetchHint) (*pb.Effect, error) {
 	if hint == PreferCDN || e.broadcaster == nil {
-		if eff := Hooks.ApplyGetEffect(e, key, tip); eff != nil {
+		if eff := Hooks.getAfterDisk(e, key, tip); eff != nil {
 			return eff, nil
 		}
 
@@ -2393,7 +2393,7 @@ func (e *Engine) fetchEffect(key string, tip Tip, hint FetchHint) (*pb.Effect, e
 	}
 
 	if hint == PreferPeers {
-		if eff := Hooks.ApplyGetEffect(e, key, tip); eff != nil {
+		if eff := Hooks.getAfterDisk(e, key, tip); eff != nil {
 			return eff, nil
 		}
 	}

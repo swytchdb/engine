@@ -73,13 +73,13 @@ func TestClosureAdoptsResidentSuffix(t *testing.T) {
 			e.reclaimUnreferenced()
 
 			for _, offset := range []Tip{middle, tip} {
-				v := e.effectCache.getVertex(offset)
+				v := e.effectCache.GetVertex(offset)
 				if (v != nil) != accepted {
 					t.Fatalf("tip %v resident=%t, accepted=%t", offset, v != nil, accepted)
 				}
 
-				if accepted && (v.refs.Load() != 1 || !e.effectCache.ownsCreation(logicalAddress("k"), offset)) {
-					t.Fatalf("tip %v refs=%d", offset, v.refs.Load())
+				if accepted && (v.References() != 1 || !e.effectCache.OwnsCreation(logicalAddress("k"), offset)) {
+					t.Fatalf("tip %v refs=%d", offset, v.References())
 				}
 			}
 		})
@@ -210,8 +210,8 @@ func TestClosureReclaimedDependencyOnNewBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.effectCache.decref(base)
-	e.effectCache.drainReclaim()
+	e.effectCache.Decref(base)
+	e.effectCache.DrainReclaim()
 
 	if _, ok := e.effectCache.Get(base); ok {
 		t.Fatal("fixture did not reclaim ancestry")
@@ -284,8 +284,8 @@ func TestClosureReclamationDuringPublicationRetry(t *testing.T) {
 	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		attempts++
 		if attempts == 1 {
-			e.effectCache.decref(base)
-			e.effectCache.drainReclaim()
+			e.effectCache.Decref(base)
+			e.effectCache.DrainReclaim()
 
 			return old, false
 		}
@@ -349,8 +349,8 @@ func TestClosureRetryPreservesRecoveryVerdict(t *testing.T) {
 			op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 				attempts++
 				if attempts == 1 {
-					e.effectCache.decref(disposable)
-					e.effectCache.drainReclaim()
+					e.effectCache.Decref(disposable)
+					e.effectCache.DrainReclaim()
 
 					return old, false
 				}
