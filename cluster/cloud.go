@@ -1,8 +1,8 @@
 package cluster
 
 import (
-	"github.com/swytchdb/engine/cloud"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/modules/cloud"
 )
 
 // Preserve the existing cluster API for Beacon and embedders.
