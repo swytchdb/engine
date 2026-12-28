@@ -125,7 +125,9 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 	// must finish the child's evidence without sampling another receipt.
 	beforeCompletion := clockReads.Load()
 
-	reader.observeTemporalDag(d)
+	for _, tip := range d.topoOrder {
+		reader.observeTemporal(tip, d.nodes[tip].effect(), false)
+	}
 
 	if got := v.temporal.Load(); got != temporalDepsObserved|temporalReceiptObserved {
 		t.Fatalf("prepared history did not complete observation: %b", got)

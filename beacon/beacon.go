@@ -194,11 +194,7 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 
 	// A returning member must observe an explicit removal instead of
 	// overwriting it with a new registration before the roster exchange.
-	resume, err := b.engine.Registration()
-	if err != nil {
-		return err
-	}
-
+	resume := b.engine.Registered()
 	if !resume {
 		if err := b.registerSelf(); err != nil {
 			return err
@@ -236,9 +232,7 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 		b.selfRegistered = true
 	}
 
-	if err := b.engine.MarkRegistered(); err != nil {
-		return err
-	}
+	b.engine.MarkRegistered()
 
 	// Phase 4: Maintain the connection table from ordinary membership reads.
 	// An absent local entry must never cause automatic re-registration.
@@ -272,10 +266,7 @@ func (b *Beacon) stop(leave bool) error {
 	b.stopOnce.Do(func() {
 		b.safety.stop()
 
-		registered, err := b.engine.Registration()
-		if err != nil {
-			b.stopErr = err
-		} else if leave || !b.engine.Durable() || !registered {
+		if leave || !b.engine.Registered() {
 			b.stopErr = b.unregisterSelf(leave && !b.engine.Durable())
 			if leave && b.stopErr == nil {
 				b.stopErr = b.engine.Retire()

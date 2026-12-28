@@ -111,7 +111,7 @@ func BenchmarkPubSubTargets(b *testing.B) {
 func BenchmarkHeartbeatFanout(b *testing.B) {
 	hm := NewHeartbeatManager(1, NewPeerHealthTable(ClockConfig{}), ClockConfig{})
 	for id := NodeId(2); id < 66; id++ {
-		hm.AddPeer(id, "local")
+		hm.AddPeer(id)
 	}
 
 	hm.sendFunc = func(NodeId, []byte) error { return nil }

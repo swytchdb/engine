@@ -179,16 +179,6 @@ func (e *Engine) observeTemporal(tip Tip, eff *pb.Effect, receipt bool) {
 	}
 }
 
-func (e *Engine) observeTemporalDag(d *dag) {
-	if d == nil {
-		return
-	}
-
-	for _, tip := range d.topoOrder {
-		e.observeTemporal(tip, d.nodes[tip].effect(), false)
-	}
-}
-
 func temporalDebug(ctx context.Context, at stn.Sample, tip Tip, decision string) {
 	if slog.Default().Enabled(ctx, slog.LevelDebug) {
 		slog.DebugContext(ctx, "mvcc: historical membership", "boundary_node", at.Domain, "boundary_ns", at.Tick, "tip", tip, "decision", decision)

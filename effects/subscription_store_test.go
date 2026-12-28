@@ -60,9 +60,7 @@ func TestSubscriptionFailedGraphShutdown(t *testing.T) {
 	dir := t.TempDir()
 
 	e := durableTestEngine(t, dir)
-	if err := e.MarkRegistered(); err != nil {
-		t.Fatal(err)
-	}
+	e.MarkRegistered()
 
 	id := e.NodeID()
 	if err := e.Subscribe("k"); err != nil {
@@ -117,9 +115,7 @@ func TestSubscriptionProcessExit(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err = e.MarkRegistered(); err != nil {
-			t.Fatal(err)
-		}
+		e.MarkRegistered()
 
 		if err = e.Subscribe(name); err != nil {
 			t.Fatal(err)

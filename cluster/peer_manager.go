@@ -350,7 +350,7 @@ func (pm *PeerManager) WaitForAnyPeer(ctx context.Context) error {
 // registerPeer adds a peer to the heartbeat manager and replicator.
 func (pm *PeerManager) registerPeer(peer NodeConfig) {
 	if pm.heartbeat != nil {
-		pm.heartbeat.AddPeer(peer.ID, peer.Region)
+		pm.heartbeat.AddPeer(peer.ID)
 	}
 
 	if pm.replicator != nil {

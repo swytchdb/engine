@@ -9,8 +9,8 @@ import (
 func TestHeartbeatEffectCountersArePerRecipient(t *testing.T) {
 	table := NewPeerHealthTable(ClockConfig{})
 	hm := NewHeartbeatManager(1, table, ClockConfig{})
-	hm.AddPeer(2, "")
-	hm.AddPeer(3, "")
+	hm.AddPeer(2)
+	hm.AddPeer(3)
 	table.Get(2).sent.Store(7)
 	table.Get(2).processed.Store(22)
 	table.Get(3).sent.Store(8)
@@ -47,7 +47,7 @@ func TestHeartbeatEffectCountersArePerRecipient(t *testing.T) {
 func TestHeartbeatEffectEvidenceDoesNotRegress(t *testing.T) {
 	table := NewPeerHealthTable(ClockConfig{})
 	hm := NewHeartbeatManager(1, table, ClockConfig{})
-	hm.AddPeer(2, "")
+	hm.AddPeer(2)
 	hm.ProcessInboundTick(2, &ClockTick{NodeID: 2, Seq: 2, MyCount: 22, YourCount: 7})
 	hm.ProcessInboundTick(2, &ClockTick{NodeID: 2, Seq: 1, MyCount: 17, YourCount: 5})
 
@@ -57,7 +57,7 @@ func TestHeartbeatEffectEvidenceDoesNotRegress(t *testing.T) {
 	}
 
 	hm.RemovePeer(2)
-	hm.AddPeer(3, "")
+	hm.AddPeer(3)
 
 	if table.Get(2) != nil || table.Get(3).peerSent.Load() != 0 || table.Get(3).peerProcessed.Load() != 0 {
 		t.Fatal("a new incarnation inherited the departed peer's evidence")
@@ -67,7 +67,7 @@ func TestHeartbeatEffectEvidenceDoesNotRegress(t *testing.T) {
 func TestHeartbeatAppliesOverlayWithoutChangingTruth(t *testing.T) {
 	table := NewPeerHealthTable(ClockConfig{})
 	hm := NewHeartbeatManager(1, table, ClockConfig{})
-	hm.AddPeer(2, "")
+	hm.AddPeer(2)
 
 	peer := table.Get(2)
 	peer.sent.Store(12)

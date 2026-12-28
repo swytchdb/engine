@@ -25,7 +25,6 @@ package effects
 
 import (
 	"context"
-	"maps"
 	"slices"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -122,61 +121,18 @@ func (v *snapshotReadView) valid() bool {
 // discover applies the same closure and arbitration rules to live and historical
 // frontiers. Historical views never report conflicts or consult live visibility.
 func (v *snapshotReadView) discover(keys []string, frontier func(string) ([]Tip, error)) error {
-	return v.discoverWithEvidence(keys, frontier, nil)
-}
-
-func (v *snapshotReadView) discoverWithEvidence(keys []string, frontier func(string) ([]Tip, error), live *snapshotReadView) error {
 	var err error
 
-	var walks map[string]*bindWalk
-	if live == nil {
-		walks = make(map[string]*bindWalk)
-	}
+	walks := make(map[string]*bindWalk)
 
 	v.anchors, v.verdicts, err = v.engine.bindKeyClosureWithVerdicts(keys, frontier, walks, v.verdicts, v.isInvisible)
 	if err != nil {
 		return err
 	}
 
-	anchors, verdicts := v.anchors, v.verdicts
-	tipsFor := func(key string) []Tip {
+	v.lost, v.walked, err = v.engine.losersOnKeysAt(v.anchors, func(key string) []Tip {
 		return v.frontiers[key].resolved
-	}
-
-	if live != nil {
-		// Temporal selection limits values, not the evidence needed to decide
-		// whether an included bind survives. Keep the live competition across
-		// all closure keys, including competitors of competitors. These tips
-		// must never enter v.frontiers or v.anchors: reconstruction uses those.
-		anchors = make(map[string][]Tip, len(v.anchors)+len(live.anchors))
-		maps.Copy(anchors, v.anchors)
-
-		for key, tips := range live.anchors {
-			anchors[key] = slices.Concat(anchors[key], tips)
-		}
-
-		tipsFor = func(key string) []Tip {
-			return slices.Concat(v.frontiers[key].resolved, live.frontiers[key].resolved)
-		}
-		verdicts = make(verdictMap, len(live.verdicts)+len(v.verdicts))
-		maps.Copy(verdicts, live.verdicts)
-
-		for txn, entry := range v.verdicts {
-			// Equivalent proofs must keep the historical source: membership
-			// checks require it to belong to the selected value history.
-			if existing := verdicts[txn]; entry.proven && existing.proven && entry.verdict == existing.verdict {
-				verdicts[txn] = entry
-
-				continue
-			}
-
-			verdicts.retain(txn, entry)
-		}
-
-		v.verdicts = verdicts
-	}
-
-	v.lost, v.walked, err = v.engine.losersOnKeysAt(anchors, tipsFor, verdicts, v.isInvisible, !v.historical, walks, nil)
+	}, v.verdicts, v.isInvisible, !v.historical, walks, nil)
 
 	return err
 }

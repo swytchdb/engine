@@ -35,7 +35,7 @@ func TestBindEvidenceUsesReconstructionBoundary(t *testing.T) {
 
 	visited := make(map[Tip]bool)
 
-	err := e.walkBindEvidence(logicalAddress("node"), []Tip{current}, func(tip Tip, _ *pb.Effect) {
+	_, err := e.walkBindEvidenceAt(logicalAddress("node"), []Tip{current}, func(tip Tip, _ *pb.Effect) {
 		visited[tip] = true
 	})
 	if err != nil {

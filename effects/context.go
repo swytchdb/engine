@@ -1775,7 +1775,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 			}
 		}
 
-		view := c.engine.verdictView(roots, &pb.SnapshotEffect{TxnVerdicts: outcomes, OutstandingSubscribers: outstanding}, nil)
+		view := c.engine.verdictView(roots, &pb.SnapshotEffect{TxnVerdicts: outcomes, OutstandingSubscribers: outstanding})
 
 		for key, binds := range emitKeys {
 			var stateView *snapshotReadView

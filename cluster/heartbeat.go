@@ -169,7 +169,7 @@ func NewHeartbeatManager(nodeID NodeId, healthTable *PeerHealthTable, cfg ClockC
 }
 
 // AddPeer registers a peer for clock tick exchange and liveness monitoring.
-func (hm *HeartbeatManager) AddPeer(nodeID NodeId, _ string) {
+func (hm *HeartbeatManager) AddPeer(nodeID NodeId) {
 	hm.mu.Lock()
 	defer hm.mu.Unlock()
 

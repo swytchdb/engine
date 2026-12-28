@@ -833,13 +833,12 @@ func (e *Engine) emitSnapshot(key string, verdicts map[string]pb.Verdict, eviden
 
 // Seed discovery with the decision before it leaves the local horizon.
 // All compacted keys share competition discovery, never value roots.
-func (e *Engine) verdictView(keys []string, snap *pb.SnapshotEffect, frontiers map[string]snapshotFrontier) *snapshotReadView {
+func (e *Engine) verdictView(keys []string, snap *pb.SnapshotEffect) *snapshotReadView {
 	if len(keys) == 0 {
 		return nil
 	}
 
 	view := newSnapshotReadView(e, context.Background())
-	maps.Copy(view.frontiers, frontiers)
 	view.verdicts = make(verdictMap, len(snap.GetTxnVerdicts()))
 
 	view.invisible = make(map[string]bool, len(snap.GetTxnVerdicts()))
@@ -858,12 +857,6 @@ func (e *Engine) verdictView(keys []string, snap *pb.SnapshotEffect, frontiers m
 	}
 
 	return view
-}
-
-func (e *Engine) verdictState(key string, deps []Tip, snap *pb.SnapshotEffect) *pb.ReducedEffect {
-	view := e.verdictView([]string{key}, snap, map[string]snapshotFrontier{key: {resolved: deps}})
-
-	return view.materializeVerdict(key)
 }
 
 func (v *snapshotReadView) materializeVerdict(key string) *pb.ReducedEffect {
@@ -891,7 +884,7 @@ func (v *snapshotReadView) materializeVerdict(key string) *pb.ReducedEffect {
 func (e *Engine) emitVerdict(key string, verdicts map[string]pb.Verdict, evidence *pb.BindEvidence, outstanding *pb.SubscriberSet, compact bool) error {
 	var view *snapshotReadView
 	if compact {
-		view = e.verdictView([]string{key}, &pb.SnapshotEffect{TxnVerdicts: verdicts, OutstandingSubscribers: outstanding}, nil)
+		view = e.verdictView([]string{key}, &pb.SnapshotEffect{TxnVerdicts: verdicts, OutstandingSubscribers: outstanding})
 	}
 
 	return e.publishVerdict(key, verdicts, evidence, outstanding, view, nil)

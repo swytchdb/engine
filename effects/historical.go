@@ -122,31 +122,3 @@ func appendHistoricalDeps(stack []Tip, key string, eff *pb.Effect) []Tip {
 
 	return stack
 }
-
-// historicalReadView applies the existing bind closure and fork choice to
-// selected historical frontiers, retaining live competition as evidence only.
-// The caller supplies the same fixed cut for every key. It must establish
-// completeness before exposing interactive reads;
-// this helper does not claim that currently available tips are complete.
-func (e *Engine) historicalReadView(ctx context.Context, keys []string, frontier func(string) ([]Tip, error), live *snapshotReadView) (*snapshotReadView, error) {
-	v := newSnapshotReadView(e, ctx)
-	v.historical = true
-
-	err := v.discoverWithEvidence(keys, func(key string) ([]Tip, error) {
-		if captured, ok := v.frontiers[key]; ok {
-			return captured.resolved, nil
-		}
-
-		tips, err := frontier(key)
-		if err == nil {
-			v.frontiers[key] = snapshotFrontier{resolved: tips}
-		}
-
-		return tips, err
-	}, live)
-	if err != nil {
-		return nil, err
-	}
-
-	return v, nil
-}

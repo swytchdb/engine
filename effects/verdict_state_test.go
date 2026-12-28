@@ -1,6 +1,7 @@
 package effects
 
 import (
+	"context"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -189,9 +190,25 @@ type inspectVerdictBatch struct {
 	checked bool
 }
 
+func (b *inspectVerdictBatch) stateAtBind(bind *pb.OffsetNotify) (*pb.ReducedEffect, error) {
+	key := logicalAddress("k")
+	view := newSnapshotReadView(b.engine, context.Background())
+	view.frontiers[key] = snapshotFrontier{resolved: []Tip{r(bind.GetOrigin())}}
+
+	if err := view.discover([]string{key}, view.capture); err != nil {
+		return nil, err
+	}
+
+	return view.materializeVerdict(key), nil
+}
+
 func (b *inspectVerdictBatch) ReplicateTransaction(bind *pb.OffsetNotify, body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
-	deps := []Tip{r(bind.GetOrigin())}
-	b.checked = b.engine.verdictState(logicalAddress("k"), deps, &pb.SnapshotEffect{}) == nil
+	state, err := b.stateAtBind(bind)
+	if err != nil {
+		return nil, err
+	}
+
+	b.checked = state == nil
 
 	return b.batchBroadcaster.ReplicateTransaction(bind, body, records, target)
 }
@@ -214,7 +231,11 @@ func TestStateBearingVerdictPendingBind(t *testing.T) {
 		t.Fatal("published partial state during an unrelated bind")
 	}
 
-	state := e.verdictState(logicalAddress("k"), []Tip{r(b.bind.GetOrigin())}, &pb.SnapshotEffect{})
+	state, err := b.stateAtBind(b.bind)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	if string(state.GetScalar().GetRaw()) != "after" {
 		t.Fatalf("resolved state=%v", state)
 	}

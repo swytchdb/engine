@@ -169,14 +169,11 @@ func (e *Engine) Durable() bool { return e.tier != nil }
 // Registered reports whether this participant already joined the roster.
 func (e *Engine) Registered() bool { return e.Durable() && e.tier.registered.Load() }
 
-func (e *Engine) Registration() (bool, error) { return e.Registered(), nil }
-
-func (e *Engine) MarkRegistered() error {
+// MarkRegistered records a durable participant's roster join for the next checkpoint.
+func (e *Engine) MarkRegistered() {
 	if e.Durable() {
 		e.tier.registered.Store(true)
 	}
-
-	return nil
 }
 
 // Retire prevents reuse of an explicitly relinquished identity and its graphs.

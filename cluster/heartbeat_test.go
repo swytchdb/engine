@@ -34,8 +34,8 @@ import (
 
 func TestHeartbeatObservationsSurviveBufferReuse(t *testing.T) {
 	hm := NewHeartbeatManager(1, NewPeerHealthTable(ClockConfig{}), ClockConfig{})
-	hm.AddPeer(2, "local")
-	hm.AddPeer(3, "local")
+	hm.AddPeer(2)
+	hm.AddPeer(3)
 
 	var packets [][]byte
 
@@ -90,7 +90,7 @@ func TestHeartbeatObservationsSurviveBufferReuse(t *testing.T) {
 
 func TestHeartbeatConcurrentObservationAndSend(t *testing.T) {
 	hm := NewHeartbeatManager(1, NewPeerHealthTable(ClockConfig{}), ClockConfig{})
-	hm.AddPeer(2, "local")
+	hm.AddPeer(2)
 	hm.sendFunc = func(_ NodeId, packet []byte) error {
 		_, err := ParseClockTick(packet)
 		if err != nil {
@@ -211,8 +211,8 @@ func TestTickMarksSymmetric(t *testing.T) {
 	hmA := NewHeartbeatManager(1, healthA, ClockConfig{})
 	hmB := NewHeartbeatManager(2, healthB, ClockConfig{})
 
-	hmA.AddPeer(2, "local")
-	hmB.AddPeer(1, "local")
+	hmA.AddPeer(2)
+	hmB.AddPeer(1)
 
 	// A's tick arrives at B (through the wire format)
 	tickA, err := ParseClockTick(MarshalClockTick(&ClockTick{
@@ -271,8 +271,8 @@ func TestTickExchangeMeasuresRTT(t *testing.T) {
 	hmA := NewHeartbeatManager(1, healthA, ClockConfig{})
 	hmB := NewHeartbeatManager(2, healthB, ClockConfig{})
 
-	hmA.AddPeer(2, "local")
-	hmB.AddPeer(1, "local")
+	hmA.AddPeer(2)
+	hmB.AddPeer(1)
 
 	deliver := func(to *HeartbeatManager) func(NodeId, []byte) error {
 		return func(_ NodeId, data []byte) error {
@@ -422,7 +422,7 @@ func TestAdaptiveLivenessTimeout(t *testing.T) {
 func TestJumpFlaggedTickResetsOffsets(t *testing.T) {
 	health := NewPeerHealthTable(ClockConfig{})
 	hm := NewHeartbeatManager(1, health, ClockConfig{})
-	hm.AddPeer(2, "local")
+	hm.AddPeer(2)
 
 	now := time.Now()
 	hm.ProcessInboundTick(2, &ClockTick{NodeID: 2, Seq: 1, WallClock: now.UnixNano()})

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,12 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/keytrie"
 )
+
+func (e *Engine) installIngestedTips(key string, arrivals ...Tip) {
+	if _, _, err := e.installIngestedTipsWithOwnership(key, false, arrivals...); err != nil {
+		slog.Warn("frontier closure incomplete; retaining unresolved tips", "key", key, "error", err)
+	}
+}
 
 func TestClosureDeepReplay(t *testing.T) {
 	e := newSnapshotEngine(nil)

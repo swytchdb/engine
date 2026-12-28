@@ -1530,15 +1530,6 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 	return result, len(d.topoOrder), nil
 }
 
-// walkBindEvidence follows the same common-snapshot boundary as reconstruction.
-// Cross-key projections participate in boundary selection alongside indexed tips.
-// A nil visitor requests just the graph for conflict heads.
-func (e *Engine) walkBindEvidence(key string, tips []Tip, visit func(Tip, *pb.Effect)) error {
-	_, err := e.walkBindEvidenceAt(key, tips, visit)
-
-	return err
-}
-
 // Ingestion owns hydration. Readers may retry missing records, but certification
 // uses this same resident selection without fetching any additional history.
 func (d *dag) bindEvidence(tips []Tip) (evidenceGraph, error) {
@@ -1573,6 +1564,9 @@ func (d *dag) bindEvidence(tips []Tip) (evidenceGraph, error) {
 	return nodes, err
 }
 
+// walkBindEvidenceAt follows the same common-snapshot boundary as reconstruction.
+// Cross-key projections participate in boundary selection alongside indexed tips.
+// A nil visitor requests just the graph for conflict heads.
 func (e *Engine) walkBindEvidenceAt(key string, tips []Tip, visit func(Tip, *pb.Effect)) (evidenceGraph, error) {
 	d := newDag(e, key, "")
 	failed := make(map[Tip]error)

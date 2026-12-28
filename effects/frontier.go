@@ -18,15 +18,7 @@ import (
 
 var frontierClosureWalk = pprof.Labels("engine_walk", "frontier_closure")
 
-// installIngestedTips reconciles the incoming and existing causal regions.
-// Closure discovers graph relationships, not values: snapshots have the same
-// dependency semantics as any other vertex here.
-func (e *Engine) installIngestedTips(key string, arrivals ...Tip) {
-	if _, _, err := e.installIngestedTipsWithOwnership(key, false, arrivals...); err != nil {
-		slog.Warn("frontier closure incomplete; retaining unresolved tips", "key", key, "error", err)
-	}
-}
-
+// Closure treats snapshots like other vertices when tracing dependencies.
 // Ordinary receipt can publish unresolved evidence. The returned frontier is
 // the one validated at publication, even when the arrival was a duplicate.
 func (e *Engine) installIngestedTipsWithOwnership(key string, subscribed bool, arrivals ...Tip) ([]Tip, bool, error) {

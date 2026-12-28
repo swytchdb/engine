@@ -43,9 +43,9 @@ func TestHeartbeatMixedVersionRollout(t *testing.T) {
 	legacyHealth := NewPeerHealthTable(ClockConfig{})
 	legacy := NewHeartbeatManager(2, legacyHealth, ClockConfig{})
 
-	hm.AddPeer(2, "")
-	hm.AddPeer(3, "")
-	legacy.AddPeer(1, "")
+	hm.AddPeer(2)
+	hm.AddPeer(3)
+	legacy.AddPeer(1)
 
 	// A real v1 packet, constructed without the upgraded marshaler.
 	v1 := make([]byte, 36)
@@ -132,7 +132,7 @@ func TestHeartbeatMixedVersionRollout(t *testing.T) {
 	}
 
 	hm.RemovePeer(2)
-	hm.AddPeer(2, "")
+	hm.AddPeer(2)
 
 	if health.Get(2).tickVersion.Load() != 0 {
 		t.Fatal("removed peer retained wire version")

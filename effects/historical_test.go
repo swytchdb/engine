@@ -52,8 +52,6 @@ func historicalTestWrite(t *testing.T, e *Engine, values map[string]string, tran
 }
 
 // For one domain the cut is exact and does not need cross-clock assumptions.
-// This deliberately exercises the selector and existing reconstruction before
-// wiring the new snapshot policy into client-facing Context reads.
 func historicalTestRead(t *testing.T, e *Engine, at time.Time, keys ...string) []*pb.ReducedEffect {
 	t.Helper()
 
@@ -62,17 +60,27 @@ func historicalTestRead(t *testing.T, e *Engine, at time.Time, keys ...string) [
 	}
 
 	ctx := context.Background()
-	frontier := func(key string) ([]Tip, error) {
-		return e.historicalFrontier(ctx, key, e.index.ContainsInternal(key).Tips(), func(_ Tip, eff *pb.Effect) (bool, error) {
+	v := newSnapshotReadView(e, ctx)
+	v.historical = true
+
+	err := v.discover(keys, func(key string) ([]Tip, error) {
+		if captured, ok := v.frontiers[key]; ok {
+			return captured.resolved, nil
+		}
+
+		tips, err := e.historicalFrontier(ctx, key, e.index.ContainsInternal(key).Tips(), func(_ Tip, eff *pb.Effect) (bool, error) {
 			if eff.GetNodeId() != uint64(e.NodeID()) {
 				return false, fmt.Errorf("test cut has no foreign clock mapping")
 			}
 
 			return !eff.GetHlc().AsTime().After(at), nil
 		})
-	}
+		if err == nil {
+			v.frontiers[key] = snapshotFrontier{resolved: tips}
+		}
 
-	v, err := e.historicalReadView(ctx, keys, frontier, nil)
+		return tips, err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

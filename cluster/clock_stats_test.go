@@ -285,7 +285,7 @@ func TestLivenessTimeoutFormula(t *testing.T) {
 func TestAdjustInterval(t *testing.T) {
 	health := NewPeerHealthTable(ClockConfig{})
 	hm := NewHeartbeatManager(1, health, ClockConfig{})
-	hm.AddPeer(2, "local")
+	hm.AddPeer(2)
 
 	// No primed stats: no adjustment even at the window boundary.
 	for range intervalAdjustEvery {
