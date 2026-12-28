@@ -185,6 +185,7 @@ func (e *Engine) notifyKeyChanged(key string) {
 	Hooks.OnKeyChanged.Run(func(cb func(*Engine, string)) {
 		cb(e, wireKey(key))
 	})
+
 	if hook := e.keyChanged.Load(); hook != nil {
 		(*hook)(wireKey(key))
 	}

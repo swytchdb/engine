@@ -34,7 +34,8 @@ func BenchmarkDAGPrepare(b *testing.B) {
 	for _, width := range []int{1, 4} {
 		for _, depth := range []int{16, 256} {
 			b.Run(fmt.Sprintf("width=%d/depth=%d", width, depth), func(b *testing.B) {
-				e := newEngine(EngineConfig{})
+				e := newEngineBase()
+				e.configure(EngineConfig{})
 
 				b.Cleanup(func() {
 					if err := e.Close(); err != nil {

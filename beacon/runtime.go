@@ -34,6 +34,7 @@ import (
 	"github.com/swytchdb/engine/cluster"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/modules/cloud"
 )
 
 // RuntimeConfig describes what a swytch process needs to join a
@@ -167,7 +168,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		log = slog.Default()
 	}
 
-	engine, err := effects.OpenEngine(ctx, effects.EngineConfig{
+	engineCfg := effects.EngineConfig{
 		DataDir:            cfg.DataDir,
 		ForceStart:         cfg.ForceStart,
 		NodeID:             pb.NewNodeID(),
@@ -177,23 +178,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		MemoryLimit:        cfg.MemoryLimit,
 		MemoryLimitPercent: cfg.MemoryLimitPercent,
 		CompressValues:     cfg.CompressValues,
-	})
-	if err != nil {
-		return nil, err
 	}
-
-	log.Info("effects engine initialized", "node_id", engine.NodeID())
-
-	// Startup transfers each resource to rt as it is acquired. Failed startup
-	// uses the same teardown order as normal shutdown, including safety watchers.
-	rt := &Runtime{Engine: engine}
-
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, rt.Stop())
-		}
-	}()
-
 	// The connection secret is derive-and-drop: everything needed later comes
 	// from these two derivations, and no config copy retains the master.
 	passphrase := cfg.ClusterPassphrase
@@ -208,13 +193,32 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 
 		passphrase = cluster.DeriveClusterPassphrase(cfg.ConnectionSecret)
 
-		rt.CloudSync, err = cluster.NewCloudSync(engine, cfg.ConnectionSecret)
-		if err != nil {
-			return nil, err
-		}
-
+		engineCfg.Modules = []any{cloud.Config{ConnectionSecret: cfg.ConnectionSecret, Version: cluster.Version}}
 		cfg.ConnectionSecret = ""
 	}
+
+	if passphrase != "" && cfg.ClusterPort == 0 {
+		return nil, fmt.Errorf("cluster mode requires a non-zero ClusterPort")
+	}
+
+	engine, err := effects.OpenEngine(ctx, engineCfg)
+	engineCfg.Modules = nil
+
+	if err != nil {
+		return nil, err
+	}
+
+	log.Info("effects engine initialized", "node_id", engine.NodeID())
+
+	// Startup transfers each resource to rt as it is acquired. Failed startup
+	// uses the same teardown order as normal shutdown, including safety watchers.
+	rt := &Runtime{Engine: engine, CloudSync: cloud.ForEngine(engine)}
+
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, rt.Stop())
+		}
+	}()
 
 	// Embedder seams go in before anything can emit or arrive, so their
 	// installation can never race a live goroutine.
@@ -240,10 +244,6 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		log.Debug("no cluster passphrase, running single-node")
 
 		return rt, nil
-	}
-
-	if cfg.ClusterPort == 0 {
-		return nil, fmt.Errorf("cluster mode requires a non-zero ClusterPort")
 	}
 
 	// Figure out what address we tell peers to dial us on. Auto-detect
@@ -300,19 +300,6 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 
 	if err := pm.Start(peerCtx); err != nil {
 		return nil, fmt.Errorf("failed to start peer manager: %w", err)
-	}
-
-	if rt.CloudSync != nil {
-		if err := rt.CloudSync.Start(); err != nil {
-			return nil, err
-		}
-		// Recursive dep fetches now race the CDN against peers, so effects no
-		// live peer holds are recoverable from cloud durability.
-		pm.SetCDNFetcher(rt.CloudSync)
-		// Read-miss backstop: a key evicted from every live peer may still live
-		// in Cloud. The engine asks Cloud for its frontier and rehydrates before
-		// treating the read as a miss (tiered storage).
-		engine.SetCloudReader(rt.CloudSync)
 	}
 
 	if cfg.CDNFetcher != nil {
@@ -405,10 +392,7 @@ func (r *Runtime) stop(leave bool) error {
 	}
 
 	disconnect := func() {
-		if r.CloudSync != nil {
-			r.CloudSync.Stop()
-			r.CloudSync = nil
-		}
+		r.CloudSync = nil
 
 		if r.PeerManager != nil {
 			r.PeerManager.Stop()

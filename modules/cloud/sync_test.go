@@ -32,7 +32,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	dp "github.com/swytchdb/engine/cluster/proto/dataplane"
@@ -57,85 +57,45 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-// TestStopWaitsForInflightEnqueue pins the shutdown boundary: Stop must not
-// observe an empty outbox and cancel the sender while a synchronous local-mint
-// callback is already in flight but has not enqueued its effect yet.
+// Pause a publication after admission, while the outbox still looks empty.
 func TestStopWaitsForInflightEnqueue(t *testing.T) {
-	engine := effects.NewEngine(effects.EngineConfig{NodeID: 1})
-	defer func() {
-		if err := engine.Close(); err != nil {
-			t.Fatalf("close engine: %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		e := effects.NewEngine(effects.EngineConfig{})
+		cs := &CloudSync{engine: e, wake: make(chan struct{}, 1)}
+		attachTestClient(t, cs)
+
+		tip := effects.Tip{7, 42}
+
+		eff := cloudTestWrite("shutdown-key", "value")
+		if err := e.EffectCache().Put(tip, eff); err != nil {
+			t.Fatal(err)
 		}
-	}()
 
-	cs := &CloudSync{
-		engine:      engine,
-		keyNameKey:  DeriveKeyNameKey("shutdown-test-secret"),
-		pending:     make(map[effects.Tip]pendingUpload),
-		pendingKeys: make(map[string]*pendingKeyEntry),
-		wake:        make(chan struct{}, 1),
-	}
+		if !cs.beginPublication() {
+			t.Fatal("publication rejected before shutdown")
+		}
 
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	enqueued := make(chan effects.Tip, 1)
+		closed := make(chan error, 1)
+		go func() { closed <- e.Close() }()
 
-	engine.SetOnLocalEffect(func(tip effects.Tip, eff *pb.Effect) {
-		close(entered)
-		<-release
+		synctest.Wait()
+
+		if ForEngine(e) != nil || len(closed) != 0 || cs.beginPublication() {
+			t.Fatal("drain should reject new publications and wait for admitted ones")
+		}
+
 		cs.handleLocalEffect(tip, eff)
+		cs.publishers.Done()
+		synctest.Wait()
 
-		enqueued <- tip
-	})
-
-	emitDone := make(chan error, 1)
-
-	go func() {
-		ctx := engine.NewContext()
-		if err := ctx.Emit(&pb.Effect{
-			Key: []byte("shutdown-key"),
-			Kind: &pb.Effect_Data{Data: &pb.DataEffect{
-				Op:    pb.EffectOp_INSERT_OP,
-				Value: &pb.DataEffect_Raw{Raw: []byte("value")},
-			}},
-		}); err != nil {
-			emitDone <- err
-
-			return
+		if len(closed) != 0 || !cs.retire(tip) {
+			t.Fatal("drain did not wait for acknowledgement")
 		}
 
-		emitDone <- ctx.Flush()
-	}()
-
-	<-entered
-
-	stopped := make(chan struct{})
-
-	go func() {
-		cs.Stop()
-		close(stopped)
-	}()
-
-	select {
-	case <-stopped:
-		t.Fatal("Stop returned while a local-effect callback was still in flight")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	close(release)
-
-	tip := <-enqueued
-	cs.retire(tip) // stand in for the cloud ack so the drain can complete
-
-	if err := <-emitDone; err != nil {
-		t.Fatalf("emit: %v", err)
-	}
-
-	select {
-	case <-stopped:
-	case <-time.After(time.Second):
-		t.Fatal("Stop did not finish after the in-flight enqueue drained")
-	}
+		if err := <-closed; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // filterFrame builds the bloom wire bytes a KeyFilter frame carries over the
@@ -1194,8 +1154,6 @@ func TestTipGenSetRotation(t *testing.T) {
 }
 
 func TestCloudOutboxPublishesOnlyBoundProjections(t *testing.T) {
-	effects.Hooks.Reset()
-	t.Cleanup(effects.Hooks.Reset)
 	engine := effects.NewEngine(effects.EngineConfig{NodeID: 1})
 	defer func() {
 		if err := engine.Close(); err != nil {
@@ -1211,7 +1169,7 @@ func TestCloudOutboxPublishesOnlyBoundProjections(t *testing.T) {
 
 	cs := &CloudSync{engine: engine, keyNameKey: DeriveKeyNameKey("bind-outbox"), wake: make(chan struct{}, 1)}
 
-	Module{engine: cs}.Register()
+	attachTestClient(t, cs)
 
 	for _, commit := range []bool{false, true} {
 		tx := engine.NewContext()
@@ -1307,10 +1265,8 @@ func TestCloudCannotReadPrivateWrites(t *testing.T) {
 	}
 	e.SetCloudReader(cs)
 
-	e.SetOnLocalEffect(cs.handleLocalEffect)
+	attachTestClient(t, cs)
 	defer func() {
-		e.SetOnLocalEffect(nil)
-
 		for tip := range cs.pending {
 			cs.retire(tip)
 		}

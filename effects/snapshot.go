@@ -2352,36 +2352,53 @@ func (e *Engine) getEffect(key string, offset Tip) (*pb.Effect, error) {
 }
 
 func (e *Engine) getEffectWithPins(key string, offset Tip, pins *[]Tip) (*pb.Effect, error) {
-	if eff := e.effectCache.getWithPins(offset, pins); eff != nil {
-		return eff, nil
+	if eff, err := e.localFrontierRecord(key, offset, pins); eff != nil || err != nil {
+		return eff, err
 	}
 
-	// Not in cache — try to fetch from remote
-	if e.broadcaster == nil {
-		return nil, fmt.Errorf("getEffect: offset %d not cached and no broadcaster", offset)
+	eff, err := e.fetchEffect(key, offset, e.fetchHint(key))
+	if err != nil {
+		return nil, fmt.Errorf("getEffect: offset %v fetch failed: %w", offset, err)
 	}
 
-	fetchedData, fetchErr := e.broadcaster.FetchFromAnyForKey(key, toPbRef(offset), e.fetchHint(key))
-	if fetchErr != nil {
-		return nil, fmt.Errorf("getEffect: offset %d fetch failed: %w", offset, fetchErr)
+	if err := e.putIngested(offset, eff, pins); err != nil {
+		return nil, fmt.Errorf("getEffect: failed to store fetched offset %v: %w", offset, err)
 	}
 
-	if storeErr := e.storeWireData(offset, fetchedData, pins); storeErr != nil {
-		return nil, fmt.Errorf("getEffect: failed to store fetched offset %d: %w", offset, storeErr)
-	}
-	// storeWireData puts it in effectCache; try again
 	if e.effectCache != nil {
 		if cached, ok := e.effectCache.Get(offset); ok {
 			return cached, nil
 		}
 	}
-	// Fallback: parse wire data directly
-	eff, parseErr := parseWireEffect(fetchedData)
-	if parseErr != nil {
-		return nil, fmt.Errorf("getEffect: offset %d parse failed: %w", offset, parseErr)
-	}
 
 	return eff, nil
+}
+
+// Keep the existing source preference. Consult the filter at most once,
+// including on standalone engines without a peer transport.
+func (e *Engine) fetchEffect(key string, tip Tip, hint FetchHint) (*pb.Effect, error) {
+	if hint == PreferCDN || e.broadcaster == nil {
+		if eff := Hooks.ApplyGetEffect(e, key, tip); eff != nil {
+			return eff, nil
+		}
+
+		if e.broadcaster == nil {
+			return nil, fmt.Errorf("no provider supplied effect %v", tip)
+		}
+	}
+
+	data, err := e.broadcaster.FetchFromAnyForKey(key, toPbRef(tip), hint)
+	if err == nil {
+		return parseWireEffect(data)
+	}
+
+	if hint == PreferPeers {
+		if eff := Hooks.ApplyGetEffect(e, key, tip); eff != nil {
+			return eff, nil
+		}
+	}
+
+	return nil, err
 }
 
 // parseWireEffect parses an effect from wire format bytes:

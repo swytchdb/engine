@@ -44,6 +44,10 @@ type KeyRangeRule struct {
 
 // EngineConfig holds configuration for creating an Engine.
 type EngineConfig struct {
+	// Modules holds module-specific configuration values for ModInit.
+	// The engine does not retain them after startup.
+	Modules []any
+
 	// DataDir enables a disk tier for retained per-key history. Empty keeps memory-only behavior.
 	DataDir string
 	// ForceStart skips only the clean shutdown check for an existing participant.

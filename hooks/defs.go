@@ -51,5 +51,6 @@ func (f *Filter[T]) Apply[R any](initial R, invoke func(T, R) R) R {
 func (f *Filter[T]) Reset() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
 	f.callbacks = nil
 }

@@ -335,6 +335,12 @@ func (e *Engine) downloadAncestry(load *ancestryLoad, key string, root Tip, pins
 		return nil, nil
 	}
 
+	if err != nil && load.ctx.Err() == nil && !have(root) {
+		if eff := Hooks.ApplyGetEffect(e, key, root); eff != nil {
+			return nil, e.putIngested(root, eff, pins)
+		}
+	}
+
 	return missing, err
 }
 

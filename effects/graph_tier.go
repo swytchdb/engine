@@ -142,7 +142,6 @@ func (e *Engine) openGraphTier(ctx context.Context, dir string, forceStart bool)
 	e.effectCache.loadGraph = e.loadColdGraph
 	e.index.SetFrontierObserver(e.observeStorageFrontier)
 	e.setStoragePeerSource(e.broadcaster)
-	e.startMemoryGovernor(e.memTarget)
 
 	return nil
 }
@@ -744,7 +743,7 @@ func (e *Engine) syncKey(key string) (graphStatus, error) {
 		status, err := e.persistKeyStatus(context.Background(), key, true)
 
 		var gap *graphGap
-		if err == nil || e.broadcaster == nil || !errors.As(err, &gap) || slices.Contains(pins, gap.missing) {
+		if err == nil || !errors.As(err, &gap) || slices.Contains(pins, gap.missing) {
 			return status, err
 		}
 

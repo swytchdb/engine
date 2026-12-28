@@ -12,7 +12,9 @@ func TestReset(t *testing.T) {
 	filter.Add(10, "b")
 
 	var order []string
+
 	filter.Run(func(s string) { order = append(order, s) })
+
 	if !slices.Equal(order, []string{"a", "b", "c"}) {
 		t.Fatal(order)
 	}
@@ -23,12 +25,16 @@ func TestReset(t *testing.T) {
 	if got := apply(); got != "initialabc" {
 		t.Fatal(got)
 	}
+
 	filter.Reset()
 	filter.Run(func(string) { t.Fatal("invoked a cleared handler") })
+
 	if got := apply(); got != "initial" {
 		t.Fatal(got)
 	}
+
 	filter.Add(5, "d")
+
 	if got := apply(); got != "initiald" {
 		t.Fatal(got)
 	}

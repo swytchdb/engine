@@ -143,8 +143,10 @@ type CloudSync struct {
 	folder       string // opaque CDN path segment, CloudFolder(authKey)
 	httpClient   *http.Client
 
-	mu      sync.Mutex
-	pending map[effects.Tip]pendingUpload
+	mu         sync.Mutex
+	stopping   bool
+	publishers sync.WaitGroup
+	pending    map[effects.Tip]pendingUpload
 	// pendingKeys indexes pending by canonical key address, so CloudTips can answer a
 	// read-miss from the outbox: an evicted-before-ack key has no index tips
 	// and no cloud tips, but its effects sit refcount-pinned in the pool — the
@@ -256,14 +258,17 @@ func New(engine *effects.Engine, connectionSecret, version string) (*CloudSync, 
 	cs.client = dp.NewDataPlaneClient(conn)
 	cs.streamConn = streamConn
 	cs.streamClient = dp.NewDataPlaneClient(streamConn)
+	cs.ctx, cs.cancel = context.WithCancel(context.Background())
 
 	return cs, nil
 }
 
-// Start installs the engine's OnLocalEffect hook and launches the upload loop.
+// Start launches workers only after the durable node identity is known.
+// Direct callers of New also use the global hooks.
 func (cs *CloudSync) Start() error {
-	cs.ctx, cs.cancel = context.WithCancel(context.Background())
-	cs.engine.SetOnLocalEffect(cs.handleLocalEffect)
+	if current, _ := clients.LoadOrStore(cs.engine, cs); current != cs {
+		return fmt.Errorf("cloud: engine already has a client")
+	}
 
 	cs.wg.Add(3)
 	go cs.run()
@@ -294,6 +299,21 @@ func (cs *CloudSync) progressLoop() {
 	}
 }
 
+// A publisher can have looked up cs just before Stop removed it.
+// Order admission against closing the outbox, never against other uploads.
+func (cs *CloudSync) beginPublication() bool {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+
+	if cs.stopping {
+		return false
+	}
+
+	cs.publishers.Add(1)
+
+	return true
+}
+
 // Stop drains the outbox, then halts the upload loop. Graceful shutdown must
 // not look like a crash to the cloud — the beacon's departure REMOVE is
 // typically the last thing enqueued and peers may already be gone, so cloud is
@@ -303,10 +323,11 @@ func (cs *CloudSync) progressLoop() {
 // from, so an abandoned tail is lost — run 2841213 abandoned 217 effects this
 // way and every key in them missed forever).
 func (cs *CloudSync) Stop() {
-	// Detach first, waiting for any callback already inside handleLocalEffect.
-	// Once this returns, pending is a closed producer set and an empty outbox
-	// cannot race with a late enqueue while the sender is being cancelled.
-	cs.engine.SetOnLocalEffect(nil)
+	cs.mu.Lock()
+	cs.stopping = true
+	cs.mu.Unlock()
+	clients.CompareAndDelete(cs.engine, cs)
+	cs.publishers.Wait()
 	cs.waitDrained(cloudDrainTimeout)
 
 	if cs.cancel != nil {

@@ -12,6 +12,13 @@ type EffectFilter func(engine *Engine, key string, tip Tip, current *pb.Effect) 
 // EngineHooks are shared by all engines. Register handlers before starting
 // engines. Each handler receives the engine executing the hook.
 type EngineHooks struct {
+	// ModInit filters configuration before the engine applies it. ModStart
+	// runs after durable identity recovery. Drain follows final publication,
+	// before transport and storage close. It also cleans up failed opens.
+	ModInit  hooks.Filter[func(*Engine, EngineConfig) (EngineConfig, error)]
+	ModStart hooks.Filter[func(*Engine) error]
+	Drain    hooks.Filter[func(*Engine)]
+
 	GetEffect            hooks.Filter[EffectFilter]
 	OnKeyAdded           hooks.Filter[func(engine *Engine, key string)]
 	OnKeyDeleted         hooks.Filter[func(engine *Engine, key string)]

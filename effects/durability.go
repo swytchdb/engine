@@ -74,20 +74,48 @@ func NewEngine(cfg EngineConfig) *Engine {
 // A data directory owns one identity. Restore its subscriptions and reserve
 // effect IDs before any peer can send traffic to the new process.
 func OpenEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
-	if cfg.ForceStart && cfg.DataDir == "" {
-		return nil, fmt.Errorf("%w: force-start requires a data directory", errIncompleteParticipant)
-	}
+	e := newEngineBase()
 
-	e := newEngine(cfg)
-	if cfg.DataDir == "" {
-		e.startMemoryGovernor(e.memTarget)
+	var err error
 
-		return e, nil
-	}
+	cfg = Hooks.ModInit.Apply(cfg, func(init func(*Engine, EngineConfig) (EngineConfig, error), current EngineConfig) EngineConfig {
+		if err != nil {
+			return current
+		}
 
-	if err := e.openGraphTier(ctx, cfg.DataDir, cfg.ForceStart); err != nil {
+		next, initErr := init(e, current)
+		err = initErr
+
+		return next
+	})
+
+	if err != nil {
 		return nil, errors.Join(err, e.Close())
 	}
+
+	if cfg.ForceStart && cfg.DataDir == "" {
+		return nil, errors.Join(fmt.Errorf("%w: force-start requires a data directory", errIncompleteParticipant), e.Close())
+	}
+
+	e.configure(cfg)
+
+	if cfg.DataDir != "" {
+		if err := e.openGraphTier(ctx, cfg.DataDir, cfg.ForceStart); err != nil {
+			return nil, errors.Join(err, e.Close())
+		}
+	}
+
+	Hooks.ModStart.Run(func(start func(*Engine) error) {
+		if err == nil {
+			err = start(e)
+		}
+	})
+
+	if err != nil {
+		return nil, errors.Join(err, e.Close())
+	}
+
+	e.startMemoryGovernor(e.memTarget)
 
 	return e, nil
 }

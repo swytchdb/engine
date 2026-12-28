@@ -88,6 +88,7 @@ func (e *Engine) notifyKeyAdded(key string) {
 	Hooks.OnKeyAdded.Run(func(cb func(*Engine, string)) {
 		cb(e, wireKey(key))
 	})
+
 	if e.OnKeyDataAdded != nil {
 		e.OnKeyDataAdded(wireKey(key))
 	}
@@ -97,6 +98,7 @@ func (e *Engine) notifyKeyDeleted(key string) {
 	Hooks.OnKeyDeleted.Run(func(cb func(*Engine, string)) {
 		cb(e, wireKey(key))
 	})
+
 	if e.OnKeyDeleted != nil {
 		e.OnKeyDeleted(wireKey(key))
 	}
@@ -349,22 +351,24 @@ func (sm *safetyMap) modeForKey(key string) SafetyMode {
 	return sm.defaultMode
 }
 
-// newEngine initializes in-memory structures. OpenEngine owns startup/recovery.
-func newEngine(cfg EngineConfig) *Engine {
-	e := &Engine{
+func newEngineBase() *Engine {
+	return &Engine{
 		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       cfg.Broadcaster,
 		nodeID:            pb.NewNodeID(),
-		capabilities:      slices.Clone(cfg.Capabilities),
-		location:          slices.Clone(cfg.Location),
 		clock:             crdt.NewHLC(),
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[keytrie.EffectRef, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 		effectCache:       newVertexPool(),
-
-		compressValues: cfg.CompressValues,
 	}
+}
+
+func (e *Engine) configure(cfg EngineConfig) {
+	e.broadcaster = cfg.Broadcaster
+	e.capabilities = slices.Clone(cfg.Capabilities)
+	e.location = slices.Clone(cfg.Location)
+
+	e.compressValues = cfg.CompressValues
 	if e.location == nil {
 		e.location = []string{"earth"}
 	}
@@ -403,8 +407,6 @@ func newEngine(cfg EngineConfig) *Engine {
 	if cfg.Broadcaster != nil {
 		e.horizon = newHorizonSet(e)
 	}
-
-	return e
 }
 
 func (e *Engine) NodeID() pb.NodeID {
@@ -1064,6 +1066,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 		Hooks.OnEphemeralSubscribe.Run(func(cb func(*Engine, uint64, []byte, bool)) {
 			cb(e, notify.GetOrigin().GetNodeId(), eff.GetKey(), sub.GetUnsubscribe())
 		})
+
 		if e.OnEphemeralSubscribe != nil {
 			e.OnEphemeralSubscribe(notify.GetOrigin().GetNodeId(), eff.GetKey(), sub.GetUnsubscribe())
 		}
@@ -1078,6 +1081,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string) ([]*pb
 		Hooks.OnPubSub.Run(func(cb func(*Engine, []byte, []byte)) {
 			cb(e, msg.GetChannel(), msg.GetPayload())
 		})
+
 		if e.OnPubSubMessage != nil {
 			e.OnPubSubMessage(msg.GetChannel(), msg.GetPayload())
 		}
@@ -1450,16 +1454,7 @@ func (e *Engine) frontierRoot(key string, tip Tip, pins *[]Tip) (*pb.Effect, err
 		return eff, err
 	}
 
-	if e.broadcaster == nil {
-		return nil, ErrEffectNotFound
-	}
-
-	data, err := e.broadcaster.FetchFromAnyForKey(key, toPbRef(tip), PreferPeers)
-	if err != nil {
-		return nil, err
-	}
-
-	eff, err := parseWireEffect(data)
+	eff, err := e.fetchEffect(key, tip, PreferPeers)
 	if err != nil {
 		return nil, err
 	}
@@ -1906,6 +1901,8 @@ func (e *Engine) CloseWithDisconnect(disconnect func()) error {
 			err = e.SyncStorage()
 		}
 	}
+
+	Hooks.Drain.Run(func(drain func(*Engine)) { drain(e) })
 
 	if disconnect != nil {
 		disconnect()
