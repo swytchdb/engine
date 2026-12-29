@@ -165,7 +165,7 @@ func TestPredicateDisjointBindDoesNotRequirePriorityVerdict(t *testing.T) {
 
 				var binds [2]*pb.Effect
 				for i, n := range ns {
-					binds[i], _ = es[i].effectCache.Get(r(n.GetOrigin()))
+					binds[i], _ = es[i].effectCache.residentEffect(r(n.GetOrigin()))
 				}
 
 				strong := 0

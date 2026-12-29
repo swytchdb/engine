@@ -24,7 +24,6 @@
 package effects
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -46,7 +45,7 @@ func TestNormalizeCloudTipCandidatesDropsMissingStaleMarker(t *testing.T) {
 			return realEff, nil
 		}
 
-		return nil, fmt.Errorf("fetch %v: %w", tip, ErrCDNBlobMissing)
+		return nil, nil
 	})
 	if err != nil {
 		t.Fatalf("normalize candidates: %v", err)
@@ -76,7 +75,7 @@ func TestNormalizeCloudTipCandidatesDropsMarkerCoveredByLocalAncestry(t *testing
 			return localEff, nil
 		}
 
-		return nil, fmt.Errorf("fetch %v: %w", tip, ErrCDNBlobMissing)
+		return nil, nil
 	})
 	if err != nil {
 		t.Fatalf("normalize candidates: %v", err)
@@ -91,24 +90,17 @@ func TestNormalizeCloudTipCandidatesDropsMarkerCoveredByLocalAncestry(t *testing
 	}
 }
 
-// holedFetchBroadcaster answers every fetch with the CDN-404 sentinel: any
-// offset not already in the engine's cache is a provable durable hole.
+var errTestProviderMiss = errors.New("provider has no record")
+
 type holedFetchBroadcaster struct {
 	mockBroadcaster
 }
 
-func (b *holedFetchBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
-	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
-) error {
-	return fetchTestRecord(ctx, b, key, root, receive)
+func (b *holedFetchBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
+	return nil, fmt.Errorf("cdn fetch %v: %w", r(ref), errTestProviderMiss)
 }
 
-func (b *holedFetchBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
-	return nil, fmt.Errorf("cdn fetch %v: %w", r(ref), ErrCDNBlobMissing)
-}
-
-// Cloud ingestion retains unresolved tips without minting a replacement value
-// or discarding existing local history. Reconstruction reports missing data.
+// Strict discovery leaves the installed frontier intact on failure.
 func TestInstallCloudTipsNeverMints(t *testing.T) {
 	e := newTxnTestEngine(&holedFetchBroadcaster{})
 	defer func() { _ = e.Close() }()
@@ -128,8 +120,8 @@ func TestInstallCloudTipsNeverMints(t *testing.T) {
 	holedTip := Tip{12345, 7}
 
 	err := e.InstallCloudTips("k", []Tip{holedTip}, nil)
-	if err != nil {
-		t.Fatalf("install over holed frontier: %v", err)
+	if !errors.Is(err, ErrEffectNotFound) {
+		t.Fatalf("expected missing tip: %v", err)
 	}
 
 	if e.nextOff.Load() != beforeOffset {
@@ -137,23 +129,12 @@ func TestInstallCloudTipsNeverMints(t *testing.T) {
 	}
 
 	after := e.index.Contains("k").Tips()
-	if len(after) != len(before)+1 || !slices.Contains(after, holedTip) {
-		t.Fatalf("frontier = %v, want local tips %v plus %v", after, before, holedTip)
-	}
-
-	for _, tip := range before {
-		if !slices.Contains(after, tip) {
-			t.Fatalf("lost local tip %v from %v", tip, after)
-		}
-	}
-
-	if _, _, _, err := e.GetSnapshot("k"); !errors.Is(err, errEffectNotResident) {
-		t.Fatalf("reconstruction must report the unavailable branch, got %v", err)
+	if !slices.Equal(after, before) {
+		t.Fatalf("frontier changed: %v to %v", before, after)
 	}
 }
 
-// A readable sibling cannot justify dropping an unavailable branch from the
-// closure frontier. Value reconstruction must see both.
+// A failed acquisition must not publish the readable subset.
 func TestInstallCloudTipsPreservesAllSiblings(t *testing.T) {
 	e := newTxnTestEngine(&holedFetchBroadcaster{})
 	defer func() { _ = e.Close() }()
@@ -177,20 +158,7 @@ func TestInstallCloudTipsPreservesAllSiblings(t *testing.T) {
 	sidecar := []CloudEffect{{Tip: readableTip, Eff: readableEff, ProtoLen: proto.Size(readableEff)}}
 
 	err := e.InstallCloudTips("k", []Tip{readableTip, holedTip}, sidecar)
-	if err != nil {
-		t.Fatalf("install over partially holed frontier: %v", err)
-	}
-
-	ts := e.index.Contains("k")
-	if ts == nil || !slices.Contains(ts.Tips(), readableTip) {
-		t.Fatalf("post-install tips = %v, want the readable tip installed", ts.Tips())
-	}
-
-	if !slices.Contains(ts.Tips(), holedTip) {
-		t.Fatalf("post-install tips = %v, missing branch must remain installed", ts.Tips())
-	}
-
-	if _, _, _, err := e.GetSnapshot("k"); !errors.Is(err, errEffectNotResident) {
-		t.Fatalf("reconstruction must not serve just the readable sibling: %v", err)
+	if !errors.Is(err, ErrEffectNotFound) || e.index.Contains("k").Len() != 0 {
+		t.Fatalf("partial discovery altered frontier: %v", err)
 	}
 }

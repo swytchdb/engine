@@ -315,9 +315,9 @@ func TestDurableMemberDeclarationChangesAtSameAddress(t *testing.T) {
 	}
 }
 
-// A missing predecessor must still be fetchable after the caller cancels
-// its context. Use the actual peer transport, then reopen without peers.
-func TestDurableShutdownAcquiresRequiredHistory(t *testing.T) {
+// A caller-supplied predecessor must be acquired by publication. On shutdown
+// only the provider's outstanding work remains.
+func TestDurablePublicationAcquiresRequiredHistory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
@@ -376,8 +376,8 @@ func TestDurableShutdownAcquiresRequiredHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, ok := second.Engine.EffectCache().Get(prior); ok {
-		t.Fatal("predecessor already resident")
+	if !second.Engine.EffectCache().Contains(prior) {
+		t.Fatal("published without the required predecessor")
 	}
 
 	signal()

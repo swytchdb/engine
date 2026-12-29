@@ -169,7 +169,7 @@ func TestNackOrderIndependentOfPriorClosure(t *testing.T) {
 				t.Fatal("expected A to have higher priority")
 			}
 
-			data, _ := e.effectCache.Get(r(binds[1].GetDeps()[0]))
+			data, _ := e.effectCache.residentEffect(r(binds[1].GetDeps()[0]))
 			if !refsContain(data.GetDeps(), aTip) {
 				t.Fatal("B did not depend on A")
 			}

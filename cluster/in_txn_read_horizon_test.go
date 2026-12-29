@@ -24,7 +24,6 @@
 package cluster
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -241,7 +240,7 @@ func (g *gatedBroadcaster) ReplicateTransaction(body []byte, records []*pb.Offse
 	})
 }
 
-func (g *gatedBroadcaster) FetchFromAnyForKey(key string, ref *pb.EffectRef, _ effects.FetchHint) ([]byte, error) {
+func (g *gatedBroadcaster) FetchFromAnyForKey(key string, ref *pb.EffectRef) ([]byte, error) {
 	return NewEngineLogReader(g.destination(g.peer).EffectCache()).ReadEffectForKey(key, ref)
 }
 
@@ -267,21 +266,6 @@ func (g *gatedBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify, pee
 	})
 
 	return reply, err
-}
-
-func (g *gatedBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root effects.Tip, _ []NodeId, acquired []effects.Tip, have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error) error {
-	return NewEngineLogReader(g.destination(g.peer).EffectCache()).ReadFrontier(key, []effects.Tip{root}, acquired, func(r *pb.AncestryResponse) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		tip := effects.Tip{r.GetRef().GetNodeId(), r.GetRef().GetOffset()}
-		if have(tip) && !r.GetIsRoot() {
-			return nil
-		}
-
-		return receive(tip, r.GetEffectData(), r.GetIsRoot())
-	})
 }
 
 func (g *gatedBroadcaster) PeerIDs() []pb.NodeID          { return g.peers }

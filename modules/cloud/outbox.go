@@ -24,7 +24,6 @@
 package cloud
 
 import (
-	"fmt"
 	"iter"
 	"log/slog"
 
@@ -42,7 +41,7 @@ type pendingKeyEntry struct {
 }
 
 type pendingUpload struct {
-	effect *pb.Effect // keeps the effect reachable while its pool reference is held
+	effect *pb.Effect // keeps the effect reachable until acknowledgment
 	// Only locally-authored uploads expand ancestry. Fetch replies upload
 	// exactly the requested effect; Cloud must ask for any deeper holes.
 	expand bool
@@ -71,17 +70,11 @@ func (cs *CloudSync) handleLocalEffect(offset effects.Tip, eff *pb.Effect) {
 	// deps, producing root-to-head wire order instead of advertising the head
 	// first and trying to fill its hole afterwards.
 	cs.expandAncestry(eff)
-	// The engine holds this vertex throughout the publication callback.
-	if !cs.enqueueUpload(offset, eff, true, true) {
-		panic(fmt.Sprintf("cloud sync: missing published vertex %v", offset))
-	}
-
+	cs.enqueueUpload(offset, eff, true, true)
 	cs.wakeSender()
 }
 
-// enqueueUpload adds one effect to the outbox: the pool Incref that is the
-// outbox's DAG reference (the effect stays resident across evictions until the
-// cloud's ack releases it), the per-key index entry, and the send queue slot.
+// pendingUpload holds the effect directly until the cloud acknowledges it.
 //
 // frontier marks the effect as one of this node's own un-acked writes, the
 // tips pendingTipsFor answers reads with and the reason the key holds an
@@ -90,7 +83,7 @@ func (cs *CloudSync) handleLocalEffect(offset effects.Tip, eff *pb.Effect) {
 // a reader a frontier containing an effect and its own ancestor.
 //
 // Reports whether the frontier is now registered or a new interior upload was
-// queued. An unavailable vertex cannot be enqueued.
+// queued.
 func (cs *CloudSync) enqueueUpload(tip effects.Tip, eff *pb.Effect, frontier, expand bool) bool {
 	// Anything cloud-bound is filter-positive from the moment it's enqueued,
 	// even if it's later evicted locally before the cloud's push reflects it.
@@ -108,12 +101,7 @@ func (cs *CloudSync) enqueueUpload(tip effects.Tip, eff *pb.Effect, frontier, ex
 		}
 	}
 
-	// Reference before claiming the slot, so a duplicate loses its own ref
-	// rather than the ref the existing entry is holding.
-	if !cs.engine.EffectCache().Incref(tip) {
-		return false
-	}
-
+	// pendingUpload keeps the immutable effect alive through acknowledgment.
 	cs.mu.Lock()
 	// A later writer can see this publication and queue it as ancestry
 	// before its own publication callback runs. Promote that existing
@@ -121,7 +109,6 @@ func (cs *CloudSync) enqueueUpload(tip effects.Tip, eff *pb.Effect, frontier, ex
 	prior, dup := cs.pending[tip]
 	if dup && !frontier {
 		cs.mu.Unlock()
-		cs.engine.EffectCache().Decref(tip)
 
 		return false
 	}
@@ -160,7 +147,6 @@ func (cs *CloudSync) enqueueUpload(tip effects.Tip, eff *pb.Effect, frontier, ex
 
 	if dup {
 		cs.mu.Unlock()
-		cs.engine.EffectCache().Decref(tip)
 
 		return true
 	}
@@ -196,7 +182,7 @@ func (cs *CloudSync) enqueueUpload(tip effects.Tip, eff *pb.Effect, frontier, ex
 // they enter the outbox only through an explicit FetchRequest.
 //
 // Referencing each dep before walking past it is what keeps the walk alive
-// across a stream outage: the frontier it stopped at is pinned in the pool, so
+// across a stream outage: the outbox retains the last queued frontier, so
 // the closure resumes on reconnect instead of restarting into evicted ancestry.
 func (cs *CloudSync) expandAncestry(eff *pb.Effect) []effects.Tip {
 	var queued []effects.Tip
@@ -214,8 +200,15 @@ func (cs *CloudSync) expandAncestry(eff *pb.Effect) []effects.Tip {
 			continue
 		}
 
-		anc, ok := cs.engine.EffectCache().Get(tip)
-		if !ok {
+		key := string(eff.GetIKey())
+		for _, projection := range eff.GetTxnBind().GetKeys() {
+			if projection.GetNewTip().GetNodeId() == tip[0] && projection.GetNewTip().GetOffset() == tip[1] {
+				key = string(projection.GetKey())
+				break
+			}
+		}
+		anc := effects.Hooks.ApplyGetEffects(cs.engine, key, true, tip)[tip]
+		if anc == nil {
 			continue
 		}
 
@@ -316,7 +309,7 @@ func (cs *CloudSync) wakeSender() {
 	}
 }
 
-// retire removes an outbox entry and releases its pool reference. Returns
+// retire removes an outbox entry and releases its effect. Returns
 // whether the tip was actually held — false for duplicate or stale acks after
 // the outbox entry was already retired.
 func (cs *CloudSync) retire(tip effects.Tip) bool {
@@ -354,14 +347,13 @@ func (cs *CloudSync) retire(tip effects.Tip) bool {
 
 	if held {
 		cloudOutboxPending.Set(float64(backlog))
-		cs.engine.EffectCache().Decref(tip)
 	}
 
 	return held
 }
 
 // pendingTipsFor returns the outbox's un-acked tips on key — the frontier the
-// cloud will eventually hold. Their bytes are refcount-pinned in the pool, so
+// cloud will eventually hold. The outbox retains their bytes, so
 // a walk over them resolves locally.
 func (cs *CloudSync) pendingTipsFor(key string) []effects.Tip {
 	cs.mu.Lock()

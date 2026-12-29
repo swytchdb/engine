@@ -89,7 +89,9 @@ func TestReplicationReconcilesAfterFirstACK(t *testing.T) {
 	notify := func(e *effects.Engine, tip effects.Tip) *pb.OffsetNotify {
 		t.Helper()
 
-		eff, ok := e.EffectCache().Get(tip)
+		eff := e.EffectCache().GetEffect("", tip)
+
+		ok := eff != nil
 		if !ok {
 			t.Fatalf("missing effect %v", tip)
 		}

@@ -141,7 +141,7 @@ type membershipFetchFault struct {
 	wire      []byte
 }
 
-func (p *membershipFetchFault) FetchFromAnyForKey(_ string, _ *pb.EffectRef, _ effects.FetchHint) ([]byte, error) {
+func (p *membershipFetchFault) FetchFromAnyForKey(_ string, _ *pb.EffectRef) ([]byte, error) {
 	if !p.available.Load() {
 		signal(p.failed)
 
@@ -222,6 +222,14 @@ func membershipWithMissingDependency(t *testing.T) (*Beacon, *membershipFetchFau
 		}
 	})
 
+	// The sender has observed the prior roster. Only the receiver lacks
+	// the new subscription dependency.
+	e.EffectCache().VisitAncestry(MembershipKey, tips[0], func(id effects.Tip, eff *pb.Effect, _ bool) bool {
+		if err := sender.EffectCache().Put(id, eff); err != nil {
+			t.Fatal(err)
+		}
+		return true
+	})
 	changes := NewMembership()
 	changes.Members().Set(id, key)
 

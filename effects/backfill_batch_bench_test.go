@@ -19,7 +19,7 @@ func backfillHistory(count int, keys []string) (*Engine, []Tip, map[Tip]*pb.Effe
 
 	put := func(eff *pb.Effect) Tip {
 		tip := log.putEffect(eff)
-		records[tip], _ = e.effectCache.Get(tip)
+		records[tip], _ = e.effectCache.residentEffect(tip)
 
 		return tip
 	}

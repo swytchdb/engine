@@ -77,7 +77,10 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		return origin.Add(time.Since(origin))
 	})
 
-	eff, err := reader.getEffect(key, newest)
+	var staged []Tip
+	defer func() { reader.effectCache.discardBatch(staged) }()
+
+	eff, err := reader.getEffectForWalk(logicalAddress(key), newest, &staged)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +89,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		t.Fatal("emitted history has no dependencies")
 	}
 
-	v, ok := reader.effectCache.Lookup(newest)
+	v, ok := reader.effectCache.nodes.Load(newest)
 	if !ok {
 		t.Fatal("fetched effect missing from cache")
 	}
@@ -104,7 +107,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 
 	const repeats = 100
 	for range repeats {
-		if got, err := reader.getEffect(key, newest); err != nil || got != eff {
+		if got, err := reader.getEffect(logicalAddress(key), newest); err != nil || got != eff {
 			t.Fatalf("cached read: effect=%p err=%v", got, err)
 		}
 	}
@@ -126,7 +129,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 	beforeCompletion := clockReads.Load()
 
 	for _, tip := range d.topoOrder {
-		reader.observeTemporal(tip, d.nodes[tip].Effect(), false)
+		reader.observeInGraph(tip, d.nodes[tip].Effect(), false, d.nodes)
 	}
 
 	if got := v.Temporal(); got != temporalDepsObserved|temporalReceiptObserved {
@@ -142,7 +145,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		t.Fatalf("fetched reconstruction: %v, %v", data, err)
 	}
 
-	wire, err := reader.broadcaster.FetchFromAnyForKey(logicalAddress(key), toPbRef(newest), reader.fetchHint(logicalAddress(key)))
+	wire, err := reader.broadcaster.FetchFromAnyForKey(logicalAddress(key), toPbRef(newest))
 	if err != nil {
 		t.Fatal(err)
 	}

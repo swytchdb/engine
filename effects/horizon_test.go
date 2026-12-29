@@ -37,7 +37,7 @@ import (
 
 func newHorizonTestEngine() *Engine {
 	e := &Engine{
-		effectCache:       newVertexPool(),
+		effectCache:       newHistory(),
 		index:             keytrie.NewCritbit[leafState](),
 		nodeID:            1,
 		clock:             crdt.NewHLC(),
@@ -53,7 +53,7 @@ func newHorizonTestEngine() *Engine {
 
 func TestHorizonSet_StandaloneEngineNilHorizon(t *testing.T) {
 	e := &Engine{
-		effectCache:       newVertexPool(),
+		effectCache:       newHistory(),
 		index:             keytrie.NewCritbit[leafState](),
 		nodeID:            1,
 		clock:             crdt.NewHLC(),

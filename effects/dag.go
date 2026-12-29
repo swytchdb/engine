@@ -200,6 +200,7 @@ type dag struct {
 	discoverLosses bool
 	lost           map[string]struct{} // read-specific cross-key verdicts; shared structural walks leave this nil
 	checkpoint     *pendingSnapshot
+	discovery      *closureWork // borrowed during preparation, before the walk is released
 	engine         *Engine
 	key            string
 	activeTxnID    string
@@ -333,35 +334,21 @@ func (d *dag) logMissingPaths(tips []Tip, tip Tip) {
 }
 
 // ingest is used by recovery entry points, not by the resident graph traversal.
-// Preserve the fetch outcome when a definitively absent dependency is still
-// required for reconstruction; absence below the selected LCA is harmless.
+// Required dependency misses come from acquisition.
 func (d *dag) ingest(tips []Tip) error {
-	attempted := make(map[Tip]error)
-	if _, _, err := d.engine.closeIngestedFrontier(d.key, tips, attempted); err != nil {
+	// Keep the acquired graph available through preparation even when
+	// no storage provider elects to retain it.
+	op := newClosureOperation(d.engine)
+	defer op.release()
+
+	op.readOnly = true
+	if _, _, err := op.run(d.key, tips, false, false); err != nil {
 		return err
 	}
 
-	err := d.prepare(tips)
-	if !errors.Is(err, errEffectNotResident) {
-		return err
-	}
-
-	var missing []error
-
-	for tip, eff := range d.nodes {
-		if eff != nil {
-			continue
-		}
-
-		failure := attempted[tip]
-		if !errors.Is(failure, ErrCDNBlobMissing) {
-			return errors.Join(err, failure)
-		}
-
-		missing = append(missing, failure)
-	}
-
-	return errors.Join(append(missing, err)...)
+	d.discovery = op.work[d.key]
+	defer func() { d.discovery = nil }()
+	return d.prepare(tips)
 }
 
 // iterate calls processor for each emitted tip in d.topoOrder, filtering
@@ -451,9 +438,7 @@ func visitDataDeps(key string, v *vertex, visit func(Tip) (*vertex, bool), lost 
 
 // walkKeyHistory loads history for tip normalization.
 // Missing nodes remain on the dependency frontier, so an exhausted queue cannot
-// disguise an unresolved branch. Non-missing load errors take precedence over
-// confirmed missing blobs: joining both would let errors.Is classify a transport
-// failure as a recoverable hole. State snapshots stop traversal only at
+// disguise an unresolved branch. State snapshots stop traversal only at
 // convergence; their folded history need not remain available. Callers decide
 // how to use partial nodes when errors occur.
 func walkKeyHistory(key string, tips []Tip, load func(Tip) (*vertex, error)) (map[Tip]*vertex, error) {
@@ -480,25 +465,8 @@ func snapshotStateFor(eff *pb.Effect, readerTxn string) *pb.ReducedEffect {
 func walkDataFrontier(key string, tips []Tip, load func(Tip) (*vertex, error), local bool, readerTxn string, lost recordedLosses, discover *recordedLosses) (map[Tip]*vertex, Tip, error) {
 	nodes := make(map[Tip]*vertex, len(tips)*8)
 
-	var (
-		loadErrors    []error
-		missingErrors []error
-	)
-
-	recordError := func(err error) {
-		if errors.Is(err, ErrCDNBlobMissing) {
-			missingErrors = append(missingErrors, err)
-		} else {
-			loadErrors = append(loadErrors, err)
-		}
-	}
-	walkError := func() error {
-		if len(loadErrors) > 0 {
-			return errors.Join(loadErrors...)
-		}
-
-		return errors.Join(missingErrors...)
-	}
+	var loadErrors []error
+	walkError := func() error { return errors.Join(loadErrors...) }
 
 	queue := make([]Tip, 0, len(tips)*2)
 	queuePos := 0
@@ -530,7 +498,7 @@ func walkDataFrontier(key string, tips []Tip, load func(Tip) (*vertex, error), l
 
 		v, err := load(t)
 		if err != nil {
-			recordError(err)
+			loadErrors = append(loadErrors, err)
 
 			v = nil
 		}
@@ -677,8 +645,8 @@ func (e *Engine) reclaimHistory(key string) error {
 	}
 
 	if cut != (Tip{}) && e.index.ContainsInternal(key) == frontier && e.effectCache.CanReclaim(key) {
-		if v := e.effectCache.GetVertex(cut); v != nil {
-			first := v.MarkRoot()
+		if v := e.effectCache.vertex(cut); v != nil {
+			v.MarkRoot()
 
 			release := coverage.ancestors(history.topoOrder, paths[cut].order)
 			if traceReclamation && len(release) > 0 {
@@ -694,18 +662,9 @@ func (e *Engine) reclaimHistory(key string) error {
 			}
 
 			for _, tip := range release {
-				e.effectCache.DecrefChainNode(key, tip)
+				e.effectCache.detach(key, tip)
 			}
 
-			if first && e.tier != nil {
-				if ls := e.index.LoadDataInternal(key); ls != nil {
-					ls.covered.Store(nil)
-				}
-
-				if e.tier.policy.requires(key) {
-					e.scheduleGraph(key, true)
-				}
-			}
 		}
 	}
 
@@ -800,13 +759,7 @@ func (c *compactionCoverage) addBindRoots(d *dag, paths dagPaths) {
 				continue
 			}
 
-			// A durable sibling keeps its frontier across eviction even
-			// though it relinquishes all resident creation references.
-			if d.engine.Durable() {
-				if d.engine.index.ContainsInternal(other) == nil {
-					continue
-				}
-			} else if !d.engine.effectCache.OwnsCreation(other, tip) {
+			if !d.engine.effectCache.containsProjection(other, tip) {
 				continue
 			}
 
@@ -833,11 +786,6 @@ func (c *compactionCoverage) addBindRoots(d *dag, paths dagPaths) {
 // settled by its own verdicts. If that cannot be established locally, keep
 // the projection. Reclamation never fetches history or performs fork choice.
 func (e *Engine) unresolvedProjections(key string) evidenceGraph {
-	// Keep the projection until a resident sibling can discharge it.
-	if ls := e.index.LoadDataInternal(key); ls != nil && ls.cold.Load() {
-		return nil
-	}
-
 	tips := e.index.ContainsInternal(key).Tips()
 	if len(tips) == 0 {
 		return nil
@@ -941,11 +889,18 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 	}
 
 	load := func(tip Tip) *vertex {
+		// Another operation can finish and discard its staging entry
+		// between discovery and preparation. Keep the vertex we followed.
+		if w := d.discovery; w != nil {
+			if _, entry := w.lookup(tip); entry != 0 && w.visits[entry-1].vertex != nil {
+				return w.visits[entry-1].vertex
+			}
+		}
 		if d.engine == nil || d.engine.effectCache == nil {
 			return nil
 		}
 
-		return d.engine.effectCache.GetVertex(tip)
+		return d.engine.effectCache.vertex(tip)
 	}
 
 	resident := func(tip Tip) *vertex {

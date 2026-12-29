@@ -159,6 +159,7 @@ type CloxCache[K Key, V any] struct {
 	shardBits int
 
 	// Configuration
+	disableGhosts bool
 	collectStats  bool
 	sweepPercent  int                        // Percentage of shard to scan during eviction (1-100)
 	decayInterval int64                      // evictions per freq-decay step (0 = auto-scale, -1 = disabled)
@@ -248,6 +249,7 @@ type SizeFunc[K Key, V any] func(key K, value V) int64
 
 // Config holds CloxCache configuration
 type Config struct {
+	DisableGhosts bool // unlink evicted values instead of retaining their frequency history
 	NumShards     int  // Must be power of 2
 	SlotsPerShard int  // Must be power of 2
 	Capacity      int  // Max entries (0 = use SlotsPerShard * NumShards as default)
@@ -302,6 +304,7 @@ func NewCloxCache[K Key, V any](cfg Config) *CloxCache[K, V] {
 		shards:        make([]shard[K, V], cfg.NumShards),
 		stop:          make(chan struct{}),
 		collectStats:  cfg.CollectStats,
+		disableGhosts: cfg.DisableGhosts,
 		sweepPercent:  sweepPercent,
 		decayInterval: decayInterval,
 	}
@@ -315,6 +318,10 @@ func NewCloxCache[K Key, V any](cfg Config) *CloxCache[K, V] {
 
 	// Ghost capacity uses unused slot space, capped at 100% of live capacity
 	ghostCapacity := min(max(int64(cfg.SlotsPerShard)-perShardCapacity, 0), perShardCapacity)
+
+	if cfg.DisableGhosts {
+		ghostCapacity = 0
+	}
 
 	for i := range c.shards {
 		c.shards[i].slots = make([]atomic.Pointer[recordNode[K, V]], cfg.SlotsPerShard)
@@ -657,6 +664,32 @@ func (c *CloxCache[K, V]) CompareAndSwap(key K, expected, replacement V) (swappe
 // maintaining eviction pressure so the slot gets reclaimed.
 // Returns true if the key was found and evicted.
 func (c *CloxCache[K, V]) Evict(key K) bool {
+	if c.disableGhosts {
+		hash := hashKey(key)
+		shard := &c.shards[hash&uint64(c.numShards-1)]
+		// Put and the clock sweep also change chain links under this lock.
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+
+		link := &shard.slots[(hash>>c.shardBits)&uint64(len(shard.slots)-1)]
+		for node := link.Load(); node != nil; node = link.Load() {
+			if node.keyHash == hash && keysEqual(node.key, key) {
+				link.Store(node.next.Load())
+				shard.entryCount.Add(-1)
+
+				if c.sizeFunc != nil {
+					c.bytes.Add(-c.sizeFunc(key, node.value.Load().(V)))
+				}
+
+				return true
+			}
+
+			link = &node.next
+		}
+
+		return false
+	}
+
 	hash := hashKey(key)
 	shardID := hash & uint64(c.numShards-1)
 	slotID := (hash >> c.shardBits) & uint64(len(c.shards[0].slots)-1)

@@ -10,19 +10,12 @@ import (
 	"sync"
 
 	"github.com/klauspost/compress"
-
 	"github.com/klauspost/compress/zstd"
 )
 
 type ID = [2]uint64
 
 const maxBlockSize = 1 << 30
-
-// Record is an immutable effect envelope. Identity is preserved across packages.
-type Record struct {
-	ID   ID
-	Data []byte
-}
 
 // EncodeAll and DecodeAll support concurrent callers. Bound workspace count,
 // independently of the number of keys, lanes, and blocks.
@@ -183,7 +176,7 @@ func decode(data []byte) ([]Record, error) {
 		copy(value[p:], b[:l])
 		b = b[l:]
 		id = ID{id[0] ^ a, id[1] ^ c}
-		out = append(out, Record{id, value})
+		out = append(out, Record{ID: id, Data: value})
 		previous = value
 	}
 

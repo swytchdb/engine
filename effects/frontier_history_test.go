@@ -13,7 +13,7 @@ import (
 func publishCountedClosure(t *testing.T, e *Engine, tips ...Tip) (int, error) {
 	t.Helper()
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	n := 0
@@ -48,12 +48,12 @@ func TestClosureAdoptsResidentSuffix(t *testing.T) {
 				}
 			}
 
-			op := newClosureOperation(e, make(map[Tip]error))
+			op := newClosureOperation(e)
 			rejected := errors.New("bootstrap rejected")
 			op.validateArrival = func() error {
 				e.reclaimUnreferenced()
 
-				if _, ok := e.effectCache.Get(middle); !ok {
+				if _, ok := e.effectCache.residentEffect(middle); !ok {
 					t.Fatal("lost cache-only dependency before publication")
 				}
 
@@ -65,6 +65,8 @@ func TestClosureAdoptsResidentSuffix(t *testing.T) {
 			}
 			_, _, err := op.publish(logicalAddress("k"), []Tip{tip}, true)
 			op.release()
+			e.effectCache.discardStaged(tip)
+			e.effectCache.discardStaged(middle)
 
 			if accepted && err != nil || !accepted && !errors.Is(err, rejected) {
 				t.Fatalf("unexpected publication result %v", err)
@@ -73,13 +75,13 @@ func TestClosureAdoptsResidentSuffix(t *testing.T) {
 			e.reclaimUnreferenced()
 
 			for _, offset := range []Tip{middle, tip} {
-				v := e.effectCache.GetVertex(offset)
+				v := e.effectCache.vertex(offset)
 				if (v != nil) != accepted {
 					t.Fatalf("tip %v resident=%t, accepted=%t", offset, v != nil, accepted)
 				}
 
-				if accepted && (v.References() != 1 || !e.effectCache.OwnsCreation(logicalAddress("k"), offset)) {
-					t.Fatalf("tip %v refs=%d", offset, v.References())
+				if accepted && (v == nil || !e.effectCache.containsProjection(logicalAddress("k"), offset)) {
+					t.Fatalf("missing published tip %v", offset)
 				}
 			}
 		})
@@ -180,14 +182,9 @@ func TestClosureMissingHistoryRepair(t *testing.T) {
 			e.broadcaster = &cutBroadcaster{load: func(Tip) ([]byte, error) { return nil, failure }}
 
 			_, err := publishCountedClosure(t, e, tip)
-			if failure == ErrEffectNotFound {
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else if !errors.Is(err, failure) {
-				t.Fatalf("missing dependency: got %v, want %v", err, failure)
+			if !errors.Is(err, ErrEffectNotFound) {
+				t.Fatalf("missing dependency: %v", err)
 			}
-
 			putCutEffects(t, e, map[Tip]*pb.Effect{missing: cutEffect(missing)})
 
 			if _, err := publishCountedClosure(t, e, tip); err != nil {
@@ -210,10 +207,9 @@ func TestClosureReclaimedDependencyOnNewBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.effectCache.Decref(base)
-	e.effectCache.DrainReclaim()
+	e.effectCache.detach(logicalAddress("k"), base)
 
-	if _, ok := e.effectCache.Get(base); ok {
+	if _, ok := e.effectCache.residentEffect(base); ok {
 		t.Fatal("fixture did not reclaim ancestry")
 	}
 
@@ -253,7 +249,7 @@ func TestClosureRetainsCrossKeyFailure(t *testing.T) {
 	failure := errors.New("other key unavailable")
 
 	e.broadcaster = &cutBroadcaster{load: func(Tip) ([]byte, error) { return nil, failure }}
-	if _, err := publishCountedClosure(t, e, bind); !errors.Is(err, failure) {
+	if _, err := publishCountedClosure(t, e, bind); !errors.Is(err, ErrEffectNotFound) {
 		t.Fatalf("local closure hid cross-key failure: %v", err)
 	}
 
@@ -276,7 +272,7 @@ func TestClosureReclamationDuringPublicationRetry(t *testing.T) {
 	failure := errors.New("reclaimed history unavailable")
 	e.broadcaster = &cutBroadcaster{load: func(Tip) ([]byte, error) { return nil, failure }}
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	attempts := 0
@@ -284,8 +280,7 @@ func TestClosureReclamationDuringPublicationRetry(t *testing.T) {
 	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		attempts++
 		if attempts == 1 {
-			e.effectCache.Decref(base)
-			e.effectCache.DrainReclaim()
+			e.effectCache.detach(logicalAddress("k"), base)
 
 			return old, false
 		}
@@ -342,15 +337,14 @@ func TestClosureRetryPreservesRecoveryVerdict(t *testing.T) {
 				return nil, errors.New("other key unavailable")
 			}}
 
-			op := newClosureOperation(e, make(map[Tip]error))
+			op := newClosureOperation(e)
 			defer op.release()
 
 			attempts := 0
 			op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 				attempts++
 				if attempts == 1 {
-					e.effectCache.Decref(disposable)
-					e.effectCache.DrainReclaim()
+					e.effectCache.detach(logicalAddress("k"), disposable)
 
 					return old, false
 				}

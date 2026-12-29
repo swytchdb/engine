@@ -89,7 +89,7 @@ func TestPublishedGraphReadableWithMutationPoolOccupied(t *testing.T) {
 func TestDeltaRoundTripAndCorruption(t *testing.T) {
 	records := make([]Record, 0, 1000)
 	for i := range 1000 {
-		records = append(records, Record{ID{55, uint64(i)}, []byte(fmt.Sprintf("common-key-and-fields-%d", i))})
+		records = append(records, Record{ID: ID{55, uint64(i)}, Data: []byte(fmt.Sprintf("common-key-and-fields-%d", i))})
 	}
 
 	b, err := encode(records)
@@ -240,7 +240,7 @@ func TestGraphStoreCrashHelper(t *testing.T) {
 		}
 	}
 
-	batch := []request{{kind: 'a', records: []Record{{ID{1, 2}, []byte("replacement")}}}, {kind: 'p', tips: []ID{{1, 2}}}}
+	batch := []request{{kind: 'a', records: []Record{{ID: ID{1, 2}, Data: []byte("replacement")}}}, {kind: 'p', tips: []ID{{1, 2}}}}
 	if os.Getenv("SWYTCH_GRAPH_CRASH_MODE") == "append" {
 		batch[0].records[0].Data = bytes.Repeat([]byte("large"), 20000)
 	}
@@ -252,20 +252,13 @@ func TestGraphStoreCrashHelper(t *testing.T) {
 	if os.Getenv("SWYTCH_GRAPH_CRASH_MODE") == "stream" {
 		data := make([]byte, 1<<20)
 		_, _ = rand.New(rand.NewSource(3)).Read(data)
-		batch = []request{{build: func(string, []ID, bool) (*Update, error) {
-			return &Update{Replace: true, Tips: []ID{{2, 12}}, WriteRecords: func(emit func(Record) error, _ SharedEmitter) error {
-				for i := range 12 {
-					if err := emit(Record{ID{2, uint64(i + 1)}, data}); err != nil {
-						return err
-					}
-				}
-
-				return nil
-			}}, nil
-		}}}
+		batch = []request{{kind: 'a'}, {kind: 'p', tips: []ID{{2, 12}}}, {kind: 'c', remove: []ID{{1, 1}}}}
+		for i := range 12 {
+			batch[0].records = append(batch[0].records, Record{ID: ID{2, uint64(i + 1)}, Data: data})
+		}
 	}
 
-	op := mutation{shard: s.shard("key")}
+	op := mutation{shard: s.shard("key"), slots: s.prepareSlots}
 	if err = op.mutate("key", batch); err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +384,7 @@ func TestGraphStoreIndependentKeys(t *testing.T) {
 	}
 
 	select {
-	case <-done.done:
+	case <-done.Done():
 		if err = done.Wait(); err != nil {
 			t.Fatal(err)
 		}
@@ -439,101 +432,6 @@ func TestGraphStoreLockAndCorruption(t *testing.T) {
 	}
 }
 
-func TestStreamedPublication(t *testing.T) {
-	s := openTest(t, t.TempDir())
-
-	const key = "stream"
-
-	old := ID{1, 1}
-	putTest(t, s, key, old[1], []byte("original"))
-
-	if err := s.Sync(); err != nil {
-		t.Fatal(err)
-	}
-
-	sh := s.shard(key)
-	value := make([]byte, 400<<10)
-	_, _ = rand.New(rand.NewSource(42)).Read(value)
-
-	var written, synced int
-
-	sh.stage = func(_ string, phase string) {
-		switch phase {
-		case "written":
-			written++
-		case "synced":
-			synced++
-		}
-	}
-	next := ID{2, 32}
-	attempt := func(stop error) Builder {
-		return func(_ string, _ []ID, full bool) (*Update, error) {
-			return &Update{Replace: full, Tips: []ID{next}, WriteRecords: func(emit func(Record) error, _ SharedEmitter) error {
-				before := written
-
-				for i := range 32 {
-					if err := emit(Record{ID{2, uint64(i + 1)}, value}); err != nil {
-						return err
-					}
-				}
-
-				if written-before < 2 || synced != 0 {
-					return fmt.Errorf("before end of traversal: wrote %d batches, synced %d", written-before, synced)
-				}
-
-				if !full {
-					return stop
-				}
-
-				return nil
-			}}, nil
-		}
-	}
-
-	run := func(stop error) error {
-		c, err := s.UpdateKey(key, false, attempt(stop))
-		if err != nil {
-			return err
-		}
-
-		return c.Wait()
-	}
-	if err := run(ErrIncomplete); err != ErrIncomplete {
-		t.Fatal(err)
-	}
-
-	records, tips, err := s.Read(key)
-	if err != nil || len(records) != 1 || !slices.Equal(tips, []ID{old}) {
-		t.Fatalf("abandoned tail visible: records=%d tips=%v err=%v", len(records), tips, err)
-	}
-
-	var pending int
-	if err := sh.db.QueryRow("SELECT count(*) FROM pending").Scan(&pending); err != nil || pending != 0 {
-		t.Fatal(pending, err)
-	}
-
-	before := written
-
-	if err := run(ErrBaseChanged); err != nil {
-		t.Fatal(err)
-	}
-
-	if written-before < 4 || synced != 1 {
-		t.Fatalf("retry: writes=%d syncs=%d", written-before, synced)
-	}
-
-	records, tips, err = s.Read(key)
-	if err != nil || len(records) != 32 || !slices.Equal(tips, []ID{next}) {
-		t.Fatalf("replacement: records=%d tips=%v err=%v", len(records), tips, err)
-	}
-
-	for i, rec := range records {
-		if rec.ID != (ID{2, uint64(i + 1)}) || !bytes.Equal(rec.Data, value) {
-			t.Fatalf("wrong record %d", i)
-		}
-	}
-}
-
 func TestSQLiteFileURI(t *testing.T) {
 	for _, tc := range []struct{ path, want string }{
 		{"C:/tier/lane-00.sqlite", "file:///C:/tier/lane-00.sqlite"},
@@ -576,74 +474,22 @@ func TestSharedEffectLifetime(t *testing.T) {
 
 	id := ID{17, 2}
 	value := bytes.Repeat([]byte("bind"), 1024)
-	loads := 0
-
-	for i, k := range []string{key, second} {
-		completion, err := s.UpdateKey(k, i == 0, func(string, []ID, bool) (*Update, error) {
-			return &Update{Replace: i == 0, Tips: []ID{id}, WriteRecords: func(emit func(Record) error, shared SharedEmitter) error {
-				if err := emit(Record{ID{17, 1}, []byte("before")}); err != nil {
-					return err
-				}
-
-				if err := shared(id, func() ([]byte, error) {
-					loads++
-
-					return value, nil
-				}); err != nil {
-					return err
-				}
-
-				return emit(Record{ID{17, 3}, []byte("after")})
-			}}, nil
-		})
+	// Older packages may share immutable payloads across manifests.
+	for _, k := range []string{key, second} {
+		op := mutation{shard: s.shard(k), slots: s.prepareSlots}
+		records := []Record{{ID: ID{17, 1}, Data: []byte("before")}, {ID: id, Data: value}, {ID: ID{17, 3}, Data: []byte("after")}}
+		err := op.writeRecords(k, manifest{}, records, map[ID]bool{id: true}, encodeTips([]ID{id}), false, false)
+		op.releasePreparation()
 		if err != nil {
 			t.Fatal(err)
 		}
-
-		if err = completion.Wait(); err != nil {
-			t.Fatal(err)
-		}
 	}
-
-	if loads != 1 {
-		t.Fatalf("marshaled one shared effect %d times", loads)
-	}
-
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	s = openTest(t, dir)
-	// Make any access to the payload table fail. Resolving a resident
-	// identity still returns the complete package in manifest order.
-	db := s.shard(key).db
-	if _, err := db.Exec("ALTER TABLE shared_effects RENAME TO unavailable"); err != nil {
-		t.Fatal(err)
-	}
-
-	records, tips, err := s.ReadWithResident(second, func(candidate ID) bool { return candidate == id })
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(records) != 3 || string(records[0].Data) != "before" || records[1].ID != id ||
-		records[1].Data != nil || string(records[2].Data) != "after" || !slices.Equal(tips, []ID{id}) {
-		t.Fatalf("unexpected resident read: records=%v tips=%v", records, tips)
-	}
-
-	if _, _, err = s.ReadWithResident(second, func(ID) bool { return false }); err == nil {
-		t.Fatal("expected unavailable shared payload to fail a cache miss")
-	}
-
-	if _, err = db.Exec("ALTER TABLE unavailable RENAME TO shared_effects"); err != nil {
-		t.Fatal(err)
-	}
-
-	records, _, err = s.ReadWithResident(second, func(ID) bool { return false })
-	if err != nil || len(records) != 3 || !bytes.Equal(records[1].Data, value) {
-		t.Fatalf("missing shared effect was not loaded: err=%v", err)
-	}
-
+	// Both projections can read the legacy payload independently.
 	for _, k := range []string{key, second} {
 		records, _, err := s.Read(k)
 		if err != nil || len(records) != 3 || records[1].ID != id || !bytes.Equal(records[1].Data, value) {
@@ -717,11 +563,10 @@ func TestRetiredExtentReaderFinishesAfterManifestReplacement(t *testing.T) {
 		t.Fatal("reader never selected the old manifest")
 	}
 
-	c, err := s.UpdateKey(key, true, func(string, []ID, bool) (*Update, error) {
-		return &Update{Replace: true, Tips: []ID{{1, 2}}, WriteRecords: func(emit func(Record) error, _ SharedEmitter) error {
-			return emit(Record{ID{1, 2}, []byte("new generation")})
-		}}, nil
-	})
+	if _, err := s.Append(key, []Record{{ID: ID{1, 2}, Data: []byte("new generation")}}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Compact(key, []ID{{1, 1}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -760,57 +605,5 @@ func TestRetiredExtentReaderFinishesAfterManifestReplacement(t *testing.T) {
 	records, _, err := s.Read(key)
 	if err != nil || len(records) != 1 || string(records[0].Data) != "new generation" {
 		t.Fatalf("read replacement: %v %v", records, err)
-	}
-}
-
-func TestQueuedDeleteAfterAbandonedCheckpoint(t *testing.T) {
-	s := openTest(t, t.TempDir())
-	putTest(t, s, "key", 1, []byte("old"))
-
-	if err := s.Sync(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Hold the active publication while the checkpoint and deletion are admitted
-	// to the same subsequent batch through the production scheduler.
-	gate, started := make(chan struct{}), make(chan struct{})
-
-	defer func() {
-		select {
-		case <-gate:
-		default:
-			close(gate)
-		}
-	}()
-
-	_, err := s.UpdateKey("key", false, func(_ string, base []ID, _ bool) (*Update, error) {
-		close(started)
-		<-gate
-
-		return &Update{Tips: base}, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	<-started
-
-	if _, err := s.UpdateKey("key", false, func(string, []ID, bool) (*Update, error) { return nil, nil }); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := s.Delete("key"); err != nil {
-		t.Fatal(err)
-	}
-
-	close(gate)
-
-	if err := s.Sync(); err != nil {
-		t.Fatal(err)
-	}
-
-	rec, tips, err := s.Read("key")
-	if err != nil || len(rec) != 0 || len(tips) != 0 {
-		t.Fatalf("after deletion read %d records, tips %v, error %v", len(rec), tips, err)
 	}
 }

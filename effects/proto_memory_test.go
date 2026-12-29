@@ -37,18 +37,15 @@ import (
 func BenchmarkProtoMemoryChurn(b *testing.B) {
 	for _, resident := range []int{1024, 65536, 262144} {
 		b.Run(fmt.Sprint(resident), func(b *testing.B) {
-			p := newVertexPool()
+			p := newHistory()
 
 			for i := range resident {
 				tip := Tip{1, uint64(i + 1)}
 				if err := p.PutSizedCache(tip, residentScalarSet("k", "value"), 0); err != nil {
 					b.Fatal(err)
 				}
-
-				p.Incref(tip)
 			}
 
-			p.DrainReclaim()
 			b.ReportAllocs()
 
 			next := uint64(resident) + 1
@@ -57,9 +54,7 @@ func BenchmarkProtoMemoryChurn(b *testing.B) {
 					b.Fatal(err)
 				}
 
-				p.Incref(Tip{1, next})
-				p.Decref(Tip{1, next - uint64(resident)})
-				p.DrainReclaim()
+				p.discardStaged(Tip{1, next - uint64(resident)})
 
 				next++
 			}
@@ -68,7 +63,7 @@ func BenchmarkProtoMemoryChurn(b *testing.B) {
 }
 
 func TestMemoryProtobufSharedSnapshotBuffer(t *testing.T) {
-	p := newVertexPool()
+	p := newHistory()
 	baseline := p.Bytes()
 	value := make([]byte, 1<<20)
 	data := &pb.DataEffect{Value: &pb.DataEffect_Raw{Raw: value}}
@@ -95,11 +90,7 @@ func TestMemoryProtobufSharedSnapshotBuffer(t *testing.T) {
 		t.Fatal("snapshot did not charge the shared value independently")
 	}
 
-	if !p.Incref(Tip{1, 2}) {
-		t.Fatal("missing snapshot")
-	}
-
-	p.DrainReclaim()
+	p.discardStaged(Tip{1, 1})
 
 	if p.Bytes()-baseline != shared-first {
 		t.Fatal("first release changed the snapshot's charge")
@@ -117,8 +108,8 @@ func TestMemoryProtobufSharedSnapshotBuffer(t *testing.T) {
 		t.Fatal("distinct equal buffers were deduplicated")
 	}
 
-	p.Decref(Tip{1, 2})
-	p.DrainReclaim()
+	p.discardStaged(Tip{1, 2})
+	p.discardStaged(Tip{1, 3})
 
 	if p.Bytes() != baseline {
 		t.Fatalf("last release left a charge: %d", p.Bytes()-baseline)
@@ -132,7 +123,7 @@ func TestMemoryProtobufSharedSnapshotBuffer(t *testing.T) {
 }
 
 func TestMemoryProtobufCapacityAndUnknownFields(t *testing.T) {
-	p := newVertexPool()
+	p := newHistory()
 	baseline := p.Bytes()
 	buffer := make([]byte, 1, 1<<20)
 	eff := &pb.Effect{IKey: []byte(logicalAddress("")), Kind: &pb.Effect_Data{Data: &pb.DataEffect{Value: &pb.DataEffect_Raw{Raw: buffer}}}}
@@ -146,7 +137,7 @@ func TestMemoryProtobufCapacityAndUnknownFields(t *testing.T) {
 		t.Fatal("only charged slice length")
 	}
 
-	p.DrainReclaim()
+	p.discardStaged(Tip{1, 1})
 
 	if p.Bytes() != baseline {
 		t.Fatal("vertex charge remained after reclamation")
@@ -154,7 +145,7 @@ func TestMemoryProtobufCapacityAndUnknownFields(t *testing.T) {
 }
 
 func TestMemoryConcurrentDuplicatePut(t *testing.T) {
-	p := newVertexPool()
+	p := newHistory()
 	baseline := p.Bytes()
 	eff := residentScalarSet("key", "value")
 
@@ -170,8 +161,7 @@ func TestMemoryConcurrentDuplicatePut(t *testing.T) {
 	}
 
 	wg.Wait()
-	p.DecrefChainNode(logicalAddress("key"), Tip{1, 1})
-	p.DrainReclaim()
+	p.detach(logicalAddress("key"), Tip{1, 1})
 
 	if p.Bytes() != baseline {
 		t.Fatalf("duplicate publication leaked accounting: %d", p.Bytes()-baseline)

@@ -123,7 +123,7 @@ func TestTransactionFirstPublicationIsBind(t *testing.T) {
 			t.Errorf("bind consumed %v on %s, expected %v", got, k, base[k])
 		}
 
-		if eff, ok := e.effectCache.Get(r(kb.GetNewTip())); !ok || eff.GetTxnId() != id || (eff.GetNoop() != nil) != slices.Contains(keys[:2], k) {
+		if eff, ok := e.effectCache.residentEffect(r(kb.GetNewTip())); !ok || eff.GetTxnId() != id || (eff.GetNoop() != nil) != slices.Contains(keys[:2], k) {
 			t.Errorf("missing transaction evidence on %s: %v", k, eff)
 		}
 	}
@@ -191,7 +191,7 @@ func TestTransactionPreparationFailure(t *testing.T) {
 				}
 
 				before = []Tip{advance}
-				eff, _ := e.effectCache.Get(advance)
+				eff, _ := e.effectCache.residentEffect(advance)
 
 				if slices.ContainsFunc(private, func(tip Tip) bool { return refsContain(eff.GetDeps(), tip) }) {
 					t.Fatal("concurrent writer inherited private dependencies")
@@ -206,10 +206,8 @@ func TestTransactionPreparationFailure(t *testing.T) {
 				t.Error("failed preparation published a read or a membership change")
 			}
 
-			e.effectCache.DrainReclaim()
-
 			for _, tip := range private {
-				if _, ok := e.effectCache.Get(tip); ok {
+				if _, ok := e.effectCache.residentEffect(tip); ok {
 					t.Errorf("leaked private effect %v", tip)
 				}
 			}
@@ -222,7 +220,7 @@ func TestTransactionPreparationFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			eff, _ := e.effectCache.Get(e.index.Contains("k").Tips()[0])
+			eff, _ := e.effectCache.residentEffect(e.index.Contains("k").Tips()[0])
 			if deps := appendRefs(nil, eff.GetDeps()); !slices.Equal(deps, before) {
 				t.Errorf("later write depends on %v, want %v", deps, before)
 			}
@@ -279,6 +277,8 @@ func TestTransactionRecordsAreOnlyDependencies(t *testing.T) {
 	for _, noop := range []bool{false, true} {
 		t.Run(map[bool]string{true: "read", false: "write"}[noop], func(t *testing.T) {
 			e := newTxnTestEngine(nil)
+
+			retainTestRecords(t, e)
 			defer closeTestEngine(t, e)
 
 			preSubscribe(e, "k")
@@ -308,13 +308,13 @@ func TestTransactionRecordsAreOnlyDependencies(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				if err := e.InstallCloudTips("k", []Tip{tip}, nil); err != nil {
+				if err := e.InstallCloudTips("k", []Tip{tip}, []CloudEffect{{Tip: tip, Eff: eff}}); err != nil {
 					t.Fatal(err)
 				}
 			}
 			deliver()
 
-			if got := e.index.Contains("k").Tips(); !slices.Equal(got, base) || e.effectCache.OwnsCreation(key, tip) {
+			if got := e.index.Contains("k").Tips(); !slices.Equal(got, base) || e.effectCache.containsProjection(key, tip) {
 				t.Fatalf("standalone record changed index or ownership: %v", got)
 			}
 
@@ -327,7 +327,7 @@ func TestTransactionRecordsAreOnlyDependencies(t *testing.T) {
 
 			deliver()
 
-			if got := e.index.Contains("k").Tips(); !slices.Equal(got, []Tip{bind}) || !e.effectCache.OwnsCreation(key, tip) {
+			if got := e.index.Contains("k").Tips(); !slices.Equal(got, []Tip{bind}) || !e.effectCache.containsProjection(key, tip) {
 				t.Fatalf("bind failed to adopt record, or replay changed frontier: %v", got)
 			}
 		})
@@ -349,12 +349,6 @@ func TestRecoveryKeepsUnboundRecordsOffFrontier(t *testing.T) {
 			t.Fatalf("recovered value %q", got)
 		}
 	}
-
-	t.Run("legacy log", func(t *testing.T) {
-		// The log ends after the private write to k and read of empty,
-		// before the transaction bind. Both prior heads must survive.
-		check(t, legacyFixture(t, "unbound"), map[string][]Tip{"k": {{7, 2}}, "empty": {{7, 3}}})
-	})
 
 	t.Run("graph", func(t *testing.T) {
 		dir := t.TempDir()

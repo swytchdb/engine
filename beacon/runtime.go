@@ -35,6 +35,8 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/modules/cloud"
+	_ "github.com/swytchdb/engine/modules/cloxcache"
+	_ "github.com/swytchdb/engine/modules/graphstore"
 )
 
 // RuntimeConfig describes what a swytch process needs to join a
@@ -120,14 +122,13 @@ type RuntimeConfig struct {
 	// or remote arrival races their wiring. They are how an embedder brings its
 	// own durable store (e.g. the cloud dataplane's internal S3): OnLocalEffect
 	// sees locally published heads, CloudReader answers read-misses with a
-	// tip frontier, CDNFetcher joins the blob-fetch race, and OnKeyDataAdded
+	// tip frontier, and OnKeyDataAdded
 	// wakes data consumers. Membership uses the separate index-change observer.
 	// Mutually exclusive with ConnectionSecret, which wires Swytch
 	// Cloud through these same seams internally. All optional.
 	OnLocalEffect  func(offset effects.Tip, eff *pb.Effect)
 	OnKeyDataAdded func(key string)
 	CloudReader    effects.CloudReader
-	CDNFetcher     cluster.CDNFetcher
 
 	// Logger — optional, defaults to slog.Default().
 	Logger *slog.Logger
@@ -137,6 +138,7 @@ type RuntimeConfig struct {
 // Fields are exported so transport code can wire additional
 // notifications onto the engine (e.g. redis subscription callbacks).
 type Runtime struct {
+	participant *participant
 	ingress     *cluster.EngineEffectHandler
 	Engine      *effects.Engine
 	PeerManager *cluster.PeerManager
@@ -170,7 +172,6 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 
 	engineCfg := effects.EngineConfig{
 		DataDir:            cfg.DataDir,
-		ForceStart:         cfg.ForceStart,
 		NodeID:             pb.NewNodeID(),
 		Capabilities:       cfg.Capabilities,
 		Location:           cfg.Location,
@@ -186,7 +187,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 			return nil, fmt.Errorf("ConnectionSecret is exclusive with ClusterPassphrase: the mTLS passphrase derives from the secret")
 		}
 
-		if cfg.OnLocalEffect != nil || cfg.CloudReader != nil || cfg.CDNFetcher != nil {
+		if cfg.OnLocalEffect != nil || cfg.CloudReader != nil {
 			return nil, fmt.Errorf("ConnectionSecret is exclusive with the embedder durability seams")
 		}
 
@@ -200,18 +201,33 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		return nil, fmt.Errorf("cluster mode requires a non-zero ClusterPort")
 	}
 
+	member, err := openParticipant(cfg.DataDir, cfg.ForceStart)
+	if err != nil {
+		return nil, err
+	}
+
 	engine, err := effects.OpenEngine(ctx, engineCfg)
 	engineCfg.Modules = nil
 
 	if err != nil {
+		if member != nil {
+			err = errors.Join(err, member.lock.Close())
+		}
+
 		return nil, err
+	}
+
+	if member != nil {
+		if err := member.join(engine); err != nil {
+			return nil, errors.Join(err, engine.Close(), member.lock.Close())
+		}
 	}
 
 	log.Info("effects engine initialized", "node_id", engine.NodeID())
 
 	// Startup transfers each resource to rt as it is acquired. Failed startup
 	// uses the same teardown order as normal shutdown, including safety watchers.
-	rt := &Runtime{Engine: engine, CloudSync: cloud.ForEngine(engine)}
+	rt := &Runtime{Engine: engine, CloudSync: cloud.ForEngine(engine), participant: member}
 
 	defer func() {
 		if err != nil {
@@ -291,7 +307,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 	engine.SetBroadcaster(pm)
 
 	peerCtx := ctx
-	if engine.Durable() {
+	if member != nil {
 		// A shutdown signal cancels the caller before Stop can checkpoint.
 		// PeerManager.Stop owns transport cancellation for durable participants.
 		peerCtx = context.WithoutCancel(ctx)
@@ -299,10 +315,6 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 
 	if err := pm.Start(peerCtx); err != nil {
 		return nil, fmt.Errorf("failed to start peer manager: %w", err)
-	}
-
-	if cfg.CDNFetcher != nil {
-		pm.SetCDNFetcher(cfg.CDNFetcher)
 	}
 
 	// Acquisition consults the heartbeat table on demand after interruptions.
@@ -319,6 +331,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		Passphrase:    passphrase,
 		Cloud:         rt.CloudSync,
 	}, engine, pm)
+	b.participant = member
 	rt.Beacon = b
 
 	if cfg.AsyncJoin {
@@ -404,7 +417,7 @@ func (r *Runtime) stop(leave bool) error {
 		return departure
 	}
 
-	durable, id := r.Engine.Durable(), r.Engine.NodeID()
+	durable, id := r.participant != nil, r.Engine.NodeID()
 
 	var err error
 
@@ -416,6 +429,9 @@ func (r *Runtime) stop(leave bool) error {
 		slog.Info("replication quiesced", "node_id", id, "leave", leave, "elapsed", time.Since(started), "error", departure)
 
 		err = r.Engine.CloseWithDisconnect(disconnect)
+		err = r.participant.close(r.Engine, errors.Join(err, departure))
+		r.participant = nil
+		departure = nil
 	} else {
 		disconnect()
 

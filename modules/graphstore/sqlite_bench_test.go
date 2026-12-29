@@ -43,7 +43,7 @@ func BenchmarkSQLiteCommit(b *testing.B) {
 
 				records := make([]Record, writes/keys)
 				for n := range records {
-					records[n] = Record{ID{1, uint64(n + 1)}, bytes.Repeat([]byte(key), 16)}
+					records[n] = Record{ID: ID{1, uint64(n + 1)}, Data: bytes.Repeat([]byte(key), 16)}
 				}
 
 				block, err := encode(records)

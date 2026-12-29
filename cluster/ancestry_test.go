@@ -14,6 +14,20 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 )
 
+// Exercise the wire protocol directly, including requests from older peers.
+func ancestryOverConn(ctx context.Context, conn *quic.Conn, key string, root effects.Tip,
+	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error, acquired ...effects.Tip,
+) error {
+	req := &pb.AncestryRequest{Key: []byte(key), Root: &pb.EffectRef{NodeId: root[0], Offset: root[1]}}
+	for _, tip := range acquired[:min(maxAcquiredTips, len(acquired))] {
+		req.Acquired = append(req.Acquired, &pb.EffectRef{NodeId: tip[0], Offset: tip[1]})
+	}
+
+	_, err := exchangeAncestry(ctx, conn, req, have, receive)
+
+	return err
+}
+
 type countedAncestryReader struct {
 	*EngineLogReader
 
@@ -29,7 +43,7 @@ func (r *countedAncestryReader) ReadFrontier(key string, roots, acquired []effec
 func ancestryTestEngine(t *testing.T) *effects.Engine {
 	t.Helper()
 
-	e := effects.NewEngine(effects.EngineConfig{NodeID: 42})
+	e := effects.NewEngine(effects.EngineConfig{})
 
 	t.Cleanup(func() { _ = e.Close() })
 
@@ -48,7 +62,7 @@ func ancestryTestEffect(offset uint64) *pb.Effect {
 	return eff
 }
 
-func TestAncestryTransferHolderFallbackStreamingAndAbsence(t *testing.T) {
+func TestAncestryStreamingAndAbsence(t *testing.T) {
 	empty, holder := ancestryTestEngine(t), ancestryTestEngine(t)
 
 	for i := uint64(1); i <= 130; i++ {
@@ -90,14 +104,14 @@ func TestAncestryTransferHolderFallbackStreamingAndAbsence(t *testing.T) {
 
 		return nil
 	}
-	// First holder misses; the next serves multiple generations, crossing a
-	// snapshot. The unrelated fourth node must never be queried.
-	for _, root := range []uint64{130} {
-		if err := pms[0].FetchMissingAncestry(t.Context(), keytrie.LogicalAddress("k"), effects.Tip{42, root}, []pb.NodeID{1, 2}, nil, have, receive); err != nil {
-			t.Fatal(err)
-		}
+	key := keytrie.LogicalAddress("k")
+	root := effects.Tip{42, 130}
+	if err := ancestryOverConn(t.Context(), pms[0].ancestryConn(1), key, root, have, receive); !errors.Is(err, effects.ErrEffectNotFound) {
+		t.Fatal(err)
 	}
-
+	if err := ancestryOverConn(t.Context(), pms[0].ancestryConn(2), key, root, have, receive); err != nil {
+		t.Fatal(err)
+	}
 	if len(local) != 130 || readers[1].calls.Load() != 1 || readers[2].calls.Load() != 1 || readers[3].calls.Load() != 0 {
 		t.Fatalf("effects=%d calls=%d/%d/%d", len(local), readers[1].calls.Load(), readers[2].calls.Load(), readers[3].calls.Load())
 	}
@@ -110,7 +124,7 @@ func TestAncestryTransferHolderFallbackStreamingAndAbsence(t *testing.T) {
 	clear(local)
 	local[effects.Tip{42, 125}] = true
 
-	if err := pms[0].FetchMissingAncestry(t.Context(), keytrie.LogicalAddress("k"), effects.Tip{42, 130}, []pb.NodeID{2}, nil, have, receive); err != nil {
+	if err := ancestryOverConn(t.Context(), pms[0].ancestryConn(2), key, root, have, receive); err != nil {
 		t.Fatal(err)
 	}
 
@@ -119,16 +133,8 @@ func TestAncestryTransferHolderFallbackStreamingAndAbsence(t *testing.T) {
 	}
 
 	missing := effects.Tip{42, 999}
-	if err := pms[0].FetchMissingAncestry(t.Context(), keytrie.LogicalAddress("k"), missing, []pb.NodeID{1, 2}, nil, have, receive); !errors.Is(err, effects.ErrEffectNotFound) {
+	if err := ancestryOverConn(t.Context(), pms[0].ancestryConn(2), key, missing, have, receive); !errors.Is(err, effects.ErrEffectNotFound) {
 		t.Fatal(err)
-	}
-	// A missing response cannot hide an unavailable holder, including when
-	// the CDN also responds with a missing-blob error.
-	pms[0].SetCDNFetcher(&recordingCDN{err: effects.ErrCDNBlobMissing})
-
-	err := pms[0].FetchMissingAncestry(t.Context(), keytrie.LogicalAddress("k"), missing, []pb.NodeID{99, 1}, nil, have, receive)
-	if err == nil || errors.Is(err, effects.ErrEffectNotFound) || errors.Is(err, effects.ErrCDNBlobMissing) {
-		t.Fatalf("unavailable holder masked: %v", err)
 	}
 }
 

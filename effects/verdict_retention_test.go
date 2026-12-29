@@ -44,19 +44,12 @@ func TestOfflineLossPublication(t *testing.T) {
 			}}}
 			v := residentCutEffect(verdict, bind)
 			v.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{TxnVerdicts: map[string]pb.Verdict{"storage": pb.Verdict_LOST, "beta": pb.Verdict_WON}}}
-			putCutEffects(t, e, map[Tip]*pb.Effect{verdict: v})
-
-			if err := e.effectCache.put(bind, b, true, func(k []byte) bool { return owned || string(k) != key }); err != nil {
+			var err error
+			verdict, err = e.mintVerdict(key, e.index.ContainsInternal(key), v, []EffectRecord{{bind, b}})
+			if err != nil {
 				t.Fatal(err)
 			}
-
-			e.updateIndex(key, e.index.ContainsInternal(key), verdict)
 			e.SetBroadcaster(offline)
-
-			if err := e.SyncStorage(); err != nil {
-				t.Fatal(err)
-			}
-
 			if err := e.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -64,20 +57,16 @@ func TestOfflineLossPublication(t *testing.T) {
 			e = durableTestEngine(t, dir)
 			e.SetBroadcaster(offline)
 
-			if err := e.loadColdGraph(key); err != nil {
-				t.Fatal(err)
-			}
-
 			requireCutTips(t, e.index.ContainsInternal(key).Tips(), []Tip{verdict})
 
-			if b := e.effectCache.GetVertex(bind); b == nil || b.Root() {
+			if b := e.effectCache.vertex(bind); b == nil || b.Root() {
 				t.Fatal("defeated bind missing or marked as a reclamation cut")
 			}
 
 			if !owned {
 				// Re-publishing after hydration must not turn a decision-only
 				// projection into a claim to the missing pre-transaction value.
-				if err := e.publishVerdict(key, v.GetSnapshot().GetTxnVerdicts(), nil, nil, []Tip{bind}); err != nil {
+				if err := e.publishVerdict(key, v.GetSnapshot().GetTxnVerdicts(), nil, nil, []EffectRecord{{bind, b}}); err != nil {
 					t.Fatal(err)
 				}
 			}

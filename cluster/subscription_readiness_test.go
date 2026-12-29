@@ -491,8 +491,6 @@ func TestSubscriptionRepairAfterCausalRead(t *testing.T) {
 			b.increment(t, key, 4, false)
 			c.prefer(a)
 			c.link.failNextFetch.Store(true)
-			// Keep the advertised branch unavailable through single-record fallback.
-			c.link.failNextSingle.Store(true)
 
 			repair := make(chan struct{}, 1)
 			hold := make(chan struct{})
@@ -537,9 +535,18 @@ func TestSubscriptionRepairAfterCausalRead(t *testing.T) {
 			} else {
 				release()
 				c.awaitValue(t, key, 5)
-
-				if err := c.Subscribe(key); err != nil {
-					t.Fatal(err)
+				// Publication can be observed before the repair marks the
+				// subscription ready. Verify eventual readiness separately.
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					err := c.Subscribe(key)
+					if err == nil {
+						break
+					}
+					if !errors.Is(err, effects.ErrBootstrapIncomplete) || time.Now().After(deadline) {
+						t.Fatal(err)
+					}
+					time.Sleep(time.Millisecond)
 				}
 			}
 

@@ -20,7 +20,7 @@ func BenchmarkFrontierPublication(b *testing.B) {
 				var hits, expansions, arrivals, retained int64
 
 				deliver := func(e *Engine, tip Tip) {
-					op := newClosureOperation(e, make(map[Tip]error))
+					op := newClosureOperation(e)
 					op.observe = func(_ Tip, ref *pb.EffectRef) {
 						if ref == nil {
 							expansions++

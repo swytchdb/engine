@@ -237,7 +237,7 @@ func TestBackfillFrontierSingleAdvertisedTip(t *testing.T) {
 			}
 
 			for id := uint64(1); id <= n; id++ {
-				if _, ok := e.effectCache.Get(Tip{7, id}); !ok {
+				if _, ok := e.effectCache.residentEffect(Tip{7, id}); !ok {
 					t.Fatalf("recovery omitted ancestor %d", id)
 				}
 			}

@@ -2,7 +2,6 @@ package effects
 
 import (
 	"bytes"
-	"context"
 	"slices"
 	"testing"
 
@@ -86,7 +85,7 @@ func TestGraphEmissionIndependentFrontiers(t *testing.T) {
 				t.Fatalf("mixed node and descriptor: %v", state)
 			}
 
-			eff, _ := e.effectCache.Get(tips[0])
+			eff, _ := e.effectCache.residentEffect(tips[0])
 			for dep := range keyDeps(string(eff.GetIKey()), eff) {
 				parent, err := e.getEffect(string(eff.GetIKey()), r(dep))
 				if err != nil || !effectHasAddress(parent, string(eff.GetIKey())) {
@@ -147,14 +146,8 @@ type graphSource struct {
 	source *Engine
 }
 
-func (b *graphSource) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
-	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
-) error {
-	return fetchTestRecord(ctx, b, key, root, receive)
-}
-
-func (b *graphSource) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
-	eff, ok := b.source.effectCache.Get(r(ref))
+func (b *graphSource) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
+	eff, ok := b.source.effectCache.residentEffect(r(ref))
 	if !ok {
 		return nil, ErrEffectNotFound
 	}
@@ -195,7 +188,7 @@ func TestGraphRemoteAndBackfillUseInternalIdentity(t *testing.T) {
 	}
 
 	tips := sender.index.ContainsInternal(keytrie.InternalKey("animals", "n")).Tips()
-	eff, _ := sender.effectCache.Get(tips[0])
+	eff, _ := sender.effectCache.residentEffect(tips[0])
 
 	data, err := MarshalEffect(eff)
 	if err != nil {
@@ -402,7 +395,7 @@ func TestGraphCompactionUsesExactNodeSubscribers(t *testing.T) {
 
 	tip := e.index.ContainsInternal(address).Tips()[0]
 
-	eff, ok := e.effectCache.Get(tip)
+	eff, ok := e.effectCache.residentEffect(tip)
 	if !ok || eff.GetSnapshot() == nil {
 		t.Fatal("expected compaction snapshot")
 	}

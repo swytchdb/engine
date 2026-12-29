@@ -24,7 +24,6 @@
 package effects
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -118,12 +117,8 @@ func (m *mockBroadcaster) ReplicateTo(notify *pb.OffsetNotify, targetNodeID pb.N
 	return nil, m.replicateErr
 }
 
-func (*mockBroadcaster) FetchFromAnyForKey(string, *pb.EffectRef, FetchHint) ([]byte, error) {
+func (*mockBroadcaster) FetchFromAnyForKey(string, *pb.EffectRef) ([]byte, error) {
 	return nil, ErrEffectNotFound
-}
-
-func (*mockBroadcaster) FetchMissingAncestry(context.Context, string, Tip, []pb.NodeID, []Tip, func(Tip) bool, func(Tip, []byte, bool) error) error {
-	return ErrEffectNotFound
 }
 
 func (m *mockBroadcaster) PeerIDs() []pb.NodeID          { return m.peerIDs }
@@ -176,8 +171,9 @@ func newTestEngine(bc Broadcaster) *Engine {
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		effectCache:       newVertexPool(),
+		effectCache:       newHistory(),
 	}
+	e.effectCache.engine = e
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
 	SetTestPolicy(e, false)
 
@@ -270,7 +266,7 @@ func TestEmitTwoSameKey(t *testing.T) {
 	// Verify dep chaining: the tip (meta effect) should depend on the first effect
 	tipOff := tips.Tips()[0]
 
-	cached, ok := e.effectCache.Get(tipOff)
+	cached, ok := e.effectCache.residentEffect(tipOff)
 	if !ok {
 		t.Fatal("expected effect in cache")
 	}
@@ -305,7 +301,7 @@ func TestEmitForkResolution(t *testing.T) {
 	// Deps should include both original tips (fork resolution)
 	tipOff := tips.Tips()[0]
 
-	cached, ok := e.effectCache.Get(tipOff)
+	cached, ok := e.effectCache.residentEffect(tipOff)
 	if !ok {
 		t.Fatal("expected effect in cache")
 	}
@@ -807,8 +803,9 @@ func newTxnTestEngine(bc Broadcaster) *Engine {
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		effectCache:       newVertexPool(),
+		effectCache:       newHistory(),
 	}
+	e.effectCache.engine = e
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
 	SetTestPolicy(e, false)
 
@@ -1117,7 +1114,7 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	foundLoserOnlyVerdict := false
 
 	for _, tip := range loserOnlyTips.Tips() {
-		eff, ok := e.effectCache.Get(tip)
+		eff, ok := e.effectCache.residentEffect(tip)
 		if !ok {
 			continue
 		}
@@ -1173,7 +1170,7 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	foundSharedVerdict := false
 
 	for _, tip := range sharedTips.Tips() {
-		eff, ok := e.effectCache.Get(tip)
+		eff, ok := e.effectCache.residentEffect(tip)
 		if !ok {
 			continue
 		}
@@ -1750,7 +1747,7 @@ func TestFlushTx_ConsumesTips_LinearChain(t *testing.T) {
 		// The verdict retains the bind through its ordinary dependency.
 		snapshotOffset := postTips.Tips()[0]
 
-		cached, ok := e.effectCache.Get(snapshotOffset)
+		cached, ok := e.effectCache.residentEffect(snapshotOffset)
 		if !ok {
 			t.Fatalf("iteration %d: could not find snapshot at offset %v in effectCache", i, snapshotOffset)
 		}

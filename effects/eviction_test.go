@@ -34,13 +34,6 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 )
 
-// TestReclaim_KeepsUnreadKeyValue is the regression test for the data-loss bug: a
-// key that is written but never read has no subdag, so a model that only pins the
-// index-tip would leave the value-carrying data effect (which sits below the
-// type-tag tip) at refs==0 and reclaimUnreferenced would delete it — losing the
-// value. With creation refs every ingested vertex (the data effect included) is
-// born at refs==1, so reclaim leaves it alone and the later read still returns the
-// value. The ref is released only when the key is evicted.
 func TestReclaim_KeepsUnreadKeyValue(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
@@ -66,15 +59,7 @@ func TestReclaim_KeepsUnreadKeyValue(t *testing.T) {
 	}
 }
 
-// TestRefcount_ConcurrentReadsVsReclaim stresses the race between reads that
-// incref (publishSubdag / reduced memo) and the governor's reclaimUnreferenced
-// running concurrently. reclaim checks refs==0 then deletes in two steps; if a
-// read increfs in that window, reclaim frees a vertex that is now referenced —
-// the pool stops counting it while the subdag/reduced still holds it (an
-// uncounted leak, Bytes() < truth). After the stress, evicting every key must
-// still leave the pool empty; a leftover vertex is a vertex the pool lost track
-// of. Run under -race to also surface the data race directly.
-func TestRefcount_ConcurrentReadsVsReclaim(t *testing.T) {
+func TestHistory_ConcurrentReadsVsReclaim(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	e.index.SetEvictHooksInternal(
@@ -147,19 +132,11 @@ func TestRefcount_ConcurrentReadsVsReclaim(t *testing.T) {
 
 	if cnt := e.effectCache.EntryCount(); cnt != 0 {
 		t.Fatalf("concurrent reads vs reclaim: pool not empty after evict-all: %d vertices / %d bytes "+
-			"(reclaim freed a vertex a concurrent incref had just referenced)", cnt, e.effectCache.Bytes())
+			"(reader retained a detached index entry)", cnt, e.effectCache.Bytes())
 	}
 }
 
-// TestRefcount_SubscriptionLifecycleEvictAll probes the subscription subsystem —
-// the second-largest per-key consumer in production heaps and the one the other
-// refcount tests never touch (engine.GetSnapshot doesn't subscribe). Each key is
-// subscribed via the real ensureSubscribed path (which pools + indexes a
-// SubscriptionEffect and adds an e.subscriptions entry) and read. After evicting
-// every key, both the pool and the subscriptions map must be empty: a leftover
-// pool vertex means the subscription effect's ref wasn't released; a leftover
-// subscriptions entry means eviction's teardown didn't delete it.
-func TestRefcount_SubscriptionLifecycleEvictAll(t *testing.T) {
+func TestHistory_SubscriptionLifecycleEvictAll(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	e.index.SetEvictHooksInternal(
@@ -212,17 +189,7 @@ func TestRefcount_SubscriptionLifecycleEvictAll(t *testing.T) {
 	}
 }
 
-// TestRefcount_ChurnEvictAllReclaimsPool is the adversarial version: many keys,
-// each re-written several times through the real write path (updateIndex, which
-// fires the refDelta hook to incref the new tip and decref the consumed one)
-// with a read after every write (rebuilding the subdag and reduced memo, which
-// re-incref). This is the production shape — repeated writes growing per-key
-// chains, repeated reads churning the caches. After evicting every key and
-// reclaiming, the pool must be empty: dropping a leaf has to release its tip,
-// subdag, and reduced-memo refs no matter how long the chain or how many times
-// the caches were rebuilt. A non-empty pool is a missing decref somewhere on the
-// write/read/evict cycle.
-func TestRefcount_ChurnEvictAllReclaimsPool(t *testing.T) {
+func TestHistory_ChurnEvictAllReleasesHistory(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	e.index.SetEvictHooksInternal(
@@ -283,7 +250,7 @@ func TestRefcount_ChurnEvictAllReclaimsPool(t *testing.T) {
 
 	if cnt := e.effectCache.EntryCount(); cnt != 0 {
 		t.Fatalf("churn: pool not empty after evict-all + reclaim: %d vertices / %d bytes still resident "+
-			"(missing decref on the write/read/evict cycle)", cnt, e.effectCache.Bytes())
+			"(detached history still indexed)", cnt, e.effectCache.Bytes())
 	}
 }
 
@@ -348,16 +315,7 @@ func TestReleaseQueue_ZeroesDrainedEntries(t *testing.T) {
 	}
 }
 
-// TestRefcount_EvictAllReclaimsPool is the load-bearing invariant test for the
-// vertex-pool refcount protocol. Every per-key structure that pins a vertex —
-// the index tip, the cached subdag (publishSubdag), and the reduced-result memo
-// (GetSnapshot) — must release its ref when the leaf is dropped. Build N keys
-// through the real read path (Insert + GetSnapshot, which publishes the subdag
-// and stores the reduced memo, both incref'ing vertices), then evict every key
-// and reclaim. If a single incref lacks a matching decref, the stranded vertex
-// stays at refs>0 and survives reclamation — so the pool is non-empty, which is
-// exactly the leak. A correct protocol leaves the pool completely empty.
-func TestRefcount_EvictAllReclaimsPool(t *testing.T) {
+func TestHistory_EvictAllReleasesHistory(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	e.index.SetEvictHooksInternal(
@@ -384,8 +342,6 @@ func TestRefcount_EvictAllReclaimsPool(t *testing.T) {
 		t.Fatalf("expected at least %d pooled effects after %d writes, got %d", n, n, got)
 	}
 
-	// Evict every key. EvictBatch fires the trie's refDelta (decref) synchronously
-	// for each dropped leaf, releasing its tip + subdag + reduced-memo refs.
 	for iter := 0; e.index.Size() > 0; iter++ {
 		if e.index.EvictBatch(512) == 0 {
 			break
@@ -400,86 +356,33 @@ func TestRefcount_EvictAllReclaimsPool(t *testing.T) {
 
 	if cnt := e.effectCache.EntryCount(); cnt != 0 {
 		t.Fatalf("pool not empty after evict-all + reclaim: %d vertices still resident — "+
-			"a vertex stranded at refs>0 means an incref without a matching decref (the leak)", cnt)
+			"detached history remained indexed", cnt)
 	}
 }
 
-// TestDrainReclaim_QueueDrivenReclaim covers the governor's per-tick reclaim: a
-// vertex that reaches refs==0 (a dropped adoption, a born-at-zero cache fetch)
-// is freed by drainReclaim alone — the queue is the whole mechanism, there is no
-// full-map scan behind it — while a still-referenced vertex survives.
-func TestDrainReclaim_QueueDrivenReclaim(t *testing.T) {
-	e := newTestEngine(&mockBroadcaster{})
-	p := e.effectCache
+func TestDiscardStagedPreservesPublishedHistory(t *testing.T) {
+	p := newHistory()
 
-	// Born-at-zero cache fetch: enqueued at birth, freed by the queue drain.
-	cacheTip := Tip{1, 1}
-	if err := p.PutSizedCache(cacheTip, &pb.Effect{IKey: []byte(logicalAddress("user:c")), Key: []byte("user:c")}, 10); err != nil {
-		t.Fatalf("PutSizedCache: %v", err)
-	}
+	for i, key := range []string{"user:c", "__swytch:members", "user:o"} {
+		id := Tip{1, uint64(i + 1)}
+		if err := p.put(id, residentScalarSet(key, "data"), i == 2, nil); err != nil {
+			t.Fatal(err)
+		}
 
-	// An unowned membership effect is reclaimable just like any other effect.
-	sysTip := Tip{1, 2}
-	if err := p.PutSizedCache(sysTip, &pb.Effect{IKey: []byte(logicalAddress("__swytch:members")), Key: []byte("__swytch:members")}, 10); err != nil {
-		t.Fatalf("PutSizedCache: %v", err)
-	}
+		p.discardStaged(id)
 
-	// Owned vertex (creation ref): never enqueued, must survive the drain.
-	ownedTip := Tip{1, 3}
-	if err := p.PutSized(ownedTip, &pb.Effect{IKey: []byte(logicalAddress("user:o")), Key: []byte("user:o")}, 10); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
-	// Adopted then dropped: incref over the creation ref, then two decrefs drive
-	// it back to 0 — only the last transition enqueues it.
-	dropTip := Tip{1, 4}
-	// refs=1 (creation)
-	if err := p.PutSized(dropTip, &pb.Effect{IKey: []byte(logicalAddress("user:d")), Key: []byte("user:d")}, 10); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
-	p.Incref(dropTip) // refs=2 (adoption)
-	p.Decref(dropTip) // refs=1, no enqueue
-	p.Decref(dropTip) // refs=0, enqueue
-
-	if freed := p.DrainReclaim(); freed == 0 {
-		t.Fatal("drainReclaim freed nothing; queued refs==0 candidates were not reclaimed")
-	}
-
-	if _, ok := p.Get(cacheTip); ok {
-		t.Fatal("born-at-zero cache entry survived drainReclaim")
-	}
-
-	if _, ok := p.Get(dropTip); ok {
-		t.Fatal("dropped (refs→0) vertex survived drainReclaim")
-	}
-
-	if _, ok := p.Get(sysTip); ok {
-		t.Fatal("unowned membership effect survived drainReclaim")
-	}
-
-	if _, ok := p.Get(ownedTip); !ok {
-		t.Fatal("owned (refs>0) vertex was freed by drainReclaim")
-	}
-
-	// A second drain with nothing queued must be a no-op (and must not block on
-	// the empty UMPSCQueue).
-	if freed := p.DrainReclaim(); freed != 0 {
-		t.Fatalf("second drainReclaim freed %d bytes; expected an empty-queue no-op", freed)
+		if _, ok := p.residentEffect(id); ok != (i == 2) {
+			t.Fatalf("unexpected residency of %q", key)
+		}
 	}
 }
 
-// TestPublishSubdag_PinFailureAbortsPublish pins the pin-first protocol: if any
-// topoOrder tip cannot be increfed (missing or claimed by reclaim — a racing
-// eviction), the publish must be abandoned and the refs already taken rolled
-// back. Publishing anyway would retain a pool-dead node off the pool's books —
-// heap-live, invisible to vertex_count, unreachable by eviction.
-func TestPublishSubdag_PinFailureAbortsPublish(t *testing.T) {
+func TestPublishSubdag_IncompleteMap(t *testing.T) {
 	e := newTestEngine(&mockBroadcaster{})
 	p := e.effectCache
 
 	resident := Tip{1, 1}
-	// refs=1 (creation)
+
 	if err := p.PutSized(resident, &pb.Effect{IKey: []byte(logicalAddress("user:k")), Key: []byte("user:k")}, 10); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}
@@ -493,27 +396,20 @@ func TestPublishSubdag_PinFailureAbortsPublish(t *testing.T) {
 	if ls.subdag.Load() != nil {
 		t.Fatal("subdag published despite a failed pin; it would serve a node the pool no longer owns")
 	}
-	// The rollback must leave the resident vertex at its creation ref alone:
-	// releasing that one ref must make it reclaimable. A leaked pin keeps it
-	// resident; a double rollback panics decref's underflow check.
-	p.Decref(resident)
-	p.DrainReclaim()
 
-	if _, ok := p.Get(resident); ok {
+	p.detach(logicalAddress("user:k"), resident)
+
+	if _, ok := p.residentEffect(resident); ok {
 		t.Fatal("pin rollback left an extra ref on the resident vertex")
 	}
 }
 
-// TestPublishSubdag_EvictedLeafRefusesPublish pins the terminal sentinel: once
-// releaseChainRefs has swept a leafState, a racing read's publish must not
-// install a subdag there — no release walk will ever visit that leaf again, so
-// its pin would strand the vertices at refs>0 forever.
 func TestPublishSubdag_EvictedLeafRefusesPublish(t *testing.T) {
 	e := newTestEngine(&mockBroadcaster{})
 	p := e.effectCache
 
 	tip := Tip{1, 1}
-	// refs=1 (creation)
+
 	if err := p.PutSized(tip, &pb.Effect{IKey: []byte(logicalAddress("user:k")), Key: []byte("user:k")}, 10); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}
@@ -521,17 +417,16 @@ func TestPublishSubdag_EvictedLeafRefusesPublish(t *testing.T) {
 	ls := &leafState{}
 	e.releaseChainRefs(logicalAddress("user:k"), nil, ls) // eviction already swept this leaf
 
-	d := &dag{topoOrder: []Tip{tip}, lcaTip: tip}
+	d := &dag{topoOrder: []Tip{tip}, lcaTip: tip, nodes: map[Tip]*vertex{tip: p.vertex(tip)}}
 	e.publishSubdag(ls, d, []Tip{tip})
 
 	if ls.subdag.Load() != evictedSubdag {
 		t.Fatal("publish displaced the evicted-leaf sentinel")
 	}
 
-	p.Decref(tip) // creation ref; if the publish leaked its pin, refs never reach 0
-	p.DrainReclaim()
+	p.detach(logicalAddress("user:k"), tip)
 
-	if _, ok := p.Get(tip); ok {
+	if _, ok := p.residentEffect(tip); ok {
 		t.Fatal("racing publish pinned a vertex on an evicted leaf (ref leaked)")
 	}
 }
@@ -569,11 +464,6 @@ func TestEvictBounded_PinsSystemKey(t *testing.T) {
 	}
 }
 
-// TestPutSized_PromotesCacheEntryToOwned covers the cache→owned upgrade: an effect
-// first pooled as a cross-key cache fetch (PutSizedCache, refs==0) and then
-// re-ingested as owned (PutSized, because we now serve its key) must gain the
-// creation ref it lacked. Without the promotion it stays refs==0 and reclaim drops
-// a vertex we now own. A plain cache entry (no owned put) must still be reclaimed.
 func TestPutSized_PromotesCacheEntryToOwned(t *testing.T) {
 	e := newTestEngine(&mockBroadcaster{})
 	eff := &pb.Effect{IKey: []byte(logicalAddress("user:k")), Key: []byte("user:k")}
@@ -594,22 +484,18 @@ func TestPutSized_PromotesCacheEntryToOwned(t *testing.T) {
 		t.Fatalf("PutSizedCache: %v", err)
 	}
 
-	e.reclaimUnreferenced()
+	e.effectCache.discardStaged(cacheOnly)
+	e.effectCache.discardStaged(owned)
 
-	if _, ok := e.effectCache.Get(owned); !ok {
-		t.Fatal("owned re-put of a cache entry was reclaimed; PutSized did not promote refs 0→creation")
+	if _, ok := e.effectCache.residentEffect(owned); !ok {
+		t.Fatal("owned re-put of a cache entry was reclaimed; published history must remain indexed")
 	}
 
-	if _, ok := e.effectCache.Get(cacheOnly); ok {
+	if _, ok := e.effectCache.residentEffect(cacheOnly); ok {
 		t.Fatal("plain cache entry survived reclaim; it carries no creation ref and must be freed")
 	}
 }
 
-// TestRemoveTips_KeepsReachableAncestor verifies the new-model semantics of
-// stale-tip pruning. RemoveTips drops a redundant ancestor tip from the frontier
-// but does NOT release its creation ref: the ancestor is still reachable from the
-// kept descendant tip, and reconstruct still walks through it, so it must stay
-// resident.
 func TestRemoveTips_KeepsReachableAncestor(t *testing.T) {
 	e := newTestEngine(&mockBroadcaster{})
 
@@ -632,11 +518,11 @@ func TestRemoveTips_KeepsReachableAncestor(t *testing.T) {
 	e.index.RemoveTips(key, []Tip{ancestor})
 	e.reclaimUnreferenced()
 
-	if _, ok := e.effectCache.Get(head); !ok {
+	if _, ok := e.effectCache.residentEffect(head); !ok {
 		t.Fatal("head tip was wrongly reclaimed")
 	}
 
-	if _, ok := e.effectCache.Get(ancestor); !ok {
+	if _, ok := e.effectCache.residentEffect(ancestor); !ok {
 		t.Fatal("pruned ancestor was reclaimed while still reachable from the head tip")
 	}
 
@@ -645,7 +531,7 @@ func TestRemoveTips_KeepsReachableAncestor(t *testing.T) {
 	e.reclaimUnreferenced()
 
 	for _, tip := range []Tip{head, ancestor} {
-		if _, ok := e.effectCache.Get(tip); ok {
+		if _, ok := e.effectCache.residentEffect(tip); ok {
 			t.Fatalf("removed chain retained %v", tip)
 		}
 	}
@@ -711,12 +597,6 @@ func TestBroadcastUnsubscribe_EmitsUnsub(t *testing.T) {
 	}
 }
 
-// TestBroadcastUnsubscribe_HookSeesResidentVertex pins the OnLocalEffect
-// contract on the eviction path: the hook must observe a resident, owned
-// vertex — the cloud outbox increfs it and panics on a miss, which is what
-// killed every node of the 2026-07-06 evil-trace runs on their first cold
-// eviction batch. And when the hook's holder releases, the vertex must be
-// reclaimable, not pinned forever by an unreleasable creation ref.
 func TestBroadcastUnsubscribe_HookSeesResidentVertex(t *testing.T) {
 	bc := &mockBroadcaster{}
 	e := newTestEngine(bc)
@@ -726,26 +606,25 @@ func TestBroadcastUnsubscribe_HookSeesResidentVertex(t *testing.T) {
 
 	var hookTip Tip
 
-	increfOK := false
+	var held *pb.Effect
+
 	e.OnLocalEffect = func(offset Tip, eff *pb.Effect) {
 		hookTip = offset
-		increfOK = e.effectCache.Incref(offset)
+
+		held, _ = e.effectCache.residentEffect(offset)
+		if held != eff {
+			t.Fatal("hook cannot find unsubscribe")
+		}
 	}
 	e.broadcastUnsubscribe(logicalAddress(key))
 
-	if !increfOK {
-		t.Fatal("OnLocalEffect could not incref the just-emitted unsub — vertex not installed before the hook fired")
+	if !held.GetSubscription().GetUnsubscribe() {
+		t.Fatal("lost unsubscribe after delivery")
 	}
-	// The hook's holder is now the sole owner (broadcastUnsubscribe dropped
-	// the creation ref after firing); releasing must reach zero cleanly.
-	// Drain the reclaim queue (no governor in tests) and assert the vertex is
-	// gone: a leaked reference keeps refs > 0, the reclaim claim fails, and
-	// the vertex survives — which an Incref probe could not distinguish from
-	// a clean refs==0.
-	e.effectCache.Decref(hookTip)
+
 	e.reclaimUnreferenced()
 
-	if _, ok := e.effectCache.Get(hookTip); ok {
+	if _, ok := e.effectCache.residentEffect(hookTip); ok {
 		t.Fatal("unsub vertex survived reclaim after its last ref was released — a reference leaked")
 	}
 }
@@ -786,10 +665,6 @@ func TestMembershipLeafPinSurvivesRestart(t *testing.T) {
 			durableSet(t, e, membership, "roster")
 			durableSet(t, e, "ordinary", "value")
 
-			if e.EvictResident(membership) {
-				t.Error("evicted resident membership")
-			}
-
 			if err := e.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -807,10 +682,6 @@ func TestMembershipLeafPinSurvivesRestart(t *testing.T) {
 
 			if got := durableValue(t, e, membership); got != "roster" {
 				t.Fatalf("membership = %q", got)
-			}
-
-			if e.EvictResident(membership) {
-				t.Fatal("evicted restored membership")
 			}
 
 			for i := 0; i < 32 && e.index.Contains("ordinary") != nil; i++ {

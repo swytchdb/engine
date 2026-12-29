@@ -45,9 +45,7 @@ type Broadcaster interface {
 	// Only a complete transfer can receive a response.
 	ReplicateTransaction(body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error)
 	SubscriptionFetcher
-	AncestryFetcher
-	// An empty address means the caller only knows the effect identity.
-	FetchFromAnyForKey(key string, ref *pb.EffectRef, hint FetchHint) ([]byte, error)
+	FetchFromAnyForKey(key string, ref *pb.EffectRef) ([]byte, error)
 	PeerIDs() []pb.NodeID
 	// AllRegionPeersReachable returns true if every same-region peer is
 	// alive and has a verified symmetric path.
@@ -57,26 +55,9 @@ type Broadcaster interface {
 	InMajorityPartition() bool
 }
 
-// TransactionReceiver streams transaction records into temporary pool pins.
+// TransactionReceiver streams transaction records into a private batch.
 // It must return an error on truncation, cancellation, or an incomplete transfer.
 type TransactionReceiver func(func(*pb.FetchResponse) error) error
-
-// FetchHint orders the two effect-byte sources for FetchFromAnyForKey. The engine
-// derives it from knowledge it already holds: the per-peer key filters claim
-// the key → PreferPeers; otherwise the cluster provably lacks it →
-// PreferCDN. The unpreferred source is a failure fallback, never raced.
-type FetchHint uint8
-
-const (
-	// PreferPeers tries connected peers first, cloud CDN on total peer
-	// failure. The default for peer-origin fetches (NACK ingest, backfill)
-	// and any fetch without key context.
-	PreferPeers FetchHint = iota
-	// PreferCDN tries the cloud CDN first, peers on failure. Chosen when no
-	// peer's key filter claims the key — a cloud rehydrate of state the
-	// cluster no longer holds.
-	PreferCDN
-)
 
 // CloudEffect is one closure effect delivered inline by a GetTips response:
 // the decoded inner effect with normalized internal addresses, plus its
@@ -94,20 +75,17 @@ type CloudEffect struct {
 // cluster take over. Nil (unset) means no Cloud is configured and the read
 // free-misses as before.
 type CloudReader interface {
-	// MayHold reports whether Cloud may hold key, answered from the pushed
+	// MayHold receives the canonical address and consults the pushed
 	// key-name filter — free, no RPC. False is the filter's definite no and
 	// lets a read free-miss without subscribing or consulting; true routes
 	// the read through the subscribe + consult path, whose per-leaf
 	// cloudConsulted marker caps the WAN round-trips.
 	MayHold(key string) bool
-	// CloudTips returns the marker candidates and inline effects held by Cloud.
+	// CloudTipsInternal takes a canonical address and returns the marker candidates and inline effects held by Cloud.
 	// The engine supplies these to its ingestion closure walk; the sidecar may
 	// be partial and missing describes Cloud's storage, not the peers' history.
 	// Neither field chooses a reconstruction boundary or filters the frontier.
-	CloudTips(ctx context.Context, key string) (tips []Tip, sidecar []CloudEffect, missing []Tip, err error)
-	// MarkPending schedules another Cloud consult after an incomplete response,
-	// such as serving an outbox frontier while GetTips is unavailable.
-	MarkPending(key string)
+	CloudTipsInternal(ctx context.Context, key string) (tips []Tip, sidecar []CloudEffect, missing []Tip, err error)
 }
 
 // PeerRTTProvider supplies heartbeat evidence for acquisition and routing.

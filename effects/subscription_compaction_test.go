@@ -62,13 +62,13 @@ func TestCompactionReclaimsCoveredSubscriptions(t *testing.T) {
 					e.reclaimUnreferenced()
 
 					for _, tip := range []Tip{sub, old} {
-						if _, present := e.effectCache.Get(tip); present != (protection != "none") {
+						if _, present := e.effectCache.residentEffect(tip); present != (protection != "none") {
 							t.Fatalf("covered ancestor %v resident=%t, protection=%s", tip, present, protection)
 						}
 					}
 
 					for _, tip := range []Tip{cut, concurrent, latest} {
-						if _, present := e.effectCache.Get(tip); !present {
+						if _, present := e.effectCache.residentEffect(tip); !present {
 							t.Fatalf("reclaimed retained snapshot or concurrent subscription %v", tip)
 						}
 					}
@@ -79,7 +79,7 @@ func TestCompactionReclaimsCoveredSubscriptions(t *testing.T) {
 					e.reclaimUnreferenced()
 
 					for tip := range nodes {
-						if _, present := e.effectCache.Get(tip); present {
+						if _, present := e.effectCache.residentEffect(tip); present {
 							t.Fatalf("removing key left orphaned effect %v", tip)
 						}
 					}
@@ -167,7 +167,7 @@ func TestSubscriptionSnapshotsBoundChurn(t *testing.T) {
 			t.Fatal("read did not emit a compaction snapshot")
 		}
 
-		eff, ok := e.effectCache.Get(ck.lastOffset)
+		eff, ok := e.effectCache.residentEffect(ck.lastOffset)
 		if !ok || eff.GetSnapshot().GetState() == nil {
 			t.Fatal("missing compaction snapshot")
 		}
@@ -202,7 +202,7 @@ func TestSubscriptionSnapshotsBoundChurn(t *testing.T) {
 	e.reclaimUnreferenced()
 
 	for _, tip := range subscriptions[:len(subscriptions)-1] {
-		if _, ok := e.effectCache.Get(tip); ok {
+		if _, ok := e.effectCache.residentEffect(tip); ok {
 			t.Fatalf("long-lived key retained covered subscription %v", tip)
 		}
 	}
@@ -236,7 +236,7 @@ func TestSubscriptionBootstrapAfterCompaction(t *testing.T) {
 	e.reclaimUnreferenced()
 
 	for _, tip := range []Tip{sub, unsub} {
-		if _, ok := e.effectCache.Get(tip); ok {
+		if _, ok := e.effectCache.residentEffect(tip); ok {
 			t.Fatalf("covered membership effect %v remains resident", tip)
 		}
 	}

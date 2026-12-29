@@ -32,7 +32,7 @@ func newCrossKeyHistory(t *testing.T, gap bool) crossKeyHistory {
 	preSubscribe(e, "el-0", "el-4")
 	f := crossKeyHistory{engine: e}
 	f.shared = closureBind(log, "shared", 1, []string{"el-0", "el-4"}, nil)
-	bind, _ := e.effectCache.Get(f.shared)
+	bind, _ := e.effectCache.residentEffect(f.shared)
 	f.data0 = r(bind.GetTxnBind().GetKeys()[0].GetNewTip())
 	f.data4 = r(bind.GetTxnBind().GetKeys()[1].GetNewTip())
 	otherData := log.putEffect(&pb.Effect{
@@ -103,14 +103,14 @@ func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 	f := newCrossKeyHistory(t, false)
 	p := f.engine.effectCache
 
-	shared := p.GetVertex(f.shared)
-	if got := shared.References(); got != 2 {
-		t.Fatalf("shared bind has %d refs before compaction, want one per key", got)
+	shared := p.vertex(f.shared)
+	if !p.containsProjection(logicalAddress("el-0"), f.shared) || !p.containsProjection(logicalAddress("el-4"), f.shared) {
+		t.Fatal("missing initial shared projection")
 	}
 
 	f.compact(t)
 
-	if p.GetVertex(f.shared) != shared || shared.References() != 2 || !p.OwnsCreation(logicalAddress("el-4"), f.data4) {
+	if p.vertex(f.shared) != shared || !p.containsProjection(logicalAddress("el-4"), f.shared) || !p.containsProjection(logicalAddress("el-4"), f.data4) {
 		t.Fatal("unresolved el-0 bind lost its el-4 projection")
 	}
 
@@ -122,20 +122,20 @@ func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 	f.settle(t)
 	f.compact(t)
 
-	if p.GetVertex(f.shared) != shared || shared.References() != 1 {
+	if p.vertex(f.shared) != shared {
 		t.Fatal("el-4 compaction did not preserve el-0's reference to the shared bind")
 	}
 
-	if !p.OwnsCreation(logicalAddress("el-0"), f.shared) || p.OwnsCreation(logicalAddress("el-4"), f.shared) {
+	if !p.containsProjection(logicalAddress("el-0"), f.shared) || p.containsProjection(logicalAddress("el-4"), f.shared) {
 		t.Fatal("expected only el-0 to own the shared bind")
 	}
 
-	if _, ok := p.Get(f.data4); ok {
+	if _, ok := p.residentEffect(f.data4); ok {
 		t.Fatal("el-4 data below both snapshots was not reclaimed")
 	}
 
 	for _, tip := range []Tip{f.data0, f.competitor, f.previous, f.latest} {
-		if _, ok := p.Get(tip); !ok {
+		if _, ok := p.residentEffect(tip); !ok {
 			t.Fatalf("compaction reclaimed required vertex %v", tip)
 		}
 	}
@@ -161,7 +161,7 @@ func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 	f.engine.releaseChainRefs(logicalAddress("el-0"), f.engine.index.Contains("el-0").Tips(), nil)
 	f.engine.reclaimUnreferenced()
 
-	if _, ok := p.Get(f.shared); ok {
+	if _, ok := p.residentEffect(f.shared); ok {
 		t.Fatal("shared bind leaked after both keys released their ownership")
 	}
 }
@@ -217,115 +217,93 @@ func TestCrossKeyClosureEquivalentDiscovery(t *testing.T) {
 		{name: "available", subscribed: true},
 		{name: "unsubscribed", failure: transport},
 		{name: "peer-absent", subscribed: true, failure: ErrEffectNotFound},
-		{name: "cloud-absent", subscribed: true, failure: ErrCDNBlobMissing},
+		{name: "cloud-absent", subscribed: true, failure: errTestProviderMiss},
 		{name: "transport-failure", subscribed: true, failure: transport},
 	} {
-		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
-				source := newCrossKeyHistory(t, false)
-				pool := source.engine.effectCache
-				noop := Tip{9, 1}
-				putCutEffects(t, source.engine, map[Tip]*pb.Effect{
-					noop: {Key: []byte("el-0"), Deps: toPbRefs([]Tip{source.shared}), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}},
-				})
-
-				var direct []Tip
-
-				for _, ancestor := range []bool{false, true} {
-					e := newTestEngine(nil)
-
-					t.Cleanup(func() { _ = e.Close() })
-					preSubscribe(e, "el-0")
-
-					if tc.subscribed {
-						preSubscribe(e, "el-4")
-					}
-
-					load := func(tip Tip) ([]byte, error) {
-						if tip == source.data4 {
-							if !tc.subscribed {
-								t.Fatal("fetched the unsubscribed branch")
-							}
-
-							if tc.failure != nil {
-								return nil, tc.failure
-							}
-						}
-
-						eff, ok := pool.Get(tip)
-						if !ok {
-							t.Fatalf("unexpected fetch %v", tip)
-						}
-
-						return wireEffect(eff), nil
-					}
-
-					e.broadcaster = &cutBroadcaster{load: load}
-					if stream {
-						e.broadcaster = &ancestryBroadcaster{load: func(key string, root Tip, _ []pb.NodeID, have func(Tip) bool, receive func(Tip, []byte, bool) error) error {
-							var err error
-
-							pool.VisitAncestry(logicalAddress(key), root, func(tip Tip, _ *pb.Effect, isRoot bool) bool {
-								if have(tip) {
-									return true
-								}
-
-								var data []byte
-
-								data, err = load(tip)
-								if err != nil && !errors.Is(err, ErrEffectNotFound) && !errors.Is(err, ErrCDNBlobMissing) {
-									return false
-								}
-
-								err = receive(tip, data, isRoot)
-
-								return err == nil
-							})
-
-							return err
-						}}
-					}
-
-					incoming := source.shared
-					if ancestor {
-						incoming = noop
-					}
-
-					eff, _ := pool.Get(incoming)
-					if err := e.putIngested(incoming, eff, nil); err != nil {
-						t.Fatal(err)
-					}
-
-					_, complete, err := e.closeIngestedFrontier(logicalAddress("el-0"), []Tip{incoming}, make(map[Tip]error))
-
-					wantFailure := tc.subscribed && tc.failure == transport
-					if complete == wantFailure || errors.Is(err, transport) != wantFailure || (!wantFailure && err != nil) {
-						t.Fatalf("ancestor=%t: complete=%t error=%v, want transport failure=%t", ancestor, complete, err, wantFailure)
-					}
-
-					var available []Tip
-
-					for _, tip := range []Tip{source.shared, source.data0, source.data4} {
-						_, resident := e.effectCache.Get(tip)
-
-						want := tip != source.data4 || tc.subscribed && tc.failure == nil
-						if resident != want {
-							t.Errorf("ancestor=%t: vertex %v resident=%t, want %t", ancestor, tip, resident, want)
-						}
-
-						if resident {
-							available = append(available, tip)
-						}
-					}
-
-					if ancestor && !slices.Equal(available, direct) {
-						t.Errorf("ancestry discovery closure %v differs from direct receipt %v", available, direct)
-					}
-
-					direct = available
-				}
+		t.Run(tc.name, func(t *testing.T) {
+			source := newCrossKeyHistory(t, false)
+			pool := source.engine.effectCache
+			noop := Tip{9, 1}
+			putCutEffects(t, source.engine, map[Tip]*pb.Effect{
+				noop: {Key: []byte("el-0"), Deps: toPbRefs([]Tip{source.shared}), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}},
 			})
-		}
+
+			var direct []Tip
+
+			for _, ancestor := range []bool{false, true} {
+				e := newTestEngine(nil)
+
+				t.Cleanup(func() { _ = e.Close() })
+				preSubscribe(e, "el-0")
+
+				if tc.subscribed {
+					preSubscribe(e, "el-4")
+				}
+
+				load := func(tip Tip) ([]byte, error) {
+					if tip == source.data4 {
+						if !tc.subscribed {
+							t.Fatal("fetched the unsubscribed branch")
+						}
+
+						if tc.failure != nil {
+							return nil, tc.failure
+						}
+					}
+
+					eff, ok := pool.residentEffect(tip)
+					if !ok {
+						t.Fatalf("unexpected fetch %v", tip)
+					}
+
+					return wireEffect(eff), nil
+				}
+
+				e.broadcaster = &cutBroadcaster{load: load}
+				incoming := source.shared
+				if ancestor {
+					incoming = noop
+				}
+
+				eff, _ := pool.residentEffect(incoming)
+				if err := e.putIngested(incoming, eff, nil); err != nil {
+					t.Fatal(err)
+				}
+
+				// Inspect the working graph while the read-only walk is alive.
+				op := newClosureOperation(e)
+				op.readOnly = true
+				_, complete, err := op.run(logicalAddress("el-0"), []Tip{incoming}, false, false)
+
+				wantFailure := tc.subscribed && tc.failure != nil
+				if complete == wantFailure || errors.Is(err, ErrEffectNotFound) != wantFailure || (!wantFailure && err != nil) {
+					t.Fatalf("ancestor=%t: complete=%t error=%v, want transport failure=%t", ancestor, complete, err, wantFailure)
+				}
+
+				var available []Tip
+
+				for _, tip := range []Tip{source.shared, source.data0, source.data4} {
+					_, resident := e.effectCache.residentEffect(tip)
+
+					want := tip != source.data4 || tc.subscribed && tc.failure == nil
+					if resident != want {
+						t.Errorf("ancestor=%t: vertex %v resident=%t, want %t", ancestor, tip, resident, want)
+					}
+
+					if resident {
+						available = append(available, tip)
+					}
+				}
+
+				if ancestor && !slices.Equal(available, direct) {
+					t.Errorf("ancestry discovery closure %v differs from direct receipt %v", available, direct)
+				}
+
+				op.release()
+
+				direct = available
+			}
+		})
 	}
 }
 
@@ -371,170 +349,101 @@ func TestHistoricalBindRetainsOtherKeyLoss(t *testing.T) {
 
 // Ingestion must close each subscribed key's branch of a shared bind without
 // merging their value DAGs. Exercise both a directly received bind and a bind
-// discovered in ancestry, with individual fetches and streamed replication.
+// discovered in ancestry.
 func TestBindIngestionClosesAllSubscribedKeys(t *testing.T) {
 	for _, ancestor := range []bool{false, true} {
-		for _, stream := range []bool{false, true} {
-			for _, remote := range []bool{false, true} {
-				t.Run(fmt.Sprintf("ancestor=%t/stream=%t/remote=%t", ancestor, stream, remote), func(t *testing.T) {
-					log := newSnapshotLog()
-					base0 := log.putEffect(&pb.Effect{Key: []byte("el-0"), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("old0"))}})
-					base4 := log.putEffect(&pb.Effect{Key: []byte("el-4"), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("old4"))}})
+		for _, remote := range []bool{false, true} {
+			t.Run(fmt.Sprintf("ancestor=%t/remote=%t", ancestor, remote), func(t *testing.T) {
+				log := newSnapshotLog()
+				base0 := log.putEffect(&pb.Effect{Key: []byte("el-0"), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("old0"))}})
+				base4 := log.putEffect(&pb.Effect{Key: []byte("el-4"), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("old4"))}})
 
-					keys := make([]*pb.TransactionalBindEffect_KeyBind, 0, 2)
-					deps := make([]Tip, 0, 2)
+				keys := make([]*pb.TransactionalBindEffect_KeyBind, 0, 2)
+				deps := make([]Tip, 0, 2)
 
-					for i, key := range []string{"el-0", "el-4"} {
-						consumed := toPbRefs([]Tip{[]Tip{base0, base4}[i]})
-						data := log.putEffect(&pb.Effect{
-							Key: []byte(key), TxnId: "shared", Deps: consumed,
-							Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("100"))},
-						})
-						deps = append(deps, data)
-						keys = append(keys, &pb.TransactionalBindEffect_KeyBind{
-							Key: []byte(key), NewTip: toPbRef(data), ConsumedTips: consumed,
-						})
-					}
-
-					bindTip := log.putEffect(&pb.Effect{
-						Key: []byte("el-0"), TxnId: "shared", Deps: toPbRefs(deps),
-						Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{Keys: keys}},
+				for i, key := range []string{"el-0", "el-4"} {
+					consumed := toPbRefs([]Tip{[]Tip{base0, base4}[i]})
+					data := log.putEffect(&pb.Effect{
+						Key: []byte(key), TxnId: "shared", Deps: consumed,
+						Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("100"))},
 					})
-					bind, _ := log.effectCache.Get(bindTip)
+					deps = append(deps, data)
+					keys = append(keys, &pb.TransactionalBindEffect_KeyBind{
+						Key: []byte(key), NewTip: toPbRef(data), ConsumedTips: consumed,
+					})
+				}
 
-					incomingTip, incoming := bindTip, bind
-					if ancestor {
-						incomingTip = log.putEffect(&pb.Effect{
-							Key: []byte("el-0"), Deps: toPbRefs([]Tip{bindTip}),
-							Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
-						})
-						incoming, _ = log.effectCache.Get(incomingTip)
+				bindTip := log.putEffect(&pb.Effect{
+					Key: []byte("el-0"), TxnId: "shared", Deps: toPbRefs(deps),
+					Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{Keys: keys}},
+				})
+				bind, _ := log.effectCache.residentEffect(bindTip)
+
+				incomingTip, incoming := bindTip, bind
+				if ancestor {
+					incomingTip = log.putEffect(&pb.Effect{
+						Key: []byte("el-0"), Deps: toPbRefs([]Tip{bindTip}),
+						Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
+					})
+					incoming, _ = log.effectCache.residentEffect(incomingTip)
+				}
+
+				loads := make(map[Tip]int)
+
+				var b Broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
+					loads[tip]++
+
+					eff, ok := log.effectCache.residentEffect(tip)
+					if !ok {
+						t.Fatalf("unexpected dependency fetch %v", tip)
 					}
 
-					loads := make(map[Tip]int)
+					return wireEffect(eff), nil
+				}}
+				e := newTestEngine(b)
+				retainTestRecords(t, e)
+				t.Cleanup(func() { _ = e.Close() })
+				preSubscribe(e, "el-0", "el-4")
 
-					var b Broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
-						loads[tip]++
+				notify := &pb.OffsetNotify{Origin: toPbRef(incomingTip), EffectData: wireEffect(incoming)}
+				if remote {
+					if _, err := e.HandleRemote(notify); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := e.handleBackfill(notify); err != nil {
+					t.Fatal(err)
+				}
 
-						eff, ok := log.effectCache.Get(tip)
-						if !ok {
-							t.Fatalf("unexpected dependency fetch %v", tip)
-						}
-
-						return wireEffect(eff), nil
-					}}
-					if stream {
-						b = &ancestryBroadcaster{load: func(key string, root Tip, _ []pb.NodeID, have func(Tip) bool, receive func(Tip, []byte, bool) error) error {
-							var err error
-
-							log.effectCache.VisitAncestry(logicalAddress(key), root, func(tip Tip, eff *pb.Effect, isRoot bool) bool {
-								if have(tip) {
-									return true
-								}
-
-								if eff == nil {
-									t.Fatalf("unexpected missing source vertex %v", tip)
-								}
-
-								loads[tip]++
-								err = receive(tip, wireEffect(eff), isRoot)
-
-								return err == nil
-							})
-
-							return err
-						}}
+				for i, key := range []string{"el-0", "el-4"} {
+					if (remote && !ancestor) || i == 0 {
+						requireCutTips(t, e.index.Contains(key).Tips(), []Tip{incomingTip})
+					} else if e.index.Contains(key).Len() != 0 {
+						t.Fatalf("discovery installed a frontier on %s", key)
 					}
 
-					e := newTestEngine(b)
+					data := r(bind.GetTxnBind().GetKeys()[i].GetNewTip())
 
-					t.Cleanup(func() { _ = e.Close() })
-					preSubscribe(e, "el-0", "el-4")
-
-					notify := &pb.OffsetNotify{Origin: toPbRef(incomingTip), EffectData: wireEffect(incoming)}
-					if remote {
-						if _, err := e.HandleRemote(notify); err != nil {
-							t.Fatal(err)
+					base := []Tip{base0, base4}[i]
+					for _, tip := range []Tip{data, base} {
+						if loads[tip] != 1 {
+							t.Errorf("%s dependency %v fetched %d times during discovery", key, tip, loads[tip])
 						}
-					} else if err := e.handleBackfill(notify); err != nil {
+						if got := Hooks.ApplyGetEffects(e, logicalAddress(key), false, tip)[tip]; got == nil {
+							t.Errorf("unavailable %s dependency %v", key, tip)
+						}
+					}
+
+					d := newDag(e, logicalAddress(key), "")
+					if err := d.ingest([]Tip{bindTip}); err != nil {
 						t.Fatal(err)
 					}
 
-					for i, key := range []string{"el-0", "el-4"} {
-						if (remote && !ancestor) || i == 0 {
-							requireCutTips(t, e.index.Contains(key).Tips(), []Tip{incomingTip})
-						} else if e.index.Contains(key).Len() != 0 {
-							t.Fatalf("discovery installed a frontier on %s", key)
-						}
-
-						data := r(bind.GetTxnBind().GetKeys()[i].GetNewTip())
-
-						base := []Tip{base0, base4}[i]
-						for _, tip := range []Tip{data, base} {
-							if _, ok := e.effectCache.Get(tip); !ok || loads[tip] != 1 {
-								t.Errorf("%s dependency %v resident=%t fetches=%d, want true/1", key, tip, ok, loads[tip])
-							}
-						}
-
-						d := newDag(e, logicalAddress(key), "")
-						if err := d.prepare([]Tip{bindTip}); err != nil {
-							t.Fatal(err)
-						}
-
-						other := r(bind.GetTxnBind().GetKeys()[1-i].GetNewTip())
-						if d.nodes[other] != nil {
-							t.Errorf("%s DAG includes the other key's data %v", key, other)
-						}
+					other := r(bind.GetTxnBind().GetKeys()[1-i].GetNewTip())
+					if d.nodes[other] != nil {
+						t.Errorf("%s DAG includes the other key's data %v", key, other)
 					}
-				})
-			}
-		}
-	}
-}
-
-func TestCompactionPreservesColdSiblingProjection(t *testing.T) {
-	f := newCrossKeyHistory(t, false)
-	source := f.engine
-	f.engine = durableTestEngine(t, t.TempDir())
-	e := f.engine
-	vertices := make(map[Tip]*pb.Effect)
-
-	for _, key := range []string{"el-0", "el-4"} {
-		for _, tip := range source.index.Contains(key).Tips() {
-			source.effectCache.VisitAncestry(key, tip, func(id Tip, v *pb.Effect, _ bool) bool {
-				vertices[id] = v
-
-				return true
+				}
 			})
 		}
-	}
-
-	putCutEffects(t, e, vertices)
-
-	for _, key := range []string{"el-0", "el-4"} {
-		e.installIngestedTips(logicalAddress(key), source.index.Contains(key).Tips()...)
-	}
-
-	if err := e.SyncStorage(); err != nil {
-		t.Fatal(err)
-	}
-
-	if !e.EvictResident("el-0") || e.effectCache.OwnsCreation(logicalAddress("el-0"), f.shared) {
-		t.Fatal("expected el-0 to relinquish resident ownership")
-	}
-
-	f.compact(t)
-
-	if !e.index.LoadDataInternal(logicalAddress("el-0")).cold.Load() {
-		t.Fatal("reclamation hydrated the sibling")
-	}
-
-	if !e.effectCache.OwnsCreation(logicalAddress("el-4"), f.data4) {
-		t.Fatal("reclaimed the table projection needed by a cold sibling")
-	}
-
-	got, _, _, err := e.GetSnapshot("el-0")
-	if err != nil || string(got.GetScalar().GetRaw()) != "100" {
-		t.Fatalf("read after eviction and compaction = %v, %v", got, err)
 	}
 }

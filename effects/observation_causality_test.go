@@ -28,7 +28,7 @@ func legacyObservation(t *testing.T, e *Engine, tip Tip) {
 	base := e.index.Contains("k")
 	defer pinObservation(t, e, tip, base.Tips())()
 
-	e.effectCache.AcquireCreation(logicalAddress("k"), tip)
+	e.effectCache.attach(logicalAddress("k"), tip, e.effectCache.vertex(tip))
 	e.updateIndex(logicalAddress("k"), base, tip)
 }
 

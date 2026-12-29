@@ -330,13 +330,6 @@ func (c *Context) getSnapshot(key string, recordRead bool) (*pb.ReducedEffect, [
 	}
 
 	ck, hasPending := c.keys[key]
-	if c.engine.tier != nil && (hasPending || c.txSnapshot != nil) && c.engine.index.PinInternal(key) {
-		defer c.engine.index.UnpinInternal(key)
-		// A saved view or pending observation can outlive residency of its
-		// committed base. Restore that base before walking the selected tips.
-		c.engine.tryHydrate(key)
-	}
-
 	if !hasPending {
 		if c.txSnapshot != nil {
 			return c.getSnapshotFromTx(key, recordRead)
@@ -883,7 +876,7 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 			var subscriptions []Tip
 
 			for _, tip := range c.engine.index.ContainsInternal(key).Tips() {
-				if parent, ok := c.engine.effectCache.Get(tip); ok && parent.GetSubscription() != nil {
+				if c.engine.effectCache.vertex(tip).Effect().GetSubscription() != nil {
 					subscriptions = append(subscriptions, tip)
 				}
 			}
@@ -952,8 +945,28 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	eff.Key = keytrie.WireKeyBytes(ck.address)
 	ownEffectBytes(eff)
 
-	offset, notify, err := c.rawEmit(eff)
+	// A supplied observation can name history this key does not yet own.
+	// Secure those dependencies while the write is private. Keep the closure
+	// with the pending change so an abort never publishes its records.
+	var support *closureOperation
+	if !exists && len(snapshotTips) > 0 {
+		for _, dep := range snapshotTips[0] {
+			if c.engine.effectCache.containsProjection(key, dep) {
+				continue
+			}
+			support = newClosureOperation(c.engine)
+			if _, _, err := support.run(key, snapshotTips[0], false, true); err != nil {
+				support.release()
+				return err
+			}
+			break
+		}
+	}
+	offset, node, notify, err := c.rawEmit(eff)
 	if err != nil {
+		if support != nil {
+			support.release()
+		}
 		return err
 	}
 
@@ -971,6 +984,8 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	}
 
 	c.recordChange(key, before, ck, offset)
+	c.pending.node = node
+	c.pending.support = support
 
 	if c.inTx && eff.GetObservation() != nil {
 		c.pending.observation = eff
@@ -1044,9 +1059,9 @@ func (c *Context) applySubOps(key string, ck *contextKey) {
 	}
 }
 
-// rawEmit mints a fully populated record, pins it for the context and
+// rawEmit mints a fully populated record, returns it to the context and
 // prepares its notification. The record stays private until publication.
-func (c *Context) rawEmit(eff *pb.Effect) (Tip, *pb.OffsetNotify, error) {
+func (c *Context) rawEmit(eff *pb.Effect) (Tip, *vertex, *pb.OffsetNotify, error) {
 	offset := c.engine.nextOffset()
 
 	if slog.Default().Enabled(c.TraceCtx(), slog.LevelDebug) {
@@ -1056,14 +1071,14 @@ func (c *Context) rawEmit(eff *pb.Effect) (Tip, *pb.OffsetNotify, error) {
 
 	frame, err := c.prepareNotifyFrame(eff)
 	if err != nil {
-		return Tip{}, nil, err
+		return Tip{}, nil, nil, err
 	}
 
+	var node *vertex
 	if c.engine.effectCache != nil {
-		// A private record has a context pin only. Successful publication
-		// transfers responsibility for its projection to the indexed chain.
-		if err := c.engine.effectCache.putWithPin(offset, eff, false, nil, true); err != nil {
-			return Tip{}, nil, err
+		node, err = c.engine.effectCache.stage(offset, eff)
+		if err != nil {
+			return Tip{}, nil, nil, err
 		}
 	}
 
@@ -1071,12 +1086,12 @@ func (c *Context) rawEmit(eff *pb.Effect) (Tip, *pb.OffsetNotify, error) {
 
 	// The mint hook can change the broadcaster after frame preparation.
 	if frame == nil {
-		return offset, nil, nil
+		return offset, node, nil, nil
 	}
 
 	notify := notifyWithFrame(offset, eff, frame, c.TraceCtx())
 
-	return offset, notify, nil
+	return offset, node, notify, nil
 }
 
 func (c *Context) prepareNotifyFrame(eff *pb.Effect) ([]byte, error) {
@@ -1142,10 +1157,7 @@ func (c *Context) flush(leaving bool) error {
 
 // flushNonTx is the original Flush body for non-transactional writes.
 func (c *Context) flushNonTx(leaving bool) error {
-	var (
-		departureErr error
-		protect      []string
-	)
+	var departureErr error
 
 	if slog.Default().Enabled(c.TraceCtx(), slog.LevelDebug) {
 		slog.Debug("Flush: non-tx", "keys", len(c.keys))
@@ -1175,7 +1187,7 @@ func (c *Context) flushNonTx(leaving bool) error {
 		slog.Debug("Flush: updating index", "key", key, "offset", ck.lastOffset)
 		c.engine.updateIndex(key, ck.initialTips, ck.lastOffset)
 
-		if head := c.publishPending(ck); head != nil {
+		if head := c.publishPending(key, ck); head != nil {
 			c.engine.fireLocalPublication(ck.lastOffset, head)
 		}
 
@@ -1250,10 +1262,6 @@ func (c *Context) flushNonTx(leaving bool) error {
 			c.engine.notifyKeyDeleted(key)
 		}
 
-		if t := c.engine.tier; t != nil && t.policy.requires(key) {
-			protect = append(protect, key)
-		}
-
 		c.recordChange(key, ck, nil, Tip{})
 	}
 
@@ -1263,31 +1271,16 @@ func (c *Context) flushNonTx(leaving bool) error {
 		c.engine.reclaimPublished(f.key)
 	}
 
-	if len(protect) > 0 {
-		return errors.Join(departureErr, c.engine.finishProtectedWrites(c.TraceCtx(), protect))
-	}
-
 	return departureErr
 }
 
 // flushTx implements the transactional commit protocol.
 func (c *Context) flushTx() error {
-	var keys []string
-
-	err := c.flushTxWithProtection(&keys)
-	if err == nil && len(keys) > 0 {
-		return c.engine.finishProtectedWrites(c.TraceCtx(), keys)
-	}
-
-	return err
-}
-
-func (c *Context) flushTxWithProtection(protect *[]string) error {
 	slog.Debug("Flush: transactional commit", "keys", len(c.keys))
 	c.inTx = false
 
-	// Drop private pins and admission holds before attempting a cut.
-	// Published chains retain their own creation references.
+	// Release private records and publication holds before attempting a cut.
+	// Published chains remain indexed.
 	var ptxn *pendingTxn
 
 	defer func() {
@@ -1499,8 +1492,8 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 	// Pins and admission holds keep the records available while ownership
 	// transfers outside the node lock. Only the bind is a published head.
-	for _, ck := range c.keys {
-		c.publishPending(ck)
+	for key, ck := range c.keys {
+		c.publishPending(key, ck, EffectRecord{bindOffset, bindEff})
 	}
 
 	c.engine.fireLocalPublication(bindOffset, bindEff)
@@ -1517,7 +1510,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 	var (
 		abortErr    error
-		defeatedSet map[string]Tip
+		defeatedSet map[string]EffectRecord
 		outcomes    map[string]pb.Verdict
 		outstanding *pb.SubscriberSet
 	)
@@ -1615,7 +1608,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 				// only the other bind's win, publish our own loss as well.
 				if winner := loss.CompetingTxn; winner != "" && known[winner].verdict == pb.Verdict_WON {
 					outcomes = map[string]pb.Verdict{winner: pb.Verdict_WON, c.txnID: pb.Verdict_LOST}
-					outstanding = c.engine.outstandingAfterLoss(known[winner].snapshotTip)
+					outstanding = c.engine.outstandingAfterLoss(known[winner].outstanding)
 				}
 			} else if certErr != nil || !c.engine.canCertify(subscribers, responded) {
 				decision = txnStateAmbiguous
@@ -1630,7 +1623,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 	}
 
 	if decision == txnStateCommitted {
-		outstanding = c.engine.verdictOutstanding(bindOffset, defeatedSet, ptxn.proofSources, responded)
+		outstanding = c.engine.verdictOutstanding(bind, defeatedSet, ptxn.proofSources, responded)
 		// The origin is included in responded. Missing replies require
 		// an explicit record of the remaining competition.
 		if len(responded) < len(subscribers)+1 && outstanding == nil {
@@ -1648,28 +1641,17 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 
 		// Keep the bind for each key in case we have no local frontier.
 		// A defeated transaction may touch keys we never subscribed to.
-		emitKeys := make(map[string][]Tip, len(bind.GetKeys()))
+		emitKeys := make(map[string][]EffectRecord, len(bind.GetKeys()))
 
-		ours := []Tip{bindOffset}
+		ours := []EffectRecord{{bindOffset, bindEff}}
 		for _, kb := range bind.GetKeys() {
 			emitKeys[bindKeyString(kb)] = ours
 		}
 
-		for beatenTxn, beatenOffset := range defeatedSet {
+		for beatenTxn, beaten := range defeatedSet {
 			outcomes[beatenTxn] = pb.Verdict_LOST
-
-			loserEff, err := c.engine.getEffect("", beatenOffset)
-			if err != nil {
-				slog.Warn("flushTx: cannot fetch beaten bind for verdict emit",
-					"loser_txn", beatenTxn,
-					"loser_offset", beatenOffset,
-					"bind_offset", bindOffset,
-					"error", err)
-
-				continue
-			}
-
-			loserBind := loserEff.GetTxnBind()
+			beatenOffset := beaten.Tip
+			loserBind := beaten.Effect.GetTxnBind()
 			if loserBind == nil {
 				slog.Warn("flushTx: beaten effect is not a TxnBind",
 					"loser_txn", beatenTxn,
@@ -1682,7 +1664,7 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 			for _, kb := range loserBind.GetKeys() {
 				key := bindKeyString(kb)
 				if _, ours := c.keys[key]; !ours {
-					emitKeys[key] = append(emitKeys[key], beatenOffset)
+					emitKeys[key] = append(emitKeys[key], beaten)
 				}
 			}
 		}
@@ -1750,8 +1732,6 @@ func (c *Context) flushTxWithProtection(protect *[]string) error {
 		}
 	}
 
-	*protect = c.protectedWriteKeys()
-
 	return nil
 }
 
@@ -1786,7 +1766,6 @@ func (c *Context) reset() {
 
 // updateIndex performs a CAS loop to merge the new offset into the
 // index, preserving any tips added by concurrent writers.
-// After a successful CAS, records the transition in the Tip recovery log.
 func (e *Engine) updateIndex(key string, initialTips *keytrie.TipSet, lastOffset Tip) {
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
@@ -1809,9 +1788,6 @@ func (e *Engine) updateIndex(key string, initialTips *keytrie.TipSet, lastOffset
 
 		newTips := keytrie.NewTipSet(offsets...)
 		if _, ok := e.index.InsertInternal(key, current, newTips); ok {
-			// Insert fires the trie's refDelta hook (applyRefDelta), which
-			// increfs the added tips and decrefs the consumed ones — no manual
-			// refcount call here.
 			if current.Len() != newTips.Len() || !current.ContainsAll(newTips.Tips()) {
 				if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 					slog.Debug("frontier: local update published", "key", key, "consumed", initialTips.Tips(),

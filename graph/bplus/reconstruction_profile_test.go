@@ -96,7 +96,9 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 
 				seen[tip] = true
 
-				eff, ok := e.EffectCache().Get(tip)
+				eff := e.EffectCache().GetEffect("", tip)
+
+				ok := eff != nil
 				if !ok {
 					counts["missing"]++
 

@@ -129,7 +129,7 @@ func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) err
 	}
 
 	round := subscriptionRound{history: subscriptionHistory{key: key}}
-	defer func() { e.effectCache.ReleaseEvidence(round.history.pins) }()
+	defer func() { e.effectCache.discardBatch(round.history.staged) }()
 
 	for range peers {
 		reply := <-replies
@@ -146,7 +146,6 @@ func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) err
 			continue
 		}
 
-		e.storagePeerFrontier(key, reply.peer, nack)
 		round.history.source = reply.peer
 
 		var missing []Tip

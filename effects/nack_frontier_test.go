@@ -24,7 +24,6 @@
 package effects
 
 import (
-	"context"
 	"fmt"
 	"slices"
 	"testing"
@@ -58,13 +57,7 @@ type frontierBroadcaster struct {
 	fetched map[Tip]bool
 }
 
-func (b *frontierBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
-	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
-) error {
-	return fetchTestRecord(ctx, b, key, root, receive)
-}
-
-func (b *frontierBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *frontierBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
 	b.fetched[r(ref)] = true
 
 	if data := b.fetchable[r(ref)]; data != nil {
@@ -332,7 +325,7 @@ func checkNackFrontier(t *testing.T, tc nackFrontierCase, reverseTips, reverseDe
 			t.Errorf("closure treated the snapshot as a reclamation marker for %s", name)
 		}
 
-		if _, resident := remote.effectCache.Get(tip); resident {
+		if _, resident := remote.effectCache.residentEffect(tip); resident {
 			t.Errorf("absent boundary %s unexpectedly became resident", name)
 		}
 	}
@@ -362,7 +355,7 @@ func checkNackFrontier(t *testing.T, tc nackFrontierCase, reverseTips, reverseDe
 		}
 
 		for tip := range d.nodes {
-			if _, ok := remote.effectCache.Get(tip); !ok {
+			if _, ok := remote.effectCache.residentEffect(tip); !ok {
 				t.Errorf("closure missed a replay dependency %v", tip)
 			}
 		}

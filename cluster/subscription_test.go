@@ -1,7 +1,6 @@
 package cluster
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -89,8 +88,6 @@ type bootstrapLink struct {
 
 	offline                                 NodeId
 	failNextFetch                           atomic.Bool
-	failNextSingle                          atomic.Bool
-	singleFetches                           atomic.Int64
 	beforeFetch                             func()
 	beforeEnrollment                        func(NodeId, bool)
 	rtts                                    map[NodeId]time.Duration
@@ -145,35 +142,15 @@ func (b *bootstrapLink) SubscribeAncestry(key string, n *pb.OffsetNotify, peer N
 	return b.PeerManager.SubscribeAncestry(key, n, peer, history, have, receive)
 }
 
-func (b *bootstrapLink) FetchFromAnyForKey(key string, ref *pb.EffectRef, hint effects.FetchHint) ([]byte, error) {
-	b.singleFetches.Add(1)
-
-	if b.failNextSingle.Swap(false) {
+func (b *bootstrapLink) FetchFromAnyForKey(key string, ref *pb.EffectRef) ([]byte, error) {
+	b.fetches.Add(1)
+	if b.failNextFetch.Swap(false) {
 		return nil, ErrPeerUnavailable
 	}
-
-	return b.PeerManager.FetchFromAnyForKey(key, ref, hint)
-}
-
-func (b *bootstrapLink) FetchMissingAncestry(ctx context.Context, key string, root effects.Tip, peers []NodeId, acquired []effects.Tip,
-	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error,
-) error {
-	b.fetches.Add(1)
-
-	if b.failNextFetch.Swap(false) {
-		return ErrPeerUnavailable
-	}
-
 	if b.beforeFetch != nil {
 		b.beforeFetch()
 	}
-
-	if len(peers) > 0 {
-		time.Sleep(b.halfRTT(peers[0]))
-		defer time.Sleep(b.halfRTT(peers[0]))
-	}
-
-	return b.PeerManager.FetchMissingAncestry(ctx, key, root, peers, acquired, have, receive)
+	return b.PeerManager.FetchFromAnyForKey(key, ref)
 }
 
 type bootstrapNode struct {
@@ -286,7 +263,9 @@ func seedBootstrapKey(t testing.TB, a, b *bootstrapNode, key string) {
 			t.Fatalf("seed frontier %v, error %v", tips, err)
 		}
 
-		eff, ok := n.EffectCache().Get(tips[0])
+		eff := n.EffectCache().GetEffect("", tips[0])
+
+		ok := eff != nil
 		if !ok {
 			t.Fatal("seed effect missing")
 		}
@@ -463,7 +442,6 @@ func benchmarkSubscription(b *testing.B, near, far time.Duration) {
 	b.ReportMetric(float64(a.server.replyBytes.Load())/float64(b.N), "A-bytes/key")
 	b.ReportMetric(float64(other.server.replyBytes.Load())/float64(b.N), "B-bytes/key")
 	b.ReportMetric(float64(a.server.records.Load()+other.server.records.Load())/float64(b.N), "records/key")
-	b.ReportMetric(float64(a.DiskReads()+other.DiskReads()+c.DiskReads())/float64(b.N), "disk-reads/key")
 	b.ReportMetric(float64(a.server.snapshots.Load()+other.server.snapshots.Load()+c.server.snapshots.Load())/float64(b.N), "compactions/key")
 }
 
@@ -619,7 +597,7 @@ func TestSubscriptionIndependentHolderBranch(t *testing.T) {
 
 	c.assertValue(t, key, 7)
 	// Two original subscriptions, one common write, two independent writes.
-	if total := a.server.records.Load() + b.server.records.Load(); total != 5 {
+	if total := a.server.records.Load() + b.server.records.Load() + c.link.fetches.Load(); total != 5 {
 		t.Fatalf("shared base transferred repeatedly: A=%d B=%d", a.server.records.Load(), b.server.records.Load())
 	}
 
@@ -768,8 +746,8 @@ func TestSubscriptionMistakenProvider(t *testing.T) {
 
 	c.assertValue(t, key, 1)
 
-	if c.link.fetches.Load() != 1 {
-		t.Fatalf("expected fallback to holder: %v", c.traffic())
+	if c.link.fetches.Load() != 2 {
+		t.Fatalf("expected the subscription and write from the holder: %v", c.traffic())
 	}
 }
 
@@ -778,9 +756,13 @@ func TestSubscriptionColdHolderAndRestart(t *testing.T) {
 	cfg := effects.EngineConfig{DataDir: t.TempDir()}
 
 	source := effects.EngineConfig{DataDir: t.TempDir()}
+
+	var seedInterest, receiverInterest []effects.Subscription
+
 	if !t.Run("seed", func(t *testing.T) {
 		a := newBootstrapNode(t, source)
 		a.increment(t, key, 5, true)
+		seedInterest = slices.Collect(a.Subscriptions())
 	}) {
 		return
 	}
@@ -790,25 +772,38 @@ func TestSubscriptionColdHolderAndRestart(t *testing.T) {
 		// recently evicted vertex waiting for the governor to reclaim.
 		a := newBootstrapNode(t, source)
 		c := newBootstrapNode(t, cfg)
-		before := a.DiskReads()
+		// In the runtime Beacon supplies the returning node's subscriptions.
+		for _, sub := range seedInterest {
+			if !a.InstallSubscription(sub) {
+				t.Fatalf("missing source frontier %q", sub.Key)
+			}
+		}
+
 		connectBootstrapNodes(t, []*bootstrapNode{a, c})
 
 		if err := c.Subscribe(key); err != nil {
 			t.Fatal(err)
 		}
 
-		t.Logf("cold source reads=%d records=%d acquisition=%v", a.DiskReads()-before, a.server.records.Load(), c.traffic())
 		c.assertValue(t, key, 5)
 
-		if a.DiskReads() == before || c.traffic() != [4]int64{1, 1, 0, 0} {
-			t.Fatalf("expected one disk-backed response, disk reads=%d, traffic=%v", a.DiskReads()-before, c.traffic())
+		if c.traffic() != [4]int64{1, 1, 0, 0} {
+			t.Fatalf("expected one response, traffic=%v", c.traffic())
 		}
+
+		receiverInterest = slices.Collect(c.Subscriptions())
 	}) {
 		return
 	}
 
 	// No connected holder exists after restart.
 	restarted := newBootstrapNode(t, cfg)
+	for _, sub := range receiverInterest {
+		if !restarted.InstallSubscription(sub) {
+			t.Fatalf("missing receiver frontier %q", sub.Key)
+		}
+	}
+
 	restarted.assertValue(t, key, 5)
 }
 

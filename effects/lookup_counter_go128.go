@@ -2,7 +2,7 @@
 
 //go:build go1.28
 
-package vertexpool
+package effects
 
 import "sync"
 

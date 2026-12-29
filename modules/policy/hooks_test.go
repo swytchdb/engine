@@ -8,6 +8,7 @@ import (
 
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/keytrie"
+	"github.com/swytchdb/engine/modules/graphstore"
 )
 
 func closeTestEngine(t *testing.T, e *effects.Engine) {
@@ -113,8 +114,7 @@ func TestPolicyPreservesEarlierDecisions(t *testing.T) {
 	h.Reset()
 	defer func() {
 		h.Reset()
-		effects.RegisterVertexPool()
-		effects.RegisterGraphstore()
+		graphstore.Register()
 		effects.RegisterPeerAcquisition()
 		Register()
 	}()

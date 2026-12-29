@@ -8,8 +8,8 @@ import (
 )
 
 // HandleTransaction receives a complete set of tentative effects before
-// admitting the bind. Temporary pins protect the transfer from reclamation;
-// an incomplete transfer releases them before bind or ownership publication.
+// admitting the bind. An incomplete transfer discards staged records
+// before publishing the bind.
 // Effects are stored without per-record frontier updates. HandleRemote then
 // performs one shared closure operation for the bind's served projections.
 func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionReceiver) ([]*pb.NackNotify, error) {
@@ -30,21 +30,22 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 		return nil, fmt.Errorf("transaction bind hash mismatch")
 	}
 
-	// The header identifies the bind before the first record arrives. Never
-	// wait on another producer here. A rejected or truncated batch must let
-	// closure retry without publishing anything from the header.
 	root := r(notify.GetOrigin())
-	if load, owner := e.beginAncestry(root, ""); owner {
-		defer e.endAncestry(root, load, nil)
-	}
-
 	records := make(map[Tip]*pb.Effect)
 
 	var order []Tip
 
+	complete := false
+
 	defer func() {
+		if complete {
+			e.effectCache.discardBatch(order)
+
+			return
+		}
+
 		for tip := range records {
-			e.effectCache.Decref(tip)
+			e.effectCache.discardStaged(tip)
 		}
 	}()
 
@@ -68,7 +69,7 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 			return fmt.Errorf("invalid effect in transaction batch: %v", tip)
 		}
 
-		if err := e.effectCache.putWithPin(tip, eff, false, nil, true); err != nil {
+		if err := e.effectCache.put(tip, eff, false, nil); err != nil {
 			return err
 		}
 
@@ -93,13 +94,13 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 		eff := records[tip]
 		e.observeTemporal(tip, eff, true)
 
-		e.receivedEffect(tip)
-
 		if sub := eff.GetSubscription(); sub != nil && eff.GetNodeId() != uint64(e.nodeID) {
 			key := string(eff.GetIKey())
 			e.applyPeerChange(key, subOp{peer: pb.NodeID(eff.GetNodeId()), unsubscribe: sub.GetUnsubscribe()})
 		}
 	}
+
+	complete = true
 
 	return e.HandleRemote(notify)
 }

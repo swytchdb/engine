@@ -60,7 +60,7 @@ func (e *Engine) historicalFrontier(ctx context.Context, key string, tips []Tip,
 
 		var v *vertex
 		if e.effectCache != nil {
-			v = e.effectCache.GetVertex(t)
+			v = e.effectCache.vertex(t)
 		}
 
 		if v == nil {
@@ -70,7 +70,7 @@ func (e *Engine) historicalFrontier(ctx context.Context, key string, tips []Tip,
 			}
 
 			if e.effectCache != nil {
-				v = e.effectCache.GetVertex(t)
+				v = e.effectCache.vertex(t)
 			}
 
 			if v == nil {

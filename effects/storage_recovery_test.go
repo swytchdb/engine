@@ -1,97 +1,186 @@
 package effects
 
 import (
-	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/modules/graphstore"
 )
 
-type storagePeer struct {
-	mockBroadcaster
-
-	calls     []Tip
-	available bool
+func TestBatchAcquisition(t *testing.T) {
+	Hooks.Reset()
+	defer restoreStorageHooks()
+	key := logicalAddress("k")
+	a, b, c := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}
+	x, y := residentCutEffect(a), residentCutEffect(b)
+	e := NewEngine(EngineConfig{})
+	defer closeTestEngine(t, e)
+	calls := 0
+	Hooks.GetEffects.Add(1, func(engine *Engine, k string, local bool, current Effects, tips ...Tip) Effects {
+		if engine != e || k != key {
+			t.Fatal("wrong address")
+		}
+		calls++
+		if slices.Contains(tips, a) {
+			current[a] = x
+		}
+		return current
+	})
+	Hooks.GetEffects.Add(2, func(_ *Engine, k string, local bool, current Effects, tips ...Tip) Effects {
+		calls++
+		if k != key {
+			t.Fatal(k)
+		}
+		if len(tips) == 3 && (!slices.Equal(tips, []Tip{a, b, c}) || current[a] != x) {
+			t.Fatal("lost prior contribution or request")
+		}
+		if !local && slices.Contains(tips, b) {
+			current[b] = y
+		}
+		return current
+	})
+	got := Hooks.ApplyGetEffects(e, key, false, a, b, c)
+	if got[a] != x || got[b] != y || got[c] != nil {
+		t.Fatalf("batch %+v", got)
+	}
+	got = Hooks.ApplyGetEffects(e, key, true, a, b, c)
+	if got[a] != x || got[b] != nil || calls != 4 {
+		t.Fatalf("local batch %+v calls %d", got, calls)
+	}
+	if v, err := e.getEffect(key, a); v != x || err != nil || e.effectCache.Contains(a) {
+		t.Fatalf("acquisition changed membership: %v", err)
+	}
+	if _, err := e.getEffect(key, c); !errors.Is(err, ErrEffectNotFound) {
+		t.Fatal(err)
+	}
 }
 
-func (b *storagePeer) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
-	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
-) error {
-	return fetchTestRecord(ctx, b, key, root, receive)
+func TestBatchAcquisitionMissIsScopedToKey(t *testing.T) {
+	Hooks.Reset()
+	defer restoreStorageHooks()
+	e := NewEngine(EngineConfig{})
+	defer closeTestEngine(t, e)
+	preSubscribe(e, "a", "b")
+	a, b := logicalAddress("a"), logicalAddress("b")
+	shared, left, right := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}
+	x, y := scalarSet("a", "x"), scalarSet("b", "y")
+	x.Deps, y.Deps = toPbRefs([]Tip{shared}), toPbRefs([]Tip{shared})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{left: x, right: y})
+
+	bind := historyTestBind("shared", "a", Tip{}, "b", Tip{})
+	if err := prepareEffectAddress(bind); err != nil {
+		t.Fatal(err)
+	}
+	var lookups []string
+	Hooks.GetEffects.Add(1, func(_ *Engine, key string, _ bool, current Effects, tips ...Tip) Effects {
+		if slices.Contains(tips, shared) {
+			lookups = append(lookups, key)
+			if key == b {
+				current[shared] = bind
+			}
+		}
+		return current
+	})
+	frontiers := make(ingestedFrontiers)
+	frontiers.add(a, left)
+	frontiers.add(b, right)
+	e.installIngestedFrontiers(frontiers, nil)
+	if !slices.Equal(lookups, []string{a, b}) || !e.effectCache.containsProjection(b, shared) {
+		t.Fatalf("shared bind looked up under %q", lookups)
+	}
 }
 
-func (p *storagePeer) FetchFromAnyForKey(key string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
-	p.calls = append(p.calls, r(ref))
-	if !p.available || key != logicalAddress("k") || r(ref) != (Tip{7, 11}) {
-		return nil, ErrEffectNotFound
+func TestReadOnlyDiscoveryRetainsOverlappingAcquisition(t *testing.T) {
+	Hooks.Reset()
+	defer restoreStorageHooks()
+	e := NewEngine(EngineConfig{})
+	defer closeTestEngine(t, e)
+	key := logicalAddress("k")
+	tip, parent := Tip{7, 2}, Tip{7, 1}
+	x, y := residentCutEffect(tip, parent), residentCutEffect(parent)
+	var earlier []Tip
+	Hooks.GetEffects.Add(1, func(_ *Engine, _ string, _ bool, current Effects, tips ...Tip) Effects {
+		for _, t := range tips {
+			switch t {
+			case tip:
+				current[t] = x
+			case parent:
+				// An overlapping walk finishes after discovery followed the tip
+				// and before reconstruction consumes it.
+				e.effectCache.discardBatch(earlier)
+				current[t] = y
+			}
+		}
+		return current
+	})
+	if _, err := e.getEffectForWalk(key, tip, &earlier); err != nil {
+		t.Fatal(err)
+	}
+	d := newDag(e, key, "")
+	if err := d.ingest([]Tip{tip}); err != nil {
+		t.Fatal(err)
+	}
+	if d.nodes[tip].Effect() != x || d.nodes[parent].Effect() != y || e.effectCache.EntryCount() != 0 {
+		t.Fatal("reader lost its graph or published its records")
+	}
+}
+
+func TestRecoveryRequiresPublishedTips(t *testing.T) {
+	Hooks.Reset()
+	defer restoreStorageHooks()
+	key := logicalAddress("k")
+	tip, parent := Tip{7, 2}, Tip{7, 1}
+	Hooks.GetEffects.Add(1, func(_ *Engine, k string, _ bool, current Effects, tips ...Tip) Effects {
+		if k != key {
+			t.Fatal(k)
+		}
+		if slices.Contains(tips, tip) {
+			current[tip] = residentCutEffect(tip, parent)
+		}
+		return current
+	})
+	e := NewEngine(EngineConfig{})
+	defer closeTestEngine(t, e)
+	err := e.InstallFrontierInternal(key, tip, parent)
+	if !errors.Is(err, ErrEffectNotFound) || e.index.ContainsInternal(key).Len() != 0 {
+		t.Fatalf("incomplete recovery %v", err)
 	}
 
-	value := residentScalarSet("k", "required")
-	value.NodeId = 7
-
-	return wireEffect(value), nil
+	// Previously published tips can be known without establishing coverage.
+	// A reader still needs the missing parent to reconstruct this value.
+	if err := e.InstallFrontierInternal(key, tip); err != nil {
+		t.Fatal(err)
+	}
+	d := newDag(e, key, "")
+	if err := d.ingest([]Tip{tip}); !errors.Is(err, ErrEffectNotFound) {
+		t.Fatalf("missing ancestor treated as a boundary: %v", err)
+	}
 }
 
-func TestStorageRecovery(t *testing.T) {
-	for _, mode := range []string{"sync", "close", "unavailable"} {
-		t.Run(mode, func(t *testing.T) {
-			dir := t.TempDir()
-
-			e, err := OpenEngine(t.Context(), EngineConfig{DataDir: dir})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = e.Close() }() // Early exits only need cleanup. The test checks Close below.
-
-			missing, tip := Tip{7, 11}, Tip{7, 12}
-			v := residentCutEffect(tip, missing)
-			v.Kind = &pb.Effect_Noop{Noop: &pb.NoopEffect{}}
-			putCutEffects(t, e, map[Tip]*pb.Effect{tip: v})
-
-			key := logicalAddress("k")
-			e.updateIndex(key, nil, tip)
-
-			peer := &storagePeer{available: mode != "unavailable"}
-			e.SetBroadcaster(peer)
-
-			if mode == "sync" {
-				if err := e.SyncStorage(); err != nil {
-					t.Fatal(err)
-				}
-
-				peer.available = false
-			}
-
-			err = e.Close()
-
-			requireCutTips(t, peer.calls, []Tip{missing})
-
-			if mode == "unavailable" {
-				if !errors.Is(err, graphstore.ErrIncomplete) || !errors.Is(err, ErrEffectNotFound) {
-					t.Fatalf("missing persistence or acquisition error: %v", err)
-				}
-
-				if reopened, err := OpenEngine(context.Background(), EngineConfig{DataDir: dir}); !errors.Is(err, errIncompleteParticipant) {
-					if reopened != nil {
-						_ = reopened.Close()
-					}
-
-					t.Fatalf("unclean reopen: %v", err)
-				}
-
-				return
-			}
-
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			restored := durableTestEngine(t, dir)
-			if got := durableValue(t, restored, "k"); got != "required" {
-				t.Fatalf("restored %q", got)
-			}
-		})
+func TestSnapshotEvidenceRequiredMiss(t *testing.T) {
+	Hooks.Reset()
+	defer restoreStorageHooks()
+	e := NewEngine(EngineConfig{})
+	defer closeTestEngine(t, e)
+	missing := Tip{7, 1}
+	var calls []bool
+	Hooks.GetEffects.Add(1, func(_ *Engine, key string, local bool, current Effects, tips ...Tip) Effects {
+		if key != logicalAddress("k") || !slices.Equal(tips, []Tip{missing}) {
+			t.Fatalf("evidence lookup %q %v", key, tips)
+		}
+		calls = append(calls, local)
+		return current
+	})
+	snap := evidenceSnapshot("k", missing)
+	if _, err := e.effectCache.proofRecords(snap); !errors.Is(err, ErrEffectNotFound) {
+		t.Fatal(err)
+	}
+	snap.IKey = nil // legacy snapshot awaiting wire encoding
+	if _, err := e.effectCache.MarshalEffect(snap); !errors.Is(err, ErrEffectNotFound) {
+		t.Fatal(err)
+	}
+	if !slices.Equal(calls, []bool{false, true}) {
+		t.Fatal(calls)
 	}
 }

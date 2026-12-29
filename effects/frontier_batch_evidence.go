@@ -52,12 +52,12 @@ func (b *batchEvidence) recordIndex(key string, indexed *keytrie.TipSet) {
 	b.keys[key].indexed = indexed
 }
 
-func (op *closureOperation) closureFailure(key string, strict bool) error {
-	type projection struct {
-		key string
-		tip Tip
-	}
+type projection struct {
+	key string
+	tip Tip
+}
 
+func (op *closureOperation) closureFailure(key string, strict bool) error {
 	scoped := !strict && op.batchEvidence != nil && len(op.admitted) > 1
 
 	var (

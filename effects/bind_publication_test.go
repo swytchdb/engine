@@ -1,7 +1,6 @@
 package effects
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -40,14 +39,8 @@ func (b *bindPublicationBroadcaster) ReplicateTransaction(body []byte, records [
 	return b.peer.HandleTransaction(n, batchReceiver(records, nil))
 }
 
-func (b *bindPublicationBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
-	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
-) error {
-	return fetchTestRecord(ctx, b, key, root, receive)
-}
-
-func (b *bindPublicationBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
-	if eff, ok := b.peer.effectCache.Get(r(ref)); ok {
+func (b *bindPublicationBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
+	if eff, ok := b.peer.effectCache.residentEffect(r(ref)); ok {
 		return wireEffect(eff), nil
 	}
 
@@ -205,16 +198,19 @@ func TestIncomingDiscoveryAllowsLocalPublication(t *testing.T) {
 	resume := sync.OnceFunc(func() { close(release) })
 	defer resume()
 
-	e.broadcaster = &ancestryBroadcaster{load: func(key string, tip Tip, _ []pb.NodeID, _ func(Tip) bool, receive func(Tip, []byte, bool) error) error {
-		if key != logicalAddress("k") || tip != missing {
-			return fmt.Errorf("unexpected ancestry request %q %v", key, tip)
+	defer restoreStorageHooks()
+	provideTestEffects(1, func(_ *Engine, key string, tip Tip, current *pb.Effect) *pb.Effect {
+		if current != nil {
+			return current
 		}
-
+		if key != logicalAddress("k") || tip != missing {
+			t.Errorf("unexpected request %q %v", key, tip)
+			return nil
+		}
 		close(started)
 		<-release
-
-		return receive(tip, wireEffect(op), false)
-	}}
+		return op
+	})
 	done := make(chan error, 1)
 
 	var responses []*pb.NackNotify

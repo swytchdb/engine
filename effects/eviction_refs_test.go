@@ -24,7 +24,6 @@
 package effects
 
 import (
-	"runtime"
 	"sync"
 	"testing"
 
@@ -32,25 +31,8 @@ import (
 )
 
 func TestCreationRefs_ConcurrentReleaseAndReclaim(t *testing.T) {
-	p := newVertexPool()
+	p := newHistory()
 	eff := &pb.Effect{IKey: []byte(logicalAddress("key")), Key: []byte("key")}
-	done := make(chan struct{})
-	stopped := make(chan struct{})
-
-	go func() {
-		defer close(stopped)
-
-		for {
-			p.DrainReclaim()
-
-			select {
-			case <-done:
-				return
-			default:
-				runtime.Gosched()
-			}
-		}
-	}()
 
 	var writers sync.WaitGroup
 	for worker := range 4 {
@@ -63,15 +45,12 @@ func TestCreationRefs_ConcurrentReleaseAndReclaim(t *testing.T) {
 					return
 				}
 
-				p.DecrefChainNode(logicalAddress("key"), tip)
+				p.detach(logicalAddress("key"), tip)
 			}
 		})
 	}
 
 	writers.Wait()
-	close(done)
-	<-stopped
-	p.DrainReclaim()
 
 	if p.EntryCount() != 0 || p.ResidentBytes() != 0 {
 		t.Fatal("concurrent release and reclamation retained vertices or accounting")
@@ -103,16 +82,17 @@ func TestReleaseChainRefs_SharedBindPins(t *testing.T) {
 			}
 
 			a, b := &leafState{}, &leafState{}
-			d := &dag{topoOrder: []Tip{tip}}
+			d := &dag{topoOrder: []Tip{tip}, nodes: map[Tip]*vertex{tip: e.effectCache.vertex(tip)}}
 			e.publishSubdag(a, d, []Tip{tip})
 			e.publishSubdag(b, d, []Tip{tip})
 			e.releaseChainRefs(logicalAddress("a"), []Tip{tip}, a)
+			e.effectCache.discardStaged(tip)
 			// A later eviction walk may reach the same resident ancestor.
 			// It must not consume b's creation reference or cached DAG pin.
 			e.releaseChainRefs(logicalAddress("a"), []Tip{tip}, &leafState{})
 			e.reclaimUnreferenced()
 
-			if _, ok := e.materializeSubdag(b.subdag.Load()); !ok {
+			if b.subdag.Load().nodes[tip].Effect() != eff {
 				t.Fatal("evicting a reclaimed a vertex still pinned by b")
 			}
 
@@ -121,7 +101,7 @@ func TestReleaseChainRefs_SharedBindPins(t *testing.T) {
 				e.publishSubdag(b, &dag{}, nil)
 				e.reclaimUnreferenced()
 
-				if _, ok := e.effectCache.Get(tip); !ok {
+				if _, ok := e.effectCache.residentEffect(tip); !ok {
 					t.Fatal("repeated eviction of a consumed b's creation reference")
 				}
 			}
@@ -155,7 +135,7 @@ func TestPublishedBindOwnsOnlySubscribedKeys(t *testing.T) {
 
 			e.reclaimUnreferenced()
 
-			if e.effectCache.OwnsCreation(addr, tip) || e.effectCache.GetVertex(tip) == nil {
+			if e.effectCache.containsProjection(addr, tip) || e.effectCache.vertex(tip) == nil {
 				t.Fatal("receipt should only pin the bind")
 			}
 
@@ -163,14 +143,14 @@ func TestPublishedBindOwnsOnlySubscribedKeys(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			e.effectCache.ReleaseEvidence(pins)
+			e.effectCache.discardBatch(pins)
 			e.reclaimUnreferenced()
 
-			if !e.index.ContainsInternal(addr).Contains(tip) || !e.effectCache.OwnsCreation(addr, tip) {
+			if !e.index.ContainsInternal(addr).Contains(tip) || !e.effectCache.containsProjection(addr, tip) {
 				t.Fatal("published projection lacks ownership")
 			}
 
-			if _, ok := e.effectCache.Get(tip); !ok {
+			if _, ok := e.effectCache.residentEffect(tip); !ok {
 				t.Fatal("bind on subscribed noncanonical key was reclaimed")
 			}
 
@@ -195,9 +175,7 @@ func TestCreationRefs_ConcurrentReacquireAndRelease(t *testing.T) {
 		t.Fatalf("PutSizedCache: %v", err)
 	}
 
-	if !e.effectCache.Incref(tip) {
-		t.Fatal("failed to pin shared vertex")
-	}
+	held := e.effectCache.vertex(tip)
 
 	var wg sync.WaitGroup
 	for _, key := range []string{"a", "b"} {
@@ -216,8 +194,8 @@ func TestCreationRefs_ConcurrentReacquireAndRelease(t *testing.T) {
 					return
 				}
 
-				e.effectCache.DecrefChainNode(logicalAddress(key), tip)
-				e.effectCache.DecrefChainNode(logicalAddress(key), tip)
+				e.effectCache.detach(logicalAddress(key), tip)
+				e.effectCache.detach(logicalAddress(key), tip)
 			}
 		})
 	}
@@ -225,12 +203,9 @@ func TestCreationRefs_ConcurrentReacquireAndRelease(t *testing.T) {
 	wg.Wait()
 	e.reclaimUnreferenced()
 
-	if _, ok := e.effectCache.Get(tip); !ok {
-		t.Fatal("creation releases consumed the independent pin")
+	if held.Effect() != eff {
+		t.Fatal("reader lost shared bind")
 	}
-
-	e.effectCache.Decref(tip)
-	e.reclaimUnreferenced()
 
 	if e.effectCache.EntryCount() != 0 {
 		t.Fatal("repeated ownership changes leaked references")
@@ -246,23 +221,24 @@ func TestPutSized_PromotesPinnedCacheEntry(t *testing.T) {
 		t.Fatalf("PutSizedCache: %v", err)
 	}
 
-	if !e.effectCache.Incref(tip) {
-		t.Fatal("failed to pin cache entry")
-	}
-
+	held := e.effectCache.vertex(tip)
 	if err := e.effectCache.PutSized(tip, eff, 10); err != nil {
 		t.Fatalf("PutSized: %v", err)
+	}
+
+	if held != e.effectCache.vertex(tip) {
+		t.Fatal("promotion replaced the vertex")
 	}
 	// duplicate delivery must not add ownership twice
 	if err := e.effectCache.PutSized(tip, eff, 10); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}
 
-	e.effectCache.Decref(tip)
+	e.effectCache.discardStaged(tip)
 	e.reclaimUnreferenced()
 
-	if _, ok := e.effectCache.Get(tip); !ok {
-		t.Fatal("promotion failed while a cache pin was present")
+	if _, ok := e.effectCache.residentEffect(tip); !ok {
+		t.Fatal("promotion lost the record")
 	}
 
 	e.releaseChainRefs(logicalAddress("a"), []Tip{tip}, nil)

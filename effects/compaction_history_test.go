@@ -57,7 +57,7 @@ func TestCompactionPreservesTransactionHistory(t *testing.T) {
 				t.Fatal("read did not emit a compaction snapshot")
 			}
 
-			snapshot, ok := e.effectCache.Get(ck.lastOffset)
+			snapshot, ok := e.effectCache.residentEffect(ck.lastOffset)
 			if !ok || snapshot.GetSnapshot().GetState() == nil {
 				t.Fatal("compaction did not emit a state snapshot")
 			}
@@ -110,7 +110,7 @@ func TestCompactionPreservesTransactionHistory(t *testing.T) {
 
 			e.reclaimUnreferenced()
 
-			if _, present := e.effectCache.Get(oldTip); present {
+			if _, present := e.effectCache.residentEffect(oldTip); present {
 				t.Fatal("history remained pinned after the transaction ended and compaction ran")
 			}
 		})
@@ -192,20 +192,20 @@ func TestCompactionRequiresSubscriberEvidence(t *testing.T) {
 
 			e.reclaimUnreferenced()
 
-			if v := e.effectCache.GetVertex(cut); v == nil || v.Root() != tc.reclaimOld {
+			if v := e.effectCache.vertex(cut); v == nil || v.Root() != tc.reclaimOld {
 				t.Fatalf("retained snapshot root marker does not match reclamation: %v", tc.reclaimOld)
 			}
 
-			if _, present := e.effectCache.Get(old); present == tc.reclaimOld {
+			if _, present := e.effectCache.residentEffect(old); present == tc.reclaimOld {
 				t.Fatalf("old history present=%t, want reclaimed=%t", present, tc.reclaimOld)
 			}
 
-			if _, present := e.effectCache.Get(latest); !present {
+			if _, present := e.effectCache.residentEffect(latest); !present {
 				t.Fatal("reclaimed the live LCA snapshot")
 			}
 
 			if len(tc.members) != 0 {
-				if _, present := e.effectCache.Get(cut); !present {
+				if _, present := e.effectCache.residentEffect(cut); !present {
 					t.Fatal("reclaimed the snapshot needed beneath the peer's witness")
 				}
 			}
@@ -256,7 +256,7 @@ func TestCommitCoversReadRootsBeforeRetiringTransaction(t *testing.T) {
 			t.Fatalf("key %s frontier %v", key, frontier)
 		}
 
-		eff, _ := e.effectCache.Get(frontier[0])
+		eff, _ := e.effectCache.residentEffect(frontier[0])
 		if verdict, ok := eff.GetSnapshot().GetTxnVerdicts()[txnID]; !ok || verdict != pb.Verdict_WON {
 			t.Fatalf("key %s has no indexed commit verdict for %s", key, txnID)
 		}
@@ -394,7 +394,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			}
 			read()
 
-			if e.effectCache.GetVertex(previous).Root() {
+			if e.effectCache.vertex(previous).Root() {
 				t.Fatal("released below an in-use frontier")
 			}
 
@@ -408,7 +408,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 				read()
 
 				after, _, _ := e.effectCache.Stats()
-				if after-before >= prefix || e.effectCache.GetVertex(previous).Root() {
+				if after-before >= prefix || e.effectCache.vertex(previous).Root() {
 					t.Fatalf("%s reconsidered the blocked cut: %d loads", reason, after-before)
 				}
 			}
@@ -450,7 +450,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 				t.Fatalf("changed value traversed protected history: %d loads", after-before)
 			}
 
-			if _, ok := e.effectCache.Get(Tip{42, 1}); !ok {
+			if _, ok := e.effectCache.residentEffect(Tip{42, 1}); !ok {
 				t.Fatal("changed value released protected history")
 			}
 
@@ -471,7 +471,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			receiveCutEffects(t, e, map[Tip]*pb.Effect{arrival: eff})
 			e.installIngestedTips(key, arrival)
 
-			if !e.effectCache.GetVertex(previous).Root() {
+			if !e.effectCache.vertex(previous).Root() {
 				t.Fatal("next publication did not advance the boundary after retention ended")
 			}
 		})
@@ -506,12 +506,12 @@ func TestCompactionRetainsTwoSnapshots(t *testing.T) {
 
 		e.reclaimUnreferenced()
 
-		if _, present := e.effectCache.Get(old); present != (current == previous) {
+		if _, present := e.effectCache.residentEffect(old); present != (current == previous) {
 			t.Fatalf("frontier %v: oldest history present=%t", current, present)
 		}
 
 		for _, retained := range []Tip{previous, between, latest} {
-			if _, present := e.effectCache.Get(retained); !present {
+			if _, present := e.effectCache.residentEffect(retained); !present {
 				t.Fatalf("frontier %v: reclaimed retained snapshot or intervening history %v", current, retained)
 			}
 		}
@@ -546,7 +546,7 @@ func TestCompactionExcludesCrossKeyObservation(t *testing.T) {
 	e.reclaimUnreferenced()
 
 	for tip := range nodes {
-		if _, present := e.effectCache.Get(tip); present != (tip != folded) {
+		if _, present := e.effectCache.residentEffect(tip); present != (tip != folded) {
 			t.Fatalf("tip %v resident=%t, only %v should be reclaimed", tip, present, folded)
 		}
 	}
@@ -626,7 +626,7 @@ func TestOrdinaryPendingWriteAcrossCompaction(t *testing.T) {
 		e.reclaimUnreferenced()
 	}
 
-	if _, present := e.effectCache.Get(otherBase); present {
+	if _, present := e.effectCache.residentEffect(otherBase); present {
 		t.Fatal("pending writer retained unrelated history")
 	}
 
@@ -768,7 +768,7 @@ func TestCompactionAdvancesPastEndedOverlayWhileNewerTransactionLives(t *testing
 	compact("new")
 	e.reclaimUnreferenced()
 
-	if _, ok := e.effectCache.Get(oldTip); !ok {
+	if _, ok := e.effectCache.residentEffect(oldTip); !ok {
 		t.Fatal("oldest transaction lost its history")
 	}
 
@@ -781,11 +781,11 @@ func TestCompactionAdvancesPastEndedOverlayWhileNewerTransactionLives(t *testing
 
 	e.reclaimUnreferenced()
 
-	if _, ok := e.effectCache.Get(oldTip); ok {
+	if _, ok := e.effectCache.residentEffect(oldTip); ok {
 		t.Fatal("newer transaction unnecessarily retained history below its snapshot")
 	}
 
-	if _, ok := e.effectCache.Get(boundary); !ok {
+	if _, ok := e.effectCache.residentEffect(boundary); !ok {
 		t.Fatal("reclamation removed the newer transaction's snapshot boundary")
 	}
 
@@ -808,7 +808,7 @@ func TestCompactionRetainsAncestryForDelayedNotification(t *testing.T) {
 
 		if i == 2 {
 			tip := e.index.Contains("k").Tips()[0]
-			eff, _ := e.effectCache.Get(tip)
+			eff, _ := e.effectCache.residentEffect(tip)
 
 			data, err := MarshalEffect(eff)
 			if err != nil {
@@ -899,27 +899,27 @@ func TestCompactionRetainsCommonSnapshotsDuringRejoin(t *testing.T) {
 					retained = common
 				}
 
-				if v := e.effectCache.GetVertex(retained); v == nil || !v.Root() {
+				if v := e.effectCache.vertex(retained); v == nil || !v.Root() {
 					t.Fatalf("missing retained common boundary %v", retained)
 				}
 
 				for _, tip := range []Tip{common, left, leftSnapshot, right, rightSnapshot, latest} {
-					if _, ok := e.effectCache.Get(tip); !ok {
+					if _, ok := e.effectCache.residentEffect(tip); !ok {
 						t.Fatalf("reclaimed rejoining history %v", tip)
 					}
 				}
 
 				for _, tip := range []Tip{leftSnapshot, rightSnapshot} {
-					if e.effectCache.GetVertex(tip).Root() {
+					if e.effectCache.vertex(tip).Root() {
 						t.Fatalf("branch snapshot marked as root: %v", tip)
 					}
 				}
 
-				if _, ok := e.effectCache.Get(old); ok {
+				if _, ok := e.effectCache.residentEffect(old); ok {
 					t.Fatal("eligible history below common boundary was retained")
 				}
 
-				if _, ok := e.effectCache.Get(witness); ok == newerWitness {
+				if _, ok := e.effectCache.residentEffect(witness); ok == newerWitness {
 					t.Fatalf("subscriber boundary ignored: witness resident=%t", ok)
 				}
 

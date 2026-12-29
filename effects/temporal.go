@@ -38,7 +38,8 @@ import (
 const elapsedClockRatePPM = 1000
 
 type temporalEvidence struct {
-	current atomic.Pointer[stn.Clocks]
+	current    atomic.Pointer[stn.Clocks]
+	firstEpoch uint64
 }
 
 type temporalObservation struct {
@@ -78,19 +79,18 @@ func (t *temporalEvidence) merge(base *stn.Clocks, observations []temporalObserv
 	}
 }
 
-func (e *Engine) clockEpoch() uint64 {
-	if e.tier == nil || e.tier.offsetLimit == 0 {
-		return 0
-	}
+// Existing effects encode their clock domain in the high bits of the
+// zero-based sequence. Crossing a domain is valid within a running engine.
+func sampleEpoch(seq uint64) uint64 { return (max(seq, 1) - 1) >> 46 }
 
-	return e.tier.offsetLimit/offsetRange - 1
+func (e *Engine) clockEpoch() uint64 {
+	// Before the first mint, nextOff can still name the previous lifetime.
+	return max(e.temporal.firstEpoch, sampleEpoch(e.nextOff.Load()))
 }
 
 func effectSample(t Tip, eff *pb.Effect) stn.Sample {
 	// Offsets start at one. Pending transaction tips can still have offset zero.
-	epoch := (max(t[1], 1) - 1) / offsetRange
-
-	return stn.Sample{Domain: eff.GetNodeId(), Epoch: epoch, Tick: eff.GetHlc().AsTime().UnixNano()}
+	return stn.Sample{Domain: eff.GetNodeId(), Epoch: sampleEpoch(t[1]), Tick: eff.GetHlc().AsTime().UnixNano()}
 }
 
 func (e *Engine) clockEvidence() *stn.Clocks {
@@ -116,13 +116,22 @@ func (e *Engine) clockEvidence() *stn.Clocks {
 // until all parents have been observed; completed resident vertices are skipped.
 // Immutable versions let BeginTx retain evidence in O(1).
 func (e *Engine) observeTemporal(tip Tip, eff *pb.Effect, receipt bool) {
+	e.observeInGraph(tip, eff, receipt, nil)
+}
+
+// A prepared DAG can outlive every entry staged for its construction.
+func (e *Engine) observeInGraph(tip Tip, eff *pb.Effect, receipt bool, nodes map[Tip]*vertex) {
 	if eff.GetHlc() == nil || e.effectCache == nil {
 		return
 	}
 
 	var observed uint32
 
-	v, _ := e.effectCache.Lookup(tip)
+	v := nodes[tip]
+	if v == nil {
+		v, _ = e.effectCache.nodes.Load(tip)
+	}
+
 	if v != nil {
 		observed = v.Temporal()
 	}
@@ -145,8 +154,12 @@ func (e *Engine) observeTemporal(tip Tip, eff *pb.Effect, receipt bool) {
 		completed |= temporalDepsObserved
 
 		for ref := range allDeps(eff) {
-			parent, ok := e.effectCache.Get(r(ref))
-			if !ok {
+			parent := nodes[r(ref)].Effect()
+			if parent == nil {
+				parent = e.effectCache.vertex(r(ref)).Effect()
+			}
+
+			if parent == nil {
 				completed &^= temporalDepsObserved
 
 				continue

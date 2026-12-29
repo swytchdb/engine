@@ -76,7 +76,7 @@ func TestCollectSubscriptionReportsMissingPeersAndDiscardsFailedReplies(t *testi
 
 		round := subscriptionRound{discovery: &bootstrapCollector{causal: make(chan struct{})}, history: subscriptionHistory{key: key}}
 		e.collectSubscription(key, &pb.OffsetNotify{}, peers, &round)
-		e.effectCache.ReleaseEvidence(round.history.pins)
+		e.effectCache.discardBatch(round.history.staged)
 
 		if !slices.Equal(round.missing, []pb.NodeID{4}) || len(round.checked) != 2 || !round.checked[Tip{3, 10}] || !round.checked[Tip{3, 11}] {
 			t.Fatalf("unexpected replies: missing %v, checked %v", round.missing, round.checked)
@@ -184,7 +184,7 @@ func TestSubscriptionHistoryAndEnrollment(t *testing.T) {
 
 			var requests int
 
-			Hooks.GetEffect.Add(1, func(engine *Engine, address string, id Tip, current *pb.Effect) *pb.Effect {
+			provideTestEffects(1, func(engine *Engine, address string, id Tip, current *pb.Effect) *pb.Effect {
 				if engine != e || address != key || id != tip {
 					t.Fatalf("unexpected request %p %q %v", engine, address, id)
 				}
@@ -199,7 +199,7 @@ func TestSubscriptionHistoryAndEnrollment(t *testing.T) {
 			})
 
 			round := subscriptionRound{missing: tc.missing, history: subscriptionHistory{key: key}}
-			defer func() { e.effectCache.ReleaseEvidence(round.history.pins) }()
+			defer func() { e.effectCache.discardBatch(round.history.staged) }()
 
 			installed := round.install(e, key, []Tip{tip})
 

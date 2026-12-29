@@ -62,7 +62,7 @@ func TestClosureParentLinksPreserveDelayedAncestorAndSibling(t *testing.T) {
 	})
 	e.installIngestedTips(logicalAddress("k"), current)
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	vertices, _ := countClosureWork(op)
@@ -104,7 +104,7 @@ func TestClosureParentLinksAfterLocalPublication(t *testing.T) {
 		}
 
 		e.updateIndex(key, e.index.ContainsInternal(key), tip)
-		op := newClosureOperation(e, make(map[Tip]error))
+		op := newClosureOperation(e)
 		vertices, _ := countClosureWork(op)
 		// Associated-key discovery retains its work without publishing a key.
 		live, complete, err := op.run(key, []Tip{tip}, false, true)

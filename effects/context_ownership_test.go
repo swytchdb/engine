@@ -84,7 +84,7 @@ func TestTransactionOwnsBorrowedElementIDs(t *testing.T) {
 	clear(id)
 
 	for i, want := range []string{"field1", "field2"} {
-		eff, ok := e.effectCache.Get(tips[i])
+		eff, ok := e.effectCache.residentEffect(tips[i])
 		if !ok {
 			t.Fatalf("missing staged effect %v", tips[i])
 		}

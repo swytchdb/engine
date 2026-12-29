@@ -1,7 +1,6 @@
 package effects
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -262,7 +261,7 @@ func TestBoundaryAuditCompactionValue(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			eff, ok := e.effectCache.Get(e.index.ContainsInternal(key).Tips()[0])
+			eff, ok := e.effectCache.residentEffect(e.index.ContainsInternal(key).Tips()[0])
 			if !ok || eff.GetSnapshot().GetState() == nil {
 				t.Fatal("compaction did not run")
 			}
@@ -289,22 +288,6 @@ func TestBoundaryAuditNackWireAlias(t *testing.T) {
 	reply := e.buildEnrichedNack(application, toPbRef(tip), nil)
 	if got := string(reply.GetKey()); got != application {
 		t.Fatalf("NACK for application key resolved to different internal key: got=%x want=%x", got, application)
-	}
-}
-
-func TestBoundaryAuditAncestryKeepsAdvertisedOrigin(t *testing.T) {
-	for name, addresses := range auditAddresses() {
-		t.Run(name, func(t *testing.T) {
-			e := auditEngine(t)
-			e.SetBroadcaster(&mockBroadcaster{peerIDs: []pb.NodeID{2, 3, 4, 5}})
-
-			for range 64 {
-				peers := e.ancestryPeers(addresses[0], Tip{5, 1}, 0)
-				if len(peers) != 2 || peers[0] != 5 {
-					t.Fatalf("origin excluded from bounded fetch candidates: %v", peers)
-				}
-			}
-		})
 	}
 }
 
@@ -365,13 +348,7 @@ type replicationAddressProbe struct {
 	tips []Tip
 }
 
-func (b *replicationAddressProbe) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
-	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
-) error {
-	return fetchTestRecord(ctx, b, key, root, receive)
-}
-
-func (b *replicationAddressProbe) FetchFromAnyForKey(key string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *replicationAddressProbe) FetchFromAnyForKey(key string, ref *pb.EffectRef) ([]byte, error) {
 	b.keys = append(b.keys, key)
 	b.tips = append(b.tips, r(ref))
 

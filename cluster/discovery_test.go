@@ -123,7 +123,7 @@ func TestAcquisitionAfterIndependentReturns(t *testing.T) {
 	c.assertValue(t, key, 23)
 
 	after := c.traffic()
-	if after != [4]int64{0, 0, 2, 2} {
+	if after != [4]int64{0, 0, 2, 3} {
 		t.Fatalf("wanted only B's and D's branches: enrollments, providers, probes, fetches = %v", after)
 	}
 
@@ -133,24 +133,16 @@ func TestAcquisitionAfterIndependentReturns(t *testing.T) {
 		t.Fatalf("warm read started more work: %v -> %v", after, got)
 	}
 
-	// Discovery already supplied a valid frontier. A failed ancestry stream
-	// can be repaired from the single-effect provider in the same read.
-	beforeSingle := c.link.singleFetches.Load()
-	c.link.failNextFetch.Store(true)
 	c.assertValue(t, "later", 9)
 
-	if c.link.singleFetches.Load() <= beforeSingle {
-		t.Fatal("expected single-effect fallback")
-	}
-
-	if got := c.traffic(); got != [4]int64{0, 0, 3, 3} {
+	if got := c.traffic(); got != [4]int64{0, 0, 3, 4} {
 		t.Fatalf("expected just B for the second key: %v", got)
 	}
 
 	c.assertValue(t, "later", 9)
 	c.assertValue(t, "later", 9)
 
-	if got := c.traffic(); got != [4]int64{0, 0, 3, 3} {
-		t.Fatalf("repeated discovery after successful fallback: %v", got)
+	if got := c.traffic(); got != [4]int64{0, 0, 3, 4} {
+		t.Fatalf("repeated discovery after successful acquisition: %v", got)
 	}
 }

@@ -113,7 +113,7 @@ const (
 //
 // The engine side is fire-and-forget: handleLocalEffect only records the mint
 // and never blocks a write. The sync side is durable: an effect stays in the
-// outbox — holding a pool refcount so eviction can't drop it — until the cloud
+// outbox until the cloud
 // acks it as stored. Nacks and stream failures re-send; only process exit loses
 // the un-acked tail (the documented durability lag, recoverable via cluster
 // replication).
@@ -149,8 +149,8 @@ type CloudSync struct {
 	pending    map[effects.Tip]pendingUpload
 	// pendingKeys indexes pending by canonical key address, so CloudTips can answer a
 	// read-miss from the outbox: an evicted-before-ack key has no index tips
-	// and no cloud tips, but its effects sit refcount-pinned in the pool — the
-	// outbox tips are the frontier the cloud will eventually hold, and the
+	// and no cloud tips. The outbox holds the effects directly and its
+	// tips are the frontier the cloud will eventually hold, and the
 	// walk fetches their bytes locally. pinned records whether the entry holds
 	// the key's eviction pin (PinKey succeeded — false when the key's leaf was
 	// already gone at enqueue), so the drain never unpins a hold it never took:
@@ -658,7 +658,7 @@ func (cs *CloudSync) retryUpload(tip effects.Tip) {
 }
 
 // handleFetch answers the cloud's ask for an effect it is missing. Served from
-// the vertex pool regardless of author and admitted to the normal pinned
+// local history regardless of author and admitted to the normal retrying
 // outbox, so the exact requested effect survives NACK/reconnect retries. Its
 // deps are not inferred as requests; Cloud asks for each deeper hole explicitly.
 // A non-resident effect gets silence and the cloud re-asks elsewhere or later.
@@ -666,15 +666,19 @@ func (cs *CloudSync) handleFetch(req *dp.FetchRequest) {
 	ref := req.GetRef()
 	tip := effects.Tip{ref.GetNodeId(), ref.GetOffset()}
 
-	eff, ok := cs.engine.EffectCache().Get(tip)
-	if !ok {
+	// The cloud knows only an opaque name and the effect ID. Resolve the
+	// canonical address locally or leave this repair request unanswered.
+	key := cs.engine.EffectCache().AddressOf(tip)
+	if key == "" {
+		return
+	}
+	eff := effects.Hooks.ApplyGetEffects(cs.engine, key, true, tip)[tip]
+	if eff == nil {
 		return
 	}
 
 	if !cs.enqueueUpload(tip, eff, false, false) {
-		// Already pending means the request is scheduled or in flight. Any
-		// other failure means the vertex could not be pinned long enough for an
-		// asynchronous reply, so silence is the only safe response.
+		// Already queued or in flight.
 		return
 	}
 	// The ask authorizes this ref only. Cloud accepts it as repair ancestry and
@@ -794,7 +798,7 @@ func (f *ownFilter) has(h uint64) bool {
 // — so the cloud can bill the customer's data rather than the sealed blob it
 // stores or the writer's compression choices.
 func (cs *CloudSync) buildEnvelope(tip effects.Tip, eff *pb.Effect) (*dp.Effect, error) {
-	var pool *effects.VertexPool
+	var pool *effects.History
 	if cs.engine != nil {
 		pool = cs.engine.EffectCache()
 	}

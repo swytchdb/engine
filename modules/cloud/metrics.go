@@ -50,6 +50,6 @@ var (
 
 	cloudCDNFetchesTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "cluster_cloud_cdn_fetch_total",
-		Help: "Per-blob CDN GETs (sidecar stragglers and PreferCDN fetches; excludes outbox-served reads)",
+		Help: "Per-blob CDN GETs (sidecar stragglers and effect lookups; excludes outbox-served reads)",
 	})
 )

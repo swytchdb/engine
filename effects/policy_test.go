@@ -17,7 +17,6 @@ var (
 func TestWithoutPolicy(t *testing.T) {
 	Hooks.Reset()
 	t.Cleanup(restoreStorageHooks)
-	RegisterVertexPool()
 
 	key := logicalAddress("x")
 	if err := Hooks.ApplyMayTransactionContinue(nil, slices.Values([]string{key})); err != nil {

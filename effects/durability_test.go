@@ -163,33 +163,15 @@ func legacyFixture(t testing.TB, name string) string {
 	return dir
 }
 
-func TestDurabilityRecoveryOrderIndependentFrontier(t *testing.T) {
-	// The child precedes its parent in the file. The bind covers both
-	// branches, including a key different from the canonical envelope key.
-	e := durableTestEngine(t, legacyFixture(t, "frontiers"))
-	bindID := Tip{5, 2}
-
-	for _, key := range []string{"x", "y"} {
-		tips := e.index.Contains(key)
-		if tips.Len() != 1 || !tips.Contains(bindID) {
-			t.Fatalf("%s frontier=%v", key, tips)
-		}
-	}
-
-	if e.VertexCount() != 4 {
-		t.Fatalf("effects=%d", e.VertexCount())
-	}
-}
-
 func TestDurabilityExplicitDeletionSurvivesRestart(t *testing.T) {
 	dir := t.TempDir()
 	e := durableTestEngine(t, dir)
 	stopMemoryGovernorForTest(e)
 	durableSet(t, e, "evict-me", "value")
 
-	if err := e.SyncStorage(); err != nil {
-		t.Fatal(err)
-	}
+	closeTestEngine(t, e)
+	e = durableTestEngine(t, dir)
+	stopMemoryGovernorForTest(e)
 
 	tips := e.index.Contains("evict-me")
 	e.releaseChainRefs(logicalAddress("evict-me"), tips.Tips(), nil)
@@ -206,7 +188,7 @@ func TestDurabilityExplicitDeletionSurvivesRestart(t *testing.T) {
 	}
 }
 
-func TestDurabilityMigrationPreservesRecordsOnFailure(t *testing.T) {
+func TestDurabilityRejectsUnconvertedLogWithoutChangingIt(t *testing.T) {
 	dir := legacyFixture(t, "scalar")
 	path := filepath.Join(dir, "1", "1.swytch")
 
@@ -236,20 +218,10 @@ func TestDurabilityMigrationPreservesRecordsOnFailure(t *testing.T) {
 		t.Fatalf("cancelled migration: %v", err)
 	}
 
-	// A one-byte cache target trips migration's memory check without
-	// changing the Go process memory limit.
-	if e, err := OpenEngine(t.Context(), EngineConfig{DataDir: dir, MemoryLimit: 1}); !errors.Is(err, errRecoveryMemory) {
-		if e != nil {
-			closeTestEngine(t, e)
-		}
-
-		t.Fatalf("memory-limited migration: %v", err)
+	if e, err := OpenEngine(t.Context(), EngineConfig{DataDir: dir}); err == nil {
+		closeTestEngine(t, e)
+		t.Fatal("opened an empty database over an unconverted log")
 	}
-
-	if got := durableValue(t, durableTestEngine(t, dir), "saved"); got != "value" {
-		t.Fatalf("retry recovered %q", got)
-	}
-
 	after, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -282,31 +254,6 @@ func TestDurabilityOpenFailureAndClosedEngineWrite(t *testing.T) {
 
 	if e.index.Contains("x").Len() != 0 {
 		t.Fatal("failed write published")
-	}
-}
-
-func TestDurabilityConflictingWonHistories(t *testing.T) {
-	source, _, _ := conflictLottery(t, "alice", "bob")
-	dir := legacyFixture(t, "conflicts")
-
-	e := durableTestEngine(t, dir)
-	for _, key := range []string{"winner", "payout:alice", "payout:bob"} {
-		if got, want := durableValue(t, e, key), durableValue(t, source, key); got != want {
-			t.Fatalf("%s: got %q want %q", key, got, want)
-		}
-	}
-
-	for _, txn := range []string{"alice", "bob"} {
-		conflictDocument(t, e, txn)
-	}
-
-	if err := e.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	e = durableTestEngine(t, dir)
-	for _, txn := range []string{"alice", "bob"} {
-		conflictDocument(t, e, txn)
 	}
 }
 

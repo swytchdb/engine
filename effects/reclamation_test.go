@@ -43,7 +43,7 @@ func TestUnboundedEngineReclaimsCompactedHistory(t *testing.T) {
 				time.Sleep(2 * time.Second)
 				synctest.Wait()
 
-				if e.effectCache.Reclaimed() == 0 || e.VertexCount() >= before {
+				if e.effectCache.Reclaimed() == 0 || e.VertexCount() > before || e.VertexCount() >= 40 {
 					t.Fatalf("history was not physically reclaimed: before=%d after=%d reclaimed=%d", before, e.VertexCount(), e.effectCache.Reclaimed())
 				}
 

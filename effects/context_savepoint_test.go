@@ -105,10 +105,8 @@ func TestRolledBackReadOwnsOnlyItsMarker(t *testing.T) {
 	tx.RestoreSavepoint(empty)
 	tx.RestoreSavepoint(retained)
 
-	e.effectCache.DrainReclaim()
-
 	for _, tip := range []Tip{discarded, write} {
-		if _, ok := e.effectCache.Get(tip); ok {
+		if _, ok := e.effectCache.residentEffect(tip); ok {
 			t.Fatalf("retaining read also retained discarded write %v", tip)
 		}
 	}
@@ -134,7 +132,7 @@ func TestRolledBackReadOwnsOnlyItsMarker(t *testing.T) {
 		t.Fatalf("restored read lost its absence observation: %v", bind)
 	}
 
-	if eff, ok := e.effectCache.Get(r(bind.GetKeys()[0].GetNewTip())); !ok || eff.GetNoop() == nil {
+	if eff, ok := e.effectCache.residentEffect(r(bind.GetKeys()[0].GetNewTip())); !ok || eff.GetNoop() == nil {
 		t.Fatalf("missing bound read marker: %v", eff)
 	}
 }
@@ -291,13 +289,11 @@ func TestSavepointRollbackReclaimsOnlyDiscardedEffects(t *testing.T) {
 	c.RestoreSavepoint(saved)
 
 	for _, tip := range discarded {
-		v := e.effectCache.GetVertex(tip)
-		if v == nil || v.References() != 0 {
+		v := e.effectCache.vertex(tip)
+		if v != nil {
 			t.Fatalf("discarded effect still owned: %v, %v", tip, v)
 		}
 	}
-
-	e.effectCache.DrainReclaim()
 
 	if e.effectCache.EntryCount() != 1 {
 		t.Fatalf("retained %d vertices, want one", e.effectCache.EntryCount())
@@ -310,8 +306,6 @@ func TestSavepointRollbackReclaimsOnlyDiscardedEffects(t *testing.T) {
 	if err := c.Flush(); err != nil {
 		t.Fatal(err)
 	}
-
-	e.effectCache.DrainReclaim()
 
 	if got := e.index.Contains("keep").Tips(); !slices.Equal(got, []Tip{first}) {
 		t.Fatalf("wrong committed tips: %v", got)
@@ -350,8 +344,6 @@ func TestPendingHistoryReclaimsOnAbortAndFailedFlush(t *testing.T) {
 				}
 			}
 
-			e.effectCache.DrainReclaim()
-
 			if got := e.effectCache.EntryCount(); got != 0 {
 				t.Fatalf("%s left %d unpublished vertices", failure, got)
 			}
@@ -374,7 +366,6 @@ func TestSavepointRetainsEffectsAcrossAbortAndRepublication(t *testing.T) {
 
 	saved := c.TakeSavepoint()
 	c.Abort()
-	e.effectCache.DrainReclaim()
 
 	if e.effectCache.EntryCount() != len(tips) {
 		t.Fatal("abort reclaimed a retained savepoint")
@@ -388,13 +379,11 @@ func TestSavepointRetainsEffectsAcrossAbortAndRepublication(t *testing.T) {
 	// Model compaction/eviction releasing the indexed chain's ownership while
 	// the retained savepoint still holds its independent pins.
 	for _, tip := range tips {
-		e.effectCache.DecrefChainNode(logicalAddress("key"), tip)
+		e.effectCache.detach(logicalAddress("key"), tip)
 	}
 
-	e.effectCache.DrainReclaim()
-
-	if e.effectCache.EntryCount() != len(tips) {
-		t.Fatal("published savepoint lost its pins")
+	if e.effectCache.EntryCount() != 0 {
+		t.Fatal("savepoint kept detached history indexed")
 	}
 
 	c.RestoreSavepoint(saved)
@@ -404,8 +393,8 @@ func TestSavepointRetainsEffectsAcrossAbortAndRepublication(t *testing.T) {
 	}
 
 	for _, tip := range tips {
-		v := e.effectCache.GetVertex(tip)
-		if v == nil || !e.effectCache.OwnsCreation(logicalAddress("key"), tip) {
+		v := e.effectCache.vertex(tip)
+		if v == nil || !e.effectCache.containsProjection(logicalAddress("key"), tip) {
 			t.Fatalf("restoring published history did not reacquire key ownership: %v", tip)
 		}
 	}
@@ -424,7 +413,6 @@ func TestUnreachableSavepointReleasesHistory(t *testing.T) {
 
 		saved := c.TakeSavepoint()
 		c.Abort()
-		e.effectCache.DrainReclaim()
 
 		if e.effectCache.EntryCount() != 10 {
 			t.Fatal("live savepoint was reclaimed")
@@ -437,7 +425,6 @@ func TestUnreachableSavepointReleasesHistory(t *testing.T) {
 	for e.effectCache.EntryCount() != 0 && time.Now().Before(deadline) {
 		runtime.GC()
 		runtime.Gosched()
-		e.effectCache.DrainReclaim()
 		time.Sleep(time.Millisecond)
 	}
 
@@ -543,11 +530,7 @@ func TestPendingHistoryRecoveryExcludesAbortedSavepoint(t *testing.T) {
 	}
 
 	for id, want := range map[Tip]bool{discarded: false, first: true, last: true} {
-		eff, err := recovered.effectCache.GetStoredInternal(logicalAddress("key"), id)
-		if err != nil {
-			t.Fatal(err)
-		}
-
+		eff := Hooks.ApplyGetEffects(recovered, logicalAddress("key"), false, id)[id]
 		if (eff != nil) != want {
 			t.Errorf("recovered effect %v: present=%v, want %v", id, eff != nil, want)
 		}
@@ -565,10 +548,9 @@ func TestCopiedAndZeroSavepoints(t *testing.T) {
 	c.Abort()
 	runtime.GC()
 	runtime.Gosched()
-	e.effectCache.DrainReclaim()
 	c.RestoreSavepoint(&copied)
 
-	if _, ok := e.effectCache.Get(tip); !ok {
+	if _, ok := e.effectCache.residentEffect(tip); !ok {
 		t.Fatal("copy lost the retained effect")
 	}
 

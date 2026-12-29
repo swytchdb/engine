@@ -1,7 +1,6 @@
 package effects
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"sync/atomic"
@@ -223,13 +222,7 @@ func (b *batchReplyBroadcaster) ReplicateTransaction(body []byte, _ []*pb.Offset
 	return b.reply(n, target)
 }
 
-func (b *batchReplyBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
-	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
-) error {
-	return fetchTestRecord(ctx, b, key, root, receive)
-}
-
-func (b *batchReplyBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *batchReplyBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
 	return b.fetch(ref)
 }
 
@@ -362,14 +355,14 @@ func TestNackCandidatesDeduplicateAcrossPeerWrappers(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	bind := closureBind(log, "competitor", 2, []string{"k"}, nil)
-	eff, _ := e.effectCache.Get(bind)
+	eff, _ := e.effectCache.residentEffect(bind)
 	ptxn := &pendingTxn{txnID: "local", forkChoiceHash: []byte{0}, keys: []pendingTxnKey{{key: logicalAddress("k")}}}
 
 	nacks := make([]*pb.NackNotify, 0, 5)
 
 	for range 4 {
 		wrapper := log.putEffect(&pb.Effect{Key: []byte("k"), Deps: toPbRefs([]Tip{bind}), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}})
-		wrapperEff, _ := e.effectCache.Get(wrapper)
+		wrapperEff, _ := e.effectCache.residentEffect(wrapper)
 		nacks = append(nacks, &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{nackCandidateDetail(wrapper, wrapperEff)}})
 	}
 
@@ -393,7 +386,7 @@ func TestNackBatchDoesNotTurnMissingPriorityEvidenceIntoAbort(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	bind := closureBind(log, "competitor", 1, []string{"k"}, nil)
-	eff, _ := e.effectCache.Get(bind)
+	eff, _ := e.effectCache.residentEffect(bind)
 	nack := &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{nackCandidateDetail(bind, eff)}}
 	// Extending the actual advertised hash gives us strictly lower priority.
 	ptxn := &pendingTxn{txnID: "local", forkChoiceHash: append(slices.Clone(nack.GetTipDetails()[0].GetBindForkChoiceHash()), 0), keys: []pendingTxnKey{{key: logicalAddress("k")}}}
@@ -409,13 +402,7 @@ type keyedNackBroadcaster struct {
 	loads []Tip
 }
 
-func (b *keyedNackBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
-	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
-) error {
-	return fetchTestRecord(ctx, b, key, root, receive)
-}
-
-func (b *keyedNackBroadcaster) FetchFromAnyForKey(key string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *keyedNackBroadcaster) FetchFromAnyForKey(key string, ref *pb.EffectRef) ([]byte, error) {
 	if key != logicalAddress("k") {
 		b.t.Fatalf("wrong key hint %q", key)
 	}

@@ -68,8 +68,8 @@ func TestSubscriptionReceiptRecoversOnlyItsKey(t *testing.T) {
 
 	// Bootstrap/read recovery still needs cross-key evidence for this open
 	// competition; receipt of membership must not certify that closure.
-	_, complete, err := e.closeIngestedFrontier(logicalAddress("a"), []Tip{arrival}, make(map[Tip]error))
-	if complete || !errors.Is(err, transport) || otherLoads == 0 {
+	_, complete, err := e.closeIngestedFrontier(logicalAddress("a"), []Tip{arrival})
+	if complete || !errors.Is(err, ErrEffectNotFound) || otherLoads == 0 {
 		t.Fatalf("open bind bypassed recovery: complete=%t err=%v other loads=%d", complete, err, otherLoads)
 	}
 }
@@ -79,7 +79,7 @@ func TestSubscriptionNackDoesNotExpandBind(t *testing.T) {
 		for _, discovery := range []bool{false, true} {
 			t.Run(fmt.Sprintf("keys=%d/discovery=%t", width, discovery), func(t *testing.T) {
 				e, key, owner := completedClosureFixture(t, width)
-				snapshot, _ := e.effectCache.Get(owner)
+				snapshot, _ := e.effectCache.residentEffect(owner)
 				bind := r(snapshot.GetDeps()[0])
 				e.updateIndex(key, nil, bind)
 
@@ -162,7 +162,7 @@ func TestSubscriptionNackReferencesRecoverHistory(t *testing.T) {
 	receiver := newTxnTestEngine(&cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 		loads++
 
-		eff, ok := source.effectCache.Get(tip)
+		eff, ok := source.effectCache.residentEffect(tip)
 		if !ok {
 			return nil, ErrEffectNotFound
 		}

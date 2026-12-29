@@ -235,8 +235,12 @@ func TestMemoryRuntimeFootprintDoesNotBlockWrites(t *testing.T) {
 	})
 
 	marker := Tip{123456789, 1}
-	if err := e.effectCache.PutSizedCache(marker, &pb.Effect{IKey: []byte(logicalAddress("reclaim-marker")), Key: []byte("reclaim-marker")}, 0); err != nil {
+	if err := e.effectCache.PutSized(marker, &pb.Effect{IKey: []byte(logicalAddress("reclaim-marker")), Key: []byte("reclaim-marker")}, 0); err != nil {
 		t.Fatal(err)
+	}
+
+	if !e.detachEvictedKey(logicalAddress("reclaim-marker"), nil) {
+		t.Fatal("failed to detach marker")
 	}
 	// Retain unrelated Go memory above the engine target, with a higher
 	// explicit Go limit. This reproduces alpha's mismatched runtime/cache
@@ -252,7 +256,7 @@ func TestMemoryRuntimeFootprintDoesNotBlockWrites(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 
 	for {
-		if _, present := e.effectCache.Lookup(marker); !present {
+		if _, present := e.effectCache.nodes.Load(marker); !present {
 			break
 		}
 
@@ -367,7 +371,7 @@ func TestMemoryConcurrentPublicationAndEviction(t *testing.T) {
 		}
 
 		ls := &leafState{}
-		d := &dag{topoOrder: []Tip{id}, nodes: map[Tip]*vertex{id: e.effectCache.GetVertex(id)}}
+		d := &dag{topoOrder: []Tip{id}, nodes: map[Tip]*vertex{id: e.effectCache.vertex(id)}}
 
 		var wg sync.WaitGroup
 		for range 8 {

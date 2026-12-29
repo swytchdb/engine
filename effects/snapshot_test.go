@@ -24,7 +24,6 @@
 package effects
 
 import (
-	"context"
 	"encoding/binary"
 	"fmt"
 	"slices"
@@ -47,7 +46,7 @@ func sTs(nanos int64) *timestamppb.Timestamp {
 // --- snapshotLog: test helper for pre-populating the effect DAG ---
 
 type snapshotLog struct {
-	effectCache *VertexPool
+	effectCache *History
 	entries     map[Tip][]byte // raw proto bytes, for tests that inspect wire data
 	nextOff     uint64
 	nodeID      uint64
@@ -66,7 +65,7 @@ func decodeFixture(t testing.TB, data []byte) *pb.Effect {
 
 func newSnapshotLog() *snapshotLog {
 	return &snapshotLog{
-		effectCache: newVertexPool(),
+		effectCache: newHistory(),
 		entries:     make(map[Tip][]byte),
 		nextOff:     100,
 		nodeID:      1,
@@ -101,11 +100,11 @@ func (l *snapshotLog) putEffect(eff *pb.Effect) Tip {
 // --- helpers ---
 
 func newSnapshotEngine(log *snapshotLog) *Engine {
-	var ec *VertexPool
+	var ec *History
 	if log != nil {
 		ec = log.effectCache
 	} else {
-		ec = newVertexPool()
+		ec = newHistory()
 	}
 
 	e := &Engine{
@@ -117,6 +116,10 @@ func newSnapshotEngine(log *snapshotLog) *Engine {
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
+	if log == nil {
+		e.effectCache.engine = e
+	}
+
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
 	SetTestPolicy(e, false)
 	// Seed the engine's offset counter far above snapshotLog's faked offset space
@@ -1139,7 +1142,7 @@ func TestEmitWithoutSnapshotTips_ReadsIndex(t *testing.T) {
 
 	newOff := tips.Tips()[0]
 
-	cached, ok := e.effectCache.Get(newOff)
+	cached, ok := e.effectCache.residentEffect(newOff)
 	if !ok {
 		t.Fatal("emitted effect not in effectCache")
 	}
@@ -1166,20 +1169,14 @@ func (b *bootstrapBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify,
 	return subscribeTestPeer(b.remoteEngine, key, n, history, have, receive)
 }
 
-func (b *bootstrapBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
-	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
-) error {
-	return fetchTestRecord(ctx, b, key, root, receive)
-}
-
-func (b *bootstrapBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *bootstrapBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
 	if b.remoteEngine == nil {
 		return nil, nil
 	}
 
 	offset := r(ref)
 	// Read from remote engine's effect cache
-	cached, ok := b.remoteEngine.effectCache.Get(offset)
+	cached, ok := b.remoteEngine.effectCache.residentEffect(offset)
 	if !ok {
 		return nil, fmt.Errorf("effect %v not found in remote cache", offset)
 	}

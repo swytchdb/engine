@@ -1,6 +1,6 @@
 //go:build unix
 
-package graphstore
+package storage
 
 import (
 	"errors"
@@ -10,8 +10,6 @@ import (
 
 	"golang.org/x/sys/unix"
 )
-
-func lockDirectory(dir string) (*os.File, error) { return lockPath(filepath.Join(dir, ".swytch.lock")) }
 
 // LockEngineDirectory excludes concurrent startup and migration of one engine directory.
 func LockEngineDirectory(dir string) (*os.File, error) {

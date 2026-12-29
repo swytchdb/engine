@@ -3,7 +3,6 @@ package cluster
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -28,7 +27,7 @@ func (r *EngineLogReader) ReadFrontier(key string, roots, acquired []effects.Tip
 
 	count, bytes := 0, 0
 
-	loadErr := r.effectCache.VisitStoredFrontierInternal(key, roots, acquired, func(tip effects.Tip, eff *pb.Effect, isRoot bool) bool {
+	r.effectCache.ServeFrontierInternal(key, roots, acquired, func(tip effects.Tip, eff *pb.Effect, isRoot bool) bool {
 		resp := &pb.AncestryResponse{Ref: &pb.EffectRef{NodeId: tip[0], Offset: tip[1]}, IsRoot: isRoot}
 		if eff != nil {
 			resp.EffectData, sendErr = MarshalEffectWire(eff, r.effectCache)
@@ -55,7 +54,7 @@ func (r *EngineLogReader) ReadFrontier(key string, roots, acquired []effects.Tip
 	})
 	slog.Debug("ancestry: served stream", "key", key, "roots", len(roots), "records", count, "bytes", bytes, "error", sendErr)
 
-	return errors.Join(sendErr, loadErr)
+	return sendErr
 }
 
 // serveAncestry handles both an ordinary root request and a subscription
@@ -145,19 +144,6 @@ func handleAncestryStream(stream *quic.Stream, reader LogReader, handler EffectH
 	if err := writeMessage(stream, end); err != nil {
 		stream.CancelWrite(0)
 	}
-}
-
-func ancestryOverConn(ctx context.Context, conn *quic.Conn, key string, root effects.Tip,
-	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error, acquired ...effects.Tip,
-) error {
-	req := &pb.AncestryRequest{Key: []byte(key), Root: &pb.EffectRef{NodeId: root[0], Offset: root[1]}}
-	for _, tip := range acquired[:min(maxAcquiredTips, len(acquired))] {
-		req.Acquired = append(req.Acquired, &pb.EffectRef{NodeId: tip[0], Offset: tip[1]})
-	}
-
-	_, err := exchangeAncestry(ctx, conn, req, have, receive)
-
-	return err
 }
 
 // SubscribeAncestry enrolls this subscriber at one peer. A reset, including
@@ -326,75 +312,4 @@ func (pm *PeerManager) ancestryConn(peer NodeId) *quic.Conn {
 	}
 
 	return conn
-}
-
-// FetchMissingAncestry streams a branch from a selected holder, skipping
-// subgraphs already supplied in the same round. Try one alternate holder.
-func (pm *PeerManager) FetchMissingAncestry(ctx context.Context, key string, root effects.Tip, peers []pb.NodeID, acquired []effects.Tip,
-	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error,
-) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	stop := context.AfterFunc(pm.ctx, cancel)
-	defer stop()
-
-	var unavailable error
-
-	for _, peer := range peers[:min(2, len(peers))] {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		err := ancestryOverConn(ctx, pm.ancestryConn(peer), key, root, have, receive, acquired...)
-		if err == nil {
-			return nil
-		}
-
-		if !errors.Is(err, effects.ErrEffectNotFound) {
-			unavailable = errors.Join(unavailable, fmt.Errorf("peer %d: %w", peer, err))
-		}
-	}
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	token := pm.mu.RLock()
-	cdn := pm.cdnFetcher
-	pm.mu.RUnlock(token)
-
-	if cdn != nil {
-		ctx, cancel := context.WithTimeout(ctx, cloudBackstopTimeout)
-		defer cancel()
-
-		data, err := cdn.FetchFromCDN(ctx, &pb.EffectRef{NodeId: root[0], Offset: root[1]})
-		if err == nil && len(data) > 0 {
-			return receive(root, data, false)
-		}
-
-		if err != nil && !errors.Is(err, effects.ErrCDNBlobMissing) {
-			unavailable = errors.Join(unavailable, err)
-		}
-
-		if unavailable != nil {
-			return unavailable
-		}
-
-		if err != nil {
-			return err
-		}
-
-		return fmt.Errorf("CDN returned empty ancestry effect without absence evidence")
-	}
-
-	if unavailable != nil {
-		return unavailable
-	}
-
-	if len(peers) == 0 {
-		return ErrPeerUnavailable
-	}
-
-	return effects.ErrEffectNotFound
 }

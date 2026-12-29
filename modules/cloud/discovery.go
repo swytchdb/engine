@@ -25,6 +25,7 @@ package cloud
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -121,7 +122,13 @@ func (cs *CloudSync) DiscoverMembers(ctx context.Context, membershipKey string) 
 	// DiscoverMembers is deliberately zero-engine-interaction (see the doc
 	// comment above), so there is no local frontier to seed normalization
 	// with.
-	initialTips, superseded, err = effects.NormalizeCloudTipCandidates(membershipKey, initialTips, nil, load)
+	initialTips, superseded, err = effects.NormalizeCloudTipCandidates(membershipKey, initialTips, nil, func(t effects.Tip) (*pb.Effect, error) {
+		eff, err := load(t)
+		if errors.Is(err, errCDNBlobMissing) {
+			return nil, nil
+		}
+		return eff, err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("cloud discover: normalize candidate frontier: %w", err)
 	}

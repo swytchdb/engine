@@ -43,11 +43,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// CDNFetcher can fetch effect data from a CDN / object storage endpoint.
-type CDNFetcher interface {
-	FetchFromCDN(ctx context.Context, offset *pb.EffectRef) ([]byte, error)
-}
-
 // KeyFilterProvider is the engine-side surface for cluster key filters: the
 // local filter advertised to peers at connection establishment, and the cache
 // of peers' filters. A peer with no cached filter is presumed to hold every
@@ -92,9 +87,6 @@ type PeerManager struct {
 	heartbeat     *HeartbeatManager
 	quicTransport *QUICNotifyTransport
 	replicator    *Replicator
-
-	// CDN fetch for racing against peer fetch
-	cdnFetcher CDNFetcher
 
 	onPeerAdded   func(NodeId)
 	onPeerRemoved func(NodeId)
@@ -543,26 +535,6 @@ func (pm *PeerManager) PeerIDs() []NodeId {
 	return ids
 }
 
-func (pm *PeerManager) StoragePeerProgress() []effects.StoragePeerProgress {
-	peers := pm.PeerIDs()
-
-	result := make([]effects.StoragePeerProgress, 0, len(peers))
-	for _, id := range peers {
-		p := effects.StoragePeerProgress{Node: uint64(id)}
-		if pm.healthTable != nil {
-			if ph := pm.healthTable.Get(id); ph != nil {
-				p.Reachable = ph.IsReplicationTarget()
-				p.Processed = ph.peerProcessed.Load()
-				p.Minted = ph.peerSent.Load()
-			}
-		}
-
-		result = append(result, p)
-	}
-
-	return result
-}
-
 func (pm *PeerManager) HistoryProgress() []effects.HistoryProgress {
 	peers := pm.PeerIDs()
 
@@ -596,90 +568,12 @@ func (pm *PeerManager) RecordHistoryProcessed(peer NodeId, counter uint64) {
 	}
 }
 
-// SetCDNFetcher sets the CDN fetcher for racing CDN against peer fetch.
-func (pm *PeerManager) SetCDNFetcher(f CDNFetcher) {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
+// FetchFromAnyForKey requests one effect from connected peers.
+func (pm *PeerManager) FetchFromAnyForKey(key string, offset *pb.EffectRef) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(pm.ctx, 10*time.Second)
+	defer cancel()
 
-	pm.cdnFetcher = f
-}
-
-// FetchFromAnyForKey fetches effect bytes from peers or the CDN, in the order the
-// hint names. The unpreferred source is a fallback tried only after the
-// preferred one actually failed — never raced: racing turned every cold-key
-// hydration into a per-effect CDN GET storm from one address, which the
-// edge's per-IP protection blocks (accept-TLS-then-reset), stalling reads
-// cluster-wide. The peer leg runs under a 10s timeout — every conn answers
-// not-found in ~1 RTT, so slow there means dead. The CDN leg gets the
-// generous cloud backstop instead: slow is not down for the cloud (a cold
-// origin legitimately takes seconds), and connection death is keepalive's
-// job to surface.
-// Only peers use the optional trie address. CDN lookups use the effect reference.
-func (pm *PeerManager) FetchFromAnyForKey(key string, offset *pb.EffectRef, hint effects.FetchHint) ([]byte, error) {
-	token := pm.mu.RLock()
-	cdnFetcher := pm.cdnFetcher
-	pm.mu.RUnlock(token)
-
-	fetchPeers := func() ([]byte, error) {
-		ctx, cancel := context.WithTimeout(pm.ctx, 10*time.Second)
-		defer cancel()
-
-		return pm.fetchFromConns(ctx, &pb.FetchRequest{Ref: offset, Key: []byte(key)}, pm.fetchConns())
-	}
-
-	if cdnFetcher == nil {
-		return fetchPeers()
-	}
-
-	fetchCDN := func() ([]byte, error) {
-		ctx, cancel := context.WithTimeout(pm.ctx, cloudBackstopTimeout)
-		defer cancel()
-
-		return cdnFetcher.FetchFromCDN(ctx, offset)
-	}
-
-	first, second := fetchPeers, fetchCDN
-	if hint == effects.PreferCDN {
-		first, second = fetchCDN, fetchPeers
-	}
-
-	data, err := first()
-	if err == nil && len(data) > 0 {
-		return data, nil
-	}
-	// A 404 is cloud answering, not cloud failing, and PreferCDN means every
-	// peer's filter already disclaimed this key — the fallback would spend its
-	// full 10s re-asking nodes that said no.
-	if hint == effects.PreferCDN && errors.Is(err, effects.ErrCDNBlobMissing) {
-		return nil, err
-	}
-
-	fallbackData, fallbackErr := second()
-	if fallbackErr == nil && len(fallbackData) > 0 {
-		return fallbackData, nil
-	}
-	// Under PreferPeers, second is the CDN: a 404 there is a durable answer —
-	// the blob provably does not exist — and must not be masked by the peer
-	// leg's failure, since callers key their pending-vs-install behavior on
-	// errors.Is(_, ErrCDNBlobMissing). Carry the peer error's text too, so
-	// neither signal is lost.
-	if errors.Is(fallbackErr, effects.ErrCDNBlobMissing) {
-		if err != nil {
-			return nil, fmt.Errorf("%w (peer fetch also failed: %v)", fallbackErr, err)
-		}
-
-		return nil, fallbackErr
-	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	if fallbackErr != nil {
-		return nil, fallbackErr
-	}
-
-	return nil, ErrPeerUnavailable
+	return pm.fetchFromConns(ctx, &pb.FetchRequest{Ref: offset, Key: []byte(key)}, pm.fetchConns())
 }
 
 // fetchConns returns every distinct QUIC connection we can fetch over: the

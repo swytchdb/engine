@@ -27,7 +27,7 @@ func TestStateSnapshotsFollowHistoryCount(t *testing.T) {
 			t.Fatalf("key %q: accumulated history did not create a snapshot", key)
 		}
 
-		eff, ok := e.effectCache.Get(ck.lastOffset)
+		eff, ok := e.effectCache.residentEffect(ck.lastOffset)
 		if !ok || eff.GetSnapshot().GetState() == nil {
 			t.Fatal("expected a state snapshot")
 		}

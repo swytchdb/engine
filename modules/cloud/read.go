@@ -25,6 +25,7 @@ package cloud
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -39,17 +40,16 @@ import (
 	gproto "google.golang.org/protobuf/proto"
 )
 
-// FetchFromCDN implements CDNFetcher: FetchFromAnyForKey orders this against peer
-// fetch by the caller's FetchHint, so every recursive dep fetch (NACK ingest,
-// backfill, subscription bootstrap) transparently falls back to the cloud for
-// effects no live peer holds. Returns wire-format bytes, same as a peer fetch.
+var errCDNBlobMissing = errors.New("cdn blob missing")
+
+// FetchFromCDN returns a cloud record in wire format.
 func (cs *CloudSync) FetchFromCDN(ctx context.Context, ref *pb.EffectRef) ([]byte, error) {
 	eff, err := cs.fetchEffect(ctx, effects.Tip{ref.GetNodeId(), ref.GetOffset()})
 	if err != nil {
 		return nil, err
 	}
 
-	var pool *effects.VertexPool
+	var pool *effects.History
 	if cs.engine != nil {
 		pool = cs.engine.EffectCache()
 	}
@@ -62,7 +62,7 @@ func (cs *CloudSync) FetchFromCDN(ctx context.Context, ref *pb.EffectRef) ([]byt
 // CloudTips path entirely. Own un-acked uploads are covered: filterOwn is fed
 // at outbox enqueue.
 func (cs *CloudSync) MayHold(key string) bool {
-	return cs.cloudMayHold(CloudKeyName(cs.keyNameKey, []byte(key)))
+	return cs.cloudMayHold(CloudKeyName(cs.keyNameKey, []byte(keytrie.WireKey(key))))
 }
 
 // CloudTips merges Cloud's frontier with unacknowledged local uploads so reads
@@ -212,8 +212,7 @@ func (cs *CloudSync) reconcileLoop() {
 }
 
 // reconcileBatch re-consults GetTips and ingests the returned closure. Transport
-// failures leave the key scheduled for retry. Definitive absence is an exhausted
-// closure boundary; whether a read needs that history belongs to reconstruction.
+// failures and unresolved dependencies leave the key scheduled for retry.
 func (cs *CloudSync) reconcileBatch(keys []string) {
 	names := make([][]byte, len(keys))
 
@@ -291,7 +290,7 @@ func (cs *CloudSync) fetchEffect(ctx context.Context, tip effects.Tip) (*pb.Effe
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("cdn fetch %s: %w", url, effects.ErrCDNBlobMissing)
+		return nil, fmt.Errorf("cdn fetch %s: %w", url, errCDNBlobMissing)
 	}
 
 	if resp.StatusCode != http.StatusOK {

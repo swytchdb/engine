@@ -54,23 +54,21 @@ func Register() {
 
 		cs.handleLocalEffect(tip, eff)
 	})
-	effects.Hooks.GetEffect.Add(20, func(e *effects.Engine, _ string, tip effects.Tip, current *pb.Effect) *pb.Effect {
-		if current != nil {
+	effects.Hooks.GetEffects.Add(20, func(e *effects.Engine, _ string, isLocalOnly bool, current effects.Effects, tips ...effects.Tip) effects.Effects {
+		if isLocalOnly {
 			return current
 		}
-
-		cs := ForEngine(e)
-		if cs == nil {
-			return nil
+		if cs := ForEngine(e); cs != nil {
+			for _, tip := range tips {
+				if current[tip] != nil {
+					continue
+				}
+				if eff, err := cs.fetchEffect(cs.ctx, tip); err == nil && eff != nil {
+					current[tip] = eff
+				}
+			}
 		}
-		// Cloud blobs are addressed by tip. Any miss leaves the next
-		// provider free to supply the effect.
-		eff, err := cs.fetchEffect(cs.ctx, tip)
-		if err != nil {
-			return nil
-		}
-
-		return eff
+		return current
 	})
 }
 

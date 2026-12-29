@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/modules/policy"
 )
 
@@ -16,13 +15,15 @@ func TestRuntimeRestartsWithInvalidSafetyConfiguration(t *testing.T) {
 		t.Run(key, func(t *testing.T) {
 			dir := t.TempDir()
 
-			e, err := effects.OpenEngine(t.Context(), effects.EngineConfig{DataDir: dir, MemoryLimit: 256 << 20})
+			first, err := NewRuntime(t.Context(), RuntimeConfig{DataDir: dir, MemoryLimit: 256 << 20})
 			if err != nil {
 				t.Fatal(err)
 			}
 
+			e := first.Engine
+
 			t.Cleanup(func() {
-				if err := e.Close(); err != nil {
+				if err := first.Stop(); err != nil {
 					t.Error(err)
 				}
 			})
@@ -36,7 +37,7 @@ func TestRuntimeRestartsWithInvalidSafetyConfiguration(t *testing.T) {
 
 			emitSafetyTest(t, e, key, field, "typo", false)
 
-			if err := e.Close(); err != nil {
+			if err := first.Stop(); err != nil {
 				t.Fatal(err)
 			}
 

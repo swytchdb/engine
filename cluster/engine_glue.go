@@ -144,15 +144,15 @@ func (h *EngineEffectHandler) HandleReplicationNacks(sent *pb.OffsetNotify, nack
 
 // EngineLogReader serves locally retained effects to peers.
 type EngineLogReader struct {
-	effectCache *effects.VertexPool
+	effectCache *effects.History
 }
 
-// NewEngineLogReader wraps an effect pool.
-func NewEngineLogReader(pool *effects.VertexPool) *EngineLogReader {
+// NewEngineLogReader exposes a history to the peer transport.
+func NewEngineLogReader(pool *effects.History) *EngineLogReader {
 	return &EngineLogReader{effectCache: pool}
 }
 
-// ReadEffectForKey permits one local graph load, never another peer fetch.
+// ReadEffectForKey requests the record through the engine storage filters.
 func (r *EngineLogReader) ReadEffectForKey(address string, ref *pb.EffectRef) ([]byte, error) {
 	if r.effectCache == nil {
 		return nil, fmt.Errorf("effect cache not initialized")
@@ -160,10 +160,18 @@ func (r *EngineLogReader) ReadEffectForKey(address string, ref *pb.EffectRef) ([
 
 	key := effects.Tip{ref.GetNodeId(), ref.GetOffset()}
 
-	eff, err := r.effectCache.GetStoredInternal(address, key)
-	if err != nil {
-		return nil, err
+	if address == "" {
+		address = r.effectCache.AddressOf(key)
+		if address == "" {
+			return nil, effects.ErrEffectNotFound
+		}
 	}
+	var eff *pb.Effect
+	r.effectCache.ServeFrontierInternal(address, []effects.Tip{key}, nil, func(_ effects.Tip, record *pb.Effect, _ bool) bool {
+		eff = record
+
+		return false
+	})
 
 	if eff == nil {
 		return nil, fmt.Errorf("%w at %v", effects.ErrEffectNotFound, ref)
@@ -176,8 +184,8 @@ func (r *EngineLogReader) ReadEffectForKey(address string, ref *pb.EffectRef) ([
 // [4 bytes LE keyLen][key][proto-marshalled effect]. Exported so external
 // durability layers (the cloud dataplane's internal store) can produce blobs
 // the engine's fetch path parses directly.
-func MarshalEffectWire(eff *pb.Effect, pools ...*effects.VertexPool) ([]byte, error) {
-	var pool *effects.VertexPool
+func MarshalEffectWire(eff *pb.Effect, pools ...*effects.History) ([]byte, error) {
+	var pool *effects.History
 	if len(pools) != 0 {
 		pool = pools[0]
 	}

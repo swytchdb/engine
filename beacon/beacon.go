@@ -65,9 +65,10 @@ type membershipPeers interface {
 
 // Beacon manages cluster discovery and dynamic membership via effects.
 type Beacon struct {
-	cfg    Config
-	engine *effects.Engine
-	pm     membershipPeers
+	participant *participant
+	cfg         Config
+	engine      *effects.Engine
+	pm          membershipPeers
 
 	members       map[uint64]MemberInfo // last complete routing table
 	expectedPeers int                   // DNS-discovered non-self candidate count, set during bootstrap
@@ -194,7 +195,7 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 
 	// A returning member must observe an explicit removal instead of
 	// overwriting it with a new registration before the roster exchange.
-	resume := b.engine.Registered()
+	resume := b.participant != nil && b.participant.Registered
 	if !resume {
 		if err := b.registerSelf(); err != nil {
 			return err
@@ -232,7 +233,9 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 		b.selfRegistered = true
 	}
 
-	b.engine.MarkRegistered()
+	if b.participant != nil {
+		b.participant.Registered = true
+	}
 
 	// Phase 4: Maintain the connection table from ordinary membership reads.
 	// An absent local entry must never cause automatic re-registration.
@@ -266,10 +269,10 @@ func (b *Beacon) stop(leave bool) error {
 	b.stopOnce.Do(func() {
 		b.safety.stop()
 
-		if leave || !b.engine.Registered() {
-			b.stopErr = b.unregisterSelf(leave && !b.engine.Durable())
-			if leave && b.stopErr == nil {
-				b.stopErr = b.engine.Retire()
+		if leave || b.participant == nil || !b.participant.Registered {
+			b.stopErr = b.unregisterSelf(leave && b.participant == nil)
+			if leave && b.stopErr == nil && b.participant != nil {
+				b.stopErr = b.participant.retire()
 			}
 		}
 

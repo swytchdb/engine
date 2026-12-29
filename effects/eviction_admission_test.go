@@ -70,7 +70,7 @@ func TestEvictionWaitsForSnapshotReconstruction(t *testing.T) {
 
 	e.reclaimUnreferenced()
 
-	if _, ok := e.effectCache.Get(tip); ok {
+	if _, ok := e.effectCache.residentEffect(tip); ok {
 		t.Fatal("evicted tip survived reclamation")
 	}
 }
@@ -106,24 +106,12 @@ func TestDeferredReleaseAfterReadmission(t *testing.T) {
 
 				preSubscribe(e, "k")
 			}
-			refs := func(id uint64, want int32) {
+			resident := func(id uint64, want bool) {
 				t.Helper()
 
-				v := e.effectCache.GetVertex(Tip{7, id})
-				if want == 0 && v != nil {
-					t.Fatalf("vertex %d survived reclamation with %d refs", id, v.References())
-				}
-
-				if v == nil {
-					if want != 0 {
-						t.Fatalf("vertex %d missing, want %d refs", id, want)
-					}
-
-					return
-				}
-
-				if got := v.References(); got != want {
-					t.Fatalf("vertex %d has %d refs, want %d", id, got, want)
+				v := e.effectCache.vertex(Tip{7, id})
+				if (v != nil) != want {
+					t.Fatalf("vertex %d: resident=%t want=%t", id, v != nil, want)
 				}
 			}
 
@@ -143,45 +131,44 @@ func TestDeferredReleaseAfterReadmission(t *testing.T) {
 
 				value = 1
 
-				refs(1, 1)
+				resident(1, true)
 			case "deep boundary":
 				recv(3, 2)
-				refs(1, 2)
-				refs(2, 2)
+				resident(1, true)
+				resident(2, true)
 
 				value = 3
 			default:
 				recv(3, 1)
 				recv(3, 1)
-				refs(1, 2)
+				resident(1, true)
 			}
 
-			refs(3, 1)
+			resident(3, true)
 
 			if shape == "two evictions" {
 				evict()
 				recv(4, 1)
-				refs(1, 3)
+				resident(1, true)
 			}
 
 			e.drainPendingReleases()
-			e.effectCache.DrainReclaim()
 
 			if shape == "disjoint" {
-				refs(1, 0)
+				resident(1, false)
 			} else {
-				refs(1, 1)
+				resident(1, true)
 			}
 
 			if shape == "shared ancestor" {
-				refs(2, 0)
+				resident(2, false)
 			}
 
 			if shape == "two evictions" {
-				refs(3, 0)
-				refs(4, 1)
+				resident(3, false)
+				resident(4, true)
 			} else {
-				refs(3, 1)
+				resident(3, true)
 			}
 
 			got, _, _, err := e.GetSnapshot("k")
@@ -225,7 +212,7 @@ func TestEvictionWaitsForLocalPublication(t *testing.T) {
 
 	e.reclaimUnreferenced()
 
-	if _, ok := e.effectCache.Get(tip); ok {
+	if _, ok := e.effectCache.residentEffect(tip); ok {
 		t.Fatal("eviction retained published tip")
 	}
 }

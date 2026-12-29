@@ -211,15 +211,9 @@ type priorityTestBroadcaster struct {
 }
 
 func (b *priorityTestBroadcaster) Broadcast(*pb.OffsetNotify) {}
-func (b *priorityTestBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
-	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
-) error {
-	return fetchTestRecord(ctx, b, key, root, receive)
-}
-
-func (b *priorityTestBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *priorityTestBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
 	if e := b.net.engines[pb.NodeID(ref.GetNodeId())]; e != nil {
-		if eff, ok := e.effectCache.Get(r(ref)); ok {
+		if eff, ok := e.effectCache.residentEffect(r(ref)); ok {
 			data, err := e.effectCache.MarshalEffect(eff)
 			if err != nil {
 				return nil, err

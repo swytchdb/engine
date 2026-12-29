@@ -36,7 +36,7 @@ func TestClosureEnumeratesSharedBindOnce(t *testing.T) {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			e, keys, bind, _ := replicationClosureFixture(t, count)
 
-			op := newClosureOperation(e, make(map[Tip]error))
+			op := newClosureOperation(e)
 			defer op.release()
 
 			vertices, edges := countClosureWork(op)
@@ -91,7 +91,7 @@ func TestClosureEnumeratesSharedBindOnce(t *testing.T) {
 
 func TestClosureReusesAssociatedDiscoveryAcrossOperations(t *testing.T) {
 	e, keys, bind, _ := replicationClosureFixture(t, 2)
-	resident := e.effectCache.GetVertex(bind)
+	resident := e.effectCache.vertex(bind)
 	scans := 0
 
 	for i, key := range keys {
@@ -99,7 +99,7 @@ func TestClosureReusesAssociatedDiscoveryAcrossOperations(t *testing.T) {
 			t.Fatalf("associated discovery published %q", key)
 		}
 
-		op := newClosureOperation(e, make(map[Tip]error))
+		op := newClosureOperation(e)
 		op.observeBind = func(Tip) { scans++ }
 		_, complete, err := op.publish(logicalAddress(key), []Tip{bind}, true)
 		op.release()
@@ -110,7 +110,7 @@ func TestClosureReusesAssociatedDiscoveryAcrossOperations(t *testing.T) {
 
 		requireCutTips(t, e.index.Contains(key).Tips(), []Tip{bind})
 
-		if resident == nil || e.effectCache.GetVertex(bind) != resident {
+		if resident == nil || e.effectCache.vertex(bind) != resident {
 			t.Fatal("bind changed residency")
 		}
 
@@ -139,9 +139,9 @@ func TestClosureRechecksQueuedBind(t *testing.T) {
 		})
 	}
 	x, y := snapshot("x"), snapshot("y")
-	v := e.effectCache.GetVertex(bind)
+	v := e.effectCache.vertex(bind)
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	// x has discovered the bind but has not enumerated its keys. Run y
@@ -156,7 +156,7 @@ func TestClosureRechecksQueuedBind(t *testing.T) {
 			return
 		}
 
-		other := newClosureOperation(e, make(map[Tip]error))
+		other := newClosureOperation(e)
 		defer other.release()
 
 		vertices, _ := countClosureWork(other)
@@ -166,7 +166,7 @@ func TestClosureRechecksQueuedBind(t *testing.T) {
 			t.Fatalf("y complete=%t err=%v", complete, err)
 		}
 
-		if e.effectCache.GetVertex(bind) != v {
+		if e.effectCache.vertex(bind) != v {
 			t.Fatal("bind changed residency")
 		}
 

@@ -267,7 +267,7 @@ func checkCrossKeyDelivery(t *testing.T, delay bool) {
 		}
 		reclaim()
 
-		if delay && !receiver.effectCache.OwnsCreation(logicalAddress("x"), shared) {
+		if delay && !receiver.effectCache.containsProjection(logicalAddress("x"), shared) {
 			t.Fatal("x released its verdict while the private verdict was in flight")
 		}
 
@@ -283,7 +283,7 @@ func checkCrossKeyDelivery(t *testing.T, delay bool) {
 			check("after verdict and reclamation")
 		}
 
-		if _, ok := receiver.effectCache.Get(shared); ok {
+		if _, ok := receiver.effectCache.residentEffect(shared); ok {
 			t.Error("shared verdict still retained after private verdict arrived")
 		}
 	})

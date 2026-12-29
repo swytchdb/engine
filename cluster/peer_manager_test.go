@@ -30,7 +30,6 @@ import (
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/effects"
 )
 
 func TestPeerManagerStartStop(t *testing.T) {
@@ -100,7 +99,7 @@ func TestPeerManagerFetch(t *testing.T) {
 		[]LogReader{lr, lr},
 	)
 
-	data, err := pms[1].FetchFromAnyForKey("", &pb.EffectRef{NodeId: 0, Offset: 1000}, effects.PreferPeers)
+	data, err := pms[1].FetchFromAnyForKey("", &pb.EffectRef{NodeId: 0, Offset: 1000})
 	if err != nil {
 		t.Fatalf("fetch failed: %v", err)
 	}
@@ -132,7 +131,7 @@ func TestPeerManagerFetchUnavailablePeer(t *testing.T) {
 	}
 	defer pm.Stop()
 
-	_, fetchErr := pm.FetchFromAnyForKey("", &pb.EffectRef{NodeId: 99, Offset: 2}, effects.PreferPeers)
+	_, fetchErr := pm.FetchFromAnyForKey("", &pb.EffectRef{NodeId: 99, Offset: 2})
 	if fetchErr != ErrPeerUnavailable {
 		t.Fatalf("expected ErrPeerUnavailable, got %v", fetchErr)
 	}

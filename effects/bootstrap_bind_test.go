@@ -31,7 +31,7 @@ func TestBootstrapCompletedBindDoesNotRecoverOtherKeys(t *testing.T) {
 			}
 
 			owner := source.index.Contains("wanted").Tips()[0]
-			verdict, _ := source.effectCache.Get(owner)
+			verdict, _ := source.effectCache.residentEffect(owner)
 			verdict = proto.Clone(verdict).(*pb.Effect)
 
 			switch completion {
@@ -55,7 +55,7 @@ func TestBootstrapCompletedBindDoesNotRecoverOtherKeys(t *testing.T) {
 					return nil, transport
 				}
 
-				eff, ok := source.effectCache.Get(tip)
+				eff, ok := source.effectCache.residentEffect(tip)
 				if !ok {
 					return nil, ErrEffectNotFound
 				}
@@ -146,7 +146,7 @@ func TestCompletedClosureWorkIsIndependentOfBindWidth(t *testing.T) {
 		t.Run(fmt.Sprint(width), func(t *testing.T) {
 			e, key, owner := completedClosureFixture(t, width)
 
-			op := newClosureOperation(e, make(map[Tip]error))
+			op := newClosureOperation(e)
 			defer op.release()
 
 			vertices, edges := countClosureWork(op)
@@ -165,12 +165,11 @@ func TestCompletedClosureWorkIsIndependentOfBindWidth(t *testing.T) {
 
 func TestBootstrapFindsCompletionAfterBind(t *testing.T) {
 	e, key, owner := completedClosureFixture(t, 16)
-	snapshot, _ := e.effectCache.Get(owner)
+	snapshot, _ := e.effectCache.residentEffect(owner)
 	bind := r(snapshot.GetDeps()[0])
 	// Make the verdict arrive through a different, initially missing path.
 	// Seeing the resident bind first must not open its other key histories.
-	e.effectCache.DecrefChainNode(key, owner)
-	e.effectCache.DrainReclaim()
+	e.effectCache.detach(key, owner)
 	e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 		if tip != owner {
 			t.Fatalf("unexpected fetch %v", tip)
@@ -187,7 +186,7 @@ func TestBootstrapFindsCompletionAfterBind(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	_, complete, err := op.run(key, []Tip{bind, gap}, false, false)
@@ -203,7 +202,7 @@ func BenchmarkCompletedBindBootstrapClosure(b *testing.B) {
 			b.ReportAllocs()
 
 			for b.Loop() {
-				if _, _, err := e.closeIngestedFrontier(key, []Tip{owner}, make(map[Tip]error)); err != nil {
+				if _, _, err := e.closeIngestedFrontier(key, []Tip{owner}); err != nil {
 					b.Fatal(err)
 				}
 			}

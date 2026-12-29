@@ -57,7 +57,7 @@ func TestClosurePublicationCrossKeyErrorSurvivesCASRetry(t *testing.T) {
 		return nil, failure
 	}}
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	attempts := 0
@@ -73,12 +73,12 @@ func TestClosurePublicationCrossKeyErrorSurvivesCASRetry(t *testing.T) {
 	}
 
 	_, complete, err := op.publish(logicalAddress("k"), []Tip{bind}, false)
-	if complete || !errors.Is(err, failure) {
+	if complete || !errors.Is(err, ErrEffectNotFound) {
 		t.Fatalf("cross-key transport failure lost across retry: complete=%t err=%v", complete, err)
 	}
 
-	if attempts != 4 || loads != 2 {
-		t.Fatalf("attempts=%d loads=%d, want 4 and 2", attempts, loads)
+	if attempts != 4 || loads != 1 {
+		t.Fatalf("attempts=%d loads=%d, want 4 and 1", attempts, loads)
 	}
 
 	requireFrontier(t, e, bind)
@@ -99,7 +99,7 @@ func TestAssociatedPublicationRetriesAgainstConcurrentDescendant(t *testing.T) {
 		Deps: toPbRefs([]Tip{bind}), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("new"))},
 	})
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	other := logicalAddress("other")
@@ -145,7 +145,7 @@ func TestHistoricalBindAcrossCompactedGapStaysOffFrontier(t *testing.T) {
 			child.Hlc = sTs(42)
 			child.ForkChoiceHash = ComputeForkChoiceHash(pb.NodeID(child.GetNodeId()), child.GetHlc())
 			putCutEffects(t, e, map[Tip]*pb.Effect{cut: snapshot, arrival: child})
-			e.effectCache.GetVertex(cut).MarkRoot()
+			e.effectCache.vertex(cut).MarkRoot()
 			e.index.Insert("a", nil, keytrie.NewTipSet(cut))
 
 			if path == "nack" {
@@ -219,7 +219,7 @@ func TestClosurePublicationRetryResumesUnresolvedBoundary(t *testing.T) {
 		return nil, errors.New("peer unavailable")
 	}}
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	vertices, edges := countClosureWork(op)
@@ -241,8 +241,8 @@ func TestClosurePublicationRetryResumesUnresolvedBoundary(t *testing.T) {
 		t.Fatalf("available boundary was not resumed: complete=%t err=%v", complete, err)
 	}
 
-	if attempts != 2 || loads != 2 {
-		t.Fatalf("attempts=%d loads=%d, want 2 and 2", attempts, loads)
+	if attempts != 2 || loads != 1 {
+		t.Fatalf("attempts=%d loads=%d, want 2 and 1", attempts, loads)
 	}
 
 	requireFrontier(t, e, incoming)
@@ -276,7 +276,7 @@ func TestClosurePublicationCASRetriesReuseDiscovery(t *testing.T) {
 	putCutEffects(t, e, records)
 	e.installTips("k", []Tip{base})
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	vertices, edges := countClosureWork(op)
@@ -334,7 +334,7 @@ func TestClosurePublicationConcurrentTipExtendsCuts(t *testing.T) {
 			putCutEffects(t, e, records)
 			e.installTips("k", []Tip{base})
 
-			op := newClosureOperation(e, make(map[Tip]error))
+			op := newClosureOperation(e)
 			defer op.release()
 
 			vertices, edges := countClosureWork(op)

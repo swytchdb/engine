@@ -1,7 +1,6 @@
 package effects
 
 import (
-	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -17,7 +16,7 @@ func subscribeTestPeer(peer *Engine, key string, n *pb.OffsetNotify, history boo
 		return reply, err
 	}
 
-	walkErr := peer.EffectCache().VisitStoredFrontierInternal(key, fromPbRefs(reply.GetTips()), nil, func(tip Tip, eff *pb.Effect, root bool) bool {
+	peer.EffectCache().ServeFrontierInternal(key, fromPbRefs(reply.GetTips()), nil, func(tip Tip, eff *pb.Effect, root bool) bool {
 		if tip == r(n.GetOrigin()) {
 			return true
 		}
@@ -40,7 +39,7 @@ func subscribeTestPeer(peer *Engine, key string, n *pb.OffsetNotify, history boo
 		return err == nil
 	})
 
-	return reply, errors.Join(err, walkErr)
+	return reply, err
 }
 
 // A transaction can freeze its subscriber set, be descheduled until C

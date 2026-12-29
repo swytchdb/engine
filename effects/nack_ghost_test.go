@@ -24,7 +24,6 @@
 package effects
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -55,13 +54,7 @@ func (b *selectiveBroadcaster) SubscribeAncestry(key string, _ *pb.OffsetNotify,
 	return &pb.NackNotify{Key: []byte(key), Tips: b.nackTips}, nil
 }
 
-func (b *selectiveBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
-	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
-) error {
-	return fetchTestRecord(ctx, b, key, root, receive)
-}
-
-func (b *selectiveBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *selectiveBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
 	if data, ok := b.fetchable[Tip{ref.GetNodeId(), ref.GetOffset()}]; ok && data != nil {
 		return data, nil
 	}
@@ -322,7 +315,7 @@ func TestEnsureSubscribed_AllTipsUnreachable_RetriesBootstrap(t *testing.T) {
 			t.Fatalf("ghost tip %v installed despite unreachable bootstrap", tp)
 		}
 
-		eff, ok := e.effectCache.Get(tp)
+		eff, ok := e.effectCache.residentEffect(tp)
 		if !ok {
 			t.Fatalf("tip %v not in effectCache", tp)
 		}

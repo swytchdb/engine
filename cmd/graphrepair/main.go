@@ -160,7 +160,7 @@ func (out *report) inject(rt *beacon.Runtime, key string, tips []effects.Tip, v 
 	}
 	// Nontransactional Flush can log a replication failure and still succeed.
 	// An ephemeral writer must check for a surviving copy before leaving.
-	_, err = rt.PeerManager.FetchFromAnyForKey(key, &pb.EffectRef{NodeId: minted[0], Offset: minted[1]}, effects.PreferPeers)
+	_, err = rt.PeerManager.FetchFromAnyForKey(key, &pb.EffectRef{NodeId: minted[0], Offset: minted[1]})
 	if err != nil {
 		return fmt.Errorf("published %s locally, peer copy unconfirmed: %w", id(minted), err)
 	}

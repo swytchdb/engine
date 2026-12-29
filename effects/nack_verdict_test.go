@@ -90,7 +90,7 @@ func TestNackVerdictsPrecedeCandidateAncestry(t *testing.T) {
 							t.Fatalf("adjudicated candidate reopened: defeated=%v err=%v fetches=%d", defeated, err, loads)
 						}
 
-						if !slices.Contains(ours.proofSources, owner) {
+						if _, ok := ours.proofSources[owner]; !ok {
 							t.Fatal("reused verdict lost its legacy evidence source")
 						}
 					} else {
@@ -207,12 +207,12 @@ func TestNackAdjudicatedReplayKeepsOtherFrontiers(t *testing.T) {
 
 func TestClosureLostBindDoesNotReopenOtherKeys(t *testing.T) {
 	e, key, owner := completedClosureFixture(t, 2)
-	snapshot, _ := e.effectCache.Get(owner)
+	snapshot, _ := e.effectCache.residentEffect(owner)
 	// The winner may still be open, but this bind's loss is already known.
 	snapshot.GetSnapshot().TxnVerdicts["txn-0"] = pb.Verdict_LOST
 	snapshot.GetSnapshot().OutstandingSubscribers = &pb.SubscriberSet{NodeIds: []uint64{9}}
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	_, complete, err := op.run(key, []Tip{owner}, false, false)

@@ -39,7 +39,7 @@ import (
 	"unsafe"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/keytrie"
+
 	"github.com/swytchdb/engine/memsize"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -58,7 +58,6 @@ type leafState struct {
 	// the local view current, so one consult per residency is enough. Eviction
 	// reclaims the leaf and the marker with it, re-arming the rehydrate.
 	cloudConsulted atomic.Bool
-	cold           atomic.Bool
 
 	// cloudMu single-flights the Cloud consult for this leaf: concurrent
 	// missers of the same key queue here instead of each paying the WAN
@@ -77,7 +76,6 @@ type leafState struct {
 	// membership. Guarded by subMu; lazily allocated.
 	subMu       sync.Mutex
 	subscribers []pb.NodeID
-	covered     atomic.Pointer[keytrie.TipSet]
 }
 
 // cachedDag is the reusable output of dag.prepare for a specific tip set: the
@@ -87,14 +85,9 @@ type leafState struct {
 // against this structure — only the BFS+topo build is cached, so the answer
 // remains derived from the DAG.
 //
-// It deliberately holds no *pb.Effect pointers: the vertex pool is the only
-// owner of effect objects, and topoOrder doubles as the pin set — publishSubdag
-// increfs every tip before the structure becomes reachable, so a cache hit can
-// always re-materialize the node map from the pool. Holding pointers here
-// instead used to let a subdag outlive its nodes' pool residency (an incref
-// that raced reclaim silently no-op'd), accumulating gigabytes of heap-live
-// effects invisible to vertex_count and unreachable by eviction.
+// The prepared node map is immutable. A reader retains its own Go references.
 type cachedDag struct {
+	nodes       map[Tip]*vertex
 	foldLatches bool
 	bytes       int64
 	tips        []Tip
@@ -102,11 +95,7 @@ type cachedDag struct {
 	lcaTip      Tip
 }
 
-// evictedSubdag is the terminal sentinel releaseChainRefs installs on a
-// leafState whose refs it has released. A dropped leaf can never accept
-// another subdag: a racing read's publish would pin vertices on a leaf no
-// release walk will ever visit again — an unevictable leak. publishSubdag
-// refuses to displace it.
+// A racing publisher cannot install a subdag on a detached leaf.
 var evictedSubdag = &cachedDag{}
 
 // tipsEqual reports whether two tip sets are equal as sets. Tip sets are
@@ -131,12 +120,7 @@ func tipsEqual(a, b []Tip) bool {
 // otherwise. Falls back to a transient build when the key has no leaf (not in
 // the index) — nothing to cache against.
 //
-// A cache hit re-materializes d.nodes from the vertex pool: the subdag's pin
-// (one ref per topoOrder tip, taken in publishSubdag) guarantees residency, so
-// a miss means the pin was released underneath us — a concurrent eviction of
-// this key between our subdag.Load and the pool read. That read races the same
-// window a fresh walk does, so fall through to the full build and let it
-// resolve (or surface the eviction) the same way.
+// The prepared graph stays reachable throughout the read, even after eviction.
 func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 	if e.index == nil {
 		return d.prepare(tips)
@@ -150,15 +134,13 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 	cs := ls.subdag.Load()
 
 	if cs != nil && cs != evictedSubdag && tipsEqual(cs.tips, tips) {
-		if nodes, ok := e.materializeSubdag(cs); ok {
-			d.nodes = nodes
-			d.topoOrder = cs.topoOrder
-			d.lcaTip = cs.lcaTip
-			d.foldLatches = cs.foldLatches
-			d.recordHistoryProcessed()
+		d.nodes = cs.nodes
+		d.topoOrder = cs.topoOrder
+		d.lcaTip = cs.lcaTip
+		d.foldLatches = cs.foldLatches
+		d.recordHistoryProcessed()
 
-			return nil
-		}
+		return nil
 	}
 
 	if err := d.prepare(tips); err != nil {
@@ -178,59 +160,13 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 	return nil
 }
 
-// materializeSubdag rebuilds the node map for a cached subdag from the vertex
-// pool. Every tip is pool-resident by the pin invariant; ok=false means the
-// pin was concurrently released (racing eviction) and the caller must rebuild.
-func (e *Engine) materializeSubdag(cs *cachedDag) (map[Tip]*vertex, bool) {
-	if e.effectCache == nil {
-		return nil, false
-	}
-
-	nodes := make(map[Tip]*vertex, len(cs.topoOrder))
-	for _, tip := range cs.topoOrder {
-		v := e.effectCache.GetVertex(tip)
-		if v == nil {
-			return nil, false
-		}
-
-		nodes[tip] = v
-	}
-
-	return nodes, true
-}
-
-// publishSubdag installs d's prepared structure as the leaf's cached subdag.
-// The subdag's pin is what keeps the key's readable window resident: one
-// pool reference per topoOrder tip, taken BEFORE the structure becomes
-// reachable. Order matters — pin, publish, then release the displaced pin:
-//
-//   - An incref that fails (vertex missing or claimed by reclaim) means an
-//     eviction of this key raced the build. Roll back and don't publish;
-//     serving the transient d is still correct for this read, and the next
-//     read rebuilds against the post-eviction index. Publishing anyway would
-//     retain pool-dead effects off the pool's books — the exact off-books
-//     residency the pin protocol exists to prevent.
-//   - A losing CAS builder rolls back its own pin; the winner owns the leaf's
-//     refs. The winner releases the displaced subdag's pin after the swap
-//     (nodes present in both hold two refs for that instant, never zero).
-//
-// A tip that falls below a freshly-converged snapshot LCA simply isn't in the
-// new topoOrder: releasing the old pin drops its read claim while its creation
-// ref (held to eviction) keeps it resident for unconverged forks.
 func (e *Engine) publishSubdag(ls *leafState, d *dag, tips []Tip) {
-	if e.effectCache != nil {
-		for i, tip := range d.topoOrder {
-			if !e.effectCache.Incref(tip) {
-				for _, taken := range d.topoOrder[:i] {
-					e.effectCache.Decref(taken)
-				}
-
-				return
-			}
-		}
+	if len(d.nodes) < len(d.topoOrder) {
+		return
 	}
 
 	cs := &cachedDag{
+		nodes:       d.nodes,
 		tips:        append([]Tip(nil), tips...),
 		topoOrder:   d.topoOrder,
 		lcaTip:      d.lcaTip,
@@ -238,27 +174,13 @@ func (e *Engine) publishSubdag(ls *leafState, d *dag, tips []Tip) {
 	}
 
 	old := ls.subdag.Load()
-	cs.bytes = memsize.Alloc(int64(unsafe.Sizeof(*cs))) + memsize.Alloc(int64(cap(cs.tips))*16) + memsize.Alloc(int64(cap(cs.topoOrder))*16)
+	cs.bytes = memsize.Map(len(cs.nodes), 24) + memsize.Alloc(int64(unsafe.Sizeof(*cs))) + memsize.Alloc(int64(cap(cs.tips))*16) + memsize.Alloc(int64(cap(cs.topoOrder))*16)
 	e.cachedDagBytes.Add(cs.bytes)
 
 	if old == evictedSubdag || !ls.subdag.CompareAndSwap(old, cs) {
 		e.cachedDagBytes.Add(-cs.bytes)
-		// Leaf evicted, or another builder won: roll back our pin. In the
-		// eviction case releaseChainRefs already swept this leafState — a
-		// publish here would pin vertices no release walk will ever visit.
-		if e.effectCache != nil {
-			for _, tip := range d.topoOrder {
-				e.effectCache.Decref(tip)
-			}
-		}
 
 		return
-	}
-
-	if e.effectCache != nil && old != nil {
-		for _, tip := range old.topoOrder {
-			e.effectCache.Decref(tip)
-		}
 	}
 
 	if old != nil {
@@ -272,6 +194,7 @@ func (e *Engine) publishSubdag(ls *leafState, d *dag, tips []Tip) {
 type verdictEntry struct {
 	verdict     pb.Verdict
 	snapshotTip Tip
+	outstanding *pb.SubscriberSet
 	proven      bool // established by retained proof or completed subscriber responses
 	settled     bool // explicitly no outstanding subscribers; no further competition
 }
@@ -293,7 +216,7 @@ func (v verdictMap) harvest(snapshotTip Tip, snap *pb.SnapshotEffect) {
 	}
 
 	for txnID, newVerdict := range snap.GetTxnVerdicts() {
-		v.retain(txnID, verdictEntry{verdict: newVerdict, snapshotTip: snapshotTip})
+		v.retain(txnID, verdictEntry{verdict: newVerdict, snapshotTip: snapshotTip, outstanding: snap.GetOutstandingSubscribers()})
 	}
 }
 
@@ -465,17 +388,6 @@ func (e *Engine) GetSnapshotInternal(key string) (*pb.ReducedEffect, []Tip, int,
 	}
 
 	result, tips, chainLen, err := e.reconstructLocal(key)
-	// A capacity eviction can finish after subscription preparation and before
-	// reconstruction obtains a missing vertex. Retry from the cold package after
-	// reconstruction has released its locks.
-	if err != nil && e.tier != nil {
-		if ls := e.index.LoadDataInternal(key); ls != nil && ls.cold.Load() {
-			if loadErr := e.hydrate(key, e.broadcaster != nil); loadErr == nil {
-				result, tips, chainLen, err = e.reconstructLocal(key)
-			}
-		}
-	}
-
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -644,7 +556,7 @@ func (e *Engine) freeMissEligible(key string) bool {
 		return false // a peer may hold it: bootstrap required
 	}
 
-	if e.cloudReader != nil && e.cloudReader.MayHold(wireKey(key)) {
+	if e.cloudReader != nil && e.cloudReader.MayHold(key) {
 		// Cloud may hold it: the consult path below needs the subscription's
 		// leaf to anchor the cloudConsulted marker that caps WAN round-trips.
 		return false
@@ -660,8 +572,7 @@ func (e *Engine) freeMissEligible(key string) bool {
 // next read re-evaluates from scratch anyway.
 func (e *Engine) subscriptionOnlyTips(tips []Tip) bool {
 	for _, t := range tips {
-		eff, ok := e.effectCache.Get(t)
-		if !ok || eff.GetSubscription() == nil {
+		if e.effectCache.vertex(t).Effect().GetSubscription() == nil {
 			return false
 		}
 	}
@@ -773,8 +684,6 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 		return nil
 	}
 
-	e.tryHydrate(key)
-
 	if state, ok := e.subscriptions.Load(key); ok {
 		return e.awaitSubscription(key, state, mode)
 	}
@@ -857,6 +766,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 		Hooks.ApplyCanTrustNegativeLookup(e, ownedKey) && !e.clusterMaybeHasKey(ownedKey)
 
 	e.updateIndex(ownedKey, nil, offset)
+	Hooks.RunStoreEffects(e, ownedKey, EffectRecord{offset, eff})
 	e.fireLocalEffect(offset, eff)
 
 	if e.broadcaster == nil {
@@ -974,7 +884,7 @@ func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *b
 	}
 
 	round := subscriptionRound{discovery: b, history: subscriptionHistory{key: key}}
-	defer func() { e.effectCache.ReleaseEvidence(round.history.pins) }()
+	defer func() { e.effectCache.discardBatch(round.history.staged) }()
 
 	deadline := time.Now().Add(30 * time.Second)
 
@@ -1001,8 +911,8 @@ func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *b
 		}
 		// Sessions may still be opening after a restart. Discard any
 		// incomplete transfer before the next attempt.
-		e.effectCache.ReleaseEvidence(round.history.pins)
-		round.history.pins = nil
+		e.effectCache.discardBatch(round.history.staged)
+		round.history.staged = nil
 
 		time.Sleep(500 * time.Millisecond)
 	}
@@ -1117,25 +1027,25 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 	}
 }
 
-// A registered discovery owns these pins through checked publication.
+// Discovery tracks staged tips until checked publication finishes.
 // Peers may omit overlapping transfers only for this key's projection.
 type subscriptionHistory struct {
 	key    string
-	pins   []Tip
+	staged []Tip
 	source pb.NodeID // holder that just advertised this frontier
 }
 
 // Admit each reconstructible advertised tip independently. Ingestion merges
 // it and its associated bind projections with the current frontiers.
 func (e *Engine) installBootstrapTip(key string, tip Tip, history *subscriptionHistory) bool {
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	op.bootstrap = history
 	// Closure can finish at an absent history boundary. The advertised
 	// root itself must be available before bootstrap publishes it.
 	op.validateArrival = func() error {
-		v := e.effectCache.GetVertex(tip)
+		v := e.effectCache.vertex(tip)
 		if v != nil && transactionRecord(v.Effect()) {
 			return fmt.Errorf("bootstrap tip %v is an unbound transaction record", tip)
 		}
@@ -1384,7 +1294,7 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 		for _, t := range d.topoOrder {
 			eff := d.nodes[t].Effect()
 			if txID != "" && view != nil {
-				e.observeTemporal(t, eff, false)
+				e.observeInGraph(t, eff, false, d.nodes)
 			}
 
 			if eff.GetTxnBind() != nil && visibility.isInvisible(eff.GetTxnId()) {
@@ -1561,6 +1471,10 @@ func (d *dag) bindEvidence(tips []Tip) (evidenceGraph, error) {
 // A nil visitor requests just the graph for conflict heads.
 func (e *Engine) walkBindEvidenceAt(key string, tips []Tip, visit func(Tip, *pb.Effect)) (evidenceGraph, error) {
 	d := newDag(e, key, "")
+
+	var staged []Tip
+	defer func() { e.effectCache.discardBatch(staged) }()
+
 	failed := make(map[Tip]error)
 
 	var nodes evidenceGraph
@@ -1574,7 +1488,7 @@ func (e *Engine) walkBindEvidenceAt(key string, tips []Tip, visit func(Tip, *pb.
 			return nil
 		}
 
-		eff, err := e.getEffect(key, t)
+		eff, err := e.getEffectForWalk(key, t, &staged)
 		if err != nil {
 			failed[t] = err
 		}
@@ -2350,36 +2264,34 @@ func collectBindEffects(bindEff *pb.Effect, key string, load func(Tip) (*pb.Effe
 
 // getEffect asks the registered providers for an effect by canonical key and tip.
 func (e *Engine) getEffect(key string, offset Tip) (*pb.Effect, error) {
-	return e.getEffectWithPins(key, offset, nil)
+	return e.getEffectForWalk(key, offset, nil)
 }
 
-func (e *Engine) getEffectWithPins(key string, offset Tip, pins *[]Tip) (*pb.Effect, error) {
-	eff := Hooks.ApplyGetEffect(e, key, offset)
+func (e *Engine) getEffectForWalk(key string, offset Tip, staged *[]Tip) (*pb.Effect, error) {
+	eff := Hooks.ApplyGetEffects(e, key, false, offset)[offset]
 	if eff == nil {
 		return nil, fmt.Errorf("effect %v: %w", offset, ErrEffectNotFound)
 	}
 
-	return e.retainEffect(offset, eff, pins)
+	if staged == nil {
+		return eff, nil
+	}
+	return e.retainEffect(offset, eff, staged)
 }
 
-// A resident result only needs a caller pin. Preserve the final filter
-// result even when a later filter replaced an already resident effect.
-func (e *Engine) retainEffect(tip Tip, eff *pb.Effect, pins *[]Tip) (*pb.Effect, error) {
+// Preserve the final filter result even when a provider replaced the resident effect.
+func (e *Engine) retainEffect(tip Tip, eff *pb.Effect, staged *[]Tip) (*pb.Effect, error) {
 	if e.effectCache != nil {
-		if v, ok := e.effectCache.Lookup(tip); ok && v.Effect() == eff {
-			if pins == nil {
-				return eff, nil
+		if v, ok := e.effectCache.nodes.Load(tip); ok && v.Effect() == eff {
+			if staged != nil {
+				*staged = append(*staged, tip)
 			}
 
-			if e.effectCache.Incref(tip) {
-				*pins = append(*pins, tip)
-
-				return eff, nil
-			}
+			return eff, nil
 		}
 	}
 
-	if err := e.putIngested(tip, eff, pins); err != nil {
+	if err := e.putIngested(tip, eff, staged); err != nil {
 		return nil, fmt.Errorf("getEffect: failed to store fetched offset %v: %w", tip, err)
 	}
 

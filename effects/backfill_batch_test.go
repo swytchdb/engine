@@ -29,7 +29,7 @@ func TestBackfillBatchDefersAllKeysAndSharesClosure(t *testing.T) {
 		}
 	}
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	vertices, edges := countClosureWork(op)
@@ -124,7 +124,7 @@ func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
 	// The donor owns both projections. Receipt on this engine pins the
 	// same records until each key actually publishes its projection.
 	var pins []Tip
-	defer func() { e.effectCache.ReleaseEvidence(pins) }()
+	defer func() { e.effectCache.discardBatch(pins) }()
 
 	for tip, eff := range records {
 		if err := e.putIngested(tip, eff, &pins); err != nil {
@@ -142,7 +142,7 @@ func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
 
 	frontiers.add(logicalAddress("b"), latest) // also advertised on b
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	vertices, _ := countClosureWork(op)
@@ -206,7 +206,7 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 	for batch := 1; batch <= 2; batch++ {
 		e.installIngestedFrontiers(frontiers, nil)
 
-		if loads != 2*batch { // One failed stream and one single-record fallback per batch.
+		if loads != batch { // One filter traversal per batch.
 			t.Fatalf("missing history fetched %d times after %d batches", loads, batch)
 		}
 
@@ -226,13 +226,7 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 
 type timeoutHistoryBroadcaster struct{ historyBroadcaster }
 
-func (b *timeoutHistoryBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
-	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
-) error {
-	return fetchTestRecord(ctx, b, key, root, receive)
-}
-
-func (*timeoutHistoryBroadcaster) FetchFromAnyForKey(string, *pb.EffectRef, FetchHint) ([]byte, error) {
+func (*timeoutHistoryBroadcaster) FetchFromAnyForKey(string, *pb.EffectRef) ([]byte, error) {
 	return nil, context.DeadlineExceeded
 }
 
@@ -303,7 +297,7 @@ func TestBatchHistoryProgressWithPartialClosure(t *testing.T) {
 			}
 
 			if tc.strict {
-				if err := e.installBindFrontiers(f); !errors.Is(err, context.DeadlineExceeded) {
+				if err := e.installBindFrontiers(f); !errors.Is(err, ErrEffectNotFound) {
 					t.Fatalf("strict result: %v", err)
 				}
 

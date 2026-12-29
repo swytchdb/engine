@@ -9,9 +9,8 @@ import (
 type CloudSync = cloud.CloudSync
 
 const (
-	CloudEndpoint        = cloud.CloudEndpoint
-	CloudCDNEndpoint     = cloud.CloudCDNEndpoint
-	cloudBackstopTimeout = cloud.BackstopTimeout
+	CloudEndpoint    = cloud.CloudEndpoint
+	CloudCDNEndpoint = cloud.CloudCDNEndpoint
 )
 
 func NewCloudSync(engine *effects.Engine, connectionSecret string) (*CloudSync, error) {

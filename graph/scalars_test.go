@@ -364,7 +364,9 @@ func scalarTestDependsOn(t *testing.T, e *effects.Engine, deps []effects.Tip, wa
 
 		seen[tip] = true
 
-		eff, ok := e.EffectCache().Get(tip)
+		eff := e.EffectCache().GetEffect("", tip)
+
+		ok := eff != nil
 		if !ok {
 			t.Fatalf("missing dependency %v", tip)
 		}

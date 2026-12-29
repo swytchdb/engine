@@ -1,5 +1,6 @@
 // Copyright 2026 Swytch Labs BV. Licensed under AGPL-3.0; see NOTICE.md.
-// Package graphstore stores retained DAG packages, never globally addressed effects.
+// Package graphstore stores retained DAG packages by key. Import it for its
+// side effects before opening engines configured with a data directory.
 package graphstore
 
 import (
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/swytchdb/engine/storage"
 	_ "modernc.org/sqlite"
 )
 
@@ -29,59 +31,14 @@ const (
 
 var ErrClosed = errors.New("graph store closed")
 
-// Completion follows payload synchronization and atomic durable publication.
-// Admission, engine visibility, and durable completion are separate events.
-type Completion struct {
-	done chan struct{}
-	err  error
-}
-
-func (c *Completion) WaitContext(ctx context.Context) error {
-	select {
-	case <-c.done:
-		return c.err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (c *Completion) Done() <-chan struct{} { return c.done }
-
-func (c *Completion) Ready() bool {
-	if c == nil {
-		return true
-	}
-
-	select {
-	case <-c.done:
-		return true
-	default:
-		return false
-	}
-}
-
-func (c *Completion) Wait() error {
-	if c == nil {
-		return nil
-	}
-
-	<-c.done
-
-	return c.err
-}
-
 type request struct {
-	key          string
-	records      []Record
-	remove       []ID
-	tips         []ID
-	shouldDelete func() bool
-	build        Builder
-	full         bool
-	kind         byte
-	published    bool
-	idleOnly     bool
-	bytes        int64
+	key       string
+	records   []Record
+	remove    []ID
+	tips      []ID
+	kind      byte
+	published bool
+	bytes     int64
 }
 type shard struct {
 	dispatch     batchDispatch
@@ -123,8 +80,6 @@ type Store struct {
 	failure      atomic.Pointer[storeError]
 	queued       atomic.Int64
 	reads        atomic.Uint64
-	skipped      atomic.Uint64
-	failed       atomic.Uint64
 	prepareSlots chan struct{}
 }
 
@@ -174,7 +129,7 @@ func open(dir string, containers int) (*Store, error) {
 		return nil, err
 	}
 
-	lock, err := lockDirectory(dir)
+	lock, err := storage.LockEngineDirectory(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +234,7 @@ COMMIT;`)
 		}
 	}
 
-	if err = SyncDirectory(dir); err != nil {
+	if err = storage.SyncDirectory(dir); err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
 
@@ -329,14 +284,7 @@ func (s *Store) PendingWrite(key string) *Completion {
 func (s *Store) QueuedBytes() int64 { return s.queued.Load() }
 func (s *Store) Reads() uint64      { return s.reads.Load() }
 func (s *Store) submit(r request) (*Completion, error) {
-	if r.build != nil {
-		if !s.gate.TryRLock() {
-			return nil, ErrBusy
-		}
-	} else {
-		s.gate.RLock()
-	}
-
+	s.gate.RLock()
 	defer s.gate.RUnlock()
 
 	if s.closed {
@@ -350,37 +298,6 @@ func (s *Store) submit(r request) (*Completion, error) {
 	l := s.lane(r.key)
 	l.Lock()
 	defer l.Unlock()
-
-	if r.build != nil {
-		w := l.work[r.key]
-		if r.idleOnly && w != nil && w.running {
-			return nil, nil
-		}
-
-		if w != nil && len(w.queue) > 0 {
-			prev := &w.queue[len(w.queue)-1]
-			if prev.build != nil {
-				if prev.idleOnly {
-					// The new caller requires publication even if protection ends.
-					prev.build = r.build
-					prev.idleOnly = false
-					prev.full = r.full
-				} else {
-					prev.full = prev.full || r.full
-				}
-
-				if BoundedBatchingEnabled && w.window != nil {
-					s.shard(r.key).dispatch.add(w.window, r.bytes)
-				}
-
-				return w.completion, nil
-			}
-		}
-
-		if l.count >= 64 || l.bytes+r.bytes > maxLaneBytes {
-			return nil, ErrBusy
-		}
-	}
 
 	for l.count >= maxLaneRequests || l.count > 0 && l.bytes+r.bytes > maxLaneBytes {
 		l.space.Wait()
@@ -402,7 +319,7 @@ func (s *Store) submit(r request) (*Completion, error) {
 	}
 
 	if len(w.queue) == 0 {
-		w.completion = &Completion{done: make(chan struct{})}
+		w.completion = NewCompletion()
 		if BoundedBatchingEnabled {
 			w.window = s.shard(r.key).dispatch.begin(r.bytes)
 		}
@@ -458,13 +375,7 @@ func (s *Store) Publish(key string, tips []ID) (*Completion, error) {
 }
 
 func (s *Store) Delete(key string) (*Completion, error) {
-	return s.DeleteIf(key, nil)
-}
-
-// DeleteIf checks the predicate when the deletion reaches its turn in the
-// key's publication order. A nil predicate requests unconditional deletion.
-func (s *Store) DeleteIf(key string, shouldDelete func() bool) (*Completion, error) {
-	return s.submit(request{key: key, kind: 'd', shouldDelete: shouldDelete, bytes: int64(len(key))})
+	return s.submit(request{key: key, kind: 'd', bytes: int64(len(key))})
 }
 
 func (s *Store) Sync() error {
@@ -494,7 +405,7 @@ func (s *Store) Sync() error {
 	s.gate.RUnlock()
 
 	for _, batch := range batches {
-		<-batch.done
+		<-batch.Done()
 	} // run publishes any failure before closing done.
 
 	return s.Err()
@@ -546,23 +457,6 @@ func (s *Store) Inventory(ctx context.Context, visit func(string, []ID) error) e
 }
 
 func (s *Store) Read(key string) ([]Record, []ID, error) {
-	return s.ReadWithResident(key, nil)
-}
-
-// ReadForUpdate is only valid inside the current key's physical writer.
-// The writer already owns this key's generation and Close waits for it.
-// Re-entering Read here could deadlock on the shutdown gate.
-func (s *Store) ReadForUpdate(key string) ([]Record, error) {
-	s.reads.Add(1)
-	sh := s.shard(key)
-	records, _, err := sh.read(sh.readers, key, nil, nil)
-
-	return records, err
-}
-
-// ReadWithResident returns the full ordered graph. When resident accepts a
-// shared effect ID, its record contains only the ID and no payload is fetched.
-func (s *Store) ReadWithResident(key string, resident func(ID) bool) ([]Record, []ID, error) {
 	s.gate.RLock()
 	defer s.gate.RUnlock()
 
@@ -599,7 +493,7 @@ func (s *Store) ReadWithResident(key string, resident func(ID) bool) ([]Record, 
 
 	sh := s.shard(key)
 
-	return sh.read(sh.readers, key, nil, resident)
+	return sh.read(sh.readers, key, nil)
 }
 
 func (s *Store) schedule(l *lane, key string, w *keyWork) {
@@ -632,8 +526,7 @@ func (s *Store) run(l *lane, key string, w *keyWork) {
 
 	op.releasePreparation()
 
-	if err != nil && !errors.Is(err, ErrIncomplete) {
-		s.failed.Add(1)
+	if err != nil {
 
 		if s.failure.CompareAndSwap(nil, &storeError{err}) {
 			slog.Error("disk tier publication failed", "key", key, "error", err)
@@ -649,8 +542,7 @@ func (s *Store) run(l *lane, key string, w *keyWork) {
 		s.shard(key).dispatch.finish()
 	}
 
-	completion.err = err
-	close(completion.done)
+	completion.Finish(err)
 
 	finished := len(w.queue) == 0
 	if finished {
@@ -733,52 +625,3 @@ func decodeTips(b []byte) ([]ID, error) {
 
 	return tips, nil
 }
-
-// Builder runs on the physical writer. Its base is the last atomically published
-// frontier. A nil update abandons this attempt and leaves the package intact.
-type (
-	// SharedEmitter records an immutable multi-key effect by identity. The
-	// loader is called only when this shard needs its first physical copy.
-	SharedEmitter func(ID, func() ([]byte, error)) error
-	Builder       func(key string, base []ID, full bool) (*Update, error)
-	Update        struct {
-		// WriteRecords emits envelopes on the physical writer during the DAG walk.
-		WriteRecords func(emit func(Record) error, shared SharedEmitter) error
-		Committed    func()
-		Tips         []ID
-		Replace      bool
-	}
-)
-
-var ErrBaseChanged = errors.New("physical base outside retained history")
-
-var ErrIncomplete = errors.New("retained history unavailable for publication")
-
-var ErrBusy = errors.New("graph store admission unavailable")
-
-// UpdateKeyIfIdle offers a proactive checkpoint. An active key returns nil
-// without consuming admission capacity or joining the existing batch.
-func (s *Store) UpdateKeyIfIdle(key string, build Builder) (*Completion, error) {
-	return s.updateKey(key, true, true, build)
-}
-
-func (s *Store) UpdateKey(key string, full bool, build Builder) (*Completion, error) {
-	return s.updateKey(key, full, false, build)
-}
-
-func (s *Store) updateKey(key string, full, idleOnly bool, build Builder) (*Completion, error) {
-	c, err := s.submit(request{key: key, idleOnly: idleOnly, kind: 'u', build: build, full: full, bytes: int64(len(key) + 96)})
-	if err != nil {
-		s.skipped.Add(1)
-	}
-
-	return c, err
-}
-
-func (s *Store) TryUpdate(key string, full bool, build Builder) error {
-	_, err := s.UpdateKey(key, full, build)
-
-	return err
-}
-func (s *Store) Skipped() uint64 { return s.skipped.Load() }
-func (s *Store) Failed() uint64  { return s.failed.Load() }

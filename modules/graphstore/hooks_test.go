@@ -1,0 +1,40 @@
+// Copyright 2026 Swytch Labs BV. Licensed under AGPL-3.0; see NOTICE.md.
+package graphstore
+
+import (
+	"testing"
+
+	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
+)
+
+func TestStorageHooksWithoutFrontier(t *testing.T) {
+	cfg := effects.EngineConfig{DataDir: t.TempDir()}
+	e := effects.NewEngine(cfg)
+	key := keytrie.LogicalAddress("k")
+	a, b, missing := ID{7, 1}, ID{8, 2}, ID{7, 3}
+	record := func(id ID) effects.EffectRecord {
+		return effects.EffectRecord{Tip: id, Effect: &pb.Effect{NodeId: id[0], Key: []byte("k"), IKey: []byte(key)}}
+	}
+	effects.Hooks.RunStoreEffects(e, key, record(a), record(b))
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := effects.NewEngine(cfg)
+	defer reopened.Close()
+	if reopened.EffectCache().EntryCount() != 0 {
+		t.Fatal("replay promoted stored records without a published frontier")
+	}
+	got := effects.Hooks.ApplyGetEffects(reopened, key, true, a, missing, b)
+	if got[a].GetNodeId() != a[0] || got[b].GetNodeId() != b[0] || got[missing] != nil {
+		t.Fatalf("batch lookup returned %v", got)
+	}
+	other := keytrie.LogicalAddress("other")
+	if effects.Hooks.ApplyGetEffects(reopened, other, true, a)[a] != nil {
+		t.Fatal("lookup crossed physical projections")
+	}
+	if reopened.EffectCache().EntryCount() != 0 {
+		t.Fatal("lookup inserted a vertex into the DAG")
+	}
+}

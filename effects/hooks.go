@@ -7,13 +7,25 @@ import (
 	"github.com/swytchdb/engine/hooks"
 )
 
-// EffectFilter receives the requested key and tip and the previous provider's
-// result. A provider with no answer returns current unchanged.
-type EffectFilter func(engine *Engine, key string, tip Tip, current *pb.Effect) *pb.Effect
+// Effects maps requested identities to immutable records. Missing entries are misses.
+type Effects map[Tip]*pb.Effect
 
-// HydrateAction announces retained history for the given trie addresses.
-// Each consumer handles its own failures. Hydration never publishes a new effect.
-type HydrateAction func(engine *Engine, tip Tip, effect *pb.Effect, isRoot bool, keys ...string)
+// All providers see the canonical key and the preceding result. Remote
+// providers leave local-only requests unchanged.
+type EffectFilter func(engine *Engine, key string, isLocalOnly bool, current Effects, tips ...Tip) Effects
+
+type EffectRecord struct {
+	Tip    Tip
+	Effect *pb.Effect
+}
+
+type (
+	NodeIDFilter func(*Engine, EngineConfig, pb.NodeID) (pb.NodeID, error)
+	OffsetFilter func(*Engine, EngineConfig, uint64) (uint64, error)
+)
+
+type StoreAction func(*Engine, string, ...EffectRecord)
+type ReclaimAction func(*Engine, string, ...Tip)
 
 // SubscriptionStage identifies the point at which admission is evaluated.
 type SubscriptionStage uint8
@@ -35,25 +47,24 @@ type (
 // EngineHooks are shared by all engines. Register handlers before starting
 // engines. Each handler receives the engine executing the hook.
 type EngineHooks struct {
-	// ModInit filters configuration before the engine applies it. ModStart
-	// runs after durable identity recovery. Drain follows final publication,
-	// before transport and storage close. It also cleans up failed opens.
-	ModInit  hooks.Filter[func(*Engine, EngineConfig) (EngineConfig, error)]
-	ModStart hooks.Filter[func(*Engine) error]
-	Drain    hooks.Filter[func(*Engine)]
-
-	// The engine's residency consumer follows the original leaf, even if
-	// the same key is deleted and recreated during delivery.
-	onGraphHydrated hooks.Filter[func(*Engine, *leafState, iter.Seq[Tip])]
+	ModInit hooks.Filter[func(*Engine, EngineConfig) (EngineConfig, error)]
+	// StartupNodeID runs before StartupOffset. The first new effect uses
+	// the final offset plus one.
+	StartupNodeID hooks.Filter[NodeIDFilter]
+	StartupOffset hooks.Filter[OffsetFilter]
+	ModStart      hooks.Filter[func(*Engine) error]
+	Drain         hooks.Filter[func(*Engine)]
 
 	MayTransactionContinue    hooks.Filter[TransactionFilter]
 	CanTrustNegativeLookup    hooks.Filter[KeyDecisionFilter]
 	MaySubscribe              hooks.Filter[SubscriptionFilter]
 	ShouldAwaitAcknowledgment hooks.Filter[KeyDecisionFilter]
 
-	GetEffect            hooks.Filter[EffectFilter]
-	HydrateEffect        hooks.Filter[HydrateAction]
-	OnStorageFrontier    hooks.Filter[func(engine *Engine, key string, deleted bool)]
+	GetEffects     hooks.Filter[EffectFilter]
+	StoreEffects   hooks.Filter[StoreAction]
+	ReclaimEffects hooks.Filter[ReclaimAction]
+	// Tip identities belong to this transition. Treat the slice as immutable.
+	OnStorageFrontier    hooks.Filter[func(engine *Engine, key string, deleted bool, tips ...Tip)]
 	OnKeyAdded           hooks.Filter[func(engine *Engine, key string)]
 	OnKeyDeleted         hooks.Filter[func(engine *Engine, key string)]
 	OnKeyChanged         hooks.Filter[func(engine *Engine, key string)]
@@ -71,18 +82,29 @@ func (h *EngineHooks) Reset() {
 	*h = EngineHooks{}
 }
 
-// ApplyGetEffect asks the registered providers for a missing effect.
-func (h *EngineHooks) ApplyGetEffect(engine *Engine, key string, tip Tip) *pb.Effect {
-	return h.GetEffect.Apply(nil, func(filter EffectFilter, current *pb.Effect) *pb.Effect {
-		return filter(engine, key, tip, current)
+func (h *EngineHooks) ApplyGetEffects(e *Engine, key string, isLocalOnly bool, tips ...Tip) Effects {
+	return h.applyGetEffects(e, key, isLocalOnly, make(Effects, len(tips)), tips...)
+}
+
+func (h *EngineHooks) applyGetEffects(e *Engine, key string, isLocalOnly bool, current Effects, tips ...Tip) Effects {
+	if e != nil && e.effectCache != nil {
+		for _, t := range tips {
+			if eff := e.effectCache.seed(t); eff != nil {
+				current[t] = eff
+			}
+		}
+	}
+	return h.GetEffects.Apply(current, func(f EffectFilter, prior Effects) Effects {
+		return f(e, key, isLocalOnly, prior, tips...)
 	})
 }
 
-// RunHydrateEffect announces an existing record without minting or publishing.
-func (h *EngineHooks) RunHydrateEffect(e *Engine, tip Tip, eff *pb.Effect, isRoot bool, keys ...string) {
-	h.HydrateEffect.Run(func(notify HydrateAction) {
-		notify(e, tip, eff, isRoot, keys...)
-	})
+func (h *EngineHooks) RunStoreEffects(e *Engine, key string, records ...EffectRecord) {
+	h.StoreEffects.Run(func(store StoreAction) { store(e, key, records...) })
+}
+
+func (h *EngineHooks) RunReclaimEffects(e *Engine, key string, tips ...Tip) {
+	h.ReclaimEffects.Run(func(reclaim ReclaimAction) { reclaim(e, key, tips...) })
 }
 
 func (h *EngineHooks) ApplyMayTransactionContinue(e *Engine, keys iter.Seq[string]) error {

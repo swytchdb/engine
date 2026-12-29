@@ -920,3 +920,33 @@ func TestCloxCacheEvictDeciderAllPinnedRefusesEviction(t *testing.T) {
 		}
 	}
 }
+
+func TestDisableGhostsUnlinksValues(t *testing.T) {
+	c := NewCloxCache[uint64, *int](Config{NumShards: 1, SlotsPerShard: 16, Capacity: 4, SweepPercent: 100, DisableGhosts: true})
+	defer c.Close()
+
+	for i := range uint64(64) {
+		if ok, _, _, _ := c.Put(i, new(int)); !ok {
+			t.Fatal("put failed")
+		}
+	}
+
+	s := &c.shards[0]
+	if s.ghostCount.Load() != 0 || s.entryCount.Load() != 4 {
+		t.Fatal("capacity eviction left ghosts or exceeded capacity")
+	}
+
+	for i := range uint64(64) {
+		c.Evict(i)
+	}
+
+	for i := range s.slots {
+		if s.slots[i].Load() != nil {
+			t.Fatal("explicit eviction retained a payload")
+		}
+	}
+
+	if c.EntryCount() != 0 || s.ghostCount.Load() != 0 {
+		t.Fatal("invalid counters after explicit eviction")
+	}
+}

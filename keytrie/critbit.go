@@ -139,7 +139,7 @@ type Critbit[T any] struct {
 	// counted only while this is true, so adaptive-k measures the current
 	// eviction episode instead of accumulating graduations across idle pauses.
 	underPressure func() bool
-	onFrontier    func(string, *T, bool)
+	onFrontier    func(string, *TipSet)
 	evictActive   atomic.Bool // true once eviction hooks are installed
 
 	// refDelta, if set, is called on every leaf tip-set transition so the
@@ -333,7 +333,7 @@ func (c *Critbit[T]) InsertInternal(key string, old *TipSet, newTips *TipSet) (*
 				c.reapMu.RUnlock()
 
 				if c.onFrontier != nil {
-					c.onFrontier(key, bestLeaf.data.Load(), false)
+					c.onFrontier(key, newTips)
 				}
 
 				c.fireTipDelta(old, newTips, nil)
@@ -398,7 +398,7 @@ func (c *Critbit[T]) InsertInternal(key string, old *TipSet, newTips *TipSet) (*
 			c.reapMu.RUnlock()
 
 			if c.onFrontier != nil {
-				c.onFrontier(key, newLeaf.data.Load(), false)
+				c.onFrontier(key, newTips)
 			}
 
 			c.fireTipDelta(old, newTips, nil)
@@ -489,7 +489,7 @@ func (c *Critbit[T]) RemoveTipsInternal(key string, refs []EffectRef) {
 			c.reapMu.RUnlock()
 
 			if c.onFrontier != nil {
-				c.onFrontier(key, leaf.data.Load(), false)
+				c.onFrontier(key, newTips)
 			}
 
 			c.fireTipDelta(current, newTips, nil)
@@ -532,7 +532,7 @@ func (c *Critbit[T]) DeleteAndSnapshotInternal(key string, old *TipSet) *TipSet 
 	c.reapMu.Unlock()
 
 	if c.onFrontier != nil {
-		c.onFrontier(key, droppedData, true)
+		c.onFrontier(key, nil)
 	}
 
 	c.fireTipDelta(old, nil, droppedData)
@@ -726,5 +726,6 @@ func (c *Critbit[T]) Close() error {
 }
 
 // SetFrontierObserver installs a startup-only observer of successful frontier
-// transitions. The observer runs outside trie locks and may see a newer frontier.
-func (c *Critbit[T]) SetFrontierObserver(fn func(string, *T, bool)) { c.onFrontier = fn }
+// transitions. Each callback receives the published set (nil on deletion).
+// Callbacks run outside trie locks and can arrive out of order.
+func (c *Critbit[T]) SetFrontierObserver(fn func(string, *TipSet)) { c.onFrontier = fn }

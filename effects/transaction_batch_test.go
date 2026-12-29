@@ -104,11 +104,11 @@ func pinTestRecord(t *testing.T, e *Engine, tip Tip, eff *pb.Effect) func() {
 		t.Fatal(err)
 	}
 
-	if err := e.effectCache.putWithPin(tip, eff, false, nil, true); err != nil {
+	if err := e.effectCache.put(tip, eff, false, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	return func() { e.effectCache.Decref(tip) }
+	return func() { e.effectCache.discardStaged(tip) }
 }
 
 func batchReceiver(records []*pb.OffsetNotify, end error) TransactionReceiver {
@@ -184,18 +184,14 @@ func TestTransactionBatchIncompleteDoesNotPublish(t *testing.T) {
 				t.Fatal("partial transfer published a frontier")
 			}
 
-			if _, ok := e.effectCache.Get(r(b.bind.GetOrigin())); ok {
+			if _, ok := e.effectCache.residentEffect(r(b.bind.GetOrigin())); ok {
 				t.Fatal("partial transfer installed bind")
-			}
-
-			if _, ok := e.ancestryLoads.Load(r(b.bind.GetOrigin())); ok {
-				t.Fatal("partial transfer left the bind in flight")
 			}
 
 			e.reclaimUnreferenced()
 
 			for _, record := range tc.records {
-				if _, ok := e.effectCache.Get(r(record.GetOrigin())); ok {
+				if _, ok := e.effectCache.residentEffect(r(record.GetOrigin())); ok {
 					t.Fatal("failed transfer retained an effect pin")
 				}
 			}
@@ -370,11 +366,17 @@ func TestTransactionBatchRetainsReadObservations(t *testing.T) {
 	}
 
 	// The batch can arrive for "written" just before this node starts
-	// serving "observed". Bootstrap must adopt the already-resident NOOP.
-	for _, timing := range []string{"before-pin-release", "after-pin-release"} {
+	// serving "observed". After the batch, bootstrap must acquire that record from a holder.
+	for _, timing := range []string{"during-batch", "after-batch"} {
 		t.Run(timing, func(t *testing.T) {
 			node := newTestEngine(nil)
-
+			t.Cleanup(restoreStorageHooks)
+			provideTestEffects(1, func(engine *Engine, key string, id Tip, current *pb.Effect) *pb.Effect {
+				if engine == node && current == nil && key == logicalAddress("observed") {
+					return e.effectCache.seed(id)
+				}
+				return current
+			})
 			t.Cleanup(func() { _ = node.Close() })
 			preSubscribe(node, "written")
 
@@ -388,7 +390,7 @@ func TestTransactionBatchRetainsReadObservations(t *testing.T) {
 				}
 			}
 
-			if timing == "before-pin-release" {
+			if timing == "during-batch" {
 				node.OnKeyDataAdded = func(k string) {
 					if k == "observed" {
 						bootstrap()
@@ -400,7 +402,7 @@ func TestTransactionBatchRetainsReadObservations(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if timing == "after-pin-release" {
+			if timing == "after-batch" {
 				bootstrap()
 			}
 
@@ -433,8 +435,8 @@ func TestTransactionBatchDoesNotOwnUnsubscribedKeys(t *testing.T) {
 
 	for _, record := range batch.records {
 		if string(record.GetKey()) == "batch:0" {
-			if _, ok := e.effectCache.Get(r(record.GetOrigin())); ok {
-				t.Fatal("unsubscribed batch data retained creation ownership")
+			if e.effectCache.containsProjection(logicalAddress("batch:0"), r(record.GetOrigin())) {
+				t.Fatal("unsubscribed batch data entered the published DAG")
 			}
 		}
 	}

@@ -35,6 +35,7 @@ import (
 	"github.com/swytchdb/engine/cluster"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
 )
 
 // joinMembership attempts a membership exchange with every known peer before
@@ -146,8 +147,8 @@ func (b *Beacon) exchangeMembership(ctx context.Context, peers []cluster.NodeId)
 	notifies := make([]*pb.OffsetNotify, 0, len(tips))
 
 	for _, tip := range tips {
-		eff, ok := b.engine.EffectCache().Get(tip)
-		if !ok {
+		eff := b.engine.EffectCache().GetEffect(keytrie.LogicalAddress(MembershipKey), tip)
+		if eff == nil {
 			return fmt.Errorf("membership tip %v unavailable", tip)
 		}
 

@@ -8,7 +8,7 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
-func TestDurableParticipant(t *testing.T) {
+func TestSubscriptionTransferAcrossOffsetRanges(t *testing.T) {
 	dir := t.TempDir()
 	e := durableTestEngine(t, dir)
 	durableSet(t, e, "a\x00b", "value")
@@ -19,11 +19,19 @@ func TestDurableParticipant(t *testing.T) {
 	oldClock := e.newTransactionSnapshot().at
 
 	tips := slices.Clone(e.index.ContainsInternal(k).Tips())
+
+	interest := slices.Collect(e.Subscriptions())
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	e = durableTestEngine(t, dir)
+	for _, s := range interest {
+		if !e.InstallSubscription(s) {
+			t.Fatalf("cannot install %q", s.Key)
+		}
+	}
+
 	if e.NodeID() != id || e.nextOff.Load() <= off {
 		t.Fatal("identity or offset range not restored")
 	}
@@ -34,10 +42,6 @@ func TestDurableParticipant(t *testing.T) {
 
 	if peers := e.PeerSubscribersInternal(k); !slices.Equal(peers, []pb.NodeID{42}) {
 		t.Fatal(peers)
-	}
-
-	if e.DiskReads() != 0 {
-		t.Fatal("eager graph read")
 	}
 
 	if got := durableValue(t, e, "a\x00b"); got != "value" {
@@ -54,13 +58,72 @@ func TestDurableParticipant(t *testing.T) {
 	}
 
 	e.DropPeer(42)
+	interest = slices.Collect(e.Subscriptions())
 
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	e = durableTestEngine(t, dir)
+	for _, s := range interest {
+		if !e.InstallSubscription(s) {
+			t.Fatalf("cannot install %q", s.Key)
+		}
+	}
+
 	if len(e.PeerSubscribersInternal(k)) != 0 {
 		t.Fatal("removed peer restored")
+	}
+}
+
+func TestSubscriptionPendingRestart(t *testing.T) {
+	dir := t.TempDir()
+	e := durableTestEngine(t, dir)
+	b := &mockBroadcaster{peerIDs: []pb.NodeID{2}, allRegionPeersReachable: true}
+	e.SetBroadcaster(b)
+
+	k := logicalAddress("pending")
+	if err := e.ensureSubscribed(k); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForBroadcast(t, b)
+
+	interest := slices.Collect(e.Subscriptions())
+	if len(interest) != 1 || interest[0].Announcement == nil {
+		t.Fatal("missing pending announcement")
+	}
+
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	e = durableTestEngine(t, dir)
+	if !e.InstallSubscription(interest[0]) {
+		t.Fatal("missing frontier")
+	}
+
+	g := &gatedBootstrapBroadcaster{gate: make(chan struct{})}
+	g.peerIDs = []pb.NodeID{2}
+	g.allRegionPeersReachable = true
+	e.SetBroadcaster(g)
+	before := e.nextOff.Load()
+
+	done := make(chan error, 8)
+	for range cap(done) {
+		go func() { done <- e.ensureSubscribedBlocking(k) }()
+	}
+
+	close(g.gate)
+
+	for range cap(done) {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	state, ok := e.subscriptions.Load(k)
+	if !ok || state.announcement != nil || g.rounds.Load() != 1 || before != e.nextOff.Load() {
+		t.Fatalf("discovery incomplete or duplicated: subscribed=%v rounds=%d", ok, g.rounds.Load())
 	}
 }

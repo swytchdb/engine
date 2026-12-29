@@ -1,4 +1,4 @@
-package vertexpool
+package effects
 
 import (
 	"hash/maphash"
@@ -7,6 +7,8 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/puzpuzpuz/xsync/v4"
+	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/memsize"
 )
 
@@ -14,46 +16,35 @@ var admissionSeed = maphash.MakeSeed()
 
 type admissionShard struct {
 	mu       sync.Mutex
-	entries  map[string]*Admission
+	entries  map[string]*keyAdmission
 	capacity int
 }
 
-func (p *Pool) shard(key string) *admissionShard {
+func (p *History) shard(key string) *admissionShard {
 	return &p.admissionShards[maphash.String(admissionSeed, key)%uint64(len(p.admissionShards))]
 }
 
-func (p *Pool) lockAdmission(key string) *admissionShard {
+func (p *History) lockAdmission(key string) *admissionShard {
 	s := p.shard(key)
-	p.admissionGate.RLock()
+
 	s.mu.Lock()
 
 	return s
 }
 
-// A multi-key bind holds the gate exclusively and needs no shard locks.
-func (p *Pool) unlockAdmission(s *admissionShard) {
-	if s == nil {
-		p.admissionGate.Unlock()
+func (p *History) unlockAdmission(s *admissionShard) { s.mu.Unlock() }
 
-		return
-	}
-	s.mu.Unlock()
-	p.admissionGate.RUnlock()
-}
-
-// Each live admission holds one reference per distinct vertex. Detaching the
-// admission transfers its references to the governor without visiting history.
-// The usual single-vertex key needs no separate map.
-type Admission struct {
+// Track publication progress and the tips in each key's DAG.
+type keyAdmission struct {
 	writers   int
-	snapshots int // owned state snapshots, counted with their creation references
+	snapshots int // state snapshots in this projection
 	capacity  int
 	first     Tip
 	hasFirst  bool
 	more      map[Tip]struct{}
 }
 
-func (a *Admission) owns(t Tip) bool {
+func (a *keyAdmission) owns(t Tip) bool {
 	if a == nil {
 		return false
 	}
@@ -97,7 +88,7 @@ func ownershipMapBytes(n int, width int64) int64 {
 	return memsize.Map(n, width)
 }
 
-func (p *Pool) removeOwnerLocked(key string, a *Admission, t Tip) {
+func (p *History) removeOwnerLocked(key string, a *keyAdmission, t Tip) {
 	if a.hasFirst && a.first == t {
 		a.hasFirst = false
 	} else {
@@ -108,7 +99,7 @@ func (p *Pool) removeOwnerLocked(key string, a *Admission, t Tip) {
 	p.forgetEmptyLocked(key, a)
 }
 
-func (p *Pool) forgetEmptyLocked(key string, a *Admission) {
+func (p *History) forgetEmptyLocked(key string, a *keyAdmission) {
 	if a.writers == 0 && !a.hasFirst && len(a.more) == 0 {
 		p.forgetAdmissionLocked(key)
 		p.vertexBytes.Add(-admissionSize(key))
@@ -116,24 +107,24 @@ func (p *Pool) forgetEmptyLocked(key string, a *Admission) {
 }
 
 func admissionSize(key string) int64 {
-	return memsize.Alloc(int64(unsafe.Sizeof(Admission{}))) + memsize.Alloc(int64(len(key)))
+	return memsize.Alloc(int64(unsafe.Sizeof(keyAdmission{}))) + memsize.Alloc(int64(len(key)))
 }
 
-func (p *Pool) forgetAdmissionLocked(key string) {
+func (p *History) forgetAdmissionLocked(key string) {
 	s := p.shard(key)
 	delete(s.entries, key)
 	p.vertexBytes.Add(resizeOwnershipMap(&s.entries, &s.capacity, 24))
 }
 
-func (p *Pool) admissionLocked(key string) *Admission {
+func (p *History) admissionLocked(key string) *keyAdmission {
 	s := p.shard(key)
 
 	a := s.entries[key]
 	if a == nil {
-		a = &Admission{}
+		a = &keyAdmission{}
 
 		if s.entries == nil {
-			s.entries = make(map[string]*Admission)
+			s.entries = make(map[string]*keyAdmission)
 		}
 
 		s.entries[strings.Clone(key)] = a
@@ -143,8 +134,7 @@ func (p *Pool) admissionLocked(key string) *Admission {
 	return a
 }
 
-func (p *Pool) addOwnerLocked(key string, t Tip, v *Vertex) {
-	a := p.admissionLocked(key)
+func (p *History) addOwnerLocked(a *keyAdmission, t Tip, v *vertex) {
 	if v.sharedSnapshot() {
 		a.snapshots++
 	}
@@ -164,16 +154,17 @@ func (p *Pool) addOwnerLocked(key string, t Tip, v *Vertex) {
 	p.vertexBytes.Add(resizeOwnershipMap(&a.more, &a.capacity, 16))
 }
 
-func (p *Pool) OwnsCreation(key string, t Tip) bool {
+func (p *History) containsProjection(key string, t Tip) bool {
 	s := p.lockAdmission(key)
 	defer p.unlockAdmission(s)
 
 	return s.entries[key].owns(t)
 }
 
-// A publisher that has selected dependencies keeps the admission live until
-// its frontier is installed. Other keys can still be evicted during publication.
-func (p *Pool) HoldAdmission(key string) {
+// Emit records dependencies before Flush samples the current frontier.
+// Without this hold eviction between the two lets updateIndex CAS against
+// nil and install a successor whose selected predecessor has disappeared.
+func (p *History) HoldAdmission(key string) {
 	if p == nil {
 		return
 	}
@@ -183,7 +174,7 @@ func (p *Pool) HoldAdmission(key string) {
 	p.unlockAdmission(s)
 }
 
-func (p *Pool) FinishPublication(key string) {
+func (p *History) FinishPublication(key string) {
 	if p == nil {
 		return
 	}
@@ -197,7 +188,7 @@ func (p *Pool) FinishPublication(key string) {
 
 // A cut requires a common state snapshot and its predecessor. Skip the
 // proof while a publisher may still need unindexed history.
-func (p *Pool) CanReclaim(key string) bool {
+func (p *History) CanReclaim(key string) bool {
 	s := p.lockAdmission(key)
 	defer p.unlockAdmission(s)
 
@@ -208,7 +199,7 @@ func (p *Pool) CanReclaim(key string) bool {
 
 // DetachAdmission transfers key ownership for deferred release. If provided,
 // onDetach runs under the existing admission lock before the key is removed.
-func (p *Pool) DetachAdmission(key string, onDetach func(string)) (*Admission, bool) {
+func (p *History) DetachAdmission(key string, onDetach func(string)) (*keyAdmission, bool) {
 	s := p.lockAdmission(key)
 	defer p.unlockAdmission(s)
 
@@ -228,7 +219,7 @@ func (p *Pool) DetachAdmission(key string, onDetach func(string)) (*Admission, b
 	return a, true
 }
 
-func (p *Pool) ReleaseAdmission(key string, a *Admission) {
+func (p *History) ReleaseAdmission(key string, a *keyAdmission) {
 	s := p.lockAdmission(key)
 	p.vertexBytes.Add(resizeOwnershipMap(&s.entries, &s.capacity, 24))
 	p.unlockAdmission(s)
@@ -238,38 +229,76 @@ func (p *Pool) ReleaseAdmission(key string, a *Admission) {
 	}
 
 	if a.hasFirst {
-		p.decref(a.first)
+		p.unlink(a.first, key, a)
 	}
 
 	for t := range a.more {
-		p.decref(t)
+		p.unlink(t, key, a)
 	}
 
 	p.vertexBytes.Add(-admissionSize(key) - ownershipMapBytes(a.capacity, 16))
 }
 
-// ReserveForPublication pins an addressed vertex unless the key already owns it.
-// A successful reservation must be released by the caller after publication.
-func (pool *Pool) ReserveForPublication(key string, tip Tip, v *Vertex) (owned, reserved, live bool) {
-	shard := pool.lockAdmission(key)
-	defer pool.unlockAdmission(shard)
+func (e *Engine) detachAdmission(key string) (*keyAdmission, bool) {
+	return e.effectCache.DetachAdmission(key, e.dropSubscription)
+}
 
-	v.creationMu.Lock()
-	defer v.creationMu.Unlock()
-
-	if v.refs.Load() < 0 {
-		return false, false, false
+func (p *History) attach(key string, t Tip, v *vertex) bool {
+	s := p.lockAdmission(key)
+	a := p.admissionLocked(key)
+	if a.owns(t) {
+		p.unlockAdmission(s)
+		return false
 	}
 
-	if shard.entries[key].owns(tip) {
-		return true, false, true
+	p.addOwnerLocked(a, t, v)
+	p.nodes.Compute(t, func(current *vertex, ok bool) (*vertex, xsync.ComputeOp) {
+		if !ok {
+			current = v
+			p.vertexBytes.Add(v.size)
+		}
+
+		if len(current.bindKeys) == 0 {
+			current.owner = a
+		} else {
+			if current.projections == nil {
+				current.projections = make(map[string]*keyAdmission)
+			}
+
+			current.projections[key] = a
+		}
+
+		if ok {
+			return current, xsync.CancelOp
+		}
+
+		return current, xsync.UpdateOp
+	})
+	p.unlockAdmission(s)
+	return true
+}
+
+func (p *History) detach(key string, t Tip) (*pb.Effect, bool) {
+	s := p.lockAdmission(key)
+	a := s.entries[key]
+	v, _ := p.nodes.Load(t)
+
+	owned := a.owns(t)
+	if owned {
+		if v != nil && v.sharedSnapshot() {
+			a.snapshots--
+		}
+
+		p.removeOwnerLocked(key, a, t)
+		// A reattach can reuse a while other tips remain on this key.
+		p.unlink(t, key, a)
 	}
 
-	if !v.HasAddress(key) {
-		return false, false, true
+	p.unlockAdmission(s)
+
+	if owned && p.engine != nil {
+		Hooks.RunReclaimEffects(p.engine, key, t)
 	}
 
-	v.refs.Add(1)
-
-	return false, true, true
+	return v.Effect(), v != nil
 }

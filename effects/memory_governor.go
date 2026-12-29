@@ -67,13 +67,6 @@ func (e *Engine) startMemoryGovernor(targetBytes int64) {
 
 	e.memGovWg.Add(1)
 	go e.memoryGovernorLoop()
-
-	if e.tier != nil {
-		e.tier.policy.wake = make(chan struct{}, 1)
-		stop := e.memGovStop
-		e.memGovWg.Go(func() { e.monitorStorageRedundancy(stop) })
-		e.memGovWg.Go(func() { e.protectStoredGraphs(stop) })
-	}
 }
 
 func (e *Engine) memoryGovernorLoop() {
@@ -234,13 +227,7 @@ func (e *Engine) drainEvictBudget(maxKeys int) {
 
 		want := int(min(b, int64(maxKeys), evictBatchSize))
 
-		var n int
-		if e.tier != nil {
-			n = e.index.EvictDataBatch(want, e.evictGraph)
-		} else {
-			n = e.index.EvictBatch(want)
-		}
-
+		n := e.index.EvictBatch(want)
 		if n == 0 {
 			return // nothing evictable right now; leave the budget for next time
 		}
@@ -265,7 +252,7 @@ func (e *Engine) ReleaseQueueDepth() int {
 	return n
 }
 
-// drainPendingReleases drops the refs in each detached admission. Single-consumer:
+// drainPendingReleases releases detached key histories. Single-consumer:
 // only reclaimUnreferenced (on the governor goroutine) calls it. It swaps the
 // buffer out under the lock (entries enqueued during the walks land in the
 // spare and are drained next call), then zeroes every processed slot before
@@ -297,27 +284,5 @@ func (e *Engine) drainPendingReleases() {
 	e.releaseSpare = batch[:0]
 }
 
-// reclaimUnreferenced releases the detached admissions for keys
-// cold-evicted since the last call, then frees every pool vertex now at refcount
-// zero by draining the candidate queue — no full-map scan. A vertex held by no
-// tipset that reaches it and no cached subdag that adopted it is a released
-// chain node, a reclaimable cache fetch, or a true orphan, and safe to free
-// (getEffect re-fetches on the rare miss); every path to refs==0 enqueued it
-// (decref, decrefChainNode, born-at-zero PutSizedCache), so the queue is the
-// complete set of reclaimable vertices.
-//
-// Like drainReclaim it is single-consumer: the governor owns this operation.
-// Close may drain after joining the governor; tests drain only without one.
-func (e *Engine) reclaimUnreferenced() {
-	if e.effectCache == nil {
-		return
-	}
-
-	e.drainPendingReleases()
-
-	total := e.effectCache.DrainReclaim()
-	if total > 0 {
-		slog.Debug("vertex pool: reclaimed unreferenced effects",
-			"vertex_overhead_bytes", total, "pool_resident_bytes", e.effectCache.Bytes())
-	}
-}
+// Release detached key histories outside the trie eviction path.
+func (e *Engine) reclaimUnreferenced() { e.drainPendingReleases() }

@@ -3,17 +3,16 @@ package effects
 import "testing"
 
 func TestBindExplorationEndsWithResidency(t *testing.T) {
-	p := newVertexPool()
+	p := newHistory()
 
 	tip := Tip{7, 1}
 	if err := p.Put(tip, residentCutEffect(tip)); err != nil {
 		t.Fatal(err)
 	}
 
-	v := p.GetVertex(tip)
+	v := p.vertex(tip)
 	v.MarkExplored()
-	p.DecrefChainNode(logicalAddress("k"), tip)
-	p.DrainReclaim()
+	p.detach(logicalAddress("k"), tip)
 
 	if p.ResidentBytes() != 0 || p.EntryCount() != 0 {
 		t.Fatal("reclamation retained vertex memory")
@@ -23,12 +22,12 @@ func TestBindExplorationEndsWithResidency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if p.GetVertex(tip).Explored() {
+	if p.vertex(tip).Explored() {
 		t.Fatal("new residency inherited exploration")
 	}
 }
 
-func (p *VertexPool) lookupHits() uint64 {
+func (p *History) lookupHits() uint64 {
 	hits, _, _ := p.Stats()
 
 	return hits

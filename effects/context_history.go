@@ -1,7 +1,6 @@
 package effects
 
 import (
-	"fmt"
 	"runtime"
 	"slices"
 	"sync/atomic"
@@ -20,7 +19,9 @@ type contextChange struct {
 	key           string
 	before, after *contextKey
 	tip           Tip // zero for metadata changes
-	pool          *VertexPool
+	history       *History
+	node          *vertex
+	support       *closureOperation
 	readTxn       string         // transaction that observed this first-read marker
 	read          *contextChange // history entry sharing a transaction-owned read marker
 	published     bool
@@ -156,7 +157,7 @@ func (c *Context) RestoreSavepoint(sp *ContextSavepoint) {
 
 // Re-stage a detached transaction under a fresh identity. Preserve its original
 // observations (including empty ones) for admission. Same-transaction rollback
-// above continues to share the original records and their pins.
+// above continues to share the original records.
 func (c *Context) restoreTransaction(state *savedContextState) {
 	c.BeginTx()
 
@@ -180,12 +181,7 @@ func (c *Context) restoreTransaction(state *savedContextState) {
 			continue
 		}
 
-		eff, ok := change.pool.Get(change.tip)
-		if !ok {
-			c.readErr = fmt.Errorf("restore transaction: lost saved effect %v", change.tip)
-
-			return
-		}
+		eff := change.node.Effect()
 
 		deps := eff.GetDeps()
 		if change.before != nil && len(deps) != 0 {
@@ -230,7 +226,7 @@ func (c *Context) restoreKey(key string, state *contextKey) {
 func (c *Context) recordChange(key string, before, after *contextKey, tip Tip) {
 	change := &contextChange{
 		key: key, before: before, after: after,
-		tip: tip, pool: c.engine.effectCache,
+		tip: tip, history: c.engine.effectCache,
 	}
 	c.pushChange(change)
 
@@ -270,7 +266,7 @@ func (c *Context) retainReadMarker(change *contextChange) {
 	state := *change.after
 	read := &contextChange{
 		key: change.key, after: &state, tip: change.tip,
-		pool: change.pool, published: change.published, observation: change.observation,
+		history: change.history, node: change.node, published: change.published, observation: change.observation,
 	}
 	state.change = read
 	read.refs.Store(2) // the original history entry and the transaction
@@ -298,10 +294,9 @@ func (c *Context) releaseReadMarkers() {
 	c.reads = nil
 }
 
-// Publication transfers creation ownership to the indexed chain. Saved history
-// retains its separate pin until released. Re-publication can follow compaction
-// or eviction, so restore any creation ownership those operations released.
-func (c *Context) publishPending(state *contextKey) *pb.Effect {
+// Saved positions retain the vertex directly. Replaying a saved write
+// after eviction can reattach it without a storage lookup.
+func (c *Context) publishPending(key string, state *contextKey, records ...EffectRecord) *pb.Effect {
 	var head *pb.Effect
 
 	last := state.lastOffset
@@ -311,8 +306,15 @@ func (c *Context) publishPending(state *contextKey) *pb.Effect {
 			change = change.read
 		}
 
-		if change.tip != (Tip{}) && change.pool != nil {
-			eff := change.pool.AcquireCreation(change.key, change.tip)
+		if change.tip != (Tip{}) && change.history != nil {
+			if change.support != nil {
+				records = change.support.attachProjection(key, records)
+			}
+			if change.history.attach(change.key, change.tip, change.node) {
+				records = append(records, EffectRecord{change.tip, change.node.Effect()})
+			}
+
+			eff := change.node.Effect()
 			if change.tip == last && !change.published {
 				head = eff
 			}
@@ -323,6 +325,9 @@ func (c *Context) publishPending(state *contextKey) *pb.Effect {
 		state = change.before
 	}
 
+	if len(records) > 0 {
+		Hooks.RunStoreEffects(c.engine, key, records...)
+	}
 	return head
 }
 
@@ -335,7 +340,7 @@ func (c *Context) releasePending() {
 
 // A retained prefix can share an array with discarded appends. Go scans the
 // entire backing array, even beyond len/cap of that prefix; clear our appended
-// slots so they cannot keep reclaimed payloads alive off the pool's books.
+// slots so they cannot keep reclaimed payloads alive after release.
 // No live successor can use these slots once the record's last owner is gone.
 func clearContextAppends(previous, after *contextKey) {
 	if after == nil {
@@ -355,11 +360,16 @@ func clearContextAppends(previous, after *contextKey) {
 // savepoint cleanup to run concurrently with emission, rollback, and Flush.
 func releaseContextHistory(change *contextChange) {
 	for change != nil && change.refs.Add(-1) == 0 {
-		if change.tip != (Tip{}) && change.pool != nil {
-			change.pool.Decref(change.tip)
+		if change.tip != (Tip{}) && change.history != nil {
+			if change.support != nil {
+				change.support.release()
+			}
+			if !change.published {
+				change.history.discardStaged(change.tip)
+			}
 
 			if change.before == nil {
-				change.pool.FinishPublication(change.key)
+				change.history.FinishPublication(change.key)
 			}
 		}
 
@@ -371,7 +381,7 @@ func releaseContextHistory(change *contextChange) {
 		}
 
 		previous := change.prev
-		change.prev, change.before, change.after, change.pool = nil, nil, nil, nil
+		change.prev, change.before, change.after, change.history = nil, nil, nil, nil
 		change = previous
 	}
 }

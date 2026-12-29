@@ -31,11 +31,10 @@ type EngineConfig struct {
 	// The engine does not retain them after startup.
 	Modules []any
 
-	// DataDir enables a disk tier for retained per-key history. Empty keeps memory-only behavior.
+	// DataDir is available to registered modules during startup.
 	DataDir string
-	// ForceStart skips only the clean shutdown check for an existing participant.
-	ForceStart bool
-	NodeID     pb.NodeID
+	// NodeID defaults to a fresh identity. Startup filters may replace it.
+	NodeID pb.NodeID
 	// Capabilities are opaque names supplied by the frontend.
 	Capabilities []string
 	// Location is the startup path from region to the most specific domain.

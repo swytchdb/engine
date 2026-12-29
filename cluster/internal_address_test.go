@@ -9,6 +9,7 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/keytrie"
+	_ "github.com/swytchdb/engine/modules/graphstore"
 )
 
 // Only the bind is sent eagerly. Both data branches must arrive through the
@@ -68,7 +69,7 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 
 	visited := make(map[effects.Tip]bool)
 
-	if err := pms[1].FetchMissingAncestry(t.Context(), address, last, []pb.NodeID{source.NodeID()}, nil, func(effects.Tip) bool { return false }, func(tip effects.Tip, _ []byte, _ bool) error {
+	if err := ancestryOverConn(t.Context(), pms[1].ancestryConn(source.NodeID()), address, last, func(effects.Tip) bool { return false }, func(tip effects.Tip, _ []byte, _ bool) error {
 		visited[tip] = true
 
 		return nil
@@ -88,7 +89,7 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 	// Receipt must acquire both branches even while the bind is invisible.
 	for _, projection := range envelope.GetTxnBind().GetKeys() {
 		ref := projection.GetNewTip()
-		if _, ok := target.EffectCache().Get(effects.Tip{ref.GetNodeId(), ref.GetOffset()}); !ok {
+		if !target.EffectCache().Contains(effects.Tip{ref.GetNodeId(), ref.GetOffset()}) {
 			t.Fatalf("bind did not acquire %q", projection.GetKey())
 		}
 	}
@@ -100,7 +101,8 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 		t.Fatalf("source graph tips = %v, error = %v", tips, err)
 	}
 
-	verdict, ok := source.EffectCache().Get(tips[0])
+	verdict := source.EffectCache().GetEffect("", tips[0])
+	ok := verdict != nil
 
 	snap := verdict.GetSnapshot()
 	if !ok || snap.GetState() != nil || snap.GetTxnVerdicts()[envelope.GetTxnId()] != pb.Verdict_WON {
@@ -182,7 +184,7 @@ func writeInternalTransaction(t *testing.T, source *effects.Engine, address stri
 	return last, envelope
 }
 
-func TestFetchColdTransactionEffect(t *testing.T) {
+func TestFetchRecoveredTransactionEffect(t *testing.T) {
 	cfg := effects.EngineConfig{DataDir: t.TempDir()}
 	open := func() *effects.Engine {
 		e, err := effects.OpenEngine(context.Background(), cfg)
@@ -226,33 +228,16 @@ func TestFetchColdTransactionEffect(t *testing.T) {
 	})
 	pm := startNNodeCluster(t, []EffectHandler{&recordingHandler{}, &recordingHandler{}},
 		[]LogReader{newStaticLogReader(), NewEngineLogReader(peer.EffectCache())})[0]
-	before := peer.DiskReads()
-
-	if _, err := pm.FetchFromAnyForKey("", ref, effects.PreferPeers); !errors.Is(err, effects.ErrEffectNotFound) {
-		t.Fatalf("cold ID-only fetch: %v", err)
-	}
-
-	if _, err := pm.FetchFromAnyForKey(keytrie.LogicalAddress(address), ref, effects.PreferPeers); !errors.Is(err, effects.ErrEffectNotFound) {
-		t.Fatalf("wrong namespace: %v", err)
-	}
-
-	if peer.DiskReads() != before {
-		t.Fatal("unrelated fetch read the graph")
-	}
-
-	for _, key := range []string{address, address, ""} {
-		got, err := pm.FetchFromAnyForKey(key, ref, effects.PreferPeers)
+	for range 2 {
+		key := address
+		got, err := pm.FetchFromAnyForKey(key, ref)
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("fetch %q: got %d bytes, want %d, err=%v", key, len(got), len(want), err)
 		}
 	}
 
-	if n := peer.DiskReads() - before; n != 1 {
-		t.Fatalf("graph reads = %d, want 1", n)
-	}
-
 	missing := &pb.EffectRef{NodeId: ref.GetNodeId(), Offset: ref.GetOffset() + 100}
-	if _, err := pm.FetchFromAnyForKey(address, missing, effects.PreferPeers); !errors.Is(err, effects.ErrEffectNotFound) {
+	if _, err := pm.FetchFromAnyForKey(address, missing); !errors.Is(err, effects.ErrEffectNotFound) {
 		t.Fatalf("unknown ID: %v", err)
 	}
 }

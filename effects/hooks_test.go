@@ -2,10 +2,10 @@ package effects
 
 import (
 	"errors"
+	"sync"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/modules/graphstore"
 )
 
 func TestModuleHooks(t *testing.T) {
@@ -53,6 +53,54 @@ func TestModuleHooks(t *testing.T) {
 	}
 }
 
+func TestStartupIdentityFilters(t *testing.T) {
+	Hooks.Reset()
+	t.Cleanup(restoreStorageHooks)
+	Hooks.StartupNodeID.Add(2, func(_ *Engine, _ EngineConfig, current pb.NodeID) (pb.NodeID, error) {
+		return current * 2, nil
+	})
+	Hooks.StartupNodeID.Add(1, func(_ *Engine, _ EngineConfig, current pb.NodeID) (pb.NodeID, error) {
+		return current + 1, nil
+	})
+	Hooks.StartupOffset.Add(1, func(e *Engine, _ EngineConfig, current uint64) (uint64, error) {
+		if e.NodeID() != 42 || current != 0 {
+			t.Fatalf("identity=%d offset=%d", e.NodeID(), current)
+		}
+
+		return 100, nil
+	})
+	Hooks.StartupOffset.Add(2, func(_ *Engine, _ EngineConfig, current uint64) (uint64, error) { return current + 5, nil })
+	Hooks.ModStart.Add(1, func(e *Engine) error {
+		if got := e.nextOffset(); got != (Tip{42, 106}) {
+			t.Fatalf("first tip %v", got)
+		}
+
+		return nil
+	})
+	e := NewEngine(EngineConfig{NodeID: 20})
+	closeTestEngine(t, e)
+}
+
+func TestStartupFilterFailureDrainsBeforeServing(t *testing.T) {
+	Hooks.Reset()
+	t.Cleanup(restoreStorageHooks)
+
+	failure := errors.New("cannot reserve offsets")
+	drained := false
+
+	Hooks.StartupOffset.Add(1, func(*Engine, EngineConfig, uint64) (uint64, error) { return 0, failure })
+	Hooks.ModStart.Add(1, func(*Engine) error {
+		t.Fatal("started after reservation failed")
+		return nil
+	})
+	Hooks.Drain.Add(1, func(*Engine) { drained = true })
+
+	e, err := OpenEngine(t.Context(), EngineConfig{})
+	if e != nil || !errors.Is(err, failure) || !drained {
+		t.Fatalf("opened=%v drained=%v error=%v", e != nil, drained, err)
+	}
+}
+
 func TestGetEffectHook(t *testing.T) {
 	defer restoreStorageHooks()
 
@@ -61,7 +109,7 @@ func TestGetEffectHook(t *testing.T) {
 
 	var e *Engine
 
-	Hooks.GetEffect.Add(10, func(engine *Engine, address string, tip Tip, current *pb.Effect) *pb.Effect {
+	provideTestEffects(10, func(engine *Engine, address string, tip Tip, current *pb.Effect) *pb.Effect {
 		if engine != e || address != key {
 			t.Fatalf("unexpected request %p %q %v", engine, address, current)
 		}
@@ -82,13 +130,13 @@ func TestGetEffectHook(t *testing.T) {
 	e = NewEngine(EngineConfig{})
 	defer closeTestEngine(t, e)
 
-	var pins []Tip
+	var staged []Tip
 
 	tip := Tip{7, 1}
-	if _, err := e.getEffectWithPins(key, tip, &pins); err != nil || len(pins) != 1 || pins[0] != tip {
-		t.Fatalf("standalone acquisition: %v pins=%v", err, pins)
+	if _, err := e.getEffectForWalk(key, tip, &staged); err != nil || len(staged) != 1 || staged[0] != tip {
+		t.Fatalf("standalone acquisition: %v staged=%v", err, staged)
 	}
-	defer e.effectCache.Decref(tip)
+	defer e.effectCache.discardStaged(tip)
 
 	if _, err := e.getEffect(key, tip); err != nil || calls[tip] != 2 {
 		t.Fatalf("cache hit: %v calls=%v", err, calls)
@@ -97,240 +145,34 @@ func TestGetEffectHook(t *testing.T) {
 	e.broadcaster = &mockBroadcaster{}
 
 	root := Tip{7, 2}
-	if _, err := e.frontierRoot(key, root, nil); err != nil || calls[root] != 1 {
+	if _, err := e.stageFrontierRoot(key, root, Hooks.ApplyGetEffects(e, key, false, root)[root], nil); err != nil || calls[root] != 1 {
 		t.Fatalf("frontier fallback: %v calls=%v", err, calls)
 	}
 
 	ancestor := Tip{7, 3}
-	if _, err := e.fetchFrontierAncestry(key, ancestor, nil, nil); err != nil || calls[ancestor] != 1 || e.effectCache.GetVertex(ancestor) == nil {
+	if _, err := e.getEffectForWalk(key, ancestor, &staged); err != nil || calls[ancestor] != 1 || e.effectCache.vertex(ancestor) == nil {
 		t.Fatalf("ancestry fallback: %v calls=%v", err, calls)
 	}
 }
 
-func TestGetEffectColdGraphComposes(t *testing.T) {
-	var observed *pb.Effect
+var RegisterTestGraphstore func()
 
-	Hooks.GetEffect.Add(30, func(_ *Engine, _ string, _ Tip, current *pb.Effect) *pb.Effect {
-		observed = current
-
+func provideTestEffects(priority int, lookup func(*Engine, string, Tip, *pb.Effect) *pb.Effect) {
+	Hooks.GetEffects.Add(priority, func(e *Engine, key string, _ bool, current Effects, tips ...Tip) Effects {
+		for _, id := range tips {
+			if eff := lookup(e, key, id, current[id]); eff != nil {
+				current[id] = eff
+			}
+		}
 		return current
 	})
-	t.Cleanup(restoreStorageHooks)
-	e := durableTestEngine(t, t.TempDir())
-	stopMemoryGovernorForTest(e)
-	durableSet(t, e, "k", "v")
-
-	key := logicalAddress("k")
-	tip := e.index.ContainsInternal(key).Tips()[0]
-	coldTestKey(t, e, "k")
-
-	if e.effectCache.GetVertex(tip) != nil {
-		t.Fatal("expected cold tip")
-	}
-
-	if eff, err := e.getEffect(key, tip); err != nil || eff == nil || observed != eff {
-		t.Fatalf("disk lookup: %v %v", eff, err)
-	}
 }
 
 func restoreStorageHooks() {
 	Hooks.Reset()
-	RegisterVertexPool()
-	RegisterGraphstore()
+	RegisterTestGraphstore()
 	RegisterPeerAcquisition()
 	RegisterTestPolicy()
-}
-
-func TestGraphstoreHydratesHistoryWithoutPublication(t *testing.T) {
-	t.Cleanup(restoreStorageHooks)
-	e := durableTestEngine(t, t.TempDir())
-	stopMemoryGovernorForTest(e)
-
-	key := logicalAddress("k")
-
-	durableSet(t, e, "k", "first")
-	first := e.index.ContainsInternal(key).Tips()[0]
-	durableSet(t, e, "k", "second")
-	last := e.index.ContainsInternal(key).Tips()[0]
-	coldTestKey(t, e, "k")
-
-	seen := make(map[Tip]int)
-
-	Hooks.HydrateEffect.Add(10, func(engine *Engine, id Tip, eff *pb.Effect, root bool, keys ...string) {
-		if engine != e || len(keys) != 1 || keys[0] != key || eff == nil {
-			t.Errorf("unexpected hydration: %v %v", id, keys)
-		}
-
-		seen[id]++
-	})
-
-	fail := func(*Engine, Tip, *pb.Effect) { t.Error("recovery announced new history") }
-	Hooks.OnLocalMint.Add(10, fail)
-	Hooks.OnLocalEffect.Add(10, fail)
-	Hooks.OnStorageFrontier.Add(10, func(*Engine, string, bool) { t.Error("recovery changed a frontier") })
-
-	before := e.DiskReads()
-	if got := Hooks.ApplyGetEffect(e, key, last); got == nil || string(got.GetData().GetRaw()) != "second" {
-		t.Fatalf("requested effect = %v", got)
-	}
-
-	if seen[first] != 1 || seen[last] != 1 || e.DiskReads() != before+1 {
-		t.Fatalf("hydrated %v, disk reads %d", seen, e.DiskReads()-before)
-	}
-
-	if got := Hooks.ApplyGetEffect(e, key, first); got == nil || string(got.GetData().GetRaw()) != "first" || e.DiskReads() != before+1 {
-		t.Fatalf("sibling history not retained: %v", got)
-	}
-}
-
-func TestHydrateEffectBindOwnershipAndRoot(t *testing.T) {
-	e := NewEngine(EngineConfig{})
-	defer closeTestEngine(t, e)
-
-	a, b, c := logicalAddress("a"), logicalAddress("b"), logicalAddress("c")
-	id := Tip{7, 42}
-
-	bind := &pb.TransactionalBindEffect{}
-	for i, key := range []string{a, b, c} {
-		bind.Keys = append(bind.Keys, &pb.TransactionalBindEffect_KeyBind{Key: []byte(key), NewTip: toPbRef(Tip{7, uint64(i + 1)})})
-	}
-
-	eff := &pb.Effect{Kind: &pb.Effect_TxnBind{TxnBind: bind}}
-	Hooks.RunHydrateEffect(e, id, eff, true, a, b)
-
-	if !e.effectCache.OwnsCreation(a, id) || !e.effectCache.OwnsCreation(b, id) || e.effectCache.OwnsCreation(c, id) {
-		t.Fatal("hydration must acquire only the supplied keys")
-	}
-
-	Hooks.RunHydrateEffect(e, id, eff, false, c)
-
-	if !e.effectCache.OwnsCreation(c, id) {
-		t.Fatal("missing third ownership")
-	}
-
-	for _, key := range []string{a, b, c} {
-		visited := false
-
-		e.effectCache.VisitAncestryInternal(key, id, func(_ Tip, _ *pb.Effect, root bool) bool {
-			visited = true
-
-			if root != (key != c) {
-				t.Errorf("root for %q = %v", key, root)
-			}
-
-			return false
-		})
-
-		if !visited {
-			t.Fatal("no hydrated bind")
-		}
-	}
-}
-
-func TestHydrationCacheFailureDoesNotVetoAcquisition(t *testing.T) {
-	t.Cleanup(restoreStorageHooks)
-	e := durableTestEngine(t, t.TempDir())
-	stopMemoryGovernorForTest(e)
-
-	key := logicalAddress("k")
-
-	durableSet(t, e, "k", "requested")
-	requested := e.index.ContainsInternal(key).Tips()[0]
-	coldTestKey(t, e, "k")
-
-	// The snapshot decodes successfully but the pool cannot pin its missing proof.
-	rejected := Tip{7, 42}
-	snapshot := &pb.Effect{IKey: []byte(key), Key: []byte("k"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
-		Evidence: &pb.BindEvidence{Deps: []*pb.EffectRef{{NodeId: 7, Offset: 41}}},
-	}}}
-
-	body, err := MarshalEffect(snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	data, err := MarshalEffect(residentScalarSet("k", "requested"))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	done, err := e.tier.store.UpdateKey(e.tier.storageAddress(key), true, func(_ string, tips []Tip, _ bool) (*graphstore.Update, error) {
-		return &graphstore.Update{Tips: tips, Replace: true, WriteRecords: func(emit func(graphstore.Record) error, _ graphstore.SharedEmitter) error {
-			if err := emit(graphstore.Record{ID: rejected, Data: body}); err != nil {
-				return err
-			}
-
-			return emit(graphstore.Record{ID: requested, Data: data})
-		}}, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := done.Wait(); err != nil {
-		t.Fatal(err)
-	}
-
-	seen := map[Tip]int{}
-
-	Hooks.HydrateEffect.Add(10, func(_ *Engine, id Tip, _ *pb.Effect, _ bool, _ ...string) { seen[id]++ })
-
-	before := e.StorageStats().ReadFailures
-
-	got := Hooks.ApplyGetEffect(e, key, requested)
-	if string(got.GetData().GetRaw()) != "requested" || seen[rejected] != 1 || seen[requested] != 1 {
-		t.Fatalf("got %v, later observer saw %v", got, seen)
-	}
-
-	if _, ok := e.effectCache.Get(rejected); ok {
-		t.Fatal("pool accepted snapshot without its proof")
-	}
-
-	if _, ok := e.effectCache.Get(requested); !ok {
-		t.Fatal("pool did not receive subsequent record")
-	}
-
-	if !e.index.LoadDataInternal(key).cold.Load() {
-		t.Fatal("partial cache marked resident")
-	}
-
-	if got := Hooks.ApplyGetEffect(e, key, rejected); got.GetSnapshot() == nil {
-		t.Fatal("could not retrieve the uncached snapshot again")
-	}
-
-	if e.StorageStats().ReadFailures != before {
-		t.Fatal("cache rejection counted as disk failure")
-	}
-}
-
-func TestGraphstoreWithoutHydrationConsumers(t *testing.T) {
-	dir := t.TempDir()
-	writer := durableTestEngine(t, dir)
-	durableSet(t, writer, "k", "disk")
-
-	key := logicalAddress("k")
-	tip := writer.index.ContainsInternal(key).Tips()[0]
-	closeTestEngine(t, writer)
-
-	Hooks.Reset()
-	t.Cleanup(restoreStorageHooks)
-	RegisterGraphstore()
-
-	reader := durableTestEngine(t, dir)
-	stopMemoryGovernorForTest(reader)
-
-	// A provider must be able to answer again without anybody retaining
-	// the result of the first acquisition.
-	for range 2 {
-		got := Hooks.ApplyGetEffect(reader, key, tip)
-		if string(got.GetData().GetRaw()) != "disk" {
-			t.Fatalf("disk lookup without consumers returned %v", got)
-		}
-	}
-
-	if _, ok := reader.effectCache.Get(tip); ok {
-		t.Fatal("graphstore populated an unregistered pool")
-	}
 }
 
 func TestGetEffectPeerComposition(t *testing.T) {
@@ -354,7 +196,7 @@ func TestGetEffectPeerComposition(t *testing.T) {
 
 	var seen []*pb.Effect
 
-	Hooks.GetEffect.Add(15, func(_ *Engine, _ string, _ Tip, current *pb.Effect) *pb.Effect {
+	provideTestEffects(15, func(_ *Engine, _ string, _ Tip, current *pb.Effect) *pb.Effect {
 		seen = append(seen, current)
 
 		return replacement
@@ -366,8 +208,11 @@ func TestGetEffectPeerComposition(t *testing.T) {
 	e.broadcaster = peer
 	defer func() { e.broadcaster = nil }()
 
+	var staged []Tip
+	defer func() { e.effectCache.discardBatch(staged) }()
+
 	for _, id := range []Tip{tip, tip, {7, 2}} {
-		if got, err := e.getEffect(key, id); err != nil || got != replacement {
+		if got, err := e.getEffectForWalk(key, id, &staged); err != nil || got != replacement {
 			t.Fatalf("filter result %p, err %v", got, err)
 		}
 	}
@@ -386,13 +231,249 @@ func TestMissingRequiredEffectIsNotAnAncestryBoundary(t *testing.T) {
 		t.Fatalf("required effect: got %v, %v", eff, err)
 	}
 
-	if eff, err := e.frontierRoot(key, tip, nil); eff != nil || !errors.Is(err, ErrEffectNotFound) {
+	if eff, err := e.stageFrontierRoot(key, tip, Hooks.ApplyGetEffects(e, key, false, tip)[tip], nil); eff != nil || !errors.Is(err, ErrEffectNotFound) {
 		t.Fatalf("required frontier: got %v, %v", eff, err)
 	}
 
 	// No provider supplied the record and no holder confirmed a boundary.
-	_, complete, err := e.closeIngestedFrontier(key, []Tip{tip}, make(map[Tip]error))
+	_, complete, err := e.closeIngestedFrontier(key, []Tip{tip})
 	if complete || !errors.Is(err, ErrEffectNotFound) {
 		t.Fatalf("missing root: complete=%v err=%v", complete, err)
 	}
+}
+
+func TestStorageHookAddressesAndIndependentDAGLifetime(t *testing.T) {
+	t.Cleanup(restoreStorageHooks)
+
+	e := newEngineBase()
+	defer closeTestEngine(t, e)
+
+	a, b := logicalAddress("a"), logicalAddress("b")
+	tip := Tip{1, 5}
+	eff := &pb.Effect{Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{Keys: []*pb.TransactionalBindEffect_KeyBind{{Key: []byte(a)}, {Key: []byte(b)}}}}}
+	stored, reclaimed := map[string]int{}, map[string]int{}
+
+	Hooks.StoreEffects.Add(15, func(_ *Engine, key string, records ...EffectRecord) { stored[key] += len(records) })
+	Hooks.ReclaimEffects.Add(15, func(engine *Engine, key string, tips ...Tip) {
+		if engine != e || len(tips) != 1 || tips[0] != tip {
+			t.Fatal("changed reclaimed identity")
+		}
+		reclaimed[key]++
+	})
+	if err := e.effectCache.Put(tip, eff); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(stored) != 0 {
+		t.Fatalf("store addresses %v", stored)
+	}
+
+	v := e.effectCache.vertex(tip)
+	if v.Effect() != eff {
+		t.Fatal("eviction invalidated the active DAG")
+	}
+
+	e.effectCache.detach(a, tip)
+
+	if reclaimed[a] != 1 || reclaimed[b] != 0 || e.effectCache.vertex(tip) == nil {
+		t.Fatal("retiring a projection must leave the other projection live")
+	}
+
+	e.effectCache.detach(b, tip)
+
+	if len(reclaimed) != 2 || reclaimed[a] != 1 || reclaimed[b] != 1 {
+		t.Fatalf("reclaim addresses %v", reclaimed)
+	}
+
+	if v.Effect() != eff || e.effectCache.vertex(tip) != nil {
+		t.Fatal("reader and active history have different lifetimes")
+	}
+}
+
+func TestReadOnlyDiscoveryWithoutStorageRetention(t *testing.T) {
+	Hooks.Reset()
+	t.Cleanup(restoreStorageHooks)
+
+	e := newEngineBase()
+	defer closeTestEngine(t, e)
+
+	key, tip := logicalAddress("k"), Tip{1, 8}
+	eff := residentCutEffect(tip)
+
+	provideTestEffects(1, func(_ *Engine, _ string, id Tip, current *pb.Effect) *pb.Effect {
+		if id == tip {
+			return eff
+		}
+
+		return current
+	})
+
+	d := newDag(e, key, "")
+	if err := d.ingest([]Tip{tip}); err != nil {
+		t.Fatal(err)
+	}
+
+	if e.effectCache.EntryCount() != 0 {
+		t.Fatal("read-only discovery leaked a record")
+	}
+
+	if d.nodes[tip].Effect() != eff {
+		t.Fatal("prepared DAG lost effect after discovery")
+	}
+}
+
+func TestAncestryUsesProvidersWithoutAdmittingRecords(t *testing.T) {
+	Hooks.Reset()
+	t.Cleanup(restoreStorageHooks)
+
+	e := newEngineBase()
+	defer closeTestEngine(t, e)
+
+	key := logicalAddress("k")
+	tip, parent := Tip{7, 2}, Tip{7, 1}
+	records := map[Tip]*pb.Effect{tip: cutEffect(tip, parent), parent: cutEffect(parent)}
+
+	for _, priority := range []int{1, 25} {
+		provideTestEffects(priority, func(engine *Engine, address string, id Tip, current *pb.Effect) *pb.Effect {
+			if engine != e || address != key {
+				t.Fatal("filter lost the lookup identity")
+			}
+
+			if priority == 1 && id == tip || priority == 25 && id == parent {
+				return records[id]
+			}
+
+			return current
+		})
+	}
+
+	var visits int
+
+	e.effectCache.VisitAncestryInternal(key, tip, func(id Tip, eff *pb.Effect, root bool) bool {
+		if eff == nil || eff != records[id] || root || e.effectCache.Contains(id) {
+			t.Fatalf("unexpected ancestry result for %v", id)
+		}
+
+		visits++
+
+		return true
+	})
+
+	if visits != 2 || e.effectCache.EntryCount() != 0 {
+		t.Fatalf("visited %d records, graph contains %d", visits, e.effectCache.EntryCount())
+	}
+}
+
+func TestStartupOffsetCrossesClockBoundary(t *testing.T) {
+	Hooks.Reset()
+	t.Cleanup(restoreStorageHooks)
+
+	const boundary = 1 << 46
+
+	Hooks.StartupOffset.Add(1, func(*Engine, EngineConfig, uint64) (uint64, error) {
+		return boundary - 1, nil
+	})
+
+	e := NewEngine(EngineConfig{NodeID: 73})
+	defer closeTestEngine(t, e)
+
+	for seq := uint64(boundary); seq <= boundary+2; seq++ {
+		tip := e.nextOffset()
+		if tip != (Tip{73, seq}) {
+			t.Fatalf("minted %v, want sequence %d", tip, seq)
+		}
+
+		if got := e.newTransactionSnapshot().at.Epoch; got != sampleEpoch(seq) {
+			t.Fatalf("clock epoch %d after minting %v", got, tip)
+		}
+	}
+}
+
+func TestStartupWithoutStorage(t *testing.T) {
+	Hooks.Reset()
+	t.Cleanup(restoreStorageHooks)
+
+	e, err := OpenEngine(t.Context(), EngineConfig{DataDir: t.TempDir(), NodeID: 73})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestEngine(t, e)
+
+	if e.nextOffset() != (Tip{73, 1}) {
+		t.Fatal("unexpected storage or identity without providers")
+	}
+}
+
+func TestIncomingFetchComposesWithoutForwarding(t *testing.T) {
+	t.Cleanup(restoreStorageHooks)
+
+	e := newTestEngine(&cutBroadcaster{load: func(id Tip) ([]byte, error) {
+		t.Errorf("forwarded peer request for %v", id)
+
+		return nil, ErrEffectNotFound
+	}})
+	defer closeTestEngine(t, e)
+
+	key, tip := logicalAddress("k"), Tip{7, 42}
+	want := cutEffect(tip)
+
+	provideTestEffects(30, func(engine *Engine, address string, id Tip, current *pb.Effect) *pb.Effect {
+		if engine == e && address == key && id == tip {
+			return want
+		}
+
+		return current
+	})
+
+	var got *pb.Effect
+
+	e.effectCache.ServeFrontierInternal(key, []Tip{tip}, nil, func(_ Tip, record *pb.Effect, _ bool) bool {
+		got = record
+
+		return false
+	})
+
+	if got != want || e.effectCache.Contains(tip) {
+		t.Fatal("later provider should answer without changing the DAG")
+	}
+}
+
+// residentEffect inspects a fixture without invoking storage or peer hooks.
+func (p *History) residentEffect(t Tip) (*pb.Effect, bool) {
+	eff := p.seed(t)
+
+	return eff, eff != nil
+}
+
+// retainTestRecords models storage that outlives a completed discovery.
+// The engine fixture deliberately has no built-in cache.
+func retainTestRecords(t *testing.T, engine *Engine) {
+	t.Helper()
+	t.Cleanup(restoreStorageHooks)
+
+	var records sync.Map
+
+	Hooks.StoreEffects.Add(0, func(e *Engine, _ string, batch ...EffectRecord) {
+		if e == engine {
+			for _, r := range batch {
+				records.Store(r.Tip, r.Effect)
+			}
+		}
+	})
+	Hooks.ReclaimEffects.Add(0, func(e *Engine, _ string, tips ...Tip) {
+		if e == engine {
+			for _, id := range tips {
+				records.Delete(id)
+			}
+		}
+	})
+	provideTestEffects(0, func(e *Engine, _ string, id Tip, current *pb.Effect) *pb.Effect {
+		if e == engine && current == nil {
+			if v, ok := records.Load(id); ok {
+				return v.(*pb.Effect)
+			}
+		}
+
+		return current
+	})
 }

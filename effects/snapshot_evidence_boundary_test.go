@@ -226,12 +226,12 @@ func TestBindEvidence_ReclaimedPredecessorDoesNotBreakBatch(t *testing.T) {
 
 	e.reclaimUnreferenced()
 
-	if _, ok := e.effectCache.Get(snapshots[0]); ok {
+	if _, ok := e.effectCache.residentEffect(snapshots[0]); ok {
 		t.Fatal("oldest predecessor was not reclaimed")
 	}
 
 	for _, tip := range snapshots[1:] {
-		if _, ok := e.effectCache.Get(tip); !ok {
+		if _, ok := e.effectCache.residentEffect(tip); !ok {
 			t.Fatalf("required snapshot was reclaimed: %v", tip)
 		}
 	}
@@ -433,11 +433,11 @@ func TestBindEvidenceRetiredProjection(t *testing.T) {
 		f.compact(t)
 
 		e := f.engine
-		if e.effectCache.OwnsCreation(logicalAddress("el-4"), f.shared) {
+		if e.effectCache.containsProjection(logicalAddress("el-4"), f.shared) {
 			t.Fatal("projection still owned")
 		}
 
-		if _, ok := e.effectCache.Get(f.data4); ok {
+		if _, ok := e.effectCache.residentEffect(f.data4); ok {
 			t.Fatal("folded payload still resident")
 		}
 
@@ -450,7 +450,7 @@ func TestBindEvidenceRetiredProjection(t *testing.T) {
 		for _, redeliver := range []bool{false, true} {
 			if redeliver {
 				// Acquiring the shared envelope again must leave the retired projection unowned.
-				bind, ok := e.effectCache.Get(f.shared)
+				bind, ok := e.effectCache.residentEffect(f.shared)
 				if !ok {
 					t.Fatal("shared bind missing")
 				}
@@ -459,7 +459,7 @@ func TestBindEvidenceRetiredProjection(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				if e.effectCache.OwnsCreation(logicalAddress("el-4"), f.shared) {
+				if e.effectCache.containsProjection(logicalAddress("el-4"), f.shared) {
 					t.Fatal("redelivery restored a retired projection")
 				}
 			}

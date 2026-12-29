@@ -610,7 +610,7 @@ func TestDiscoverMembersUnreadableBranchErrorsInsteadOfForkChoice(t *testing.T) 
 	})}
 
 	_, err = cs.DiscoverMembers(context.Background(), "__swytch:members")
-	if !errors.Is(err, effects.ErrCDNBlobMissing) {
+	if !errors.Is(err, errCDNBlobMissing) {
 		t.Fatalf("discover members over a jointly unreadable frontier: got err=%v, want an ErrCDNBlobMissing-wrapped error", err)
 	}
 }

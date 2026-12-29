@@ -26,17 +26,26 @@ package effects
 import (
 	"fmt"
 	"iter"
+	"slices"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/modules/vertexpool"
 	"google.golang.org/protobuf/proto"
 )
 
+// Snapshots supplied before wire normalization may only have a logical key.
+func snapshotAddress(eff *pb.Effect) string {
+	if key := eff.GetIKey(); len(key) > 0 {
+		return string(key)
+	}
+	return logicalAddress(string(eff.GetKey()))
+}
+
 // proofRecords reads explicit ownership edges only. Value ancestry is neither
 // fetched nor interpreted here; the snapshot already owns these vertices.
-func (p *VertexPool) proofRecords(eff *pb.Effect) (map[Tip]*pb.Effect, error) {
+func (p *History) proofRecords(eff *pb.Effect) (map[Tip]*pb.Effect, error) {
 	records := make(map[Tip]*pb.Effect)
 
+	key := snapshotAddress(eff)
 	queue := uniqueEvidence(eff)
 	for len(queue) != 0 {
 		tip := queue[len(queue)-1]
@@ -46,9 +55,9 @@ func (p *VertexPool) proofRecords(eff *pb.Effect) (map[Tip]*pb.Effect, error) {
 			continue
 		}
 
-		proof, ok := p.Get(tip)
-		if !ok {
-			return nil, fmt.Errorf("snapshot evidence %v: %w", tip, errEffectNotResident)
+		proof := p.GetEffect(key, tip)
+		if proof == nil {
+			return nil, fmt.Errorf("snapshot evidence %v: %w", tip, ErrEffectNotFound)
 		}
 
 		records[tip] = proof
@@ -66,7 +75,7 @@ func settledSnapshotVerdicts(owner Tip, snap *pb.SnapshotEffect) iter.Seq2[strin
 
 		for txn, outcome := range snap.GetTxnVerdicts() {
 			if outcome == pb.Verdict_WON || outcome == pb.Verdict_LOST {
-				if !yield(txn, verdictEntry{verdict: outcome, snapshotTip: owner, proven: true, settled: true}) {
+				if !yield(txn, verdictEntry{verdict: outcome, snapshotTip: owner, outstanding: snap.GetOutstandingSubscribers(), proven: true, settled: true}) {
 					return
 				}
 			}
@@ -136,11 +145,6 @@ func (e *Engine) proofVerdicts(owner Tip, eff *pb.Effect) (verdictMap, error) {
 		return verdicts, nil
 	}
 
-	if !e.effectCache.Incref(owner) {
-		return nil, fmt.Errorf("proof owner %v: %w", owner, errEffectNotResident)
-	}
-	defer e.effectCache.Decref(owner)
-
 	records, err := e.effectCache.proofRecords(eff)
 	if err != nil {
 		return nil, err
@@ -179,7 +183,7 @@ func (e *Engine) proofVerdicts(owner Tip, eff *pb.Effect) (verdictMap, error) {
 			verdict = pb.Verdict_LOST
 		}
 
-		verdicts[record.GetTxnId()] = verdictEntry{verdict: verdict, snapshotTip: owner, proven: true}
+		verdicts[record.GetTxnId()] = verdictEntry{verdict: verdict, snapshotTip: owner, outstanding: snap.GetOutstandingSubscribers(), proven: true}
 	}
 
 	return verdicts, nil
@@ -208,24 +212,42 @@ func (e *Engine) harvestProofVerdicts(tip Tip, eff *pb.Effect, verdicts verdictM
 	return nil
 }
 
-func uniqueEvidence(eff *pb.Effect) []Tip { return vertexpool.UniqueEvidence(eff) }
+func uniqueEvidence(eff *pb.Effect) []Tip {
+	proof := eff.GetSnapshot().GetEvidence()
+
+	refs := slices.Concat(proof.GetBinds(), proof.GetDeps())
+	if len(refs) == 0 {
+		return nil
+	}
+
+	seen := make(map[Tip]bool, len(refs))
+
+	tips := make([]Tip, 0, len(refs))
+	for _, ref := range refs {
+		tip := Tip{ref.GetNodeId(), ref.GetOffset()}
+		if !seen[tip] {
+			seen[tip] = true
+			tips = append(tips, tip)
+		}
+	}
+
+	return tips
+}
 
 // MarshalEffect preserves proof references on recovered snapshots. New verdicts
 // never generate proof graphs. Each recovered record precedes its owner and
 // shared nested proofs appear once.
-func (p *VertexPool) MarshalEffect(eff *pb.Effect) ([]byte, error) {
+func (p *History) MarshalEffect(eff *pb.Effect) ([]byte, error) {
 	if eff.GetSnapshot().GetEvidence() == nil || len(eff.GetEvidencePackage()) != 0 {
 		return MarshalEffect(eff)
 	}
 
 	if p == nil {
-		return nil, fmt.Errorf("cannot package snapshot evidence without a vertex pool")
+		return nil, fmt.Errorf("cannot package snapshot evidence without history")
 	}
 
+	key := snapshotAddress(eff)
 	seen := make(map[Tip]uint8)
-
-	var pins []Tip
-	defer func() { p.ReleaseEvidence(pins) }()
 
 	var (
 		records []*pb.EvidenceRecord
@@ -241,14 +263,13 @@ func (p *VertexPool) MarshalEffect(eff *pb.Effect) ([]byte, error) {
 			return fmt.Errorf("cyclic snapshot evidence at %v", tip)
 		}
 
-		if !p.Incref(tip) {
-			return fmt.Errorf("snapshot evidence %v is not resident", tip)
+		proof := p.localEffect(key, tip)
+		if proof == nil {
+			return fmt.Errorf("snapshot evidence %v: %w", tip, ErrEffectNotFound)
 		}
 
-		pins = append(pins, tip)
 		seen[tip] = 1
 
-		proof, _ := p.Get(tip)
 		for _, dep := range uniqueEvidence(proof) {
 			if err := visit(dep); err != nil {
 				return err
@@ -277,43 +298,76 @@ func (p *VertexPool) MarshalEffect(eff *pb.Effect) ([]byte, error) {
 	return MarshalEffect(wire)
 }
 
-func (p *VertexPool) installEvidencePackage(owner Tip, eff *pb.Effect) (*pb.Effect, func(), error) {
-	var pins []Tip
+// Decode into the owner's private graph. No partially validated package
+// becomes visible to a concurrent importer, even on a failed transfer.
+func (p *History) resolveProof(owner Tip, v *vertex) error {
+	records := make(map[Tip]*pb.Effect)
 
-	release := func() { p.ReleaseEvidence(pins) }
-
-	for _, record := range eff.GetEvidencePackage() {
-		tip := r(record.GetRef())
-		if tip == (Tip{}) || tip == owner {
-			release()
-
-			return nil, nil, fmt.Errorf("invalid evidence identity %v for %v", tip, owner)
+	for _, record := range v.eff.GetEvidencePackage() {
+		id := r(record.GetRef())
+		if id == (Tip{}) || id == owner || records[id] != nil {
+			return fmt.Errorf("invalid evidence identity %v for %v", id, owner)
 		}
 
-		proof := &pb.Effect{}
-		if err := UnmarshalEffect(record.GetEffectData(), proof); err != nil {
-			release()
-
-			return nil, nil, err
+		member := new(pb.Effect)
+		if err := UnmarshalEffect(record.GetEffectData(), member); err != nil {
+			return err
 		}
 
-		if len(proof.GetEvidencePackage()) != 0 {
-			release()
-
-			return nil, nil, fmt.Errorf("nested evidence packages must be flattened")
+		if len(member.GetEvidencePackage()) > 0 {
+			return fmt.Errorf("nested evidence packages must be flattened")
 		}
 
-		if err := p.putWithPin(tip, proof, false, nil, true); err != nil {
-			release()
-
-			return nil, nil, err
-		}
-
-		pins = append(pins, tip)
+		records[id] = member
 	}
 
-	clean := proto.Clone(eff).(*pb.Effect)
-	clean.EvidencePackage = nil
+	// Retain the immutable wire package with the owner. An asynchronous
+	// observer can serialize it after the active projection has gone away.
+	visiting := make(map[Tip]bool)
+	v.proof = make(map[Tip]*pb.Effect)
 
-	return clean, release, nil
+	var visit func(Tip) error
+
+	visit = func(id Tip) error {
+		if id == owner || id == (Tip{}) || visiting[id] {
+			return fmt.Errorf("invalid snapshot evidence %v for %v", id, owner)
+		}
+
+		if v.proof[id] != nil {
+			return nil
+		}
+
+		member := records[id]
+		if member == nil {
+			// Validate the proof against this package or an existing DAG
+			// member. Acquiring history here would re-enter the provider
+			// that is still installing this very package.
+			member = p.seed(id)
+		}
+
+		if member == nil {
+			return fmt.Errorf("snapshot %v: evidence %v is missing", owner, id)
+		}
+
+		visiting[id] = true
+
+		for _, dep := range uniqueEvidence(member) {
+			if err := visit(dep); err != nil {
+				return err
+			}
+		}
+
+		delete(visiting, id)
+		v.proof[id] = member
+		v.size += member.EstimatedResidentBytes()
+
+		return nil
+	}
+	for _, id := range uniqueEvidence(v.eff) {
+		if err := visit(id); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

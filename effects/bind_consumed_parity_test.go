@@ -124,7 +124,7 @@ func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 					continue
 				}
 
-				if d, ok := e.effectCache.Get(r(kb.GetNewTip())); ok {
+				if d, ok := e.effectCache.residentEffect(r(kb.GetNewTip())); ok {
 					dataEff = d
 				}
 			}

@@ -12,6 +12,7 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/keytrie"
+	"github.com/swytchdb/engine/modules/graphstore"
 )
 
 func resetHooks(t *testing.T) {
@@ -19,8 +20,7 @@ func resetHooks(t *testing.T) {
 	effects.Hooks.Reset()
 	t.Cleanup(func() {
 		effects.Hooks.Reset()
-		effects.RegisterVertexPool()
-		effects.RegisterGraphstore()
+		graphstore.Register()
 		effects.RegisterPeerAcquisition()
 		Register()
 	})
@@ -53,7 +53,7 @@ func TestCloudHooks(t *testing.T) {
 	cs := &CloudSync{pending: map[effects.Tip]pendingUpload{tip: {effect: want}}}
 
 	get := func(e *effects.Engine) *pb.Effect {
-		return effects.Hooks.ApplyGetEffect(e, key, tip)
+		return effects.Hooks.ApplyGetEffects(e, key, false, tip)[tip]
 	}
 	if get(a) != nil {
 		t.Fatal("empty registry supplied an effect")
@@ -70,8 +70,11 @@ func TestCloudHooks(t *testing.T) {
 
 	earlier := &pb.Effect{}
 
-	effects.Hooks.GetEffect.Add(1, func(*effects.Engine, string, effects.Tip, *pb.Effect) *pb.Effect {
-		return earlier
+	effects.Hooks.GetEffects.Add(1, func(_ *effects.Engine, _ string, _ bool, current effects.Effects, tips ...effects.Tip) effects.Effects {
+		for _, tip := range tips {
+			current[tip] = earlier
+		}
+		return current
 	})
 
 	if get(a) != earlier {
@@ -107,15 +110,15 @@ func TestCloudMissLeavesNextProviderTheRequest(t *testing.T) {
 			key, tip := keytrie.InternalKey("books", "title"), effects.Tip{7, 42}
 			want := &pb.Effect{Key: []byte(key)}
 
-			effects.Hooks.GetEffect.Add(30, func(_ *effects.Engine, k string, id effects.Tip, current *pb.Effect) *pb.Effect {
-				if k != key || id != tip || current != nil {
-					t.Fatalf("fallback got %q, %v, %v", k, id, current)
+			effects.Hooks.GetEffects.Add(30, func(_ *effects.Engine, k string, _ bool, current effects.Effects, tips ...effects.Tip) effects.Effects {
+				if k != key || len(tips) != 1 || tips[0] != tip || current[tip] != nil {
+					t.Fatalf("fallback got %q, %v, %v", k, tips, current)
 				}
-
-				return want
+				current[tip] = want
+				return current
 			})
 
-			if got := effects.Hooks.ApplyGetEffect(nil, key, tip); got != want || requests != 1 {
+			if got := effects.Hooks.ApplyGetEffects(nil, key, false, tip)[tip]; got != want || requests != 1 {
 				t.Fatalf("got %v after %d requests", got, requests)
 			}
 		})
@@ -183,7 +186,7 @@ func TestCloudEngineLifecycle(t *testing.T) {
 		t.Fatal("publication did not reach both the hook and embedder")
 	}
 
-	if got := effects.Hooks.ApplyGetEffect(e, "books", published); got != cs.pending[published].effect {
+	if got := effects.Hooks.ApplyGetEffects(e, "books", false, published)[published]; got != cs.pending[published].effect {
 		t.Fatal("hook did not serve pending publication")
 	}
 
@@ -212,7 +215,9 @@ func TestCloudFailedOpenDrains(t *testing.T) {
 		return cfg, nil
 	})
 
-	_, err := effects.OpenEngine(t.Context(), effects.EngineConfig{ForceStart: true, Modules: []any{Config{ConnectionSecret: "test-secret"}}})
+	effects.Hooks.ModStart.Add(1, func(*effects.Engine) error { return context.Canceled })
+
+	_, err := effects.OpenEngine(t.Context(), effects.EngineConfig{Modules: []any{Config{ConnectionSecret: "test-secret"}}})
 	if err == nil || cs == nil || ForEngine(cs.engine) != nil || cs.ctx.Err() == nil {
 		t.Fatalf("failed startup left module active: %v", err)
 	}
@@ -249,8 +254,8 @@ func TestGraphstoreBeforeCloud(t *testing.T) {
 	}
 	defer closeTestEngine(t, e)
 
-	if _, ok := e.EffectCache().Get(id); ok || id == (effects.Tip{}) {
-		t.Fatal("expected a cold effect")
+	if !e.EffectCache().Contains(id) || id == (effects.Tip{}) {
+		t.Fatal("missing recovered effect")
 	}
 
 	requests := 0
@@ -263,12 +268,12 @@ func TestGraphstoreBeforeCloud(t *testing.T) {
 
 	key := keytrie.LogicalAddress("books")
 
-	got := effects.Hooks.ApplyGetEffect(e, key, id)
+	got := effects.Hooks.ApplyGetEffects(e, key, false, id)[id]
 	if string(got.GetData().GetRaw()) != "local" || requests != 0 || len(cs.pending) != 0 {
 		t.Fatalf("disk hit: got %v, cloud requests %d, uploads %d", got, requests, len(cs.pending))
 	}
 
-	if got = effects.Hooks.ApplyGetEffect(e, key, effects.Tip{99, 42}); got != nil || requests != 1 {
+	if got = effects.Hooks.ApplyGetEffects(e, key, false, effects.Tip{99, 42})[effects.Tip{99, 42}]; got != nil || requests != 1 {
 		t.Fatalf("disk miss: got %v, cloud requests %d", got, requests)
 	}
 }

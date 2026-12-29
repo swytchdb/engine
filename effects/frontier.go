@@ -22,11 +22,11 @@ var frontierClosureWalk = pprof.Labels("engine_walk", "frontier_closure")
 // Ordinary receipt can publish unresolved evidence. The returned frontier is
 // the one validated at publication, even when the arrival was a duplicate.
 func (e *Engine) installIngestedTipsWithOwnership(key string, subscribed bool, arrivals ...Tip) ([]Tip, bool, error) {
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	if subscribed {
-		op.subscribedKey = key
+		op.projectionKey = key
 	}
 
 	// A membership announcement is not a new transaction admission. Recover
@@ -40,8 +40,7 @@ func (e *Engine) installIngestedTipsWithOwnership(key string, subscribed bool, a
 			break
 		}
 
-		eff, ok := e.effectCache.Get(tip)
-		if !ok || eff.GetSubscription() == nil {
+		if e.effectCache.vertex(tip).Effect().GetSubscription() == nil {
 			op.subscriptionOnly = false
 
 			break
@@ -71,7 +70,7 @@ func (frontiers ingestedFrontiers) add(key string, arrivals ...Tip) {
 }
 
 func (e *Engine) installIngestedFrontiers(frontiers ingestedFrontiers, verdicts verdictMap) {
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	op.publishBatch(frontiers, verdicts)
@@ -80,7 +79,7 @@ func (e *Engine) installIngestedFrontiers(frontiers ingestedFrontiers, verdicts 
 // Bind responses must not report acceptance after a closure fetch failed.
 // Missing older history retains the existing reconstruction boundary rules.
 func (e *Engine) installBindFrontiers(frontiers ingestedFrontiers) error {
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	op.bindReceipt = true
@@ -155,7 +154,7 @@ func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, fai
 // actual graph work and force contention without timing-dependent goroutines.
 type closureOperation struct {
 	published        []string          // changed frontiers to reconsider once the batch is installed
-	subscribedKey    string            // durable subscription confirmed for this notification
+	projectionKey    string            // projection explicitly offered for installation
 	batchEvidence    *batchEvidence    // attribution for best-effort multi-key batches
 	evidence         *closureOperation // associated discovery without frontier publication
 	deferEvidence    bool              // finish advertised projections before resolving other evidence
@@ -164,13 +163,13 @@ type closureOperation struct {
 	evictionEpoch    uint64
 	engine           *Engine
 	bootstrap        *subscriptionHistory
-	validateArrival  func() error // bootstrap requires a reconstructible arrival before publication
-	readOnly         bool         // do not reserve vertices for frontier publication
-	bindReceipt      bool         // strict bind publication still records successful receipt; cloud does not
-	subscriptionOnly bool         // membership publication only needs its own key
-	attempted        map[Tip]error
-	pins             []Tip                       // downloaded ancestry held through publication
-	adoptions        map[string]map[Tip]struct{} // cache-only vertices pinned until their key is published
+	validateArrival  func() error               // bootstrap requires a reconstructible arrival before publication
+	readOnly         bool                       // do not reserve vertices for frontier publication
+	bindReceipt      bool                       // strict bind publication still records successful receipt; cloud does not
+	subscriptionOnly bool                       // membership publication only needs its own key
+	attempted        map[projection]error       // a miss applies only to the requested key
+	staged           []Tip                      // downloaded ancestry held through publication
+	adoptions        map[string]map[Tip]*vertex // discovered vertices awaiting publication
 	work             map[string]*closureWork
 	binds            map[Tip]bool             // binds enumerated by this operation
 	verdicts         verdictMap               // read-only outcomes supplied by the caller
@@ -181,12 +180,12 @@ type closureOperation struct {
 }
 
 func (op *closureOperation) serves(key string) bool {
-	return (op.subscribedKey != "" && key == op.subscribedKey) || op.engine.isServed([]byte(key))
+	return (op.projectionKey != "" && key == op.projectionKey) || op.engine.isServed([]byte(key))
 }
 
-func newClosureOperation(e *Engine, attempted map[Tip]error) *closureOperation {
+func newClosureOperation(e *Engine) *closureOperation {
 	op := &closureOperation{
-		engine: e, attempted: attempted, work: make(map[string]*closureWork),
+		engine: e, attempted: make(map[projection]error), work: make(map[string]*closureWork),
 		cas: e.index.InsertInternal,
 	}
 	if e.effectCache != nil {
@@ -226,12 +225,7 @@ func (op *closureOperation) resolved(txn string) bool {
 	return op.completed[txn] || op.verdicts.adjudicated(txn)
 }
 
-// A resident dependency may have arrived before we subscribed to its key.
-// Reserve it during discovery, including the interval before the frontier CAS.
-// The pool's claim-and-delete takes the same lock, so a reclaim winner is
-// reported as a miss and the ordinary ingestion fetch path can recover it.
-// A temporary pin keeps the vertex available but does not establish
-// ownership of the key's dependencies.
+// Retain the discovered vertex until the frontier CAS publishes its projection.
 func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex) (alreadyOwned, ok bool) {
 	if v == nil {
 		return false, false
@@ -241,27 +235,39 @@ func (op *closureOperation) reserveForPublication(key string, tip Tip, v *vertex
 		return false, true
 	}
 
-	owned, reserved, live := op.engine.effectCache.ReserveForPublication(key, tip, v)
-	if !reserved {
-		return owned, live
+	if op.engine.effectCache.containsProjection(key, tip) {
+		return true, true
+	}
+
+	if !v.HasAddress(key) {
+		return false, true
 	}
 
 	if op.adoptions == nil {
-		op.adoptions = make(map[string]map[Tip]struct{})
+		op.adoptions = make(map[string]map[Tip]*vertex)
 	}
 
 	if op.adoptions[key] == nil {
-		op.adoptions[key] = make(map[Tip]struct{})
+		op.adoptions[key] = make(map[Tip]*vertex)
 	}
 
-	op.adoptions[key][tip] = struct{}{}
+	op.adoptions[key][tip] = v
 
 	return false, true
 }
 
+func (op *closureOperation) attachProjection(key string, records []EffectRecord) []EffectRecord {
+	for tip, v := range op.adoptions[key] {
+		if op.engine.effectCache.attach(key, tip, v) {
+			records = append(records, EffectRecord{tip, v.Effect()})
+		}
+	}
+	return records
+}
+
 func (op *closureOperation) release() {
-	op.engine.effectCache.ReleaseEvidence(op.pins)
-	op.pins = nil
+	op.engine.effectCache.discardBatch(op.staged)
+	op.staged = nil
 	op.resetDiscovery()
 
 	for _, key := range op.published {
@@ -280,12 +286,6 @@ func (op *closureOperation) resetDiscovery() {
 	if op.evidence != nil {
 		op.evidence.release()
 		op.evidence = nil
-	}
-
-	for _, tips := range op.adoptions {
-		for tip := range tips {
-			op.engine.effectCache.Decref(tip)
-		}
 	}
 
 	clear(op.adoptions)
@@ -311,13 +311,13 @@ func (op *closureOperation) coveredReplay(key string, tip Tip) *keytrie.TipSet {
 	}
 
 	current := e.index.ContainsInternal(key)
-	if current.Len() == 0 || !p.OwnsCreation(key, tip) || !op.serves(key) {
+	if current.Len() == 0 || !p.containsProjection(key, tip) || !op.serves(key) {
 		return nil
 	}
 
 	for _, head := range current.Tips() {
-		v := p.GetVertex(head)
-		if v == nil || !v.Explored() || head != tip && !p.OwnsCreation(key, head) {
+		v := p.vertex(head)
+		if v == nil || !v.Explored() || head != tip && !p.containsProjection(key, head) {
 			return nil
 		}
 	}
@@ -346,14 +346,14 @@ func (op *closureOperation) noteProgress(live []Tip, failOnError bool) {
 	if (!failOnError || op.bindReceipt) && len(live) == 1 && e.effectCache != nil {
 		if _, ok := e.broadcaster.(historyProgressProvider); ok {
 			tip := live[0]
-			eff, _ := e.effectCache.Get(tip)
+			eff := e.effectCache.vertex(tip).Effect()
 			e.recordHistoryProcessed(tip, eff)
 		}
 	}
 }
 
-func (e *Engine) closeIngestedFrontier(key string, supplied []Tip, attempted map[Tip]error) ([]Tip, bool, error) {
-	op := newClosureOperation(e, attempted)
+func (e *Engine) closeIngestedFrontier(key string, supplied []Tip) ([]Tip, bool, error) {
+	op := newClosureOperation(e)
 	defer op.release()
 
 	op.readOnly = true
@@ -457,7 +457,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 					op.pendingEvidence = make(map[string][]closureProjection)
 				}
 
-				op.pendingEvidence[other] = append(op.pendingEvidence[other], closureProjection{tip, dep, candidate.v.RootFor(other)})
+				op.pendingEvidence[other] = append(op.pendingEvidence[other], closureProjection{tip, dep, candidate.v.Root()})
 			}
 		}
 
@@ -500,7 +500,8 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 				}
 
 				if op.evidence == nil {
-					op.evidence = newClosureOperation(e, op.attempted)
+					op.evidence = newClosureOperation(e)
+					op.evidence.attempted = op.attempted
 					op.evidence.readOnly = true
 					op.evidence.observe = op.observe
 				}
@@ -545,7 +546,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		// Current tips remain candidates. An arrival already accounted
 		// for by this projection and absent from the current frontier was
 		// consumed. Recheck after discovery on every CAS retry, including
-		// when a competing publication adopted one of our pinned records.
+		// when a competing publication adopted one of our staged records.
 		if current.Len() != 0 {
 			live = slices.DeleteFunc(live, func(tip Tip) bool {
 				if current.Contains(tip) {
@@ -557,9 +558,9 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 					return true
 				}
 
-				_, pinned := op.adoptions[key][tip]
+				_, adopted := op.adoptions[key][tip]
 
-				return pinned && e.effectCache.OwnsCreation(key, tip)
+				return adopted && e.effectCache.containsProjection(key, tip)
 			})
 		}
 
@@ -583,9 +584,9 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			}
 		}
 
-		for tip := range op.adoptions[key] {
-			e.effectCache.AcquireCreation(key, tip)
-			e.effectCache.Decref(tip)
+		records := op.attachProjection(key, nil)
+		if len(records) > 0 {
+			Hooks.RunStoreEffects(e, key, records...)
 		}
 
 		delete(op.adoptions, key)
@@ -637,8 +638,7 @@ const (
 	closureLive
 	closureOwned
 	closureConsumed
-	closurePrivate  // An unbound record supplied as a standalone seed.
-	closureBoundTip // Direct data of a bind being admitted on this key.
+	closurePrivate // An unbound record supplied as a standalone seed.
 )
 
 // Cuts express connected membership, never dominance or downward expansion.
@@ -756,17 +756,18 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 
 	pending := w.pending
 	owns := !op.readOnly && op.serves(key)
+	var losses recordedLosses
 	resident := func(i int) *vertex {
 		visit := &w.visits[i]
 
 		v := visit.vertex
-		if v == nil || v.References() < 0 {
+		if v == nil {
 			if e.effectCache == nil {
 				return nil
 			}
 
 			visit.flags &^= closureOwned
-			v = e.effectCache.GetVertex(visit.tip)
+			v = e.effectCache.vertex(visit.tip)
 			visit.vertex = v
 		}
 
@@ -795,13 +796,13 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 		return v
 	}
 	// Comparison is rare (seeds, cut joins, and fetch scheduling), and uses
-	// current pool residency just as publication-order selection always has.
+	// current DAG residency just as publication-order selection always has.
 	compareVertex := func(tip Tip) *vertex {
 		if e.effectCache == nil {
 			return nil
 		}
 
-		return e.effectCache.GetVertex(tip)
+		return e.effectCache.vertex(tip)
 	}
 	compare := func(a, b Tip) int {
 		var ah, bh []byte
@@ -980,6 +981,7 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 			w.visits[i].flags |= closureExpanded
 
 			op.noteCompletion(v.Effect().GetSnapshot())
+			losses.observe(v.Effect())
 			// An explored vertex may still need adoption after eviction or a
 			// new subscription. Follow this key without reopening the other keys.
 			explored := !op.subscriptionOnly && !op.readOnly && v.Explored()
@@ -995,14 +997,19 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 			if expandBind {
 				deps = nil
 
-				if ref := v.Bind(key).GetNewTip(); ref != nil {
+				// A recorded loss projects the consumed frontier. The rejected
+				// private write need not be available on a verdict recipient.
+				kb := v.Bind(key)
+				if losses.rejected(v.Effect()) && len(kb.GetConsumedTips()) > 0 {
+					deps = kb.GetConsumedTips()
+				} else if ref := kb.GetNewTip(); ref != nil {
 					deps = []*pb.EffectRef{ref}
 				} else if explored && !needsOwnership {
 					continue
 				}
 			}
 
-			if v.RootFor(key) {
+			if v.Root() {
 				w.visits[i].flags |= closureNoFetch
 			}
 
@@ -1026,11 +1033,6 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 
 				j := w.intern(dep)
 
-				if expandBind && op.bindReceipt {
-					if _, admitted := op.admitted[key][tip]; admitted {
-						w.visits[j].flags |= closureBoundTip
-					}
-				}
 				// Only this genuine downward edge establishes consumption.
 				w.visits[j].flags &^= closureLive | closurePrivate
 				w.visits[j].flags |= closureConsumed
@@ -1068,8 +1070,7 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 			return result(seeds)
 		}
 
-		// Resolve each boundary once. Exhaustion and failed availability
-		// are different outcomes even though neither produces runnable work.
+		// A provider miss says nothing about where history ends.
 		var roots []int
 
 		for i := range pending {
@@ -1096,25 +1097,17 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 				continue
 			}
 
-			if err, tried := attempted[tip]; tried {
+			if err, tried := attempted[projection{key, tip}]; tried {
 				if err == nil {
 					// A successful load lost during a publication retry is
 					// not a definitive response from the history holders.
 					err = fmt.Errorf("effect %v reclaimed during frontier closure", tip)
 				}
 
-				// Exhaustion may end older history, but cannot supply the
-				// new tip explicitly promised by an incoming bind.
-				if w.visits[i].flags&closureBoundTip != 0 || !errors.Is(err, errAncestryAbsent) && !errors.Is(err, ErrCDNBlobMissing) {
-					if w.failures == nil {
-						w.failures = make(map[int]error)
-					}
-
-					w.failures[i] = err
-				} else {
-					delete(pending, i)
-					delete(w.failures, i)
+				if w.failures == nil {
+					w.failures = make(map[int]error)
 				}
+				w.failures[i] = err
 			} else {
 				roots = append(roots, i)
 			}
@@ -1150,20 +1143,9 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 			}
 		}
 
-		missing, err := e.fetchFrontierAncestry(key, w.visits[best].tip, &op.pins, op.bootstrap)
-		for _, tip := range missing {
-			attempted[tip] = errAncestryAbsent
-		}
-
-		if err == nil && resident(best) == nil {
-			if absent := attempted[w.visits[best].tip]; errors.Is(absent, errAncestryAbsent) {
-				err = absent
-			} else {
-				err = fmt.Errorf("effect %v reclaimed during frontier closure", w.visits[best].tip)
-			}
-		}
-
-		attempted[w.visits[best].tip] = err
+		tip := w.visits[best].tip
+		_, err := e.getEffectForWalk(key, tip, &op.staged)
+		attempted[projection{key, tip}] = err
 		if err == nil {
 			w.queue = append(w.queue, best)
 		}

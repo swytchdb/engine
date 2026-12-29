@@ -95,7 +95,7 @@ func TestOutstandingIncludesInflight(t *testing.T) {
 		}
 	}
 
-	first, err := s.Append(key, []Record{{ID{1, 1}, make([]byte, maxLaneBytes+1)}})
+	first, err := s.Append(key, []Record{{ID: ID{1, 1}, Data: make([]byte, maxLaneBytes+1)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestPendingWriteFollowsQueuedBatch(t *testing.T) {
 		}
 	}
 
-	first, err := s.Append(key, []Record{{ID{1, 1}, []byte("value")}})
+	first, err := s.Append(key, []Record{{ID: ID{1, 1}, Data: []byte("value")}})
 	if err != nil {
 		t.Fatal(err)
 	}

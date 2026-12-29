@@ -50,7 +50,9 @@ func TestSnapshotEvidenceCloudTransport(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		stored, ok := target.EffectCache().Get(member)
+		stored := target.EffectCache().GetEffect("", member)
+
+		ok := stored != nil
 		if !ok || !proto.Equal(stored, proof) {
 			t.Fatal("proof payload changed in transit")
 		}

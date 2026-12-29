@@ -161,7 +161,7 @@ func checkLateBooking(t *testing.T, aliceFirst, extraSubscriber, timeout bool) {
 
 	first := links[a].verdicts[0]
 	win := r(first.GetOrigin())
-	source, _ := a.EffectCache().Get(win)
+	source, _ := a.EffectCache().residentEffect(win)
 	s := source.GetSnapshot()
 
 	initial := append([]uint64{uint64(c.NodeID())}, remaining...)
@@ -191,7 +191,7 @@ func checkLateBooking(t *testing.T, aliceFirst, extraSubscriber, timeout bool) {
 	}
 
 	for _, n := range l.verdicts {
-		effect, _ := c.EffectCache().Get(r(n.GetOrigin()))
+		effect, _ := c.EffectCache().residentEffect(r(n.GetOrigin()))
 
 		snap := effect.GetSnapshot()
 		if snap.GetTxnVerdicts()[alice] != pb.Verdict_WON || snap.GetTxnVerdicts()[bob] != pb.Verdict_LOST ||

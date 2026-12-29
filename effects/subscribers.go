@@ -36,17 +36,12 @@ func subscriberSliceBytes(ids []pb.NodeID) int64 { return memsize.Alloc(int64(ca
 
 // setSubscribers updates the engine charge from the owned backing arrays.
 // The caller holds ls.subMu.
-func (e *Engine) setSubscribers(key string, ls *leafState, ids []pb.NodeID) {
+func (e *Engine) setSubscribers(ls *leafState, ids []pb.NodeID) {
 	if cap(ids) != cap(ls.subscribers) {
 		e.subscriberBytes.Add(subscriberSliceBytes(ids) - subscriberSliceBytes(ls.subscribers))
 	}
 
-	changed := len(ids) != len(ls.subscribers)
-
 	ls.subscribers = ids
-	if changed {
-		e.evaluateStoragePolicy(key, ls)
-	}
 }
 
 // Route the single history request using the best available ownership
@@ -97,7 +92,7 @@ type subscriptionReply struct {
 	nack     *pb.NackNotify
 	err      error
 	provider bool
-	pins     []Tip
+	staged   []Tip
 }
 
 // RefreshSubscriptionFrom resends an existing local subscription tip to a
@@ -118,11 +113,7 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 			continue
 		}
 
-		sub, err := e.effectCache.GetStoredInternal(key, tip)
-		if err != nil {
-			return err
-		}
-
+		sub := Hooks.ApplyGetEffects(e, key, false, tip)[tip]
 		if sub.GetSubscription() == nil || sub.GetSubscription().GetUnsubscribe() {
 			continue
 		}
@@ -138,7 +129,7 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 			discovery: &bootstrapCollector{causal: make(chan struct{})},
 			history:   subscriptionHistory{key: key},
 		}
-		defer func() { e.effectCache.ReleaseEvidence(round.history.pins) }()
+		defer func() { e.effectCache.discardBatch(round.history.staged) }()
 
 		e.collectSubscription(key, notify, []pb.NodeID{peer}, &round)
 
@@ -160,13 +151,13 @@ func (e *Engine) enrollPeer(key string, notify *pb.OffsetNotify, peer pb.NodeID,
 	reply := subscriptionReply{peer: peer, provider: provider}
 
 	reply.nack, reply.err = e.broadcaster.SubscribeAncestry(key, notify, peer, provider,
-		func(tip Tip) bool { return e.effectCache.GetVertex(tip) != nil },
+		func(tip Tip) bool { return e.effectCache.vertex(tip) != nil },
 		func(tip Tip, data []byte, root bool) error {
 			if !provider {
 				return fmt.Errorf("unsolicited ancestry from peer %d", peer)
 			}
 
-			return e.receiveAncestry(tip, data, root, &reply.pins)
+			return e.receiveAncestry(tip, data, root, &reply.staged)
 		})
 	if reply.err == nil && reply.nack == nil {
 		reply.err = ErrBootstrapIncomplete
@@ -176,7 +167,7 @@ func (e *Engine) enrollPeer(key string, notify *pb.OffsetNotify, peer pb.NodeID,
 }
 
 // A round has a single consumer. Each peer sends one terminal reply, and
-// only the chosen provider transfers ownership of streamed evidence pins.
+// only the chosen reply supplies the staged evidence for this walk.
 type subscriptionRound struct {
 	discovery *bootstrapCollector
 	missing   []pb.NodeID
@@ -245,7 +236,7 @@ func (e *Engine) notifySubscriptionProgress(key string) {
 // installation still has to verify coverage of this projection.
 func (e *Engine) subscriptionHistoryAvailable(tips []Tip) bool {
 	for _, tip := range tips {
-		v := e.effectCache.GetVertex(tip)
+		v := e.effectCache.vertex(tip)
 		if v == nil || !v.Explored() {
 			return false
 		}
@@ -295,7 +286,7 @@ func (e *Engine) collectSubscription(key string, notify *pb.OffsetNotify, peers 
 		}
 
 		if reply.provider {
-			round.history.pins = reply.pins
+			round.history.staged = reply.staged
 			waiting = false
 		}
 
@@ -303,7 +294,6 @@ func (e *Engine) collectSubscription(key string, notify *pb.OffsetNotify, peers 
 			round.missing = append(round.missing, reply.peer)
 		} else if nack := reply.nack; !nack.GetNotSubscribed() {
 			e.addPeerSubscriber(key, reply.peer)
-			e.storagePeerFrontier(key, reply.peer, nack)
 
 			var tips []Tip
 
@@ -376,15 +366,11 @@ func (e *Engine) applyPeerChange(key string, op subOp) {
 	ls.subMu.Lock()
 	defer ls.subMu.Unlock()
 
-	if ls.subdag.Load() == evictedSubdag && !e.Durable() {
+	if ls.subdag.Load() == evictedSubdag {
 		return
 	}
 
-	e.setSubscribers(key, ls, op.apply(ls.subscribers))
-
-	if e.Durable() {
-		e.evaluateStoragePolicy(key, ls)
-	}
+	e.setSubscribers(ls, op.apply(ls.subscribers))
 }
 
 // Filter permanent departures from the snapshot without mutating a durable leaf.
@@ -403,9 +389,7 @@ func (e *Engine) snapshotSubscribers(key string) map[uint64]bool {
 		members := e.broadcaster.PeerIDs()
 
 		ids = slices.DeleteFunc(ids, func(id pb.NodeID) bool { return !slices.Contains(members, id) })
-		if !e.Durable() {
-			e.setSubscribers(key, ls, shrinkSlice(ids))
-		}
+		e.setSubscribers(ls, shrinkSlice(ids))
 	}
 
 	if len(ids) == 0 {
@@ -495,18 +479,15 @@ func (e *Engine) canCertify(subscribers []pb.NodeID, responded map[uint64]bool) 
 
 // competitionOutstanding covers the whole adjudicated competition, not just
 // the committing bind's fan-out. Unknown membership cannot certify closure.
-func (e *Engine) competitionOutstanding(binds []Tip, responded map[uint64]bool) *pb.SubscriberSet {
+func (e *Engine) competitionOutstanding(binds []*pb.TransactionalBindEffect, responded map[uint64]bool) *pb.SubscriberSet {
 	if len(binds) == 0 {
 		return nil
 	}
 
 	required := make(map[uint64]bool)
 
-	for _, tip := range binds {
-		eff, err := e.getEffect("", tip)
-
-		bind := eff.GetTxnBind()
-		if err != nil || bind.GetSubscribers() == nil {
+	for _, bind := range binds {
+		if bind.GetSubscribers() == nil {
 			return nil
 		}
 
@@ -531,14 +512,7 @@ func (e *Engine) competitionOutstanding(binds []Tip, responded map[uint64]bool) 
 
 // The losing origin answers for itself on the earlier win. Replies to its
 // own bind neither discharge other subscribers nor reopen the winner's wait.
-func (e *Engine) outstandingAfterLoss(source Tip) *pb.SubscriberSet {
-	eff, err := e.getEffect("", source)
-	if err != nil {
-		// The outcome is known, but we cannot attest to closure.
-		return nil
-	}
-
-	prior := eff.GetSnapshot().GetOutstandingSubscribers()
+func (e *Engine) outstandingAfterLoss(prior *pb.SubscriberSet) *pb.SubscriberSet {
 	if prior == nil {
 		return nil
 	}
@@ -557,24 +531,18 @@ func (e *Engine) outstandingAfterLoss(source Tip) *pb.SubscriberSet {
 // verdictOutstanding accounts for closure independently of retained evidence.
 // Predecessor snapshots already record their unanswered participants; carry
 // those forward to the new verdict.
-func (e *Engine) verdictOutstanding(bind Tip, defeated map[string]Tip, sources []Tip, responded map[uint64]bool) *pb.SubscriberSet {
-	binds := make([]Tip, 1, 1+len(defeated))
-
-	binds[0] = bind
-	for _, tip := range defeated {
-		binds = append(binds, tip)
+func (e *Engine) verdictOutstanding(bind *pb.TransactionalBindEffect, defeated map[string]EffectRecord, sources map[Tip]*pb.SubscriberSet, responded map[uint64]bool) *pb.SubscriberSet {
+	binds := []*pb.TransactionalBindEffect{bind}
+	for _, record := range defeated {
+		binds = append(binds, record.Effect.GetTxnBind())
 	}
-
 	outstanding := e.competitionOutstanding(binds, responded)
 	if outstanding == nil {
 		return nil
 	}
 
-	for _, source := range sources {
-		eff, err := e.getEffect("", source)
-
-		prior := eff.GetSnapshot().GetOutstandingSubscribers()
-		if err != nil || prior == nil {
+	for _, prior := range sources {
+		if prior == nil {
 			return nil
 		}
 

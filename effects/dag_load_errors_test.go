@@ -1,7 +1,6 @@
 package effects
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -9,7 +8,7 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
-func TestWalkKeyHistoryTransportErrorPrecedesMissing(t *testing.T) {
+func TestWalkKeyHistoryRetainsLoadErrors(t *testing.T) {
 	transportErr := errors.New("dependency fetch timed out")
 
 	for _, dependencies := range []bool{false, true} {
@@ -28,15 +27,15 @@ func TestWalkKeyHistoryTransportErrorPrecedesMissing(t *testing.T) {
 				_, err := walkKeyHistory(logicalAddress("k"), tips, func(tip Tip) (*vertex, error) {
 					switch tip {
 					case (Tip{7, 1}):
-						return nil, fmt.Errorf("fetch %v: %w", tip, ErrCDNBlobMissing)
+						return nil, fmt.Errorf("fetch %v: %w", tip, errTestProviderMiss)
 					case (Tip{7, 2}):
 						return nil, fmt.Errorf("fetch %v: %w", tip, transportErr)
 					default:
 						return newVertex(root), nil
 					}
 				})
-				if !errors.Is(err, transportErr) || errors.Is(err, ErrCDNBlobMissing) {
-					t.Fatalf("mixed load failures must classify as transport failure: %v", err)
+				if !errors.Is(err, transportErr) || !errors.Is(err, errTestProviderMiss) {
+					t.Fatalf("walk lost a load failure: %v", err)
 				}
 			})
 		}
@@ -49,18 +48,12 @@ type mixedFailureBroadcaster struct {
 	transportErr error
 }
 
-func (b *mixedFailureBroadcaster) FetchMissingAncestry(ctx context.Context, key string, root Tip, _ []pb.NodeID, _ []Tip,
-	_ func(Tip) bool, receive func(Tip, []byte, bool) error,
-) error {
-	return fetchTestRecord(ctx, b, key, root, receive)
-}
-
-func (b *mixedFailureBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *mixedFailureBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
 	switch r(ref) {
 	case (Tip{7, 4}):
 		return wireEffect(frontierEffect(4, 2, 3)), nil
 	case (Tip{7, 2}):
-		return nil, ErrCDNBlobMissing
+		return nil, errTestProviderMiss
 	default:
 		return nil, b.transportErr
 	}
@@ -90,8 +83,8 @@ func TestCloudReadMixedWalkFailuresDoesNotServeSubset(t *testing.T) {
 	e.SetCloudReader(fake)
 
 	result, _, err := e.NewReadOnlyContext().GetSnapshot("k")
-	if !errors.Is(err, ErrCloudUnavailable) || !errors.Is(err, transportErr) {
-		t.Fatalf("read must preserve transport failure, got result=%v err=%v", result, err)
+	if !errors.Is(err, ErrCloudUnavailable) || !errors.Is(err, ErrEffectNotFound) || errors.Is(err, transportErr) || result != nil {
+		t.Fatalf("required history must be unavailable, got result=%v err=%v", result, err)
 	}
 
 	if len(fake.pending) != 0 {

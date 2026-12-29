@@ -54,7 +54,7 @@ func BenchmarkEvaluateRepeatedNacks(b *testing.B) {
 			}
 
 			ptxn := &pendingTxn{txnID: "local", forkChoiceHash: []byte{0}, keys: []pendingTxnKey{{key: logicalAddress("k")}}}
-			rootEff, _ := e.effectCache.Get(root)
+			rootEff, _ := e.effectCache.residentEffect(root)
 
 			nacks := make([]*pb.NackNotify, peers)
 			for i := range nacks {

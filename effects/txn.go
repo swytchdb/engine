@@ -75,11 +75,11 @@ var ErrAuthorityDropped = errors.New("authority dropped: not subscribed to this 
 type pendingTxn struct {
 	txnID          string // transaction ID (matches TxnId on emitted effects)
 	forkChoiceHash []byte
-	bindOffset     Tip              // offset of the TransactionalBindEffect
-	keys           []pendingTxnKey  // read-only after creation
-	resolved       chan struct{}    // closed after evaluation and evidence publication
-	responses      []*pb.NackNotify // immutable once resolved closes
-	proofSources   []Tip            // predecessor snapshots actually used in resolution
+	bindOffset     Tip                       // offset of the TransactionalBindEffect
+	keys           []pendingTxnKey           // read-only after creation
+	resolved       chan struct{}             // closed after evaluation and evidence publication
+	responses      []*pb.NackNotify          // immutable once resolved closes
+	proofSources   map[Tip]*pb.SubscriberSet // predecessor snapshots actually used in resolution
 }
 
 type pendingTxnKey struct {
@@ -134,7 +134,7 @@ func (e *Engine) newAdmissionCheck(key string, observed []Tip, txnID string, new
 	// Admission may decline a stale observation, but it must never hydrate
 	// history or wait on peers to establish that a candidate is safe.
 	w.load = func(t Tip) (*pb.Effect, error) {
-		if eff, ok := e.effectCache.Get(t); ok {
+		if eff := e.effectCache.vertex(t).Effect(); eff != nil {
 			return eff, nil
 		}
 
@@ -365,7 +365,7 @@ func (e *Engine) nackCandidatesWithVerdicts(order *nackOrder, ptxn *pendingTxn, 
 	return candidates, nil
 }
 
-func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, verdicts verdictMap) (map[string]Tip, error) {
+func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, verdicts verdictMap) (map[string]EffectRecord, error) {
 	const certificationStage = "certification"
 
 	ptxn.proofSources = nil
@@ -440,8 +440,7 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 		}
 	}
 
-	defeated := make(map[string]Tip)
-	proofSources := make(map[Tip]bool)
+	defeated := make(map[string]EffectRecord)
 
 	for _, c := range candidates {
 		if c.conflict {
@@ -449,17 +448,18 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 		}
 
 		if verdicts.adjudicated(c.txn) {
-			source := verdicts[c.txn].snapshotTip
-			if !proofSources[source] {
-				proofSources[source] = true
-				ptxn.proofSources = append(ptxn.proofSources, source)
+			entry := verdicts[c.txn]
+			if ptxn.proofSources == nil {
+				ptxn.proofSources = make(map[Tip]*pb.SubscriberSet)
 			}
+			ptxn.proofSources[entry.snapshotTip] = entry.outstanding
 
 			continue
 		}
 
 		if c.defeated != "" {
-			defeated[c.defeated] = r(c.detail.GetRef())
+			tip := r(c.detail.GetRef())
+			defeated[c.defeated] = EffectRecord{tip, c.order.nodes[tip]}
 		}
 	}
 
@@ -568,7 +568,7 @@ func (e *Engine) nackOrder(txn *pendingTxn, key string, details ...*pb.NackTipDe
 	if k := findPendingKey(txn, key); k != nil {
 		ours = k.newTip
 	} else if e.effectCache != nil {
-		if _, ok := e.effectCache.Get(txn.bindOffset); ok {
+		if e.effectCache.Contains(txn.bindOffset) {
 			ours = txn.bindOffset
 		}
 	}

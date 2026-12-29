@@ -61,7 +61,7 @@ func TestCompletedVerdictSkipsProofValidation(t *testing.T) {
 
 			verdicts, err := e.proofVerdicts(Tip{9, 2}, eff)
 			if !tc.settled {
-				if !errors.Is(err, errEffectNotResident) {
+				if !errors.Is(err, ErrEffectNotFound) {
 					t.Fatalf("missing evidence was not validated: %v", err)
 				}
 
@@ -156,13 +156,13 @@ func TestCompetitionOutstandingIncludesOtherBindParticipants(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 
-	refs := make([]Tip, 0, 3)
+	refs := make([]*pb.TransactionalBindEffect, 0, 3)
 	for _, bind := range []*pb.TransactionalBindEffect{
 		{OriginatorNodeId: 1, Subscribers: &pb.SubscriberSet{NodeIds: []uint64{9}}},
 		{OriginatorNodeId: 9, Subscribers: &pb.SubscriberSet{NodeIds: []uint64{1, 11}}},
 		{OriginatorNodeId: 12, Subscribers: &pb.SubscriberSet{NodeIds: []uint64{9}}},
 	} {
-		refs = append(refs, log.putEffect(&pb.Effect{Key: []byte("k"), Kind: &pb.Effect_TxnBind{TxnBind: bind}}))
+		refs = append(refs, bind)
 	}
 
 	got := e.competitionOutstanding(refs, map[uint64]bool{1: true, 9: true})
@@ -175,7 +175,7 @@ func TestCompetitionOutstandingIncludesOtherBindParticipants(t *testing.T) {
 		t.Fatalf("completed competition = %v, want explicit empty set", got)
 	}
 
-	legacy := log.putEffect(&pb.Effect{Key: []byte("k"), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{}}})
+	legacy := &pb.TransactionalBindEffect{}
 
 	refs = append(refs, legacy)
 	if e.competitionOutstanding(refs, map[uint64]bool{1: true, 9: true, 11: true, 12: true}) != nil {
@@ -254,9 +254,7 @@ func TestVerdictOutstandingWithoutPredecessorEvidence(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 
-	bind := log.putEffect(&pb.Effect{Key: []byte("k"), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
-		OriginatorNodeId: 1, Subscribers: &pb.SubscriberSet{NodeIds: []uint64{2}},
-	}}})
+	bind := &pb.TransactionalBindEffect{OriginatorNodeId: 1, Subscribers: &pb.SubscriberSet{NodeIds: []uint64{2}}}
 	for _, tc := range []struct {
 		name  string
 		prior *pb.SubscriberSet
@@ -271,7 +269,7 @@ func TestVerdictOutstandingWithoutPredecessorEvidence(t *testing.T) {
 				TxnVerdicts: map[string]pb.Verdict{"old": pb.Verdict_LOST}, OutstandingSubscribers: tc.prior,
 			}}})
 
-			got := e.verdictOutstanding(bind, nil, []Tip{source, source}, map[uint64]bool{1: true, 2: true})
+			got := e.verdictOutstanding(bind, nil, map[Tip]*pb.SubscriberSet{source: tc.prior}, map[uint64]bool{1: true, 2: true})
 			if (got == nil) != (tc.want == nil) || !slices.Equal(got.GetNodeIds(), tc.want.GetNodeIds()) {
 				t.Fatalf("outstanding=%v, want %v", got, tc.want)
 			}

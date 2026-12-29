@@ -93,10 +93,10 @@ type delayedMembershipFetch struct {
 	effects.Broadcaster
 }
 
-func (p delayedMembershipFetch) FetchFromAnyForKey(key string, ref *pb.EffectRef, hint effects.FetchHint) ([]byte, error) {
+func (p delayedMembershipFetch) FetchFromAnyForKey(key string, ref *pb.EffectRef) ([]byte, error) {
 	time.Sleep(31 * time.Second)
 
-	return p.Broadcaster.FetchFromAnyForKey(key, ref, hint)
+	return p.Broadcaster.FetchFromAnyForKey(key, ref)
 }
 
 func TestStartRejectsMembershipReadAfterDeadline(t *testing.T) {
