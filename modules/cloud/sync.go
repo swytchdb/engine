@@ -657,21 +657,47 @@ func (cs *CloudSync) retryUpload(tip effects.Tip) {
 	})
 }
 
-// handleFetch answers the cloud's ask for an effect it is missing. Served from
-// local history regardless of author and admitted to the normal retrying
-// outbox, so the exact requested effect survives NACK/reconnect retries. Its
-// deps are not inferred as requests; Cloud asks for each deeper hole explicitly.
-// A non-resident effect gets silence and the cloud re-asks elsewhere or later.
+func dependencyAddress(eff *pb.Effect, tip effects.Tip) string {
+	for _, projection := range eff.GetTxnBind().GetKeys() {
+		ref := projection.GetNewTip()
+		if ref.GetNodeId() == tip[0] && ref.GetOffset() == tip[1] {
+			return string(projection.GetKey())
+		}
+	}
+
+	return string(eff.GetIKey())
+}
+
+// FetchRequest has no address. Only answer holes named by an outstanding
+// upload. If the child has already been acknowledged the address is gone.
+func (cs *CloudSync) repairAddress(tip effects.Tip) string {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+
+	if _, queued := cs.pending[tip]; queued {
+		return ""
+	}
+
+	for _, upload := range cs.pending {
+		for _, dep := range upload.effect.GetDeps() {
+			if dep.GetNodeId() == tip[0] && dep.GetOffset() == tip[1] {
+				return dependencyAddress(upload.effect, tip)
+			}
+		}
+	}
+
+	return ""
+}
+
 func (cs *CloudSync) handleFetch(req *dp.FetchRequest) {
 	ref := req.GetRef()
 	tip := effects.Tip{ref.GetNodeId(), ref.GetOffset()}
 
-	// The cloud knows only an opaque name and the effect ID. Resolve the
-	// canonical address locally or leave this repair request unanswered.
-	key := cs.engine.EffectCache().AddressOf(tip)
+	key := cs.repairAddress(tip)
 	if key == "" {
 		return
 	}
+
 	eff := effects.Hooks.ApplyGetEffects(cs.engine, key, true, tip)[tip]
 	if eff == nil {
 		return
@@ -798,12 +824,7 @@ func (f *ownFilter) has(h uint64) bool {
 // — so the cloud can bill the customer's data rather than the sealed blob it
 // stores or the writer's compression choices.
 func (cs *CloudSync) buildEnvelope(tip effects.Tip, eff *pb.Effect) (*dp.Effect, error) {
-	var pool *effects.History
-	if cs.engine != nil {
-		pool = cs.engine.EffectCache()
-	}
-
-	raw, err := pool.MarshalEffect(eff)
+	raw, err := cs.engine.MarshalEffect(eff)
 	if err != nil {
 		return nil, fmt.Errorf("marshal: %w", err)
 	}

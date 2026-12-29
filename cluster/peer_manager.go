@@ -576,20 +576,15 @@ func (pm *PeerManager) FetchFromAnyForKey(key string, offset *pb.EffectRef) ([]b
 	return pm.fetchFromConns(ctx, &pb.FetchRequest{Ref: offset, Key: []byte(key)}, pm.fetchConns())
 }
 
-// fetchConns returns every distinct QUIC connection we can fetch over: the
-// outbound connections we dialed (pm.peers) plus the inbound connections peers
-// dialed to us (pm.inboundConns). Deduped by connection pointer so a peer we
-// hold both ways is tried once. Including inbound connections is what lets us
-// pull an effect from a node we never dialed — e.g. a freshly-arrived transient
-// holding a dep no one else has yet. Without it, fetch is blind to exactly the
-// peers the send path already reaches via the transport's inbound fallback.
+// Fetch once per peer. A peer can have both an inbound and an outbound
+// connection. Streaming the same history down both duplicates the whole DAG.
 func (pm *PeerManager) fetchConns() []*quic.Conn {
 	token := pm.mu.RLock()
 
-	seen := make(map[*quic.Conn]struct{}, len(pm.peers))
-	for _, pc := range pm.peers {
-		if c := pc.GetQuicConn(); c != nil {
-			seen[c] = struct{}{}
+	connected := make(map[NodeId]*quic.Conn, len(pm.peers))
+	for id, pc := range pm.peers {
+		if c := pc.GetQuicConn(); c != nil && c.Context().Err() == nil {
+			connected[id] = c
 		}
 	}
 
@@ -597,17 +592,17 @@ func (pm *PeerManager) fetchConns() []*quic.Conn {
 
 	pm.inboundMu.RLock()
 
-	for _, c := range pm.inboundConns {
-		if c != nil {
-			seen[c] = struct{}{}
+	for id, c := range pm.inboundConns {
+		if c != nil && connected[id] == nil {
+			connected[id] = c
 		}
 	}
 
 	pm.inboundMu.RUnlock()
 
-	conns := make([]*quic.Conn, 0, len(seen))
-	for conn := range seen {
-		conns = append(conns, conn)
+	conns := make([]*quic.Conn, 0, len(connected))
+	for _, c := range connected {
+		conns = append(conns, c)
 	}
 
 	return conns
@@ -616,22 +611,29 @@ func (pm *PeerManager) fetchConns() []*quic.Conn {
 // fetchFromConns fetches the offset over every connection in parallel,
 // returning the first successful result and cancelling the rest.
 func (pm *PeerManager) fetchFromConns(ctx context.Context, req *pb.FetchRequest, conns []*quic.Conn) ([]byte, error) {
-	if len(conns) == 0 {
-		return nil, ErrPeerUnavailable
-	}
-
-	// The usual two-node cluster needs no fan-out goroutine or result channel.
-	if len(conns) == 1 {
-		data, err := fetchOverConn(ctx, conns[0], req)
+	return firstPeerReply(ctx, conns, func(ctx context.Context, c *quic.Conn) ([]byte, error) {
+		data, err := fetchOverConn(ctx, c, req)
 		if err == nil && len(data) == 0 {
 			err = errFetchNotFound
 		}
 
 		return data, err
+	})
+}
+
+func firstPeerReply[T any](ctx context.Context, conns []*quic.Conn, fetch func(context.Context, *quic.Conn) (T, error)) (T, error) {
+	var zero T
+	if len(conns) == 0 {
+		return zero, ErrPeerUnavailable
+	}
+
+	// The usual two-node cluster needs no fan-out goroutine or result channel.
+	if len(conns) == 1 {
+		return fetch(ctx, conns[0])
 	}
 
 	type result struct {
-		data []byte
+		data T
 		err  error
 	}
 
@@ -641,10 +643,7 @@ func (pm *PeerManager) fetchFromConns(ctx context.Context, req *pb.FetchRequest,
 	ch := make(chan result, len(conns))
 	for _, c := range conns {
 		go func(c *quic.Conn) {
-			data, err := fetchOverConn(ctx, c, req)
-			if err == nil && len(data) == 0 {
-				err = errFetchNotFound
-			}
+			data, err := fetch(ctx, c)
 
 			ch <- result{data, err}
 		}(c)
@@ -668,10 +667,10 @@ func (pm *PeerManager) fetchFromConns(ctx context.Context, req *pb.FetchRequest,
 	}
 
 	if lastErr != nil {
-		return nil, lastErr
+		return zero, lastErr
 	}
 
-	return nil, ErrPeerUnavailable
+	return zero, ErrPeerUnavailable
 }
 
 // UpdateTopology refreshes remote declarations. The local capabilities and

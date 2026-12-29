@@ -242,6 +242,8 @@ func TestGraphNodeTipsMatchObservedReads(t *testing.T) {
 				c.BeginTx()
 			}
 
+			lookup := captureReadDependencies(e)
+
 			desc, graphTips, err := c.GetSnapshot("catalog")
 			if err != nil {
 				t.Fatal(err)
@@ -331,7 +333,7 @@ func TestGraphNodeTipsMatchObservedReads(t *testing.T) {
 			}
 
 			for _, tip := range oldNode {
-				if !scalarTestDependsOn(t, e, firstDeps, tip) {
+				if !scalarTestDependsOn(t, lookup, address, firstDeps, tip) {
 					t.Fatal("emission lost observed node ancestry")
 				}
 			}

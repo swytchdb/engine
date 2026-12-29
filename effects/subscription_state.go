@@ -2,6 +2,9 @@ package effects
 
 import (
 	"iter"
+	"strings"
+
+	"github.com/swytchdb/engine/memsize"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
@@ -60,7 +63,9 @@ func (e *Engine) InstallSubscription(r Subscription) bool {
 			s.markReady()
 		}
 
-		e.subscriptions.Store(e.retainKey(r.Key), s)
+		if prev, loaded := e.subscriptions.LoadAndStore(strings.Clone(r.Key), s); !loaded || !prev.ownedKey {
+			e.subscriptionKeyBytes.Add(memsize.Alloc(int64(len(r.Key))))
+		}
 	}
 
 	return true

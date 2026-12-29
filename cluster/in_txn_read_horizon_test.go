@@ -240,8 +240,10 @@ func (g *gatedBroadcaster) ReplicateTransaction(body []byte, records []*pb.Offse
 	})
 }
 
-func (g *gatedBroadcaster) FetchFromAnyForKey(key string, ref *pb.EffectRef) ([]byte, error) {
-	return NewEngineLogReader(g.destination(g.peer).EffectCache()).ReadEffectForKey(key, ref)
+func (g *gatedBroadcaster) FetchAncestryForKey(key string, ref *pb.EffectRef, acquired ...effects.Tip) (map[effects.Tip][]byte, error) {
+	data, err := NewEngineLogReader(g.destination(g.peer)).ReadEffectForKey(key, ref)
+
+	return map[effects.Tip][]byte{{ref.GetNodeId(), ref.GetOffset()}: data}, err
 }
 
 func (g *gatedBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify, peer NodeId, history bool, have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error) (*pb.NackNotify, error) {
@@ -250,7 +252,7 @@ func (g *gatedBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify, pee
 	var reply *pb.NackNotify
 
 	req := &pb.AncestryRequest{Key: []byte(key), Subscription: n, IncludeHistory: history}
-	err := serveAncestry(req, NewEngineLogReader(dest.EffectCache()), NewEngineEffectHandler(dest), func(r *pb.AncestryResponse) error {
+	err := serveAncestry(req, NewEngineLogReader(dest), NewEngineEffectHandler(dest), func(r *pb.AncestryResponse) error {
 		if r.GetSubscription() != nil {
 			reply = r.GetSubscription()
 

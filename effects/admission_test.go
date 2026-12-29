@@ -146,7 +146,7 @@ func TestAdmissionStopsAtConsumedFrontier(t *testing.T) {
 			local := residentScalarSet("k", "ours")
 
 			local.TxnId, local.Deps = "ours", toPbRefs([]Tip{past})
-			if err := e.effectCache.Put(ours, local); err != nil {
+			if err := e.putFixture(ours, local); err != nil {
 				t.Fatal(err)
 			}
 

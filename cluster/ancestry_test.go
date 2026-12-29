@@ -62,8 +62,27 @@ func ancestryTestEffect(offset uint64) *pb.Effect {
 	return eff
 }
 
+// The peer can serve local provider records even without an indexed frontier.
+func offerPeerRecords(t *testing.T, e *effects.Engine, records effects.Effects) {
+	t.Helper()
+	effects.Hooks.GetEffects.Add(0, func(engine *effects.Engine, key string, local bool, current effects.Effects, ids ...effects.Tip) effects.Effects {
+		if engine == e && local && key == keytrie.LogicalAddress("k") {
+			for _, id := range ids {
+				if records[id] != nil {
+					current[id] = records[id]
+				}
+			}
+		}
+
+		return current
+	})
+	t.Cleanup(func() { records = nil; e = nil })
+}
+
 func TestAncestryStreamingAndAbsence(t *testing.T) {
 	empty, holder := ancestryTestEngine(t), ancestryTestEngine(t)
+
+	records := make(effects.Effects)
 
 	for i := uint64(1); i <= 130; i++ {
 		eff := ancestryTestEffect(i)
@@ -75,16 +94,16 @@ func TestAncestryStreamingAndAbsence(t *testing.T) {
 			eff.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
 		}
 
-		if err := holder.EffectCache().Put(effects.Tip{42, i}, eff); err != nil {
-			t.Fatal(err)
-		}
+		records[effects.Tip{42, i}] = eff
 	}
 
+	offerPeerRecords(t, holder, records)
+
 	readers := []*countedAncestryReader{
-		{EngineLogReader: NewEngineLogReader(empty.EffectCache())},
-		{EngineLogReader: NewEngineLogReader(empty.EffectCache())},
-		{EngineLogReader: NewEngineLogReader(holder.EffectCache())},
-		{EngineLogReader: NewEngineLogReader(holder.EffectCache())},
+		{EngineLogReader: NewEngineLogReader(empty)},
+		{EngineLogReader: NewEngineLogReader(empty)},
+		{EngineLogReader: NewEngineLogReader(holder)},
+		{EngineLogReader: NewEngineLogReader(holder)},
 	}
 	pms := startNNodeCluster(t, []EffectHandler{&recordingHandler{}, &recordingHandler{}, &recordingHandler{}, &recordingHandler{}},
 		[]LogReader{readers[0], readers[1], readers[2], readers[3]})
@@ -105,13 +124,16 @@ func TestAncestryStreamingAndAbsence(t *testing.T) {
 		return nil
 	}
 	key := keytrie.LogicalAddress("k")
+
 	root := effects.Tip{42, 130}
 	if err := ancestryOverConn(t.Context(), pms[0].ancestryConn(1), key, root, have, receive); !errors.Is(err, effects.ErrEffectNotFound) {
 		t.Fatal(err)
 	}
+
 	if err := ancestryOverConn(t.Context(), pms[0].ancestryConn(2), key, root, have, receive); err != nil {
 		t.Fatal(err)
 	}
+
 	if len(local) != 130 || readers[1].calls.Load() != 1 || readers[2].calls.Load() != 1 || readers[3].calls.Load() != 0 {
 		t.Fatalf("effects=%d calls=%d/%d/%d", len(local), readers[1].calls.Load(), readers[2].calls.Load(), readers[3].calls.Load())
 	}
@@ -148,13 +170,11 @@ func TestAncestryResidentReaderScopesBindAndReportsBoundary(t *testing.T) {
 			{Key: []byte(keytrie.LogicalAddress("other")), NewTip: &pb.EffectRef{NodeId: 42, Offset: 50}},
 		},
 	}}}
-	if err := e.EffectCache().Put(root, bind); err != nil {
-		t.Fatal(err)
-	}
+	offerPeerRecords(t, e, effects.Effects{root: bind})
 
 	var records []*pb.AncestryResponse
 
-	err := NewEngineLogReader(e.EffectCache()).ReadFrontier(keytrie.LogicalAddress("k"), []effects.Tip{root}, nil, func(r *pb.AncestryResponse) error {
+	err := NewEngineLogReader(e).ReadFrontier(keytrie.LogicalAddress("k"), []effects.Tip{root}, nil, func(r *pb.AncestryResponse) error {
 		records = append(records, r)
 
 		return nil

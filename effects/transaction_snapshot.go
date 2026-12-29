@@ -83,7 +83,7 @@ func (s *transactionSnapshot) writeTips(ctx context.Context, key string) ([]Tip,
 	// Emit has already subscribed. Only a potential Cloud miss needs the
 	// read backstop when there is no local data frontier.
 	current := s.engine.index.ContainsInternal(key).Tips()
-	if s.engine.cloudReader != nil && (s.engine.subscriptionOnlyTips(current) || len(current) == 0) {
+	if s.engine.cloudReader != nil && (s.engine.subscriptionOnlyTips(key, current) || len(current) == 0) {
 		if _, _, _, err := s.engine.GetSnapshotInternal(key); err != nil {
 			return nil, err
 		}

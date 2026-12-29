@@ -156,7 +156,7 @@ func desanitizeReducedKeys(r *pb.ReducedEffect) {
 }
 
 // MarshalEffectWire encodes a key-prefixed effect frame including any retained evidence.
-func (pool *History) MarshalEffectWire(eff *pb.Effect) ([]byte, error) {
+func (pool *Engine) MarshalEffectWire(eff *pb.Effect) ([]byte, error) {
 	protoData, err := pool.MarshalEffect(eff)
 	if err != nil {
 		return nil, err

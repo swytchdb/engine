@@ -41,7 +41,7 @@ func TestClosureEnumeratesSharedBindOnce(t *testing.T) {
 
 			vertices, edges := countClosureWork(op)
 			retried := false
-			op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+			op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 				if !retried {
 					retried = true
 
@@ -50,7 +50,7 @@ func TestClosureEnumeratesSharedBindOnce(t *testing.T) {
 					}
 				}
 
-				return e.index.InsertInternal(key, old, next)
+				return op.commit(key, leaf, old, next)
 			}
 
 			scans := 0
@@ -91,7 +91,7 @@ func TestClosureEnumeratesSharedBindOnce(t *testing.T) {
 
 func TestClosureReusesAssociatedDiscoveryAcrossOperations(t *testing.T) {
 	e, keys, bind, _ := replicationClosureFixture(t, 2)
-	resident := e.effectCache.vertex(bind)
+	resident := e.fixtureVertex(bind)
 	scans := 0
 
 	for i, key := range keys {
@@ -110,7 +110,7 @@ func TestClosureReusesAssociatedDiscoveryAcrossOperations(t *testing.T) {
 
 		requireCutTips(t, e.index.Contains(key).Tips(), []Tip{bind})
 
-		if resident == nil || e.effectCache.vertex(bind) != resident {
+		if resident == nil || e.fixtureVertex(bind) != resident {
 			t.Fatal("bind changed residency")
 		}
 
@@ -139,7 +139,7 @@ func TestClosureRechecksQueuedBind(t *testing.T) {
 		})
 	}
 	x, y := snapshot("x"), snapshot("y")
-	v := e.effectCache.vertex(bind)
+	v := e.fixtureVertex(bind)
 
 	op := newClosureOperation(e)
 	defer op.release()
@@ -166,7 +166,7 @@ func TestClosureRechecksQueuedBind(t *testing.T) {
 			t.Fatalf("y complete=%t err=%v", complete, err)
 		}
 
-		if e.effectCache.vertex(bind) != v {
+		if e.fixtureVertex(bind) != v {
 			t.Fatal("bind changed residency")
 		}
 
@@ -193,9 +193,9 @@ func TestRemoteBindClosureScalesWithKeys(t *testing.T) {
 
 	for _, count := range []int{16, 64} {
 		e, keys, bind, notice := replicationClosureFixture(t, count)
-		before, _, _ := e.effectCache.Stats()
+		before, _, _ := e.DAGStats()
 		nacks, err := e.HandleRemote(notice)
-		after, _, _ := e.effectCache.Stats()
+		after, _, _ := e.DAGStats()
 
 		if err != nil || len(nacks) != 0 {
 			t.Fatalf("remote bind: nacks=%v err=%v", nacks, err)

@@ -48,10 +48,10 @@ type mixedFailureBroadcaster struct {
 	transportErr error
 }
 
-func (b *mixedFailureBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
+func (b *mixedFailureBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
 	switch r(ref) {
 	case (Tip{7, 4}):
-		return wireEffect(frontierEffect(4, 2, 3)), nil
+		return map[Tip][]byte{r(ref): wireEffect(frontierEffect(4, 2, 3))}, nil
 	case (Tip{7, 2}):
 		return nil, errTestProviderMiss
 	default:

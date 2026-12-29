@@ -70,7 +70,7 @@ func TestMemoryUnrelatedHeapDoesNotEvict(t *testing.T) {
 	runtime.GC()
 	time.Sleep(2500 * time.Millisecond)
 
-	if victims := e.effectCache.ColdEvictions(); victims != 0 {
+	if victims := e.ColdEvictions(); victims != 0 {
 		t.Fatalf("unrelated heap caused %d cache evictions", victims)
 	}
 

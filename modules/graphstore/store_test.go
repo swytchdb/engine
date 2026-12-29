@@ -252,6 +252,7 @@ func TestGraphStoreCrashHelper(t *testing.T) {
 	if os.Getenv("SWYTCH_GRAPH_CRASH_MODE") == "stream" {
 		data := make([]byte, 1<<20)
 		_, _ = rand.New(rand.NewSource(3)).Read(data)
+
 		batch = []request{{kind: 'a'}, {kind: 'p', tips: []ID{{2, 12}}}, {kind: 'c', remove: []ID{{1, 1}}}}
 		for i := range 12 {
 			batch[0].records = append(batch[0].records, Record{ID: ID{2, uint64(i + 1)}, Data: data})
@@ -480,10 +481,12 @@ func TestSharedEffectLifetime(t *testing.T) {
 		records := []Record{{ID: ID{17, 1}, Data: []byte("before")}, {ID: id, Data: value}, {ID: ID{17, 3}, Data: []byte("after")}}
 		err := op.writeRecords(k, manifest{}, records, map[ID]bool{id: true}, encodeTips([]ID{id}), false, false)
 		op.releasePreparation()
+
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
+
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -566,6 +569,7 @@ func TestRetiredExtentReaderFinishesAfterManifestReplacement(t *testing.T) {
 	if _, err := s.Append(key, []Record{{ID: ID{1, 2}, Data: []byte("new generation")}}); err != nil {
 		t.Fatal(err)
 	}
+
 	c, err := s.Compact(key, []ID{{1, 1}})
 	if err != nil {
 		t.Fatal(err)

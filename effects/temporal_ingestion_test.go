@@ -77,10 +77,9 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		return origin.Add(time.Since(origin))
 	})
 
-	var staged []Tip
-	defer func() { reader.effectCache.discardBatch(staged) }()
+	staged := make(vertices)
 
-	eff, err := reader.getEffectForWalk(logicalAddress(key), newest, &staged)
+	eff, err := reader.getEffectForWalk(logicalAddress(key), newest, staged)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +88,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		t.Fatal("emitted history has no dependencies")
 	}
 
-	v, ok := reader.effectCache.nodes.Load(newest)
+	v, ok := staged[newest]
 	if !ok {
 		t.Fatal("fetched effect missing from cache")
 	}
@@ -103,17 +102,13 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 	}
 
 	initialEvidence := reader.clockEvidence()
-	initialHits := reader.effectCache.lookupHits()
+	reader.attach(reader.index.DataInternal(logicalAddress(key)), newest, v)
 
 	const repeats = 100
 	for range repeats {
 		if got, err := reader.getEffect(logicalAddress(key), newest); err != nil || got != eff {
 			t.Fatalf("cached read: effect=%p err=%v", got, err)
 		}
-	}
-
-	if got := reader.effectCache.lookupHits() - initialHits; got != repeats {
-		t.Fatalf("cache hits walked dependencies: %d lookups for %d reads", got, repeats)
 	}
 
 	if clockReads.Load() != 1 || reader.clockEvidence() != initialEvidence {
@@ -129,7 +124,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 	beforeCompletion := clockReads.Load()
 
 	for _, tip := range d.topoOrder {
-		reader.observeInGraph(tip, d.nodes[tip].Effect(), false, d.nodes)
+		reader.observeInGraph(tip, d.nodes[tip], false, d.nodes, nil)
 	}
 
 	if got := v.Temporal(); got != temporalDepsObserved|temporalReceiptObserved {
@@ -145,14 +140,15 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		t.Fatalf("fetched reconstruction: %v, %v", data, err)
 	}
 
-	wire, err := reader.broadcaster.FetchFromAnyForKey(logicalAddress(key), toPbRef(newest))
+	frames, err := reader.broadcaster.FetchAncestryForKey(logicalAddress(key), toPbRef(newest))
+	wire := frames[newest]
+
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	stableEvidence := reader.clockEvidence()
 	stableReceipts := clockReads.Load()
-	stableHits := reader.effectCache.lookupHits()
 
 	var wg sync.WaitGroup
 	for range 8 {
@@ -160,9 +156,9 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 			for range repeats {
 				// Completed DAG observations and duplicate deliveries must
 				// also skip dependency lookup and solver work.
-				reader.observeTemporal(newest, eff, false)
+				reader.observeInGraph(newest, v, false, nil, nil)
 
-				if err := reader.storeWireData(newest, wire, nil); err != nil {
+				if err := reader.storeWireData(logicalAddress(key), newest, wire, make(vertices)); err != nil {
 					t.Error(err)
 
 					return
@@ -173,7 +169,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 
 	wg.Wait()
 
-	if reader.effectCache.lookupHits() != stableHits || clockReads.Load() != stableReceipts || reader.clockEvidence() != stableEvidence {
+	if clockReads.Load() != stableReceipts || reader.clockEvidence() != stableEvidence {
 		t.Fatal("completed observation repeated dependency/receipt work")
 	}
 }

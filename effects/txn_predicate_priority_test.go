@@ -71,7 +71,7 @@ func TestPredicateDisjointBindDoesNotRequirePriorityVerdict(t *testing.T) {
 
 					for j, key := range []string{"k", "other"} {
 						base := Tip{99, uint64(j + 1)}
-						if err := es[i].effectCache.Put(base, residentScalarSet(key, "base")); err != nil {
+						if err := es[i].putFixture(base, residentScalarSet(key, "base")); err != nil {
 							t.Fatal(err)
 						}
 
@@ -165,7 +165,7 @@ func TestPredicateDisjointBindDoesNotRequirePriorityVerdict(t *testing.T) {
 
 				var binds [2]*pb.Effect
 				for i, n := range ns {
-					binds[i], _ = es[i].effectCache.residentEffect(r(n.GetOrigin()))
+					binds[i], _ = es[i].residentEffect(r(n.GetOrigin()))
 				}
 
 				strong := 0

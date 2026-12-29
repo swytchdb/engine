@@ -144,51 +144,39 @@ func (h *EngineEffectHandler) HandleReplicationNacks(sent *pb.OffsetNotify, nack
 
 // EngineLogReader serves locally retained effects to peers.
 type EngineLogReader struct {
-	effectCache *effects.History
+	engine *effects.Engine
 }
 
-// NewEngineLogReader exposes a history to the peer transport.
-func NewEngineLogReader(pool *effects.History) *EngineLogReader {
-	return &EngineLogReader{effectCache: pool}
+// NewEngineLogReader exposes the engine's local-only acquisition path.
+func NewEngineLogReader(engine *effects.Engine) *EngineLogReader {
+	return &EngineLogReader{engine: engine}
 }
 
 // ReadEffectForKey requests the record through the engine storage filters.
 func (r *EngineLogReader) ReadEffectForKey(address string, ref *pb.EffectRef) ([]byte, error) {
-	if r.effectCache == nil {
-		return nil, fmt.Errorf("effect cache not initialized")
+	if r.engine == nil || address == "" || ref == nil {
+		return nil, effects.ErrEffectNotFound
 	}
 
-	key := effects.Tip{ref.GetNodeId(), ref.GetOffset()}
+	tip := effects.Tip{ref.GetNodeId(), ref.GetOffset()}
 
-	if address == "" {
-		address = r.effectCache.AddressOf(key)
-		if address == "" {
-			return nil, effects.ErrEffectNotFound
-		}
-	}
-	var eff *pb.Effect
-	r.effectCache.ServeFrontierInternal(address, []effects.Tip{key}, nil, func(_ effects.Tip, record *pb.Effect, _ bool) bool {
-		eff = record
-
-		return false
-	})
-
+	eff := effects.Hooks.ApplyGetEffects(r.engine, address, true, tip)[tip]
 	if eff == nil {
 		return nil, fmt.Errorf("%w at %v", effects.ErrEffectNotFound, ref)
 	}
 
-	return MarshalEffectWire(eff, r.effectCache)
+	return MarshalEffectWire(eff, r.engine)
 }
 
 // MarshalEffectWire serializes an Effect to the peer-fetch wire format:
 // [4 bytes LE keyLen][key][proto-marshalled effect]. Exported so external
 // durability layers (the cloud dataplane's internal store) can produce blobs
 // the engine's fetch path parses directly.
-func MarshalEffectWire(eff *pb.Effect, pools ...*effects.History) ([]byte, error) {
-	var pool *effects.History
-	if len(pools) != 0 {
-		pool = pools[0]
+func MarshalEffectWire(eff *pb.Effect, engines ...*effects.Engine) ([]byte, error) {
+	var engine *effects.Engine
+	if len(engines) != 0 {
+		engine = engines[0]
 	}
 
-	return pool.MarshalEffectWire(eff)
+	return engine.MarshalEffectWire(eff)
 }

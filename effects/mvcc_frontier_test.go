@@ -212,6 +212,7 @@ func TestMVCCHistoricalFrontierIgnoresCrossKeyObservations(t *testing.T) {
 	}
 	old := put("a", "old-a", 100)
 	other := put("b", "not-a", 200)
+	supplyRecords(t, e, Effects{other: e.vertex(logicalAddress("b"), other).Effect()})
 	current := put("a", "new-a", 600, old, other)
 	s := &transactionSnapshot{engine: e, at: stn.Sample{Domain: 1, Tick: 500}, clocks: e.clockEvidence(), decided: make(map[Tip]bool)}
 

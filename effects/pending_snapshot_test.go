@@ -40,11 +40,11 @@ func TestPendingSnapshotReadRollbackAndCommit(t *testing.T) {
 	}
 	// Another read of a long pending history should visit only the suffix
 	// since its last snapshot. Pool reads count actual reconstruction work.
-	before, _, _ := e.effectCache.Stats()
+	before, _, _ := e.DAGStats()
 
 	read(16)
 
-	after, _, _ := e.effectCache.Stats()
+	after, _, _ := e.DAGStats()
 	if loads := after - before; loads > 8 {
 		t.Fatalf("rereading the pending counter loaded %d vertices", loads)
 	}

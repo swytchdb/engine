@@ -527,7 +527,6 @@ func (s *Store) run(l *lane, key string, w *keyWork) {
 	op.releasePreparation()
 
 	if err != nil {
-
 		if s.failure.CompareAndSwap(nil, &storeError{err}) {
 			slog.Error("disk tier publication failed", "key", key, "error", err)
 		}

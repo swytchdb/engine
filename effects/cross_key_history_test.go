@@ -32,7 +32,7 @@ func newCrossKeyHistory(t *testing.T, gap bool) crossKeyHistory {
 	preSubscribe(e, "el-0", "el-4")
 	f := crossKeyHistory{engine: e}
 	f.shared = closureBind(log, "shared", 1, []string{"el-0", "el-4"}, nil)
-	bind, _ := e.effectCache.residentEffect(f.shared)
+	bind, _ := e.residentEffect(f.shared)
 	f.data0 = r(bind.GetTxnBind().GetKeys()[0].GetNewTip())
 	f.data4 = r(bind.GetTxnBind().GetKeys()[1].GetNewTip())
 	otherData := log.putEffect(&pb.Effect{
@@ -84,8 +84,6 @@ func (f crossKeyHistory) compact(t *testing.T) {
 	if d.lcaTip != f.latest {
 		t.Fatalf("el-4 LCA = %v, want %v", d.lcaTip, f.latest)
 	}
-
-	f.engine.reclaimUnreferenced()
 }
 
 // A private key can stop depending on the shared competition once its
@@ -101,16 +99,16 @@ func (f crossKeyHistory) settle(t *testing.T) {
 
 func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 	f := newCrossKeyHistory(t, false)
-	p := f.engine.effectCache
+	p := f.engine
 
-	shared := p.vertex(f.shared)
-	if !p.containsProjection(logicalAddress("el-0"), f.shared) || !p.containsProjection(logicalAddress("el-4"), f.shared) {
+	shared := p.fixtureVertex(f.shared)
+	if !p.HasProjection(logicalAddress("el-0"), f.shared) || !p.HasProjection(logicalAddress("el-4"), f.shared) {
 		t.Fatal("missing initial shared projection")
 	}
 
 	f.compact(t)
 
-	if p.vertex(f.shared) != shared || !p.containsProjection(logicalAddress("el-4"), f.shared) || !p.containsProjection(logicalAddress("el-4"), f.data4) {
+	if p.fixtureVertex(f.shared) != shared || !p.HasProjection(logicalAddress("el-4"), f.shared) || !p.HasProjection(logicalAddress("el-4"), f.data4) {
 		t.Fatal("unresolved el-0 bind lost its el-4 projection")
 	}
 
@@ -122,11 +120,11 @@ func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 	f.settle(t)
 	f.compact(t)
 
-	if p.vertex(f.shared) != shared {
+	if p.fixtureVertex(f.shared) != shared {
 		t.Fatal("el-4 compaction did not preserve el-0's reference to the shared bind")
 	}
 
-	if !p.containsProjection(logicalAddress("el-0"), f.shared) || p.containsProjection(logicalAddress("el-4"), f.shared) {
+	if !p.HasProjection(logicalAddress("el-0"), f.shared) || p.HasProjection(logicalAddress("el-4"), f.shared) {
 		t.Fatal("expected only el-0 to own the shared bind")
 	}
 
@@ -158,8 +156,7 @@ func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 		t.Fatalf("retained el-0 evidence gives losers %v, want only competitor", losers)
 	}
 	// Releasing the final key must release the shared envelope too.
-	f.engine.releaseChainRefs(logicalAddress("el-0"), f.engine.index.Contains("el-0").Tips(), nil)
-	f.engine.reclaimUnreferenced()
+	f.engine.dropFixtureDAG(logicalAddress("el-0"), nil)
 
 	if _, ok := p.residentEffect(f.shared); ok {
 		t.Fatal("shared bind leaked after both keys released their ownership")
@@ -222,7 +219,7 @@ func TestCrossKeyClosureEquivalentDiscovery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := newCrossKeyHistory(t, false)
-			pool := source.engine.effectCache
+			pool := source.engine
 			noop := Tip{9, 1}
 			putCutEffects(t, source.engine, map[Tip]*pb.Effect{
 				noop: {Key: []byte("el-0"), Deps: toPbRefs([]Tip{source.shared}), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}},
@@ -260,18 +257,19 @@ func TestCrossKeyClosureEquivalentDiscovery(t *testing.T) {
 				}
 
 				e.broadcaster = &cutBroadcaster{load: load}
+
 				incoming := source.shared
 				if ancestor {
 					incoming = noop
 				}
 
 				eff, _ := pool.residentEffect(incoming)
-				if err := e.putIngested(incoming, eff, nil); err != nil {
+
+				op := newClosureOperation(e)
+				if err := e.putIngested(incoming, eff, op.staged); err != nil {
 					t.Fatal(err)
 				}
 
-				// Inspect the working graph while the read-only walk is alive.
-				op := newClosureOperation(e)
 				op.readOnly = true
 				_, complete, err := op.run(logicalAddress("el-0"), []Tip{incoming}, false, false)
 
@@ -283,7 +281,7 @@ func TestCrossKeyClosureEquivalentDiscovery(t *testing.T) {
 				var available []Tip
 
 				for _, tip := range []Tip{source.shared, source.data0, source.data4} {
-					_, resident := e.effectCache.residentEffect(tip)
+					_, resident := op.staged[tip]
 
 					want := tip != source.data4 || tc.subscribed && tc.failure == nil
 					if resident != want {
@@ -377,7 +375,7 @@ func TestBindIngestionClosesAllSubscribedKeys(t *testing.T) {
 					Key: []byte("el-0"), TxnId: "shared", Deps: toPbRefs(deps),
 					Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{Keys: keys}},
 				})
-				bind, _ := log.effectCache.residentEffect(bindTip)
+				bind, _ := log.engine.residentEffect(bindTip)
 
 				incomingTip, incoming := bindTip, bind
 				if ancestor {
@@ -385,7 +383,7 @@ func TestBindIngestionClosesAllSubscribedKeys(t *testing.T) {
 						Key: []byte("el-0"), Deps: toPbRefs([]Tip{bindTip}),
 						Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
 					})
-					incoming, _ = log.effectCache.residentEffect(incomingTip)
+					incoming, _ = log.engine.residentEffect(incomingTip)
 				}
 
 				loads := make(map[Tip]int)
@@ -393,13 +391,14 @@ func TestBindIngestionClosesAllSubscribedKeys(t *testing.T) {
 				var b Broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 					loads[tip]++
 
-					eff, ok := log.effectCache.residentEffect(tip)
+					eff, ok := log.engine.residentEffect(tip)
 					if !ok {
 						t.Fatalf("unexpected dependency fetch %v", tip)
 					}
 
 					return wireEffect(eff), nil
 				}}
+
 				e := newTestEngine(b)
 				retainTestRecords(t, e)
 				t.Cleanup(func() { _ = e.Close() })
@@ -428,6 +427,7 @@ func TestBindIngestionClosesAllSubscribedKeys(t *testing.T) {
 						if loads[tip] != 1 {
 							t.Errorf("%s dependency %v fetched %d times during discovery", key, tip, loads[tip])
 						}
+
 						if got := Hooks.ApplyGetEffects(e, logicalAddress(key), false, tip)[tip]; got == nil {
 							t.Errorf("unavailable %s dependency %v", key, tip)
 						}

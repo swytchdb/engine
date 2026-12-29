@@ -34,10 +34,10 @@ func TestBackfillBatchDefersAllKeysAndSharesClosure(t *testing.T) {
 
 	vertices, edges := countClosureWork(op)
 	publications := make(map[string]int)
-	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+	op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		publications[key]++
 
-		return e.index.InsertInternal(key, old, next)
+		return op.commit(key, leaf, old, next)
 	}
 	op.publishBatch(frontiers, nil)
 
@@ -123,17 +123,15 @@ func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
 
 	// The donor owns both projections. Receipt on this engine pins the
 	// same records until each key actually publishes its projection.
-	var pins []Tip
-	defer func() { e.effectCache.discardBatch(pins) }()
-
+	pins := make(vertices)
 	for tip, eff := range records {
-		if err := e.putIngested(tip, eff, &pins); err != nil {
+		if err := e.putIngested(tip, eff, pins); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	latest, concurrent := binds[len(binds)-1], Tip{9, 1}
-	if err := e.effectCache.Put(concurrent, residentScalarSet("b", "concurrent")); err != nil {
+	if err := e.putFixture(concurrent, residentScalarSet("b", "concurrent")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -143,11 +141,13 @@ func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
 	frontiers.add(logicalAddress("b"), latest) // also advertised on b
 
 	op := newClosureOperation(e)
+
+	op.staged = pins
 	defer op.release()
 
 	vertices, _ := countClosureWork(op)
 	attempts := make(map[string]int)
-	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+	op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		attempts[key]++
 		if key == logicalAddress("a") {
 			// The sibling was already explored during a's closure. Its new
@@ -159,7 +159,7 @@ func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
 			}
 		}
 
-		return e.index.InsertInternal(key, old, next)
+		return op.commit(key, leaf, old, next)
 	}
 	op.publishBatch(frontiers, nil)
 	requireCutTips(t, e.index.Contains("a").Tips(), []Tip{latest})
@@ -216,7 +216,7 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 	bridge := residentScalarSet("b", "bridge")
 
 	bridge.Deps = toPbRefs([]Tip{old})
-	if err := e.effectCache.Put(missing, bridge); err != nil {
+	if err := e.putFixture(missing, bridge); err != nil {
 		t.Fatal(err)
 	}
 
@@ -226,7 +226,7 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 
 type timeoutHistoryBroadcaster struct{ historyBroadcaster }
 
-func (*timeoutHistoryBroadcaster) FetchFromAnyForKey(string, *pb.EffectRef) ([]byte, error) {
+func (*timeoutHistoryBroadcaster) FetchAncestryForKey(string, *pb.EffectRef, ...Tip) (map[Tip][]byte, error) {
 	return nil, context.DeadlineExceeded
 }
 
@@ -297,7 +297,7 @@ func TestBatchHistoryProgressWithPartialClosure(t *testing.T) {
 			}
 
 			if tc.strict {
-				if err := e.installBindFrontiers(f); !errors.Is(err, ErrEffectNotFound) {
+				if err := e.installBindFrontiers(f, nil); !errors.Is(err, ErrEffectNotFound) {
 					t.Fatalf("strict result: %v", err)
 				}
 

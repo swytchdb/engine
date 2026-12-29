@@ -62,7 +62,7 @@ func TestCollectSubscriptionReportsMissingPeersAndDiscardsFailedReplies(t *testi
 	key := logicalAddress("key")
 
 	for _, tip := range []Tip{{3, 10}, {3, 11}, {4, 12}} {
-		if err := e.effectCache.Put(tip, residentScalarSet("key", "value")); err != nil {
+		if err := e.putFixture(tip, residentScalarSet("key", "value")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -76,7 +76,6 @@ func TestCollectSubscriptionReportsMissingPeersAndDiscardsFailedReplies(t *testi
 
 		round := subscriptionRound{discovery: &bootstrapCollector{causal: make(chan struct{})}, history: subscriptionHistory{key: key}}
 		e.collectSubscription(key, &pb.OffsetNotify{}, peers, &round)
-		e.effectCache.discardBatch(round.history.staged)
 
 		if !slices.Equal(round.missing, []pb.NodeID{4}) || len(round.checked) != 2 || !round.checked[Tip{3, 10}] || !round.checked[Tip{3, 11}] {
 			t.Fatalf("unexpected replies: missing %v, checked %v", round.missing, round.checked)
@@ -199,7 +198,6 @@ func TestSubscriptionHistoryAndEnrollment(t *testing.T) {
 			})
 
 			round := subscriptionRound{missing: tc.missing, history: subscriptionHistory{key: key}}
-			defer func() { e.effectCache.discardBatch(round.history.staged) }()
 
 			installed := round.install(e, key, []Tip{tip})
 

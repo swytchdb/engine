@@ -127,6 +127,7 @@ func (cs *CloudSync) DiscoverMembers(ctx context.Context, membershipKey string) 
 		if errors.Is(err, errCDNBlobMissing) {
 			return nil, nil
 		}
+
 		return eff, err
 	})
 	if err != nil {

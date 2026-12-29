@@ -93,10 +93,10 @@ type delayedMembershipFetch struct {
 	effects.Broadcaster
 }
 
-func (p delayedMembershipFetch) FetchFromAnyForKey(key string, ref *pb.EffectRef) ([]byte, error) {
+func (p delayedMembershipFetch) FetchAncestryForKey(key string, ref *pb.EffectRef, acquired ...effects.Tip) (map[effects.Tip][]byte, error) {
 	time.Sleep(31 * time.Second)
 
-	return p.Broadcaster.FetchFromAnyForKey(key, ref)
+	return p.Broadcaster.FetchAncestryForKey(key, ref, acquired...)
 }
 
 func TestStartRejectsMembershipReadAfterDeadline(t *testing.T) {
@@ -142,7 +142,7 @@ func TestJoinExchangesCachedMembershipAndAttemptsDiscoveredPeers(t *testing.T) {
 		pm, err := cluster.NewPeerManager(&cluster.ClusterConfig{
 			NodeID: e.NodeID(), TLSPassphrase: t.Name(),
 			Nodes: []cluster.NodeConfig{{ID: e.NodeID(), Address: "127.0.0.1:0"}},
-		}, cluster.NewEngineEffectHandler(e), cluster.NewEngineLogReader(e.EffectCache()))
+		}, cluster.NewEngineEffectHandler(e), cluster.NewEngineLogReader(e))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -142,15 +142,18 @@ func (b *bootstrapLink) SubscribeAncestry(key string, n *pb.OffsetNotify, peer N
 	return b.PeerManager.SubscribeAncestry(key, n, peer, history, have, receive)
 }
 
-func (b *bootstrapLink) FetchFromAnyForKey(key string, ref *pb.EffectRef) ([]byte, error) {
+func (b *bootstrapLink) FetchAncestryForKey(key string, ref *pb.EffectRef, acquired ...effects.Tip) (map[effects.Tip][]byte, error) {
 	b.fetches.Add(1)
+
 	if b.failNextFetch.Swap(false) {
 		return nil, ErrPeerUnavailable
 	}
+
 	if b.beforeFetch != nil {
 		b.beforeFetch()
 	}
-	return b.PeerManager.FetchFromAnyForKey(key, ref)
+
+	return b.PeerManager.FetchAncestryForKey(key, ref, acquired...)
 }
 
 type bootstrapNode struct {
@@ -182,7 +185,7 @@ func newBootstrapNode(t testing.TB, cfg effects.EngineConfig) *bootstrapNode {
 		}
 	})
 
-	h := &bootstrapEndpoint{EngineEffectHandler: NewEngineEffectHandler(e), EngineLogReader: NewEngineLogReader(e.EffectCache())}
+	h := &bootstrapEndpoint{EngineEffectHandler: NewEngineEffectHandler(e), EngineLogReader: NewEngineLogReader(e)}
 	e.SetOnLocalEffect(func(_ effects.Tip, effect *pb.Effect) {
 		if effect.GetSnapshot().GetState() != nil {
 			h.snapshots.Add(1)
@@ -263,14 +266,14 @@ func seedBootstrapKey(t testing.TB, a, b *bootstrapNode, key string) {
 			t.Fatalf("seed frontier %v, error %v", tips, err)
 		}
 
-		eff := n.EffectCache().GetEffect("", tips[0])
+		eff := n.GetEffect(keytrie.LogicalAddress(key), tips[0])
 
 		ok := eff != nil
 		if !ok {
 			t.Fatal("seed effect missing")
 		}
 
-		data, err := n.EffectCache().MarshalEffect(eff)
+		data, err := n.MarshalEffect(eff)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -597,7 +600,7 @@ func TestSubscriptionIndependentHolderBranch(t *testing.T) {
 
 	c.assertValue(t, key, 7)
 	// Two original subscriptions, one common write, two independent writes.
-	if total := a.server.records.Load() + b.server.records.Load() + c.link.fetches.Load(); total != 5 {
+	if total := a.server.records.Load() + b.server.records.Load(); total != 5 {
 		t.Fatalf("shared base transferred repeatedly: A=%d B=%d", a.server.records.Load(), b.server.records.Load())
 	}
 
@@ -746,8 +749,8 @@ func TestSubscriptionMistakenProvider(t *testing.T) {
 
 	c.assertValue(t, key, 1)
 
-	if c.link.fetches.Load() != 2 {
-		t.Fatalf("expected the subscription and write from the holder: %v", c.traffic())
+	if c.link.fetches.Load() != 1 || a.server.records.Load() != 2 {
+		t.Fatalf("expected the subscription and write in one stream: %v", c.traffic())
 	}
 }
 

@@ -22,12 +22,16 @@ func TestSnapshotEvidenceCloudTransport(t *testing.T) {
 	ref := func(t effects.Tip) *pb.EffectRef { return &pb.EffectRef{NodeId: t[0], Offset: t[1]} }
 
 	proof := &pb.Effect{Key: []byte("foreign"), IKey: []byte(keytrie.LogicalAddress("foreign")), Deps: []*pb.EffectRef{{NodeId: 99, Offset: 99}}, Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}}
-	if err := source.EffectCache().Put(member, proof); err != nil {
+
+	data, err := effects.MarshalEffect(proof)
+	if err != nil {
 		t.Fatal(err)
 	}
 
 	snapshot := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{Evidence: &pb.BindEvidence{Deps: []*pb.EffectRef{ref(member)}}}}}
-	if err := source.EffectCache().Put(owner, snapshot); err != nil {
+
+	snapshot.EvidencePackage = []*pb.EvidenceRecord{{Ref: ref(member), EffectData: data}}
+	if err := source.InstallCloudTips("k", []effects.Tip{owner}, []effects.CloudEffect{{Tip: owner, Eff: snapshot}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -46,11 +50,11 @@ func TestSnapshotEvidenceCloudTransport(t *testing.T) {
 		}
 
 		target := cloudTestEngine(t)
-		if err := target.EffectCache().Put(owner, wire); err != nil {
+		if err := target.InstallCloudTips("k", []effects.Tip{owner}, []effects.CloudEffect{{Tip: owner, Eff: wire}}); err != nil {
 			t.Fatal(err)
 		}
 
-		stored := target.EffectCache().GetEffect("", member)
+		stored := target.GetEffect(keytrie.LogicalAddress("k"), member)
 
 		ok := stored != nil
 		if !ok || !proto.Equal(stored, proof) {

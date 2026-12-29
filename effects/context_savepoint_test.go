@@ -106,7 +106,7 @@ func TestRolledBackReadOwnsOnlyItsMarker(t *testing.T) {
 	tx.RestoreSavepoint(retained)
 
 	for _, tip := range []Tip{discarded, write} {
-		if _, ok := e.effectCache.residentEffect(tip); ok {
+		if _, ok := e.residentEffect(tip); ok {
 			t.Fatalf("retaining read also retained discarded write %v", tip)
 		}
 	}
@@ -132,7 +132,7 @@ func TestRolledBackReadOwnsOnlyItsMarker(t *testing.T) {
 		t.Fatalf("restored read lost its absence observation: %v", bind)
 	}
 
-	if eff, ok := e.effectCache.residentEffect(r(bind.GetKeys()[0].GetNewTip())); !ok || eff.GetNoop() == nil {
+	if eff, ok := e.residentEffect(r(bind.GetKeys()[0].GetNewTip())); !ok || eff.GetNoop() == nil {
 		t.Fatalf("missing bound read marker: %v", eff)
 	}
 }
@@ -289,14 +289,14 @@ func TestSavepointRollbackReclaimsOnlyDiscardedEffects(t *testing.T) {
 	c.RestoreSavepoint(saved)
 
 	for _, tip := range discarded {
-		v := e.effectCache.vertex(tip)
+		v := e.fixtureVertex(tip)
 		if v != nil {
 			t.Fatalf("discarded effect still owned: %v, %v", tip, v)
 		}
 	}
 
-	if e.effectCache.EntryCount() != 1 {
-		t.Fatalf("retained %d vertices, want one", e.effectCache.EntryCount())
+	if e.VertexCount() != 0 || len(c.keys[logicalAddress("keep")].pendingNodes()) != 1 {
+		t.Fatal("expected one private write and no publication")
 	}
 
 	if c.keys[logicalAddress("keep")].lastOffset != first || len(c.keys) != 1 {
@@ -344,7 +344,7 @@ func TestPendingHistoryReclaimsOnAbortAndFailedFlush(t *testing.T) {
 				}
 			}
 
-			if got := e.effectCache.EntryCount(); got != 0 {
+			if got := e.VertexCount(); got != 0 {
 				t.Fatalf("%s left %d unpublished vertices", failure, got)
 			}
 
@@ -367,7 +367,7 @@ func TestSavepointRetainsEffectsAcrossAbortAndRepublication(t *testing.T) {
 	saved := c.TakeSavepoint()
 	c.Abort()
 
-	if e.effectCache.EntryCount() != len(tips) {
+	if e.VertexCount() != 0 || len(saved.state.position.after.pendingNodes()) != len(tips) {
 		t.Fatal("abort reclaimed a retained savepoint")
 	}
 
@@ -379,10 +379,10 @@ func TestSavepointRetainsEffectsAcrossAbortAndRepublication(t *testing.T) {
 	// Model compaction/eviction releasing the indexed chain's ownership while
 	// the retained savepoint still holds its independent pins.
 	for _, tip := range tips {
-		e.effectCache.detach(logicalAddress("key"), tip)
+		e.detach(logicalAddress("key"), tip)
 	}
 
-	if e.effectCache.EntryCount() != 0 {
+	if e.VertexCount() != 0 {
 		t.Fatal("savepoint kept detached history indexed")
 	}
 
@@ -393,8 +393,8 @@ func TestSavepointRetainsEffectsAcrossAbortAndRepublication(t *testing.T) {
 	}
 
 	for _, tip := range tips {
-		v := e.effectCache.vertex(tip)
-		if v == nil || !e.effectCache.containsProjection(logicalAddress("key"), tip) {
+		v := e.fixtureVertex(tip)
+		if v == nil || !e.HasProjection(logicalAddress("key"), tip) {
 			t.Fatalf("restoring published history did not reacquire key ownership: %v", tip)
 		}
 	}
@@ -414,7 +414,7 @@ func TestUnreachableSavepointReleasesHistory(t *testing.T) {
 		saved := c.TakeSavepoint()
 		c.Abort()
 
-		if e.effectCache.EntryCount() != 10 {
+		if len(saved.state.position.after.pendingNodes()) != 10 {
 			t.Fatal("live savepoint was reclaimed")
 		}
 
@@ -422,14 +422,14 @@ func TestUnreachableSavepointReleasesHistory(t *testing.T) {
 	}()
 
 	deadline := time.Now().Add(5 * time.Second)
-	for e.effectCache.EntryCount() != 0 && time.Now().Before(deadline) {
+	for e.vertexBytes.Load() != 0 && time.Now().Before(deadline) {
 		runtime.GC()
 		runtime.Gosched()
 		time.Sleep(time.Millisecond)
 	}
 
-	if got := e.effectCache.EntryCount(); got != 0 {
-		t.Fatalf("unreachable savepoint retained %d vertices", got)
+	if e.vertexBytes.Load() != 0 {
+		t.Fatal("unreachable savepoint held publication open")
 	}
 }
 
@@ -550,7 +550,7 @@ func TestCopiedAndZeroSavepoints(t *testing.T) {
 	runtime.Gosched()
 	c.RestoreSavepoint(&copied)
 
-	if _, ok := e.effectCache.residentEffect(tip); !ok {
+	if c.keys[logicalAddress("key")].pendingNodes()[tip] == nil {
 		t.Fatal("copy lost the retained effect")
 	}
 

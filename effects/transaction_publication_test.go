@@ -123,7 +123,7 @@ func TestTransactionFirstPublicationIsBind(t *testing.T) {
 			t.Errorf("bind consumed %v on %s, expected %v", got, k, base[k])
 		}
 
-		if eff, ok := e.effectCache.residentEffect(r(kb.GetNewTip())); !ok || eff.GetTxnId() != id || (eff.GetNoop() != nil) != slices.Contains(keys[:2], k) {
+		if eff, ok := e.residentEffect(r(kb.GetNewTip())); !ok || eff.GetTxnId() != id || (eff.GetNoop() != nil) != slices.Contains(keys[:2], k) {
 			t.Errorf("missing transaction evidence on %s: %v", k, eff)
 		}
 	}
@@ -191,7 +191,7 @@ func TestTransactionPreparationFailure(t *testing.T) {
 				}
 
 				before = []Tip{advance}
-				eff, _ := e.effectCache.residentEffect(advance)
+				eff, _ := e.residentEffect(advance)
 
 				if slices.ContainsFunc(private, func(tip Tip) bool { return refsContain(eff.GetDeps(), tip) }) {
 					t.Fatal("concurrent writer inherited private dependencies")
@@ -207,7 +207,7 @@ func TestTransactionPreparationFailure(t *testing.T) {
 			}
 
 			for _, tip := range private {
-				if _, ok := e.effectCache.residentEffect(tip); ok {
+				if _, ok := e.residentEffect(tip); ok {
 					t.Errorf("leaked private effect %v", tip)
 				}
 			}
@@ -220,7 +220,7 @@ func TestTransactionPreparationFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			eff, _ := e.effectCache.residentEffect(e.index.Contains("k").Tips()[0])
+			eff, _ := e.residentEffect(e.index.Contains("k").Tips()[0])
 			if deps := appendRefs(nil, eff.GetDeps()); !slices.Equal(deps, before) {
 				t.Errorf("later write depends on %v, want %v", deps, before)
 			}
@@ -314,7 +314,7 @@ func TestTransactionRecordsAreOnlyDependencies(t *testing.T) {
 			}
 			deliver()
 
-			if got := e.index.Contains("k").Tips(); !slices.Equal(got, base) || e.effectCache.containsProjection(key, tip) {
+			if got := e.index.Contains("k").Tips(); !slices.Equal(got, base) || e.HasProjection(key, tip) {
 				t.Fatalf("standalone record changed index or ownership: %v", got)
 			}
 
@@ -327,7 +327,7 @@ func TestTransactionRecordsAreOnlyDependencies(t *testing.T) {
 
 			deliver()
 
-			if got := e.index.Contains("k").Tips(); !slices.Equal(got, []Tip{bind}) || !e.effectCache.containsProjection(key, tip) {
+			if got := e.index.Contains("k").Tips(); !slices.Equal(got, []Tip{bind}) || !e.HasProjection(key, tip) {
 				t.Fatalf("bind failed to adopt record, or replay changed frontier: %v", got)
 			}
 		})

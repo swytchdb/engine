@@ -1,64 +1,114 @@
 package effects
 
 import (
-	"hash/maphash"
 	"maps"
-	"strings"
 	"sync"
-	"unsafe"
+	"sync/atomic"
 
-	"github.com/puzpuzpuz/xsync/v4"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/memsize"
 )
 
-var admissionSeed = maphash.MakeSeed()
-
-type admissionShard struct {
-	mu       sync.Mutex
-	entries  map[string]*keyAdmission
-	capacity int
+// A key's published DAG holds its vertices directly. The common single
+// vertex case needs no map. A bind may occur in several independent DAGs.
+type keyDAG struct {
+	mu                sync.Mutex
+	writers           atomic.Int32
+	snapshots, proofs int
+	first             Tip
+	node              *vertex
+	more              map[Tip]*vertex
+	capacity          int
+	bytes             int64
 }
 
-func (p *History) shard(key string) *admissionShard {
-	return &p.admissionShards[maphash.String(admissionSeed, key)%uint64(len(p.admissionShards))]
-}
-
-func (p *History) lockAdmission(key string) *admissionShard {
-	s := p.shard(key)
-
-	s.mu.Lock()
-
-	return s
-}
-
-func (p *History) unlockAdmission(s *admissionShard) { s.mu.Unlock() }
-
-// Track publication progress and the tips in each key's DAG.
-type keyAdmission struct {
-	writers   int
-	snapshots int // state snapshots in this projection
-	capacity  int
-	first     Tip
-	hasFirst  bool
-	more      map[Tip]struct{}
-}
-
-func (a *keyAdmission) owns(t Tip) bool {
-	if a == nil {
-		return false
+func (e *Engine) dagFor(key string) *keyDAG {
+	if e == nil || e.index == nil {
+		return nil
 	}
 
-	if a.hasFirst && a.first == t {
-		return true
+	if ls := e.index.DataInternal(key); ls != nil {
+		return &ls.dag
 	}
 
-	_, ok := a.more[t]
-
-	return ok
+	return nil
 }
 
-// Keep the capacity charged while entries are detached and awaiting drain.
+func (d *keyDAG) vertex(t Tip) *vertex {
+	if d == nil {
+		return nil
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return d.vertexLocked(t)
+}
+
+func (d *keyDAG) vertexLocked(t Tip) *vertex {
+	if d.node != nil && t == d.first {
+		return d.node
+	}
+
+	return d.more[t]
+}
+
+func (e *Engine) vertex(key string, t Tip) *vertex {
+	return e.lookupVertex(e.dagFor(key), t)
+}
+
+func (e *Engine) lookupVertex(d *keyDAG, t Tip) *vertex {
+	v := d.vertex(t)
+	if v == nil {
+		e.misses.Add(1)
+	} else {
+		e.hits.Add(1)
+	}
+
+	return v
+}
+
+// Only legacy snapshots have private proof members. They can supply a
+// record to the acquisition filter without adding it to this projection.
+func (e *Engine) seed(key string, t Tip) *pb.Effect {
+	return e.dagFor(key).seed(t)
+}
+
+func (d *keyDAG) seed(t Tip) *pb.Effect {
+	if d == nil {
+		return nil
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if v := d.vertexLocked(t); v != nil {
+		return v.eff
+	}
+
+	if d.proofs == 0 {
+		return nil
+	}
+
+	if d.node != nil && d.node.proof[t] != nil {
+		return d.node.proof[t]
+	}
+
+	for _, v := range d.more {
+		if eff := v.proof[t]; eff != nil {
+			return eff
+		}
+	}
+
+	return nil
+}
+
+// HasProjection checks membership in the canonical key's DAG without
+// acquiring the effect from storage.
+func (e *Engine) HasProjection(key string, t Tip) bool {
+	return e.dagFor(key).vertex(t) != nil
+}
+
 func resizeOwnershipMap[K comparable, V any](table *map[K]V, peak *int, width int64) int64 {
 	count := len(*table)
 
@@ -88,217 +138,159 @@ func ownershipMapBytes(n int, width int64) int64 {
 	return memsize.Map(n, width)
 }
 
-func (p *History) removeOwnerLocked(key string, a *keyAdmission, t Tip) {
-	if a.hasFirst && a.first == t {
-		a.hasFirst = false
+func (e *Engine) attach(ls *leafState, t Tip, v *vertex) bool {
+	if ls == nil {
+		return false
+	}
+
+	d := &ls.dag
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return d.attachLocked(e, t, v)
+}
+
+func (d *keyDAG) attachProjectionLocked(e *Engine, nodes vertices, records []EffectRecord) []EffectRecord {
+	for tip, v := range nodes {
+		if d.attachLocked(e, tip, v) {
+			records = append(records, EffectRecord{tip, v.Effect()})
+		}
+	}
+
+	return records
+}
+
+func (d *keyDAG) attachLocked(e *Engine, t Tip, v *vertex) bool {
+	if d.vertexLocked(t) != nil {
+		return false
+	}
+
+	if v.sharedSnapshot() {
+		d.snapshots++
+	}
+
+	if v.proof != nil {
+		d.proofs++
+	}
+
+	size := v.size
+	if d.node == nil {
+		d.first, d.node = t, v
 	} else {
-		delete(a.more, t)
-		p.vertexBytes.Add(resizeOwnershipMap(&a.more, &a.capacity, 16))
-	}
-
-	p.forgetEmptyLocked(key, a)
-}
-
-func (p *History) forgetEmptyLocked(key string, a *keyAdmission) {
-	if a.writers == 0 && !a.hasFirst && len(a.more) == 0 {
-		p.forgetAdmissionLocked(key)
-		p.vertexBytes.Add(-admissionSize(key))
-	}
-}
-
-func admissionSize(key string) int64 {
-	return memsize.Alloc(int64(unsafe.Sizeof(keyAdmission{}))) + memsize.Alloc(int64(len(key)))
-}
-
-func (p *History) forgetAdmissionLocked(key string) {
-	s := p.shard(key)
-	delete(s.entries, key)
-	p.vertexBytes.Add(resizeOwnershipMap(&s.entries, &s.capacity, 24))
-}
-
-func (p *History) admissionLocked(key string) *keyAdmission {
-	s := p.shard(key)
-
-	a := s.entries[key]
-	if a == nil {
-		a = &keyAdmission{}
-
-		if s.entries == nil {
-			s.entries = make(map[string]*keyAdmission)
+		if d.more == nil {
+			d.more = make(map[Tip]*vertex)
 		}
 
-		s.entries[strings.Clone(key)] = a
-		p.vertexBytes.Add(admissionSize(key) + resizeOwnershipMap(&s.entries, &s.capacity, 24))
+		d.more[t] = v
+		size += resizeOwnershipMap(&d.more, &d.capacity, 24)
 	}
 
-	return a
-}
+	d.bytes += size
+	e.vertexBytes.Add(size)
+	e.vertexCount.Add(1)
 
-func (p *History) addOwnerLocked(a *keyAdmission, t Tip, v *vertex) {
-	if v.sharedSnapshot() {
-		a.snapshots++
-	}
-
-	if !a.hasFirst {
-		a.first = t
-		a.hasFirst = true
-
-		return
-	}
-
-	if a.more == nil {
-		a.more = make(map[Tip]struct{})
-	}
-
-	a.more[t] = struct{}{}
-	p.vertexBytes.Add(resizeOwnershipMap(&a.more, &a.capacity, 16))
-}
-
-func (p *History) containsProjection(key string, t Tip) bool {
-	s := p.lockAdmission(key)
-	defer p.unlockAdmission(s)
-
-	return s.entries[key].owns(t)
+	return true
 }
 
 // Emit records dependencies before Flush samples the current frontier.
 // Without this hold eviction between the two lets updateIndex CAS against
 // nil and install a successor whose selected predecessor has disappeared.
-func (p *History) HoldAdmission(key string) {
-	if p == nil {
+// The publisher retains the payload until endPublication.
+func (e *Engine) beginPublication(key string) *leafState {
+	ls := e.index.DataInternal(key)
+	if ls == nil {
+		ls = e.index.EnsureDataInternal(key)
+	}
+
+	for ls != nil {
+		ls.dag.mu.Lock()
+		ls.dag.writers.Add(1)
+		ls.dag.mu.Unlock()
+		// An eviction that already saw zero writers can still detach ls.
+		// Ensure participates in mutations, so it sees the result of that
+		// detach and gives us the replacement to retry on.
+		current := e.index.EnsureDataInternal(key)
+		if current == ls {
+			return ls
+		}
+
+		ls.dag.writers.Add(-1)
+		ls = current
+	}
+
+	return nil
+}
+
+func (e *Engine) endPublication(key string, ls *leafState) {
+	if ls == nil {
 		return
 	}
 
-	s := p.lockAdmission(key)
-	p.admissionLocked(key).writers++
-	p.unlockAdmission(s)
+	d := &ls.dag
+	d.mu.Lock()
+	if d.writers.Add(-1) == 0 && d.node == nil && len(d.more) == 0 {
+		e.index.DiscardDataInternal(key, ls)
+	}
+	d.mu.Unlock()
 }
 
-func (p *History) FinishPublication(key string) {
-	if p == nil {
-		return
-	}
-
-	s := p.lockAdmission(key)
-	a := s.entries[key]
-	a.writers--
-	p.forgetEmptyLocked(key, a)
-	p.unlockAdmission(s)
-}
-
-// A cut requires a common state snapshot and its predecessor. Skip the
-// proof while a publisher may still need unindexed history.
-func (p *History) CanReclaim(key string) bool {
-	s := p.lockAdmission(key)
-	defer p.unlockAdmission(s)
-
-	a := s.entries[key]
-
-	return a != nil && a.writers == 0 && a.snapshots >= 2
-}
-
-// DetachAdmission transfers key ownership for deferred release. If provided,
-// onDetach runs under the existing admission lock before the key is removed.
-func (p *History) DetachAdmission(key string, onDetach func(string)) (*keyAdmission, bool) {
-	s := p.lockAdmission(key)
-	defer p.unlockAdmission(s)
-
-	a := s.entries[key]
-	if a != nil && a.writers != 0 {
-		return nil, false
-	}
-
-	if onDetach != nil {
-		onDetach(key)
-	}
-	// Detach in constant time under the trie lock. The governor can shrink
-	// the active map after this batch has left the eviction path.
-	delete(s.entries, key)
-	p.evictionEpoch.Add(1)
-
-	return a, true
-}
-
-func (p *History) ReleaseAdmission(key string, a *keyAdmission) {
-	s := p.lockAdmission(key)
-	p.vertexBytes.Add(resizeOwnershipMap(&s.entries, &s.capacity, 24))
-	p.unlockAdmission(s)
-
-	if a == nil {
-		return
-	}
-
-	if a.hasFirst {
-		p.unlink(a.first, key, a)
-	}
-
-	for t := range a.more {
-		p.unlink(t, key, a)
-	}
-
-	p.vertexBytes.Add(-admissionSize(key) - ownershipMapBytes(a.capacity, 16))
-}
-
-func (e *Engine) detachAdmission(key string) (*keyAdmission, bool) {
-	return e.effectCache.DetachAdmission(key, e.dropSubscription)
-}
-
-func (p *History) attach(key string, t Tip, v *vertex) bool {
-	s := p.lockAdmission(key)
-	a := p.admissionLocked(key)
-	if a.owns(t) {
-		p.unlockAdmission(s)
+func (e *Engine) canReclaim(key string) bool {
+	d := e.dagFor(key)
+	if d == nil {
 		return false
 	}
 
-	p.addOwnerLocked(a, t, v)
-	p.nodes.Compute(t, func(current *vertex, ok bool) (*vertex, xsync.ComputeOp) {
-		if !ok {
-			current = v
-			p.vertexBytes.Add(v.size)
-		}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 
-		if len(current.bindKeys) == 0 {
-			current.owner = a
-		} else {
-			if current.projections == nil {
-				current.projections = make(map[string]*keyAdmission)
-			}
-
-			current.projections[key] = a
-		}
-
-		if ok {
-			return current, xsync.CancelOp
-		}
-
-		return current, xsync.UpdateOp
-	})
-	p.unlockAdmission(s)
-	return true
+	return d.writers.Load() == 0 && d.snapshots >= 2
 }
 
-func (p *History) detach(key string, t Tip) (*pb.Effect, bool) {
-	s := p.lockAdmission(key)
-	a := s.entries[key]
-	v, _ := p.nodes.Load(t)
+// An evicted leaf and its graph can still be in use by readers and streams.
+// Remove its contribution to the budget without modifying the graph.
+func (e *Engine) unchargeDAG(d *keyDAG) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 
-	owned := a.owns(t)
-	if owned {
-		if v != nil && v.sharedSnapshot() {
-			a.snapshots--
-		}
+	e.vertexBytes.Add(-d.bytes)
 
-		p.removeOwnerLocked(key, a, t)
-		// A reattach can reuse a while other tips remain on this key.
-		p.unlink(t, key, a)
+	n := len(d.more)
+	if d.node != nil {
+		n++
 	}
 
-	p.unlockAdmission(s)
+	e.vertexCount.Add(-int64(n))
+	e.reclaimed.Add(uint64(n))
+}
 
-	if owned && p.engine != nil {
-		Hooks.RunReclaimEffects(p.engine, key, t)
+// A snapshot cut retires a projection only on the key it covers.
+func (d *keyDAG) detachLocked(e *Engine, t Tip) bool {
+	v := d.vertexLocked(t)
+	if v == nil {
+		return false
 	}
 
-	return v.Effect(), v != nil
+	if v.sharedSnapshot() {
+		d.snapshots--
+	}
+
+	if v.proof != nil {
+		d.proofs--
+	}
+
+	size := v.size
+
+	if d.node != nil && d.first == t {
+		d.node = nil
+	} else {
+		delete(d.more, t)
+		size -= resizeOwnershipMap(&d.more, &d.capacity, 24)
+	}
+
+	d.bytes -= size
+	e.vertexBytes.Add(-size)
+	e.vertexCount.Add(-1)
+	e.reclaimed.Add(1)
+
+	return true
 }

@@ -16,7 +16,7 @@ import (
 )
 
 func (e *Engine) installIngestedTips(key string, arrivals ...Tip) {
-	if _, _, err := e.installIngestedTipsWithOwnership(key, false, arrivals...); err != nil {
+	if _, _, err := e.installArrivals(key, false, nil, arrivals...); err != nil {
 		slog.Warn("frontier closure incomplete; retaining unresolved tips", "key", key, "error", err)
 	}
 }
@@ -30,6 +30,9 @@ func TestClosureDeepReplay(t *testing.T) {
 	key := logicalAddress("k")
 
 	const length = 2048
+
+	records := make(Effects)
+
 	for i := uint64(1); i <= length; i++ {
 		tip := Tip{7, i}
 
@@ -38,10 +41,10 @@ func TestClosureDeepReplay(t *testing.T) {
 			deps = []Tip{{7, i - 1}}
 		}
 
-		if err := e.effectCache.PutSizedCache(tip, residentCutEffect(tip, deps...), 0); err != nil {
-			t.Fatal(err)
-		}
+		records[tip] = residentCutEffect(tip, deps...)
 	}
+
+	supplyRecords(t, e, records)
 
 	last := Tip{7, length}
 	e.installIngestedTips(key, last)
@@ -55,7 +58,7 @@ func TestClosureDeepReplay(t *testing.T) {
 
 	requireFrontier(t, e, last, sibling)
 
-	before, misses, _ := e.effectCache.Stats()
+	before, misses, _ := e.DAGStats()
 	for i := uint64(1); i <= length; i++ {
 		if n, err := publishCountedClosure(t, e, Tip{7, i}); err != nil || n != 0 {
 			t.Fatalf("replay %d expanded %d vertices: %v", i, n, err)
@@ -64,7 +67,7 @@ func TestClosureDeepReplay(t *testing.T) {
 		requireFrontier(t, e, last, sibling)
 	}
 
-	after, missed, _ := e.effectCache.Stats()
+	after, missed, _ := e.DAGStats()
 	if n := after - before + missed - misses; n > 4*length {
 		t.Fatalf("deep replays performed %d pool lookups", n)
 	}
@@ -83,26 +86,22 @@ func TestClosureConcurrentAncestorAndDescendant(t *testing.T) {
 			putCutEffects(t, e, map[Tip]*pb.Effect{base: cutEffect(base)})
 			e.installIngestedTips(key, base)
 
-			for _, tip := range []Tip{ancestor, descendant} {
-				if err := e.effectCache.PutSizedCache(tip, residentCutEffect(tip, Tip{7, tip[1] - 1}), 0); err != nil {
-					t.Fatal(err)
-				}
-			}
+			supplyRecords(t, e, Effects{ancestor: residentCutEffect(ancestor, base), descendant: residentCutEffect(descendant, ancestor)})
 
 			op := newClosureOperation(e)
 			defer op.release()
 
 			entered := false
-			op.cas = func(k string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+			op.cas = func(k string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 				if entered {
-					return e.index.InsertInternal(k, old, next)
+					return op.commit(k, leaf, old, next)
 				}
 
 				entered = true
 
 				if afterCAS {
 					// The descendant is visible before ownership transfer completes.
-					got, ok := e.index.InsertInternal(k, old, next)
+					got, ok := op.commit(k, leaf, old, next)
 					e.installIngestedTips(k, ancestor)
 					requireFrontier(t, e, descendant)
 
@@ -111,7 +110,7 @@ func TestClosureConcurrentAncestorAndDescendant(t *testing.T) {
 				// The older publication will lose its CAS to the descendant.
 				e.installIngestedTips(k, descendant)
 
-				return e.index.InsertInternal(k, old, next)
+				return op.commit(k, leaf, old, next)
 			}
 
 			arrival := ancestor
@@ -128,7 +127,7 @@ func TestClosureConcurrentAncestorAndDescendant(t *testing.T) {
 			requireFrontier(t, e, descendant)
 
 			for _, tip := range []Tip{base, ancestor, descendant} {
-				if !e.effectCache.containsProjection(logicalAddress("k"), tip) {
+				if !e.HasProjection(logicalAddress("k"), tip) {
 					t.Errorf("%v not in published projection", tip)
 				}
 			}
@@ -147,7 +146,7 @@ func TestClosureReplayAfterReadmission(t *testing.T) {
 	putCutEffects(t, e, map[Tip]*pb.Effect{old: cutEffect(old), latest: cutEffect(latest, old)})
 	e.installIngestedTips(key, latest)
 
-	held := e.effectCache.vertex(old)
+	held := e.fixtureVertex(old)
 	if held == nil {
 		t.Fatal("missing old vertex")
 	}
@@ -161,20 +160,9 @@ func TestClosureReplayAfterReadmission(t *testing.T) {
 		if !evicted {
 			evicted = true
 
-			if !e.index.Delete("k", e.index.Contains("k")) {
-				t.Fatal("failed to evict frontier")
-			}
+			e.dropFixtureDAG(key, nil)
 
-			a, ok := e.detachAdmission(key)
-			if !ok {
-				t.Fatal("admission unexpectedly held")
-			}
-
-			e.effectCache.ReleaseAdmission(key, a)
-
-			if err := e.effectCache.PutSizedCache(old, held.Effect(), 0); err != nil {
-				t.Fatal(err)
-			}
+			op.staged[old] = held
 
 			preSubscribe(e, "k")
 		}
@@ -187,7 +175,7 @@ func TestClosureReplayAfterReadmission(t *testing.T) {
 
 	requireFrontier(t, e, old)
 
-	if !evicted || !e.effectCache.containsProjection(key, old) {
+	if !evicted || !e.HasProjection(key, old) {
 		t.Fatal("did not adopt the surviving record in the new admission")
 	}
 }
@@ -229,7 +217,7 @@ func (p *replayPeer) Broadcast(n *pb.OffsetNotify) {
 	}
 }
 
-func (p *replayPeer) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
+func (p *replayPeer) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
 	id := Tip{ref.GetNodeId(), ref.GetOffset()}
 	if id == p.gate && !p.recovered.Load() {
 		if p.first.CompareAndSwap(false, true) {
@@ -240,17 +228,17 @@ func (p *replayPeer) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, er
 		return nil, context.DeadlineExceeded
 	}
 
-	eff, ok := p.source.EffectCache().residentEffect(id)
+	eff, ok := p.source.residentEffect(id)
 	if !ok {
 		return nil, ErrEffectNotFound
 	}
 
-	body, err := p.source.EffectCache().MarshalEffect(eff)
+	body, err := p.source.MarshalEffect(eff)
 	if err != nil {
 		return nil, err
 	}
 
-	return BuildOffsetNotify(p.source.NodeID(), id, eff, body, nil).GetEffectData(), nil
+	return map[Tip][]byte{r(ref): BuildOffsetNotify(p.source.NodeID(), id, eff, body, nil).GetEffectData()}, nil
 }
 
 // A failed checked installation owns no projection. While it waits for X,
@@ -318,7 +306,7 @@ func TestReplayDuringFailedAcquisition(t *testing.T) {
 
 					go func() { _, err := reader.Observe("k"); done <- err }()
 				} else {
-					eff, ok := a.EffectCache().residentEffect(id)
+					eff, ok := a.residentEffect(id)
 					if !ok {
 						t.Fatal("missing source Y")
 					}
@@ -337,7 +325,7 @@ func TestReplayDuringFailedAcquisition(t *testing.T) {
 				checkPrivate := func() {
 					t.Helper()
 
-					if b.effectCache.containsProjection(logicalAddress("k"), id) || b.index.Contains("k").Contains(id) {
+					if b.HasProjection(logicalAddress("k"), id) || b.index.Contains("k").Contains(id) {
 						t.Fatal("interrupted acquisition already owned or published Y")
 					}
 				}
@@ -355,7 +343,7 @@ func TestReplayDuringFailedAcquisition(t *testing.T) {
 						t.Fatal(err)
 					}
 
-					if !b.effectCache.containsProjection(logicalAddress("k"), id) {
+					if !b.HasProjection(logicalAddress("k"), id) {
 						t.Fatal("ordinary publication failed to adopt Y")
 					}
 
@@ -431,7 +419,7 @@ func TestReplayAfterRestart(t *testing.T) {
 			durableSet(t, e, "k", "first")
 			first := e.index.Contains("k").Tips()[0]
 
-			eff, ok := e.EffectCache().residentEffect(first)
+			eff, ok := e.residentEffect(first)
 			if !ok {
 				t.Fatal("first write unavailable")
 			}
@@ -449,6 +437,7 @@ func TestReplayAfterRestart(t *testing.T) {
 			closeTestEngine(t, e)
 			e = durableTestEngine(t, dir)
 			preSubscribe(e, "k")
+
 			var requests atomic.Int32
 
 			switch path {

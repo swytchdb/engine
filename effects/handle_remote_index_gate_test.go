@@ -39,7 +39,7 @@ func seedRemoteBindTips(t *testing.T, e *Engine, bind *pb.TransactionalBindEffec
 
 	for _, kb := range bind.GetKeys() {
 		eff := residentScalarSet(string(kb.GetKey()), "value")
-		if err := e.effectCache.Put(r(kb.GetNewTip()), eff); err != nil {
+		if err := e.putFixture(r(kb.GetNewTip()), eff); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -168,12 +168,8 @@ func TestHandleRemote_Rule1_UnsubscribedCanonical_NoIndexUpdate(t *testing.T) {
 		t.Errorf("el-0: index must not be created for unsubscribed key, got tips %v", tips.Tips())
 	}
 
-	// The bind's bytes are still in the effect cache — Rule 1 separates
-	// cache acceptance from index participation.
-	if e.effectCache != nil {
-		if _, ok := e.effectCache.residentEffect(bindOff); !ok {
-			t.Errorf("effect cache: bind %v should be cached even when canonical key is unsubscribed", bindOff)
-		}
+	if !e.HasProjection(logicalAddress("el-1"), bindOff) || e.HasProjection(logicalAddress("el-0"), bindOff) {
+		t.Errorf("bind %v belongs only to the subscribed projection", bindOff)
 	}
 }
 

@@ -58,16 +58,19 @@ func Register() {
 		if isLocalOnly {
 			return current
 		}
+
 		if cs := ForEngine(e); cs != nil {
 			for _, tip := range tips {
 				if current[tip] != nil {
 					continue
 				}
+
 				if eff, err := cs.fetchEffect(cs.ctx, tip); err == nil && eff != nil {
 					current[tip] = eff
 				}
 			}
 		}
+
 		return current
 	})
 }

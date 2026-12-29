@@ -21,7 +21,7 @@ func BenchmarkIngestRepeatedNacks(b *testing.B) {
 					eff.Deps = toPbRefs([]Tip{{7, i - 1}})
 				}
 
-				if err := e.effectCache.Put(Tip{7, i}, eff); err != nil {
+				if err := e.putFixture(Tip{7, i}, eff); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -54,7 +54,7 @@ func BenchmarkEvaluateRepeatedNacks(b *testing.B) {
 			}
 
 			ptxn := &pendingTxn{txnID: "local", forkChoiceHash: []byte{0}, keys: []pendingTxnKey{{key: logicalAddress("k")}}}
-			rootEff, _ := e.effectCache.residentEffect(root)
+			rootEff, _ := e.residentEffect(root)
 
 			nacks := make([]*pb.NackNotify, peers)
 			for i := range nacks {

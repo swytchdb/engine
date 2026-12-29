@@ -24,8 +24,10 @@ type (
 	OffsetFilter func(*Engine, EngineConfig, uint64) (uint64, error)
 )
 
-type StoreAction func(*Engine, string, ...EffectRecord)
-type ReclaimAction func(*Engine, string, ...Tip)
+type (
+	StoreAction   func(*Engine, string, ...EffectRecord)
+	ReclaimAction func(*Engine, string, ...Tip)
+)
 
 // SubscriptionStage identifies the point at which admission is evaluated.
 type SubscriptionStage uint8
@@ -87,13 +89,22 @@ func (h *EngineHooks) ApplyGetEffects(e *Engine, key string, isLocalOnly bool, t
 }
 
 func (h *EngineHooks) applyGetEffects(e *Engine, key string, isLocalOnly bool, current Effects, tips ...Tip) Effects {
-	if e != nil && e.effectCache != nil {
-		for _, t := range tips {
-			if eff := e.effectCache.seed(t); eff != nil {
-				current[t] = eff
+	return h.getEffects(e, key, isLocalOnly, e.dagFor(key), current, tips...)
+}
+
+func (h *EngineHooks) getEffects(e *Engine, key string, isLocalOnly bool, dag *keyDAG, current Effects, tips ...Tip) Effects {
+	for _, t := range tips {
+		if eff := dag.seed(t); eff != nil {
+			current[t] = eff
+
+			if e != nil {
+				e.hits.Add(1)
 			}
+		} else if e != nil {
+			e.misses.Add(1)
 		}
 	}
+
 	return h.GetEffects.Apply(current, func(f EffectFilter, prior Effects) Effects {
 		return f(e, key, isLocalOnly, prior, tips...)
 	})

@@ -54,9 +54,9 @@ func (b *selectiveBroadcaster) SubscribeAncestry(key string, _ *pb.OffsetNotify,
 	return &pb.NackNotify{Key: []byte(key), Tips: b.nackTips}, nil
 }
 
-func (b *selectiveBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
+func (b *selectiveBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
 	if data, ok := b.fetchable[Tip{ref.GetNodeId(), ref.GetOffset()}]; ok && data != nil {
-		return data, nil
+		return map[Tip][]byte{r(ref): data}, nil
 	}
 
 	return nil, ErrEffectNotFound
@@ -129,7 +129,7 @@ func TestBuildEnrichedNack_SkipsTipsWithoutLocalBytes(t *testing.T) {
 	}
 
 	tipA := Tip{42, 100}
-	if err := e.effectCache.Put(tipA, effA); err != nil {
+	if err := e.putFixture(tipA, effA); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
@@ -315,7 +315,7 @@ func TestEnsureSubscribed_AllTipsUnreachable_RetriesBootstrap(t *testing.T) {
 			t.Fatalf("ghost tip %v installed despite unreachable bootstrap", tp)
 		}
 
-		eff, ok := e.effectCache.residentEffect(tp)
+		eff, ok := e.residentEffect(tp)
 		if !ok {
 			t.Fatalf("tip %v not in effectCache", tp)
 		}

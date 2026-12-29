@@ -96,7 +96,7 @@ type holedFetchBroadcaster struct {
 	mockBroadcaster
 }
 
-func (b *holedFetchBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
+func (b *holedFetchBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
 	return nil, fmt.Errorf("cdn fetch %v: %w", r(ref), errTestProviderMiss)
 }
 

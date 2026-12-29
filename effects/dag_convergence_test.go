@@ -25,7 +25,7 @@ func convergenceFixture(t testing.TB, history int) (*Engine, Tip, Tip, Tip, Tip)
 			eff.Deps = toPbRefs([]Tip{prev})
 		}
 
-		if err := e.effectCache.Put(tip, eff); err != nil {
+		if err := e.putFixture(tip, eff); err != nil {
 			t.Fatal(err)
 		}
 
@@ -33,7 +33,7 @@ func convergenceFixture(t testing.TB, history int) (*Engine, Tip, Tip, Tip, Tip)
 	}
 
 	snapshot := Tip{42, uint64(history + 1)}
-	if err := e.effectCache.Put(snapshot, &pb.Effect{
+	if err := e.putFixture(snapshot, &pb.Effect{
 		Key: []byte("key"), IKey: []byte(logicalAddress("key")), Deps: toPbRefs([]Tip{prev}),
 		Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}},
 	}); err != nil {
@@ -50,7 +50,7 @@ func convergenceFixture(t testing.TB, history int) (*Engine, Tip, Tip, Tip, Tip)
 			eff.Deps = toPbRefs([]Tip{left, right, left})
 		}
 
-		if err := e.effectCache.Put(tip, eff); err != nil {
+		if err := e.putFixture(tip, eff); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -77,9 +77,9 @@ func TestTopoCollectStopsAtConvergedSnapshot(t *testing.T) {
 					original := slices.Clone(tc.tips)
 					d := newDag(e, logicalAddress("key"), "")
 					d.nodes = make(map[Tip]*vertex)
-					before, _, _ := e.effectCache.Stats()
+					before, _, _ := e.DAGStats()
 					paths, err := d.topoCollect(tc.tips)
-					after, _, _ := e.effectCache.Stats()
+					after, _, _ := e.DAGStats()
 
 					if err != nil {
 						t.Fatal(err)

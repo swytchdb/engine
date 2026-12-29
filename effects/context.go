@@ -132,6 +132,7 @@ type pendingSnapshot struct {
 }
 
 type contextKey struct {
+	leaf        *leafState         // shared by the key's pending changes and savepoints
 	address     []byte             // immutable canonical address shared by pending effects
 	change      *contextChange     // latest pending change for this key
 	initialTips *keytrie.TipSet    // frontier observed before the first change
@@ -379,7 +380,7 @@ func (c *Context) getSnapshot(key string, recordRead bool) (*pb.ReducedEffect, [
 		}
 	}
 
-	result, chainLen, err := c.engine.reconstructRead(key, reconTips, c.txnID, view, nil, c.txSnapshot)
+	result, chainLen, err := c.engine.reconstructRead(key, reconTips, c.txnID, view, nil, c.txSnapshot, ck.pendingNodes())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -543,7 +544,7 @@ func (c *Context) getSnapshotFromTx(key string, recordRead bool) (*pb.ReducedEff
 	if len(tipOffsets) != 0 {
 		var err error
 
-		result, chainLen, err = c.engine.reconstructRead(key, tipOffsets, c.txnID, view, &frontier.resolved, nil)
+		result, chainLen, err = c.engine.reconstructRead(key, tipOffsets, c.txnID, view, &frontier.resolved, nil, nil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -772,13 +773,18 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	}
 	// The first pending change holds its selected ancestry through publication
 	// or rollback. A retained savepoint can replay that change after Flush.
+	ck := &contextKey{}
+	if exists {
+		*ck = *before
+	}
+
 	retainAdmission := !exists
 	if retainAdmission {
-		c.engine.effectCache.HoldAdmission(key)
+		ck.leaf = c.engine.beginPublication(key)
 
 		defer func() {
 			if retainAdmission {
-				c.engine.effectCache.FinishPublication(key)
+				c.engine.endPublication(key, ck.leaf)
 			}
 		}()
 	}
@@ -817,11 +823,6 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	}
 
 	// Fill deps
-	ck := &contextKey{}
-	if exists {
-		*ck = *before
-	}
-
 	if watched {
 		ck.watched = true
 	}
@@ -876,7 +877,7 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 			var subscriptions []Tip
 
 			for _, tip := range c.engine.index.ContainsInternal(key).Tips() {
-				if c.engine.effectCache.vertex(tip).Effect().GetSubscription() != nil {
+				if c.engine.lookupVertex(&ck.leaf.dag, tip).Effect().GetSubscription() != nil {
 					subscriptions = append(subscriptions, tip)
 				}
 			}
@@ -946,27 +947,30 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	ownEffectBytes(eff)
 
 	// A supplied observation can name history this key does not yet own.
-	// Secure those dependencies while the write is private. Keep the closure
-	// with the pending change so an abort never publishes its records.
-	var support *closureOperation
+	// Retain just the missing vertices with the private write until Flush.
+	var support vertices
+
 	if !exists && len(snapshotTips) > 0 {
 		for _, dep := range snapshotTips[0] {
-			if c.engine.effectCache.containsProjection(key, dep) {
+			if ck.leaf.dag.vertex(dep) != nil {
 				continue
 			}
-			support = newClosureOperation(c.engine)
-			if _, _, err := support.run(key, snapshotTips[0], false, true); err != nil {
-				support.release()
+
+			op := newClosureOperation(c.engine)
+			_, _, err := op.run(key, snapshotTips[0], false, true)
+			support = op.adoptions[key]
+			op.release()
+
+			if err != nil {
 				return err
 			}
+
 			break
 		}
 	}
-	offset, node, notify, err := c.rawEmit(eff)
+
+	offset, node, notify, err := c.rawEmit(eff, &ck.leaf.dag)
 	if err != nil {
-		if support != nil {
-			support.release()
-		}
 		return err
 	}
 
@@ -1061,7 +1065,7 @@ func (c *Context) applySubOps(key string, ck *contextKey) {
 
 // rawEmit mints a fully populated record, returns it to the context and
 // prepares its notification. The record stays private until publication.
-func (c *Context) rawEmit(eff *pb.Effect) (Tip, *vertex, *pb.OffsetNotify, error) {
+func (c *Context) rawEmit(eff *pb.Effect, projection *keyDAG) (Tip, *vertex, *pb.OffsetNotify, error) {
 	offset := c.engine.nextOffset()
 
 	if slog.Default().Enabled(c.TraceCtx(), slog.LevelDebug) {
@@ -1074,14 +1078,12 @@ func (c *Context) rawEmit(eff *pb.Effect) (Tip, *vertex, *pb.OffsetNotify, error
 		return Tip{}, nil, nil, err
 	}
 
-	var node *vertex
-	if c.engine.effectCache != nil {
-		node, err = c.engine.effectCache.stage(offset, eff)
-		if err != nil {
-			return Tip{}, nil, nil, err
-		}
+	node, err := c.engine.makeVertex(offset, eff)
+	if err != nil {
+		return Tip{}, nil, nil, err
 	}
 
+	c.engine.observeInGraph(offset, node, false, nil, projection)
 	c.engine.fireLocalMint(offset, eff)
 
 	// The mint hook can change the broadcaster after frame preparation.
@@ -1185,9 +1187,14 @@ func (c *Context) flushNonTx(leaving bool) error {
 		}
 
 		slog.Debug("Flush: updating index", "key", key, "offset", ck.lastOffset)
+		head, records := c.publishPending(ck)
 		c.engine.updateIndex(key, ck.initialTips, ck.lastOffset)
 
-		if head := c.publishPending(key, ck); head != nil {
+		if len(records) != 0 {
+			Hooks.RunStoreEffects(c.engine, key, records...)
+		}
+
+		if head != nil {
 			c.engine.fireLocalPublication(ck.lastOffset, head)
 		}
 
@@ -1328,6 +1335,8 @@ func (c *Context) flushTx() error {
 		// must still be checked against this transaction before publication.
 		check := c.engine.newAdmissionCheck(key, ck.consumed.Tips(), c.txnID, ck.lastOffset)
 
+		check.pending = ck
+
 		admissionChecks[key] = check
 		if check.changed() {
 			return c.rejectAdmission(key, check, "preflight")
@@ -1462,12 +1471,11 @@ func (c *Context) flushTx() error {
 		nodeLock.release()
 	}
 
-	if c.engine.effectCache != nil {
-		if err := c.engine.effectCache.Put(bindOffset, bindEff); err != nil {
-			nodeLock.release()
+	bindNode, err := c.engine.makeVertex(bindOffset, bindEff)
+	if err != nil {
+		nodeLock.release()
 
-			return err
-		}
+		return err
 	}
 	// The bind is the first published projection on every key. Readers
 	// can reach the first projection before we finish installing the rest.
@@ -1476,7 +1484,16 @@ func (c *Context) flushTx() error {
 		c.engine.horizon.Add(c.txnID, bindOffset, bind)
 	}
 
+	c.engine.observeInGraph(bindOffset, bindNode, false, nil, nil)
 	c.engine.fireLocalMint(bindOffset, bindEff)
+
+	publications := make([][]EffectRecord, len(bind.GetKeys()))
+	for i, kb := range bind.GetKeys() {
+		key := bindKeyString(kb)
+		ck := c.keys[key]
+		c.engine.attach(ck.leaf, bindOffset, bindNode)
+		_, publications[i] = c.publishPending(ck, EffectRecord{bindOffset, bindEff})
+	}
 
 	for _, kb := range bind.GetKeys() {
 		key := bindKeyString(kb)
@@ -1490,10 +1507,8 @@ func (c *Context) flushTx() error {
 	c.engine.pendingTxns.Store(bindOffset, ptxn)
 	nodeLock.release()
 
-	// Pins and admission holds keep the records available while ownership
-	// transfers outside the node lock. Only the bind is a published head.
-	for key, ck := range c.keys {
-		c.publishPending(key, ck, EffectRecord{bindOffset, bindEff})
+	for i, kb := range bind.GetKeys() {
+		Hooks.RunStoreEffects(c.engine, bindKeyString(kb), publications[i]...)
 	}
 
 	c.engine.fireLocalPublication(bindOffset, bindEff)
@@ -1651,6 +1666,7 @@ func (c *Context) flushTx() error {
 		for beatenTxn, beaten := range defeatedSet {
 			outcomes[beatenTxn] = pb.Verdict_LOST
 			beatenOffset := beaten.Tip
+
 			loserBind := beaten.Effect.GetTxnBind()
 			if loserBind == nil {
 				slog.Warn("flushTx: beaten effect is not a TxnBind",
@@ -1788,6 +1804,8 @@ func (e *Engine) updateIndex(key string, initialTips *keytrie.TipSet, lastOffset
 
 		newTips := keytrie.NewTipSet(offsets...)
 		if _, ok := e.index.InsertInternal(key, current, newTips); ok {
+			e.announceFrontier(key, newTips)
+
 			if current.Len() != newTips.Len() || !current.ContainsAll(newTips.Tips()) {
 				if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 					slog.Debug("frontier: local update published", "key", key, "consumed", initialTips.Tips(),

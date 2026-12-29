@@ -74,6 +74,7 @@ func TestCloudHooks(t *testing.T) {
 		for _, tip := range tips {
 			current[tip] = earlier
 		}
+
 		return current
 	})
 
@@ -114,7 +115,9 @@ func TestCloudMissLeavesNextProviderTheRequest(t *testing.T) {
 				if k != key || len(tips) != 1 || tips[0] != tip || current[tip] != nil {
 					t.Fatalf("fallback got %q, %v, %v", k, tips, current)
 				}
+
 				current[tip] = want
+
 				return current
 			})
 
@@ -254,7 +257,7 @@ func TestGraphstoreBeforeCloud(t *testing.T) {
 	}
 	defer closeTestEngine(t, e)
 
-	if !e.EffectCache().Contains(id) || id == (effects.Tip{}) {
+	if !e.HasProjection(keytrie.LogicalAddress("books"), id) || id == (effects.Tip{}) {
 		t.Fatal("missing recovered effect")
 	}
 

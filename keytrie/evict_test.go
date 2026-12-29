@@ -27,7 +27,6 @@ import (
 	"container/list"
 	"fmt"
 	"math/rand"
-	"runtime"
 	"testing"
 )
 
@@ -226,150 +225,6 @@ func TestEvictBounded_ReclaimsGhostBeforeHotKey(t *testing.T) {
 	}
 }
 
-// TestReap_QueueDrainUnlinks verifies the queue-driven reap: deleting a key
-// enqueues its leaf, and draining the queue unlinks it via a direct (search-free)
-// splice, leaving deletedCount at zero and survivors intact. Reaping is async
-// (Delete may also kick a background drain), so we drain-and-yield until settled.
-func TestReap_QueueDrainUnlinks(t *testing.T) {
-	c := NewCritbit[struct{}]()
-	keys := []string{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"}
-
-	tips := make([]*TipSet, len(keys))
-	for i, k := range keys {
-		tips[i] = NewTipSet(tip(uint64(i + 1)))
-		c.Insert(k, nil, tips[i])
-	}
-
-	for i := range 4 {
-		c.Delete(keys[i], tips[i])
-	}
-
-	settled := false
-
-	for range 10000 {
-		for c.drainReap() > 0 {
-		}
-
-		if c.deletedCount.Load() == 0 {
-			settled = true
-
-			break
-		}
-
-		runtime.Gosched()
-	}
-
-	if !settled {
-		t.Fatalf("deletedCount = %d after draining; want 0 (all queued leaves unlinked)", c.deletedCount.Load())
-	}
-
-	for i, k := range keys {
-		got := c.Contains(k)
-		if i < 4 && got != nil {
-			t.Fatalf("deleted key %s still present after queue drain", k)
-		}
-
-		if i >= 4 && got == nil {
-			t.Fatalf("surviving key %s missing after queue drain", k)
-		}
-	}
-}
-
-// TestChunkReclaim_DropsFullyDeadChunk verifies that once every leaf in an arena
-// chunk has been deleted and reaped, the chunk is reclaimed: a fresh array takes
-// its place and its slot range goes to the free list, so a subsequent insert
-// reuses a recycled slot instead of growing the arena. Leaves in other chunks
-// survive. Single-threaded, so leaf allocation is sequential: the first
-// chunkSize distinct keys land in leaf chunk 0.
-func TestChunkReclaim_DropsFullyDeadChunk(t *testing.T) {
-	c := NewCritbit[struct{}]()
-
-	const extra = 500
-
-	n := defaultCritbitArenaChunkSize + extra
-
-	keys := make([]string, n)
-
-	tips := make([]*TipSet, n)
-	for i := range n {
-		keys[i] = fmt.Sprintf("key-%08d", i)
-		tips[i] = NewTipSet(tip(uint64(i + 1)))
-		c.Insert(keys[i], nil, tips[i])
-	}
-
-	if got := len(c.leafArena.list.Load().chunks); got < 2 {
-		t.Fatalf("expected at least 2 leaf chunks after %d inserts, got %d", n, got)
-	}
-
-	// Delete every key whose leaf lives in chunk 0, then reap to completion.
-	for i := range defaultCritbitArenaChunkSize {
-		c.Delete(keys[i], tips[i])
-	}
-
-	for c.reap() > 0 {
-	}
-
-	// Chunk 0 was recycled: a fresh array is in place and every one of its slots
-	// waits on the free list.
-	list := c.leafArena.list.Load()
-	if list.chunks[0] == nil {
-		t.Fatal("leaf chunk 0 was nil-dropped; the free list had room, so it should have been recycled")
-	}
-
-	if got := list.chunks[0].outstanding.Load(); got != int64(defaultCritbitArenaChunkSize) {
-		t.Fatalf("chunk 0 outstanding = %d; want %d (all recycled slots unallocated)",
-			got, defaultCritbitArenaChunkSize)
-	}
-
-	if got := c.leafArena.freeCount.Load(); got != int64(defaultCritbitArenaChunkSize) {
-		t.Fatalf("leaf free list holds %d slots; want %d", got, defaultCritbitArenaChunkSize)
-	}
-
-	// A new insert must reuse a recycled slot, not grow the monotonic tail.
-	nextBefore := c.leafArena.next.Load()
-	c.Insert("fresh-after-reclaim", nil, NewTipSet(tip(9999)))
-
-	if got := c.leafArena.next.Load(); got != nextBefore {
-		t.Fatalf("insert after reclaim grew the arena tail (%d -> %d); want a recycled slot", nextBefore, got)
-	}
-
-	if c.Contains("fresh-after-reclaim") == nil {
-		t.Fatal("key inserted into a recycled slot is unreadable")
-	}
-
-	// Survivors (chunk 1+) must remain readable, and the sweep must tolerate the
-	// recycled chunk.
-	for i := defaultCritbitArenaChunkSize; i < n; i++ {
-		if c.Contains(keys[i]) == nil {
-			t.Fatalf("surviving key %s missing after chunk reclaim", keys[i])
-		}
-	}
-
-	c.SetEvictHooks(func(string) bool { return true }, func(string, []EffectRef, *struct{}) {}, func() bool { return true })
-	c.EvictBounded() // must not panic on the recycled chunk
-}
-
-// TestEvictBounded_GhostNotReaped verifies the reaper leaves ghost leaves in
-// place (their frequency memory is the point) while still pruning a normal
-// deleted leaf.
-func TestEvictBounded_GhostNotReaped(t *testing.T) {
-	c := NewCritbit[struct{}]()
-	c.SetEvictHooks(func(string) bool { return true }, func(string, []EffectRef, *struct{}) {}, func() bool { return true })
-
-	c.Insert("ghost", nil, NewTipSet(tip(1)))
-	c.Insert("normal", nil, NewTipSet(tip(2)))
-
-	if !c.EvictBounded() {
-		t.Fatal("expected an eviction")
-	}
-	// Force a reap pass; the ghost must survive it.
-	c.reap()
-
-	if g := c.ghostCount.Load(); g < 1 {
-		t.Fatalf("ghostCount = %d; a ghost should have survived reap", g)
-	}
-}
-
 // TestGraduationGatedByPressure exercises the underPressure gate in bumpAccess:
 // a leaf crossing k into protected status counts toward ReachedProtected only
 // while the consumer is over its eviction target. The other eviction tests pin
@@ -412,26 +267,9 @@ func TestGraduationGatedByPressure(t *testing.T) {
 	}
 }
 
-// findLeaf scans the leaf arena for a leaf carrying key, ghosts included
-// (Contains hides deleted leaves). Test-only; inserts must be quiescent. The
-// read lock excludes background retirement while inspecting immutable keys.
+// findLeaf includes ghosts and unpublished leaves.
 func findLeaf[T any](c *Critbit[T], key string) *critNode[T] {
-	c.reapMu.RLock()
-	defer c.reapMu.RUnlock()
-
-	for _, chunk := range c.leafArena.list.Load().chunks {
-		if chunk == nil {
-			continue
-		}
-
-		for i := range chunk.nodes {
-			if n := &chunk.nodes[i]; n.key == LogicalKeyPrefix+key {
-				return n
-			}
-		}
-	}
-
-	return nil
+	return c.lookup(LogicalKeyPrefix + key)
 }
 
 // TestEvictBatch_GhostTrimOrder pins the ghost-trim order: at ghost capacity,

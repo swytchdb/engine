@@ -13,7 +13,7 @@ import (
 
 // bindKeyClosureFrom runs strict batch discovery with a captured frontier.
 func (e *Engine) bindKeyClosureFrom(startKeys []string, tipsFor func(string) ([]Tip, error), walks map[string]*bindWalk) (map[string][]Tip, verdictMap, error) {
-	return e.bindKeyClosureWithVerdicts(startKeys, tipsFor, walks, nil, nil)
+	return e.bindKeyClosureWithVerdicts(startKeys, tipsFor, walks, nil, nil, make(vertices))
 }
 
 // Both branches are present on the winner key. Its common state snapshot
@@ -96,7 +96,7 @@ func TestBindEvidence_ConcurrentBranchAboveCommonSnapshot(t *testing.T) {
 
 			lost, _, choiceErr := e.losersOnKeysAt(anchors, func(key string) []Tip {
 				return frontiers[wireKey(key)]
-			}, verdicts, nil, false, walks, nil)
+			}, verdicts, nil, false, walks, make(vertices), nil)
 			if choiceErr != nil {
 				t.Fatal(choiceErr)
 			}
@@ -165,7 +165,7 @@ func TestBindEvidence_ConcurrentSnapshots(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			lost, _, choiceErr := e.losersOnKeysAt(anchors, func(string) []Tip { return tips }, verdicts, nil, false, nil, nil)
+			lost, _, choiceErr := e.losersOnKeysAt(anchors, func(string) []Tip { return tips }, verdicts, nil, false, nil, make(vertices), nil)
 			if choiceErr != nil {
 				t.Fatal(choiceErr)
 			}
@@ -224,14 +224,12 @@ func TestBindEvidence_ReclaimedPredecessorDoesNotBreakBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.reclaimUnreferenced()
-
-	if _, ok := e.effectCache.residentEffect(snapshots[0]); ok {
+	if _, ok := e.residentEffect(snapshots[0]); ok {
 		t.Fatal("oldest predecessor was not reclaimed")
 	}
 
 	for _, tip := range snapshots[1:] {
-		if _, ok := e.effectCache.residentEffect(tip); !ok {
+		if _, ok := e.residentEffect(tip); !ok {
 			t.Fatalf("required snapshot was reclaimed: %v", tip)
 		}
 	}
@@ -406,7 +404,7 @@ func TestBindEvidenceSettledBeforeExpandingAnchors(t *testing.T) {
 					t.Fatalf("folded history added to value frontier: %v", anchors[key])
 				}
 
-				lost, _, choiceErr := e.losersOnKeysAt(anchors, func(k string) []Tip { return frontiers[wireKey(k)] }, verdicts, nil, false, walks, nil)
+				lost, _, choiceErr := e.losersOnKeysAt(anchors, func(k string) []Tip { return frontiers[wireKey(k)] }, verdicts, nil, false, walks, make(vertices), nil)
 				if choiceErr != nil {
 					t.Fatal(choiceErr)
 				}
@@ -433,11 +431,11 @@ func TestBindEvidenceRetiredProjection(t *testing.T) {
 		f.compact(t)
 
 		e := f.engine
-		if e.effectCache.containsProjection(logicalAddress("el-4"), f.shared) {
+		if e.HasProjection(logicalAddress("el-4"), f.shared) {
 			t.Fatal("projection still owned")
 		}
 
-		if _, ok := e.effectCache.residentEffect(f.data4); ok {
+		if _, ok := e.residentEffect(f.data4); ok {
 			t.Fatal("folded payload still resident")
 		}
 
@@ -450,16 +448,16 @@ func TestBindEvidenceRetiredProjection(t *testing.T) {
 		for _, redeliver := range []bool{false, true} {
 			if redeliver {
 				// Acquiring the shared envelope again must leave the retired projection unowned.
-				bind, ok := e.effectCache.residentEffect(f.shared)
+				bind, ok := e.residentEffect(f.shared)
 				if !ok {
 					t.Fatal("shared bind missing")
 				}
 
-				if err := e.storeWireData(f.shared, wireEffect(bind), nil); err != nil {
+				if err := e.storeWireData(logicalAddress("el-4"), f.shared, wireEffect(bind), make(vertices)); err != nil {
 					t.Fatal(err)
 				}
 
-				if e.effectCache.containsProjection(logicalAddress("el-4"), f.shared) {
+				if e.HasProjection(logicalAddress("el-4"), f.shared) {
 					t.Fatal("redelivery restored a retired projection")
 				}
 			}
@@ -542,12 +540,14 @@ func TestBindEvidence_ConflictHeadsRespectParticipantCuts(t *testing.T) {
 
 			frontier := func(k string) []Tip { return e.index.ContainsInternal(k).Tips() }
 
-			anchors, verdicts, err := e.bindKeyClosureFrom([]string{key}, func(k string) ([]Tip, error) { return frontier(k), nil }, walks)
+			acquired := make(vertices)
+
+			anchors, verdicts, err := e.bindKeyClosureWithVerdicts([]string{key}, func(k string) ([]Tip, error) { return frontier(k), nil }, walks, nil, nil, acquired)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			lost, _, choiceErr := e.losersOnKeysAt(anchors, frontier, verdicts, nil, true, walks, nil)
+			lost, _, choiceErr := e.losersOnKeysAt(anchors, frontier, verdicts, nil, true, walks, acquired, nil)
 			if choiceErr != nil {
 				t.Fatal(choiceErr)
 			}

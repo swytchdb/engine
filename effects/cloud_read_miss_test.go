@@ -51,6 +51,7 @@ func (f *fakeCloudReader) MayHold(string) bool { return true }
 
 func (f *fakeCloudReader) CloudTipsInternal(_ context.Context, address string) ([]Tip, []CloudEffect, []Tip, error) {
 	key := wireKey(address)
+
 	f.calls++
 	if f.err != nil {
 		return nil, nil, nil, f.err
@@ -274,9 +275,9 @@ type partialHoleBroadcaster struct {
 	fetchable map[Tip][]byte
 }
 
-func (b *partialHoleBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
+func (b *partialHoleBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
 	if data, ok := b.fetchable[Tip{ref.GetNodeId(), ref.GetOffset()}]; ok {
-		return data, nil
+		return map[Tip][]byte{r(ref): data}, nil
 	}
 
 	return nil, fmt.Errorf("cdn fetch %v: %w", r(ref), errTestProviderMiss)

@@ -242,26 +242,23 @@ func (c *Critbit[T]) addSize(key string, delta int64) {
 }
 
 func (c *Critbit[T]) retainLeafKey(leaf *critNode[T], key string) {
-	leaf.key = key
+	// The first publication may start from a borrowed command buffer.
+	leaf.key = strings.Clone(key)
 
 	if c.retainKey == nil {
 		return
 	}
 
 	leaf.ownedKey = c.retainKey(strings.TrimPrefix(key, LogicalKeyPrefix))
-	leaf.keyOwned = true
 }
 
 func (c *Critbit[T]) releaseLeafKey(leaf *critNode[T]) {
-	if leaf.keyOwned {
+	if c.releaseKey != nil {
 		c.releaseKey(leaf.ownedKey)
-		leaf.keyOwned = false
 	}
-
-	leaf.ownedKey = ""
 }
 
-// Caller holds reapMu and has already restricted traversal to logical keys.
+// Traversal has already restricted the result to logical keys.
 func (c *Critbit[T]) logicalLeafKey(leaf *critNode[T]) string {
 	if c.retainKey != nil {
 		return leaf.ownedKey

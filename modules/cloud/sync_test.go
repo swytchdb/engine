@@ -34,6 +34,8 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"google.golang.org/protobuf/proto"
+
 	pb "github.com/swytchdb/engine/cluster/proto"
 	dp "github.com/swytchdb/engine/cluster/proto/dataplane"
 	"github.com/swytchdb/engine/effects"
@@ -67,9 +69,6 @@ func TestStopWaitsForInflightEnqueue(t *testing.T) {
 		tip := effects.Tip{7, 42}
 
 		eff := cloudTestWrite("shutdown-key", "value")
-		if err := e.EffectCache().Put(tip, eff); err != nil {
-			t.Fatal(err)
-		}
 
 		if !cs.beginPublication() {
 			t.Fatal("publication rejected before shutdown")
@@ -249,14 +248,6 @@ func TestPendingTipsIndex(t *testing.T) {
 	tipA := effects.Tip{1, 10}
 	tipB := effects.Tip{1, 11}
 
-	if err := engine.EffectCache().PutSized(tipA, effA, 64); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
-	if err := engine.EffectCache().PutSized(tipB, effB, 64); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
 	cs.handleLocalEffect(tipA, effA)
 	cs.handleLocalEffect(tipB, effB)
 
@@ -339,14 +330,6 @@ func TestOutboxPinsKeyUntilDrained(t *testing.T) {
 	tipA := effects.Tip{1, 1000}
 	tipB := effects.Tip{1, 1001}
 
-	if err := engine.EffectCache().PutSized(tipA, effA, 64); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
-	if err := engine.EffectCache().PutSized(tipB, effB, 64); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
 	cs.handleLocalEffect(tipA, effA)
 
 	if !cs.pendingKeys[keytrie.LogicalAddress(key)].pinned {
@@ -377,10 +360,6 @@ func TestOutboxPinsKeyUntilDrained(t *testing.T) {
 	ghost := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("never-indexed")), Key: []byte("never-indexed")}
 
 	ghostTip := effects.Tip{1, 1002}
-	if err := engine.EffectCache().PutSized(ghostTip, ghost, 64); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
 	cs.handleLocalEffect(ghostTip, ghost)
 
 	if cs.pendingKeys[keytrie.LogicalAddress("never-indexed")].pinned {
@@ -421,10 +400,6 @@ func TestSubscriptionMintDoesNotOpenGate(t *testing.T) {
 	}
 
 	tip := effects.Tip{1, 10}
-	if err := engine.EffectCache().PutSized(tip, sub, 64); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
 	cs.handleLocalEffect(tip, sub)
 
 	if cs.cloudMayHold(CloudKeyName(keyNameKey, []byte("k"))) {
@@ -444,10 +419,6 @@ func TestSubscriptionMintDoesNotOpenGate(t *testing.T) {
 	}
 
 	dataTip := effects.Tip{1, 11}
-	if err := engine.EffectCache().PutSized(dataTip, data, 64); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
 	cs.handleLocalEffect(dataTip, data)
 
 	if !cs.cloudMayHold(CloudKeyName(keyNameKey, []byte("k"))) {
@@ -818,16 +789,10 @@ func ancestrySync(t *testing.T, engine *effects.Engine) (*CloudSync, effects.Tip
 	midEff := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k"), Deps: []*pb.EffectRef{{NodeId: root[0], Offset: root[1]}}}
 	oursEff := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k"), Deps: []*pb.EffectRef{{NodeId: mid[0], Offset: mid[1]}}}
 
-	if err := engine.EffectCache().PutSized(root, rootEff, 64); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
-	if err := engine.EffectCache().PutSized(mid, midEff, 64); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
-	if err := engine.EffectCache().PutSized(ours, oursEff, 64); err != nil {
-		t.Fatalf("PutSized: %v", err)
+	if err := engine.InstallCloudTips("k", []effects.Tip{ours}, []effects.CloudEffect{
+		{Tip: root, Eff: rootEff}, {Tip: mid, Eff: midEff}, {Tip: ours, Eff: oursEff},
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	return cs, root, mid, ours, oursEff
@@ -891,14 +856,13 @@ func TestForeignDependenciesRequireExplicitCloudFetch(t *testing.T) {
 	rootEff := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k")}
 
 	depEff := &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Key: []byte("k"), Deps: []*pb.EffectRef{{NodeId: foreignRoot[0], Offset: foreignRoot[1]}}}
-	if err := engine.EffectCache().PutSized(foreignRoot, rootEff, 64); err != nil {
-		t.Fatalf("PutSized: %v", err)
+	if err := engine.InstallCloudTips("k", []effects.Tip{foreignDep}, []effects.CloudEffect{
+		{Tip: foreignRoot, Eff: rootEff}, {Tip: foreignDep, Eff: depEff},
+	}); err != nil {
+		t.Fatal(err)
 	}
 
-	if err := engine.EffectCache().PutSized(foreignDep, depEff, 64); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
+	oursEff = proto.Clone(oursEff).(*pb.Effect)
 	oursEff.Deps = []*pb.EffectRef{{NodeId: foreignDep[0], Offset: foreignDep[1]}}
 
 	cs.handleLocalEffect(ours, oursEff)
@@ -1063,6 +1027,20 @@ func TestFetchReplyUsesAckGatedOutbox(t *testing.T) {
 	cs, root, mid, ours, _ := ancestrySync(t, engine)
 
 	cs.handleFetch(&dp.FetchRequest{Ref: &dp.EffectRef{NodeId: ours[0], Offset: ours[1]}})
+
+	if len(cs.pending) != 0 {
+		t.Fatal("an ID alone must not trigger a search of the engine")
+	}
+
+	child := effects.Tip{ours[0], ours[1] + 1}
+	cs.enqueueUpload(child, &pb.Effect{IKey: keytrie.LogicalAddressBytes([]byte("k")), Deps: []*pb.EffectRef{{NodeId: ours[0], Offset: ours[1]}}}, false, false)
+
+	if _, ok := cs.nextEnvelope(); !ok {
+		t.Fatal("missing child upload")
+	}
+
+	cs.handleFetch(&dp.FetchRequest{Ref: &dp.EffectRef{NodeId: ours[0], Offset: ours[1]}})
+	cs.retire(child)
 
 	assertNext := func(want effects.Tip) *dp.Effect {
 		t.Helper()

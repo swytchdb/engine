@@ -101,7 +101,7 @@ func (nodes evidenceGraph) conflictHeads(tips []Tip) []Tip {
 	return heads
 }
 
-func (e *Engine) unresolvedConflictTip(key string, bind Tip, tips []Tip, nodes evidenceGraph, ancestry *causalIndex, walks map[string]*bindWalk) bool {
+func (e *Engine) unresolvedConflictTip(key string, bind Tip, tips []Tip, nodes evidenceGraph, ancestry *causalIndex, walks map[string]*bindWalk, acquired vertices) bool {
 	heads := nodes.conflictHeads(tips)
 	if !slices.Contains(heads, bind) {
 		return false
@@ -132,7 +132,7 @@ func (e *Engine) unresolvedConflictTip(key string, bind Tip, tips []Tip, nodes e
 			// Single-key callers and newly advanced heads lack a matching walk.
 			var err error
 
-			graph, err = e.walkBindEvidenceAt(other, frontier, nil)
+			graph, err = e.walkEvidence(other, frontier, acquired, nil)
 			if err != nil {
 				return false
 			}

@@ -52,15 +52,13 @@ import (
 )
 
 // Keep enough ghosts to exceed the stack scratch capacity, with pinned live
-// leaves mixed into the same window. Background reclamation stays disabled so
-// the test can inspect the queue and the benchmark can restore its population.
+// leaves mixed into the same window.
 func ghostWindowTrie(tb testing.TB) *Critbit[struct{}] {
 	tb.Helper()
 
 	c := NewCritbit[struct{}]()
 
 	tb.Cleanup(func() { closeTestTrie(tb, c) })
-	c.reapRunning.Store(true)
 	c.SetEvictHooks(nil, nil, nil)
 
 	tips := NewTipSet(tip(1))
@@ -77,16 +75,6 @@ func ghostWindowTrie(tb testing.TB) *Critbit[struct{}] {
 
 	if c.ghostCount.Load() <= minSweep {
 		tb.Fatal("setup did not exceed stack scratch capacity")
-	}
-
-	// Discard the initial full deletes from the queue without unlinking them.
-	// The sweep skips these slots; the next queued leaf must be a ghost reclaim.
-	if queue := c.reapQueue.Load(); queue != nil {
-		for {
-			if _, ok := queue.TryDequeue(); !ok {
-				break
-			}
-		}
 	}
 
 	c.Range(func(key string) bool {
@@ -107,14 +95,13 @@ func TestEvictGhostWindowPreservesPinnedLeaves(t *testing.T) {
 	// Every call must choose the next oldest ghost, leaving the pinned keys
 	// intact. This exercises sorted ghost consumption beyond the stack buffer.
 	for i := range 3 {
-		c.evictHand = 0
+		c.evictHand = ""
 
 		if got := c.EvictBatch(512); got != 1 {
 			t.Fatalf("ghost reclaim = %d, want 1", got)
 		}
 
-		leaf, ok := c.reapQueue.Load().TryDequeue()
-		if !ok || leaf.key != LogicalKeyPrefix+fmt.Sprintf("key:%04d", i) {
+		if findLeaf(c, fmt.Sprintf("key:%04d", i)) != nil {
 			t.Fatalf("reclaim %d did not select the oldest ghost", i)
 		}
 
@@ -127,24 +114,21 @@ func TestEvictGhostWindowPreservesPinnedLeaves(t *testing.T) {
 func BenchmarkEvictGhostWindow(b *testing.B) {
 	c := ghostWindowTrie(b)
 	b.ReportAllocs()
-	b.ResetTimer()
 
 	for b.Loop() {
-		c.evictHand = 0
-
+		c.evictHand = ""
 		if got := c.EvictBatch(512); got != 1 {
 			b.Fatalf("ghost reclaim = %d, want 1", got)
 		}
 
-		leaf, ok := c.reapQueue.Load().TryDequeue()
-		if !ok {
-			b.Fatal("reclaimed ghost was not queued")
+		b.StopTimer()
+		c.Insert("key:0000", nil, NewTipSet(tip(1)))
+
+		c.evictHand = ""
+		if !c.EvictBounded() {
+			b.Fatal("failed to restore ghost window")
 		}
 
-		// Restore the same ghost after the batch, without allocating a new leaf
-		// or changing the sample's recency and occupancy distribution.
-		leaf.freq.Store(-1)
-		c.ghostCount.Add(1)
-		c.deletedCount.Add(-1)
+		b.StartTimer()
 	}
 }

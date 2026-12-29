@@ -7,8 +7,11 @@ import (
 	"time"
 )
 
-// Tests that drain reclamation themselves must own its single-consumer queue.
 func stopMemoryGovernorForTest(e *Engine) {
+	if e.memGovStop == nil {
+		return
+	}
+
 	close(e.memGovStop)
 	e.memGovWg.Wait()
 	e.memGovStop = nil
@@ -43,11 +46,11 @@ func TestUnboundedEngineReclaimsCompactedHistory(t *testing.T) {
 				time.Sleep(2 * time.Second)
 				synctest.Wait()
 
-				if e.effectCache.Reclaimed() == 0 || e.VertexCount() > before || e.VertexCount() >= 40 {
-					t.Fatalf("history was not physically reclaimed: before=%d after=%d reclaimed=%d", before, e.VertexCount(), e.effectCache.Reclaimed())
+				if e.Reclaimed() == 0 || e.VertexCount() > before || e.VertexCount() >= 40 {
+					t.Fatalf("history was not physically reclaimed: before=%d after=%d reclaimed=%d", before, e.VertexCount(), e.Reclaimed())
 				}
 
-				if e.effectCache.ColdEvictions() != 0 || e.memPressure.Load() != nil {
+				if e.ColdEvictions() != 0 || e.memPressure.Load() != nil {
 					t.Fatal("unbounded engine evicted keys or applied memory pressure")
 				}
 

@@ -38,9 +38,7 @@ import (
 func newTestEngineForEphemeral(t *testing.T) *Engine {
 	t.Helper()
 
-	log := newSnapshotLog()
 	e := &Engine{
-		effectCache:       log.effectCache,
 		index:             keytrie.NewCritbit[leafState](),
 		broadcaster:       &mockBroadcaster{},
 		nodeID:            1,

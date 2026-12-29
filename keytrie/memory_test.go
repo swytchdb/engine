@@ -35,9 +35,6 @@ func TestMemoryFrontiersPayloadsAndDeadKeys(t *testing.T) {
 	type payload [80]byte
 
 	c := NewCritbit[payload]()
-	// Measure a deleted-but-still-linked slot before physical unlink clears it.
-	c.reapRunning.Store(true)
-	defer c.reapRunning.Store(false)
 
 	t.Cleanup(func() {
 		if err := c.Close(); err != nil {
@@ -52,8 +49,7 @@ func TestMemoryFrontiersPayloadsAndDeadKeys(t *testing.T) {
 		t.Fatal("insert failed")
 	}
 
-	leaf := c.findBestMatch(c.root.Load(), LogicalKeyPrefix+key)
-	charge := func() int64 { return c.leafArena.list.Load().chunks[leaf.chunkIdx].extra.Load() }
+	charge := c.extraBytes.Load
 
 	initial := memsize.Alloc(int64(len(LogicalKeyPrefix+key))) + tipSetBytes(first)
 	if charge() != initial {
@@ -96,12 +92,8 @@ func TestMemoryFrontiersPayloadsAndDeadKeys(t *testing.T) {
 		t.Fatal("delete failed")
 	}
 
-	if charge() != memsize.Alloc(int64(len(LogicalKeyPrefix+key))) {
-		t.Fatal("dead slot lost key charge or retained removed frontier/payload charge")
-	}
-
-	if c.ResidentBytes() < c.ArenaBytes()+charge() {
-		t.Fatal("resident budget omitted allocated arena capacity")
+	if charge() != 0 || c.NodeBytes() != 0 {
+		t.Fatal("unlinked leaf remains in the cache budget")
 	}
 }
 
@@ -118,57 +110,49 @@ func TestMemoryGhostRetainsKeyCapacity(t *testing.T) {
 	key := strings.Repeat("ghost", 100)
 	c.Insert(key, nil, NewTipSet(tip(1)))
 
-	leaf := c.findBestMatch(c.root.Load(), LogicalKeyPrefix+key)
 	if c.EvictBatch(1) != 1 {
 		t.Fatal("no victim")
 	}
 
-	got := c.leafArena.list.Load().chunks[leaf.chunkIdx].extra.Load()
+	got := c.extraBytes.Load()
 	if got != memsize.Alloc(int64(len(LogicalKeyPrefix+key))) {
 		t.Fatalf("ghost retained %d bytes, want key capacity", got)
 	}
 }
 
-func TestMemoryRecycledChunkDropsOldKeyCharges(t *testing.T) {
+func TestMemoryAccountsForLinkedNodes(t *testing.T) {
 	c := NewCritbit[int]()
+	defer closeTestTrie(t, c)
 
-	t.Cleanup(func() {
-		if err := c.Close(); err != nil {
-			t.Error(err)
+	base := c.ResidentBytes()
+	node := memsize.Alloc(int64(unsafe.Sizeof(critNode[int]{})))
+	check := func(nodes int64) {
+		t.Helper()
+
+		if got, want := c.NodeBytes(), nodes*node; got != want || c.ResidentBytes() != base+want+c.extraBytes.Load() {
+			t.Fatalf("node charge = %d, want %d, resident = %d", got, want, c.ResidentBytes())
 		}
-	})
-	// Small chunks exercise whole-chunk reclamation without changing global
-	// constants or relying on background reaper scheduling.
-	c.leafArena.chunkSize, c.internalArena.chunkSize = 2, 2
-
-	c.reapRunning.Store(true)
-	defer c.reapRunning.Store(false)
-
-	for _, key := range []string{"a", "b", "c"} {
-		c.Insert(key, nil, NewTipSet(tip(1)))
 	}
 
-	stale := c.findBestMatch(c.root.Load(), LogicalKeyPrefix+"a")
-	// Public readers escape immutable results, never the arena node itself.
-	escapedKey, escapedTips := stale.key, c.Contains("a")
-	for _, key := range []string{"a", "b"} {
-		c.Delete(key, c.Contains(key))
+	check(0)
+
+	data := c.EnsureDataInternal("pending")
+
+	check(1)
+	c.Insert("live", nil, NewTipSet(tip(1)))
+	check(3)
+
+	if !c.EvictBounded() || c.ghostCount.Load() != 1 {
+		t.Fatal("expected a ghost alongside the unpublished leaf")
 	}
 
-	for c.drainReap() > 0 {
+	check(3)
+	c.DiscardDataInternal("pending", data)
+	check(1)
+
+	if !c.EvictBounded() || c.ResidentBytes() != base {
+		t.Fatal("last ghost still charged after unlink")
 	}
 
-	if got := c.leafArena.list.Load().chunks[0].extra.Load(); got != 0 {
-		t.Fatalf("recycled chunk retained %d bytes of old keys", got)
-	}
-
-	if escapedKey != LogicalKeyPrefix+"a" || !escapedTips.Contains(tip(1)) {
-		t.Fatal("reclamation mutated an escaped reader result")
-	}
-
-	c.Insert("fresh", nil, NewTipSet(tip(2)))
-
-	if got := c.leafArena.list.Load().chunks[0].extra.Load(); got != memsize.Alloc(int64(len(LogicalKeyPrefix+"fresh")))+tipSetBytes(NewTipSet(tip(2))) {
-		t.Fatalf("fresh recycled slot charge=%d", got)
-	}
+	check(0)
 }

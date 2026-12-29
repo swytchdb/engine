@@ -95,8 +95,7 @@ func decodeTestBind(body []byte) (*pb.OffsetNotify, error) {
 	return n, nil
 }
 
-// Pin a private record as it would be held between batch receipt and
-// publication of the bind. No frontier is published by receiving it.
+// Offer the record for acquisition without publishing it.
 func pinTestRecord(t *testing.T, e *Engine, tip Tip, eff *pb.Effect) func() {
 	t.Helper()
 
@@ -104,11 +103,10 @@ func pinTestRecord(t *testing.T, e *Engine, tip Tip, eff *pb.Effect) func() {
 		t.Fatal(err)
 	}
 
-	if err := e.effectCache.put(tip, eff, false, nil); err != nil {
-		t.Fatal(err)
-	}
+	records := Effects{tip: eff}
+	supplyRecords(t, e, records)
 
-	return func() { e.effectCache.discardStaged(tip) }
+	return func() { delete(records, tip) }
 }
 
 func batchReceiver(records []*pb.OffsetNotify, end error) TransactionReceiver {
@@ -140,8 +138,6 @@ func TestTransactionBatchSurvivesOriginLoss(t *testing.T) {
 	if nacks, err := receiver.HandleTransaction(b.bind, batchReceiver(b.records, nil)); err != nil || len(nacks) != 0 {
 		t.Fatalf("batch response: %v %v", nacks, err)
 	}
-
-	receiver.reclaimUnreferenced()
 
 	for i := range 8 {
 		key := fmt.Sprintf("batch:%d", i)
@@ -184,14 +180,12 @@ func TestTransactionBatchIncompleteDoesNotPublish(t *testing.T) {
 				t.Fatal("partial transfer published a frontier")
 			}
 
-			if _, ok := e.effectCache.residentEffect(r(b.bind.GetOrigin())); ok {
+			if _, ok := e.residentEffect(r(b.bind.GetOrigin())); ok {
 				t.Fatal("partial transfer installed bind")
 			}
 
-			e.reclaimUnreferenced()
-
 			for _, record := range tc.records {
-				if _, ok := e.effectCache.residentEffect(r(record.GetOrigin())); ok {
+				if _, ok := e.residentEffect(r(record.GetOrigin())); ok {
 					t.Fatal("failed transfer retained an effect pin")
 				}
 			}
@@ -215,7 +209,7 @@ func TestBindNACKDoesNotEchoIncomingBind(t *testing.T) {
 			tip := Tip{88, uint64(i + 1)}
 
 			eff := &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key), NodeId: 88, Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 88}}}
-			if err := e.effectCache.Put(tip, eff); err != nil {
+			if err := e.putFixture(tip, eff); err != nil {
 				t.Fatal(err)
 			}
 
@@ -370,11 +364,13 @@ func TestTransactionBatchRetainsReadObservations(t *testing.T) {
 	for _, timing := range []string{"during-batch", "after-batch"} {
 		t.Run(timing, func(t *testing.T) {
 			node := newTestEngine(nil)
+
 			t.Cleanup(restoreStorageHooks)
 			provideTestEffects(1, func(engine *Engine, key string, id Tip, current *pb.Effect) *pb.Effect {
 				if engine == node && current == nil && key == logicalAddress("observed") {
-					return e.effectCache.seed(id)
+					return e.seed(key, id)
 				}
+
 				return current
 			})
 			t.Cleanup(func() { _ = node.Close() })
@@ -407,7 +403,6 @@ func TestTransactionBatchRetainsReadObservations(t *testing.T) {
 			}
 
 			requireCutTips(t, node.index.Contains("observed").Tips(), []Tip{bind})
-			node.reclaimUnreferenced()
 
 			if err := newDag(node, key, "").prepare([]Tip{bind}); err != nil {
 				t.Fatal(err)
@@ -431,11 +426,9 @@ func TestTransactionBatchDoesNotOwnUnsubscribedKeys(t *testing.T) {
 		t.Fatal("batch changed per-key ownership")
 	}
 
-	e.reclaimUnreferenced()
-
 	for _, record := range batch.records {
 		if string(record.GetKey()) == "batch:0" {
-			if e.effectCache.containsProjection(logicalAddress("batch:0"), r(record.GetOrigin())) {
+			if e.HasProjection(logicalAddress("batch:0"), r(record.GetOrigin())) {
 				t.Fatal("unsubscribed batch data entered the published DAG")
 			}
 		}

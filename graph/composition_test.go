@@ -9,6 +9,7 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -169,6 +170,8 @@ func TestComposedEmissionsReuseSnapshotTips(t *testing.T) {
 							c.BeginTx()
 						}
 
+						lookup := captureReadDependencies(e)
+
 						snap, tips, err := c.GetSnapshot(key)
 						if err != nil {
 							t.Fatal(err)
@@ -228,7 +231,7 @@ func TestComposedEmissionsReuseSnapshotTips(t *testing.T) {
 						}
 
 						for _, tip := range originalTips {
-							if !scalarTestDependsOn(t, e, observations[0].deps, tip) {
+							if !scalarTestDependsOn(t, lookup, keytrie.LogicalAddress(key), observations[0].deps, tip) {
 								t.Fatalf("lost observed tip %v", tip)
 							}
 						}

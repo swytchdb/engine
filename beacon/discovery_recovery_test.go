@@ -71,7 +71,7 @@ func startDiscoveryPeer(t *testing.T, ctx context.Context, e *effects.Engine) (*
 		NodeID: e.NodeID(), TLSPassphrase: t.Name(),
 		Clock: cluster.ClockConfig{Interval: 50 * time.Millisecond, MinTimeout: 250 * time.Millisecond},
 		Nodes: []cluster.NodeConfig{{ID: e.NodeID(), Address: "127.0.0.1:0"}},
-	}, cluster.NewEngineEffectHandler(e), cluster.NewEngineLogReader(e.EffectCache()))
+	}, cluster.NewEngineEffectHandler(e), cluster.NewEngineLogReader(e))
 	if err != nil {
 		t.Fatal(err)
 	}

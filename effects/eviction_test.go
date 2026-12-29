@@ -47,8 +47,6 @@ func TestReclaim_KeepsUnreadKeyValue(t *testing.T) {
 	})
 	e.index.Insert("k", nil, keytrie.NewTipSet(tagOff)) // tip = type-tag, value sits below it
 
-	e.reclaimUnreferenced() // key never read → no subdag; must not shred the chain
-
 	r, _, _, err := e.GetSnapshot("k")
 	if err != nil {
 		t.Fatal(err)
@@ -108,9 +106,8 @@ func TestHistory_ConcurrentReadsVsReclaim(t *testing.T) {
 			case <-stop:
 				return
 			default:
+				e.index.EvictBatch(8)
 			}
-
-			e.reclaimUnreferenced()
 		}
 	})
 
@@ -128,11 +125,9 @@ func TestHistory_ConcurrentReadsVsReclaim(t *testing.T) {
 		}
 	}
 
-	e.reclaimUnreferenced()
-
-	if cnt := e.effectCache.EntryCount(); cnt != 0 {
+	if cnt := e.VertexCount(); cnt != 0 {
 		t.Fatalf("concurrent reads vs reclaim: pool not empty after evict-all: %d vertices / %d bytes "+
-			"(reader retained a detached index entry)", cnt, e.effectCache.Bytes())
+			"(reader retained a detached index entry)", cnt, e.vertexBytes.Load())
 	}
 }
 
@@ -171,11 +166,9 @@ func TestHistory_SubscriptionLifecycleEvictAll(t *testing.T) {
 		}
 	}
 
-	e.reclaimUnreferenced()
-
-	if cnt := e.effectCache.EntryCount(); cnt != 0 {
+	if cnt := e.VertexCount(); cnt != 0 {
 		t.Fatalf("pool not empty after evicting all subscribed keys: %d vertices / %d bytes",
-			cnt, e.effectCache.Bytes())
+			cnt, e.vertexBytes.Load())
 	}
 	// broadcastUnsubscribe (which deletes the subscriptions entry) runs async off
 	// onLeafEvicted; give it a bounded window to drain.
@@ -246,11 +239,9 @@ func TestHistory_ChurnEvictAllReleasesHistory(t *testing.T) {
 		}
 	}
 
-	e.reclaimUnreferenced()
-
-	if cnt := e.effectCache.EntryCount(); cnt != 0 {
+	if cnt := e.VertexCount(); cnt != 0 {
 		t.Fatalf("churn: pool not empty after evict-all + reclaim: %d vertices / %d bytes still resident "+
-			"(detached history still indexed)", cnt, e.effectCache.Bytes())
+			"(detached history still indexed)", cnt, e.vertexBytes.Load())
 	}
 }
 
@@ -261,60 +252,6 @@ func TestHistory_ChurnEvictAllReleasesHistory(t *testing.T) {
 // items (the failure mode of xsync's UMPSCQueue, which never zeroes dequeued
 // slots and pools consumed segments fully populated) keeps gigabytes of
 // evicted state live and the memory governor permanently over target.
-func TestReleaseQueue_ZeroesDrainedEntries(t *testing.T) {
-	log := newSnapshotLog()
-	e := newSnapshotEngine(log)
-	e.index.SetEvictHooksInternal(
-		evictableLeaf,
-		e.onLeafEvicted,
-		func() bool { return true },
-	)
-
-	const keys = 50
-	for k := range keys {
-		key := fmt.Sprintf("user:k%d", k)
-		off := log.putEffect(&pb.Effect{
-			Key: []byte(key), Hlc: sTs(int64(k + 1)), NodeId: 1,
-			Kind: &pb.Effect_Data{Data: scalarInsertRaw(fmt.Appendf(nil, "v%d", k))},
-		})
-		e.updateIndex(logicalAddress(key), nil, off)
-
-		if _, _, _, err := e.GetSnapshot(key); err != nil {
-			t.Fatalf("GetSnapshot(%s): %v", key, err)
-		}
-	}
-
-	for e.index.Size() > 0 {
-		if e.index.EvictBatch(256) == 0 {
-			break
-		}
-	}
-
-	if got := e.ReleaseQueueDepth(); got == 0 {
-		t.Fatal("expected pending releases after evict-all")
-	}
-
-	e.drainPendingReleases()
-
-	if got := e.ReleaseQueueDepth(); got != 0 {
-		t.Fatalf("ReleaseQueueDepth = %d after drain; want 0", got)
-	}
-
-	var zero evictedKey
-
-	for _, buf := range [][]evictedKey{
-		e.releaseItems[:cap(e.releaseItems)],
-		e.releaseSpare[:cap(e.releaseSpare)],
-	} {
-		for i, ek := range buf {
-			if ek.key != zero.key || ek.admission != nil || ek.ls != nil {
-				t.Fatalf("drained entry %d still populated (key=%q admission=%p ls=%p); "+
-					"the buffer must be cleared or it pins the evicted chain", i, ek.key, ek.admission, ek.ls)
-			}
-		}
-	}
-}
-
 func TestHistory_EvictAllReleasesHistory(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
@@ -338,7 +275,7 @@ func TestHistory_EvictAllReleasesHistory(t *testing.T) {
 		}
 	}
 
-	if got := e.effectCache.EntryCount(); got < n {
+	if got := e.VertexCount(); got < n {
 		t.Fatalf("expected at least %d pooled effects after %d writes, got %d", n, n, got)
 	}
 
@@ -352,38 +289,19 @@ func TestHistory_EvictAllReleasesHistory(t *testing.T) {
 		}
 	}
 
-	e.reclaimUnreferenced()
-
-	if cnt := e.effectCache.EntryCount(); cnt != 0 {
+	if cnt := e.VertexCount(); cnt != 0 {
 		t.Fatalf("pool not empty after evict-all + reclaim: %d vertices still resident — "+
 			"detached history remained indexed", cnt)
 	}
 }
 
-func TestDiscardStagedPreservesPublishedHistory(t *testing.T) {
-	p := newHistory()
-
-	for i, key := range []string{"user:c", "__swytch:members", "user:o"} {
-		id := Tip{1, uint64(i + 1)}
-		if err := p.put(id, residentScalarSet(key, "data"), i == 2, nil); err != nil {
-			t.Fatal(err)
-		}
-
-		p.discardStaged(id)
-
-		if _, ok := p.residentEffect(id); ok != (i == 2) {
-			t.Fatalf("unexpected residency of %q", key)
-		}
-	}
-}
-
 func TestPublishSubdag_IncompleteMap(t *testing.T) {
 	e := newTestEngine(&mockBroadcaster{})
-	p := e.effectCache
+	p := e
 
 	resident := Tip{1, 1}
 
-	if err := p.PutSized(resident, &pb.Effect{IKey: []byte(logicalAddress("user:k")), Key: []byte("user:k")}, 10); err != nil {
+	if err := p.putFixture(resident, &pb.Effect{IKey: []byte(logicalAddress("user:k")), Key: []byte("user:k")}); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}
 
@@ -406,18 +324,18 @@ func TestPublishSubdag_IncompleteMap(t *testing.T) {
 
 func TestPublishSubdag_EvictedLeafRefusesPublish(t *testing.T) {
 	e := newTestEngine(&mockBroadcaster{})
-	p := e.effectCache
+	p := e
 
 	tip := Tip{1, 1}
 
-	if err := p.PutSized(tip, &pb.Effect{IKey: []byte(logicalAddress("user:k")), Key: []byte("user:k")}, 10); err != nil {
+	if err := p.putFixture(tip, &pb.Effect{IKey: []byte(logicalAddress("user:k")), Key: []byte("user:k")}); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}
 
 	ls := &leafState{}
-	e.releaseChainRefs(logicalAddress("user:k"), nil, ls) // eviction already swept this leaf
+	e.dropFixtureDAG(logicalAddress("user:k"), ls) // eviction already swept this leaf
 
-	d := &dag{topoOrder: []Tip{tip}, lcaTip: tip, nodes: map[Tip]*vertex{tip: p.vertex(tip)}}
+	d := &dag{topoOrder: []Tip{tip}, lcaTip: tip, nodes: map[Tip]*vertex{tip: p.fixtureVertex(tip)}}
 	e.publishSubdag(ls, d, []Tip{tip})
 
 	if ls.subdag.Load() != evictedSubdag {
@@ -464,38 +382,6 @@ func TestEvictBounded_PinsSystemKey(t *testing.T) {
 	}
 }
 
-func TestPutSized_PromotesCacheEntryToOwned(t *testing.T) {
-	e := newTestEngine(&mockBroadcaster{})
-	eff := &pb.Effect{IKey: []byte(logicalAddress("user:k")), Key: []byte("user:k")}
-
-	owned := Tip{1, 7}
-	// first seen as cross-key cache
-	if err := e.effectCache.PutSizedCache(owned, eff, 10); err != nil {
-		t.Fatalf("PutSizedCache: %v", err)
-	}
-	// now served → promote to owned
-	if err := e.effectCache.PutSized(owned, eff, 10); err != nil {
-		t.Fatalf("PutSized: %v", err)
-	}
-
-	cacheOnly := Tip{1, 8}
-	// stays a cache entry
-	if err := e.effectCache.PutSizedCache(cacheOnly, eff, 10); err != nil {
-		t.Fatalf("PutSizedCache: %v", err)
-	}
-
-	e.effectCache.discardStaged(cacheOnly)
-	e.effectCache.discardStaged(owned)
-
-	if _, ok := e.effectCache.residentEffect(owned); !ok {
-		t.Fatal("owned re-put of a cache entry was reclaimed; published history must remain indexed")
-	}
-
-	if _, ok := e.effectCache.residentEffect(cacheOnly); ok {
-		t.Fatal("plain cache entry survived reclaim; it carries no creation ref and must be freed")
-	}
-}
-
 func TestRemoveTips_KeepsReachableAncestor(t *testing.T) {
 	e := newTestEngine(&mockBroadcaster{})
 
@@ -504,11 +390,11 @@ func TestRemoveTips_KeepsReachableAncestor(t *testing.T) {
 	ancestor := Tip{1, 5}
 	head := Tip{1, 6}
 
-	if err := e.effectCache.PutSized(ancestor, &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key)}, 10); err != nil {
+	if err := e.putFixture(ancestor, &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key)}); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}
 
-	if err := e.effectCache.PutSized(head, &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key), Deps: []*pb.EffectRef{toPbRef(ancestor)}}, 10); err != nil {
+	if err := e.putFixture(head, &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key), Deps: []*pb.EffectRef{toPbRef(ancestor)}}); err != nil {
 		t.Fatalf("PutSized: %v", err)
 	}
 
@@ -516,22 +402,20 @@ func TestRemoveTips_KeepsReachableAncestor(t *testing.T) {
 
 	// Prune the redundant ancestor from the frontier — it stays reachable via head.
 	e.index.RemoveTips(key, []Tip{ancestor})
-	e.reclaimUnreferenced()
 
-	if _, ok := e.effectCache.residentEffect(head); !ok {
+	if _, ok := e.residentEffect(head); !ok {
 		t.Fatal("head tip was wrongly reclaimed")
 	}
 
-	if _, ok := e.effectCache.residentEffect(ancestor); !ok {
+	if _, ok := e.residentEffect(ancestor); !ok {
 		t.Fatal("pruned ancestor was reclaimed while still reachable from the head tip")
 	}
 
-	tips := e.index.DeleteAndSnapshot(key, e.index.Contains(key))
-	e.releaseChainRefs(logicalAddress(key), tips.Tips(), nil)
-	e.reclaimUnreferenced()
+	e.index.DeleteAndSnapshot(key, e.index.Contains(key))
+	e.dropFixtureDAG(logicalAddress(key), nil)
 
 	for _, tip := range []Tip{head, ancestor} {
-		if _, ok := e.effectCache.residentEffect(tip); ok {
+		if _, ok := e.residentEffect(tip); ok {
 			t.Fatalf("removed chain retained %v", tip)
 		}
 	}
@@ -549,7 +433,12 @@ func TestBroadcastUnsubscribe_EmitsUnsub(t *testing.T) {
 	e.subscriptions.Store(logicalAddress(key), &subscriptionState{ready: make(chan struct{})})
 
 	e.detachEvictedKey(logicalAddress(key), nil)
+	hits, misses, _ := e.DAGStats()
 	e.broadcastUnsubscribe(logicalAddress(key))
+
+	if h, m, _ := e.DAGStats(); h != hits || m != misses {
+		t.Fatal("wire-only unsubscribe looked up a vertex in the evicted DAG")
+	}
 
 	if _, ok := e.subscriptions.Load(logicalAddress(key)); ok {
 		t.Fatal("did not drop subscription state")
@@ -597,7 +486,7 @@ func TestBroadcastUnsubscribe_EmitsUnsub(t *testing.T) {
 	}
 }
 
-func TestBroadcastUnsubscribe_HookSeesResidentVertex(t *testing.T) {
+func TestBroadcastUnsubscribe_HookRetainsEffect(t *testing.T) {
 	bc := &mockBroadcaster{}
 	e := newTestEngine(bc)
 
@@ -611,9 +500,10 @@ func TestBroadcastUnsubscribe_HookSeesResidentVertex(t *testing.T) {
 	e.OnLocalEffect = func(offset Tip, eff *pb.Effect) {
 		hookTip = offset
 
-		held, _ = e.effectCache.residentEffect(offset)
-		if held != eff {
-			t.Fatal("hook cannot find unsubscribe")
+		held = eff
+
+		if e.HasProjection(logicalAddress(key), offset) {
+			t.Fatal("wire-only unsubscribe was published")
 		}
 	}
 	e.broadcastUnsubscribe(logicalAddress(key))
@@ -622,9 +512,7 @@ func TestBroadcastUnsubscribe_HookSeesResidentVertex(t *testing.T) {
 		t.Fatal("lost unsubscribe after delivery")
 	}
 
-	e.reclaimUnreferenced()
-
-	if _, ok := e.effectCache.residentEffect(hookTip); ok {
+	if _, ok := e.residentEffect(hookTip); ok {
 		t.Fatal("unsub vertex survived reclaim after its last ref was released — a reference leaked")
 	}
 }
@@ -713,7 +601,7 @@ func TestEvictBounded_CASProtectsConcurrentWrites(t *testing.T) {
 		seedTip := Tip{1, uint64(1000 + i)}
 		e.index.Insert(key, nil, keytrie.NewTipSet(seedTip))
 
-		if err := e.effectCache.Put(seedTip, &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key)}); err != nil {
+		if err := e.putFixture(seedTip, &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key)}); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 

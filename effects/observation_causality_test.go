@@ -28,7 +28,10 @@ func legacyObservation(t *testing.T, e *Engine, tip Tip) {
 	base := e.index.Contains("k")
 	defer pinObservation(t, e, tip, base.Tips())()
 
-	e.effectCache.attach(logicalAddress("k"), tip, e.effectCache.vertex(tip))
+	if err := e.putFixture(tip, e.GetEffect(logicalAddress("k"), tip)); err != nil {
+		t.Fatal(err)
+	}
+
 	e.updateIndex(logicalAddress("k"), base, tip)
 }
 

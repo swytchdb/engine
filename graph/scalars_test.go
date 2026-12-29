@@ -9,6 +9,7 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -344,7 +345,27 @@ func scalarTestEngine(t *testing.T) *effects.Engine {
 	return e
 }
 
-func scalarTestDependsOn(t *testing.T, e *effects.Engine, deps []effects.Tip, want effects.Tip) bool {
+// A transaction's read observations are private until Flush. Capture the
+// actual minted dependencies while the test is reading its snapshots.
+func captureReadDependencies(e *effects.Engine) func(string, effects.Tip) *pb.Effect {
+	var private sync.Map
+
+	e.SetOnLocalMint(func(tip effects.Tip, eff *pb.Effect) {
+		if eff.GetNoop() != nil {
+			private.Store(tip, eff)
+		}
+	})
+
+	return func(key string, tip effects.Tip) *pb.Effect {
+		if eff, ok := private.Load(tip); ok {
+			return eff.(*pb.Effect)
+		}
+
+		return e.GetEffect(key, tip)
+	}
+}
+
+func scalarTestDependsOn(t *testing.T, lookup func(string, effects.Tip) *pb.Effect, key string, deps []effects.Tip, want effects.Tip) bool {
 	t.Helper()
 
 	pending := slices.Clone(deps)
@@ -364,10 +385,8 @@ func scalarTestDependsOn(t *testing.T, e *effects.Engine, deps []effects.Tip, wa
 
 		seen[tip] = true
 
-		eff := e.EffectCache().GetEffect("", tip)
-
-		ok := eff != nil
-		if !ok {
+		eff := lookup(key, tip)
+		if eff == nil {
 			t.Fatalf("missing dependency %v", tip)
 		}
 
@@ -431,6 +450,8 @@ func TestScalarEmissionsReuseSnapshotTips(t *testing.T) {
 				if transactional {
 					c.BeginTx()
 				}
+
+				lookup := captureReadDependencies(e)
 
 				stringSnap, stringTips, err := c.GetSnapshot(stringKey)
 				if err != nil {
@@ -552,7 +573,7 @@ func TestScalarEmissionsReuseSnapshotTips(t *testing.T) {
 					for _, tip := range check.tips {
 						// Transactional reads can insert an observation effect between
 						// the snapshot tips and the first write; ancestry must survive.
-						if !scalarTestDependsOn(t, e, chain[0].deps, tip) {
+						if !scalarTestDependsOn(t, lookup, keytrie.LogicalAddress(check.key), chain[0].deps, tip) {
 							t.Errorf("%q: first emission does not depend on observed tip %v: %v", check.key, tip, chain[0].deps)
 						}
 					}

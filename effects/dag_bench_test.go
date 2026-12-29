@@ -52,7 +52,7 @@ func BenchmarkDAGPrepare(b *testing.B) {
 						tip := Tip{uint64(branch + 1), uint64(level + 1)}
 						eff := &pb.Effect{IKey: []byte(logicalAddress("key")), Key: []byte("key"), Deps: toPbRefs(tips), ForkChoiceHash: []byte{byte(branch)}}
 
-						if err := e.effectCache.Put(tip, eff); err != nil {
+						if err := e.putFixture(tip, eff); err != nil {
 							b.Fatal(err)
 						}
 

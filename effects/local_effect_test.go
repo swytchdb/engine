@@ -135,8 +135,8 @@ func TestLocalPublicationOnlyAnnouncesHeads(t *testing.T) {
 				}
 
 				for _, id := range minted {
-					if eff, ok := e.effectCache.residentEffect(id); !ok || e.effectCache.containsProjection(string(eff.GetIKey()), id) {
-						t.Fatalf("private record %v must be pinned without projection ownership", id)
+					if _, ok := e.residentEffect(id); ok {
+						t.Fatalf("private record %v escaped its context", id)
 					}
 				}
 

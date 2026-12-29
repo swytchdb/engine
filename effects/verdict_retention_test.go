@@ -44,12 +44,16 @@ func TestOfflineLossPublication(t *testing.T) {
 			}}}
 			v := residentCutEffect(verdict, bind)
 			v.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{TxnVerdicts: map[string]pb.Verdict{"storage": pb.Verdict_LOST, "beta": pb.Verdict_WON}}}
+
 			var err error
+
 			verdict, err = e.mintVerdict(key, e.index.ContainsInternal(key), v, []EffectRecord{{bind, b}})
 			if err != nil {
 				t.Fatal(err)
 			}
+
 			e.SetBroadcaster(offline)
+
 			if err := e.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -59,7 +63,7 @@ func TestOfflineLossPublication(t *testing.T) {
 
 			requireCutTips(t, e.index.ContainsInternal(key).Tips(), []Tip{verdict})
 
-			if b := e.effectCache.vertex(bind); b == nil || b.Root() {
+			if b := e.fixtureVertex(bind); b == nil || b.Root() {
 				t.Fatal("defeated bind missing or marked as a reclamation cut")
 			}
 

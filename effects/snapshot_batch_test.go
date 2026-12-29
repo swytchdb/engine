@@ -131,7 +131,7 @@ func TestSnapshotReadView_ValidatesAssociatedFrontiers(t *testing.T) {
 	}
 	// The requested key stays unchanged; a newly learned competitor on its
 	// associated winner key must nevertheless invalidate the entire view.
-	bob, _ := e.effectCache.residentEffect(e.index.Contains("payout:bob").Tips()[0])
+	bob, _ := e.residentEffect(e.index.Contains("payout:bob").Tips()[0])
 	e.updateIndex(logicalAddress("winner"), nil, r(bob.GetDeps()[0]))
 
 	if v.valid() {

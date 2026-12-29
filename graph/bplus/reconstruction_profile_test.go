@@ -96,7 +96,7 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 
 				seen[tip] = true
 
-				eff := e.EffectCache().GetEffect("", tip)
+				eff := e.GetEffect(key, tip)
 
 				ok := eff != nil
 				if !ok {
@@ -161,7 +161,7 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 			rows = append(rows, map[string]any{"index": i, "role": role, "counts": counts, "reported_chain_length": chain})
 		}
 
-		return map[string]any{"addresses": len(addresses), "keys": rows, "resident_pool_entries": e.EffectCache().EntryCount()}
+		return map[string]any{"addresses": len(addresses), "keys": rows, "resident_pool_entries": e.VertexCount()}
 	}
 	query := func(kind string) map[string]any {
 		const requests = 256
@@ -171,7 +171,7 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 
-		h0, m0, _ := e.EffectCache().Stats()
+		h0, m0, _ := e.DAGStats()
 		samples := make([]int64, 0, requests)
 		observed := map[int]int{}
 
@@ -211,7 +211,7 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 		}
 
 		elapsed := time.Since(start)
-		h1, m1, _ := e.EffectCache().Stats()
+		h1, m1, _ := e.DAGStats()
 
 		runtime.ReadMemStats(&after)
 		slices.Sort(samples)

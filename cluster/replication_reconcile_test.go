@@ -70,7 +70,7 @@ func TestReplicationReconcilesAfterFirstACK(t *testing.T) {
 			handlers[i] = delayedDivergence{EngineEffectHandler: h, release: release}
 		}
 
-		readers[i] = NewEngineLogReader(e.EffectCache())
+		readers[i] = NewEngineLogReader(e)
 	}
 
 	frontier := func(e *effects.Engine) []effects.Tip {
@@ -89,7 +89,7 @@ func TestReplicationReconcilesAfterFirstACK(t *testing.T) {
 	notify := func(e *effects.Engine, tip effects.Tip) *pb.OffsetNotify {
 		t.Helper()
 
-		eff := e.EffectCache().GetEffect("", tip)
+		eff := e.GetEffect(key, tip)
 
 		ok := eff != nil
 		if !ok {

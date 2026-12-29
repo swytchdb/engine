@@ -117,7 +117,7 @@ func (m *mockBroadcaster) ReplicateTo(notify *pb.OffsetNotify, targetNodeID pb.N
 	return nil, m.replicateErr
 }
 
-func (*mockBroadcaster) FetchFromAnyForKey(string, *pb.EffectRef) ([]byte, error) {
+func (*mockBroadcaster) FetchAncestryForKey(string, *pb.EffectRef, ...Tip) (map[Tip][]byte, error) {
 	return nil, ErrEffectNotFound
 }
 
@@ -171,9 +171,8 @@ func newTestEngine(bc Broadcaster) *Engine {
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		effectCache:       newHistory(),
 	}
-	e.effectCache.engine = e
+
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
 	SetTestPolicy(e, false)
 
@@ -266,7 +265,7 @@ func TestEmitTwoSameKey(t *testing.T) {
 	// Verify dep chaining: the tip (meta effect) should depend on the first effect
 	tipOff := tips.Tips()[0]
 
-	cached, ok := e.effectCache.residentEffect(tipOff)
+	cached, ok := e.residentEffect(tipOff)
 	if !ok {
 		t.Fatal("expected effect in cache")
 	}
@@ -301,7 +300,7 @@ func TestEmitForkResolution(t *testing.T) {
 	// Deps should include both original tips (fork resolution)
 	tipOff := tips.Tips()[0]
 
-	cached, ok := e.effectCache.residentEffect(tipOff)
+	cached, ok := e.residentEffect(tipOff)
 	if !ok {
 		t.Fatal("expected effect in cache")
 	}
@@ -501,7 +500,7 @@ func TestBeginTxSetsFlag(t *testing.T) {
 	found := false
 
 	for _, off := range tips.Tips() {
-		cached := bindAtTip(t, e, off)
+		cached := bindAtTip(t, e, logicalAddress("k"), off)
 
 		if cached.GetTxnId() != "" {
 			found = true
@@ -803,9 +802,8 @@ func newTxnTestEngine(bc Broadcaster) *Engine {
 		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		effectCache:       newHistory(),
 	}
-	e.effectCache.engine = e
+
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
 	SetTestPolicy(e, false)
 
@@ -1037,7 +1035,7 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	// snapshot's emit set. Independent NodeId so reachesFromTx returns
 	// false (loser is not in our DAG ancestry).
 	loserBindHlc := timestamppb.New(time.Unix(0, 50))
-	if err := e.effectCache.Put(loserBindOffset, &pb.Effect{
+	if err := e.putFixture(loserBindOffset, &pb.Effect{
 		IKey:           []byte(logicalAddress(sharedKey)),
 		TxnId:          loserTxnID,
 		NodeId:         uint64(loserNodeID),
@@ -1064,7 +1062,7 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 		eff.IKey = []byte(logicalAddress(key))
 
 		eff.TxnId = loserTxnID
-		if err := e.effectCache.Put(tip, eff); err != nil {
+		if err := e.putFixture(tip, eff); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1114,7 +1112,7 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	foundLoserOnlyVerdict := false
 
 	for _, tip := range loserOnlyTips.Tips() {
-		eff, ok := e.effectCache.residentEffect(tip)
+		eff, ok := e.residentEffect(tip)
 		if !ok {
 			continue
 		}
@@ -1170,7 +1168,7 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	foundSharedVerdict := false
 
 	for _, tip := range sharedTips.Tips() {
-		eff, ok := e.effectCache.residentEffect(tip)
+		eff, ok := e.residentEffect(tip)
 		if !ok {
 			continue
 		}
@@ -1747,12 +1745,12 @@ func TestFlushTx_ConsumesTips_LinearChain(t *testing.T) {
 		// The verdict retains the bind through its ordinary dependency.
 		snapshotOffset := postTips.Tips()[0]
 
-		cached, ok := e.effectCache.residentEffect(snapshotOffset)
+		cached, ok := e.residentEffect(snapshotOffset)
 		if !ok {
 			t.Fatalf("iteration %d: could not find snapshot at offset %v in effectCache", i, snapshotOffset)
 		}
 
-		if cached.GetSnapshot() == nil || len(cached.GetDeps()) != 1 || bindAtTip(t, e, snapshotOffset).GetTxnBind() == nil {
+		if cached.GetSnapshot() == nil || len(cached.GetDeps()) != 1 || bindAtTip(t, e, logicalAddress("k"), snapshotOffset).GetTxnBind() == nil {
 			t.Fatalf("iteration %d: tip at offset %v lacks a bind dependency", i, snapshotOffset)
 		}
 	}

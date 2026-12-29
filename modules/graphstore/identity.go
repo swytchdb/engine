@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"encoding/gob"
 	"errors"
+	"os"
+	"path/filepath"
+
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/storage"
-	"os"
-	"path/filepath"
 )
 
 type identity struct {
@@ -70,21 +71,27 @@ func startupOffset(e *effects.Engine, cfg effects.EngineConfig, current uint64) 
 	if cfg.DataDir == "" {
 		return current, nil
 	}
+
 	dir := filepath.Join(cfg.DataDir, "graphs")
+
 	id, err := readIdentity(dir)
 	if err != nil {
 		return current, err
 	}
+
 	if id.ID != 0 && id.ID != e.NodeID() {
 		return current, errors.New("stored offset belongs to another node")
 	}
+
 	base := max(current, id.Reserved)
 	if base > ^uint64(0)-reservationSize {
 		return current, errors.New("effect sequence exhausted")
 	}
+
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(identity{ID: e.NodeID(), Reserved: base + reservationSize}); err != nil {
 		return current, err
 	}
+
 	return base, storage.WriteFile(dir, "identity", buf.Bytes())
 }

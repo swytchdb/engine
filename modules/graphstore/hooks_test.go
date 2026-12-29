@@ -18,23 +18,29 @@ func TestStorageHooksWithoutFrontier(t *testing.T) {
 		return effects.EffectRecord{Tip: id, Effect: &pb.Effect{NodeId: id[0], Key: []byte("k"), IKey: []byte(key)}}
 	}
 	effects.Hooks.RunStoreEffects(e, key, record(a), record(b))
+
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
+
 	reopened := effects.NewEngine(cfg)
 	defer reopened.Close()
-	if reopened.EffectCache().EntryCount() != 0 {
+
+	if reopened.VertexCount() != 0 {
 		t.Fatal("replay promoted stored records without a published frontier")
 	}
+
 	got := effects.Hooks.ApplyGetEffects(reopened, key, true, a, missing, b)
 	if got[a].GetNodeId() != a[0] || got[b].GetNodeId() != b[0] || got[missing] != nil {
 		t.Fatalf("batch lookup returned %v", got)
 	}
+
 	other := keytrie.LogicalAddress("other")
 	if effects.Hooks.ApplyGetEffects(reopened, other, true, a)[a] != nil {
 		t.Fatal("lookup crossed physical projections")
 	}
-	if reopened.EffectCache().EntryCount() != 0 {
+
+	if reopened.VertexCount() != 0 {
 		t.Fatal("lookup inserted a vertex into the DAG")
 	}
 }

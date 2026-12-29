@@ -42,18 +42,16 @@ func TestClosureAdoptsResidentSuffix(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			op := newClosureOperation(e)
 			for _, offset := range []Tip{middle, tip} {
-				if err := e.effectCache.PutSizedCache(offset, residentCutEffect(offset, Tip{7, offset[1] - 1}), 0); err != nil {
+				if err := e.putIngested(offset, residentCutEffect(offset, Tip{7, offset[1] - 1}), op.staged); err != nil {
 					t.Fatal(err)
 				}
 			}
 
-			op := newClosureOperation(e)
 			rejected := errors.New("bootstrap rejected")
 			op.validateArrival = func() error {
-				e.reclaimUnreferenced()
-
-				if _, ok := e.effectCache.residentEffect(middle); !ok {
+				if op.staged[middle] == nil || e.HasProjection(logicalAddress("k"), middle) {
 					t.Fatal("lost cache-only dependency before publication")
 				}
 
@@ -65,22 +63,18 @@ func TestClosureAdoptsResidentSuffix(t *testing.T) {
 			}
 			_, _, err := op.publish(logicalAddress("k"), []Tip{tip}, true)
 			op.release()
-			e.effectCache.discardStaged(tip)
-			e.effectCache.discardStaged(middle)
 
 			if accepted && err != nil || !accepted && !errors.Is(err, rejected) {
 				t.Fatalf("unexpected publication result %v", err)
 			}
 
-			e.reclaimUnreferenced()
-
 			for _, offset := range []Tip{middle, tip} {
-				v := e.effectCache.vertex(offset)
+				v := e.fixtureVertex(offset)
 				if (v != nil) != accepted {
 					t.Fatalf("tip %v resident=%t, accepted=%t", offset, v != nil, accepted)
 				}
 
-				if accepted && (v == nil || !e.effectCache.containsProjection(logicalAddress("k"), offset)) {
+				if accepted && (v == nil || !e.HasProjection(logicalAddress("k"), offset)) {
 					t.Fatalf("missing published tip %v", offset)
 				}
 			}
@@ -185,6 +179,7 @@ func TestClosureMissingHistoryRepair(t *testing.T) {
 			if !errors.Is(err, ErrEffectNotFound) {
 				t.Fatalf("missing dependency: %v", err)
 			}
+
 			putCutEffects(t, e, map[Tip]*pb.Effect{missing: cutEffect(missing)})
 
 			if _, err := publishCountedClosure(t, e, tip); err != nil {
@@ -207,9 +202,9 @@ func TestClosureReclaimedDependencyOnNewBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.effectCache.detach(logicalAddress("k"), base)
+	e.detach(logicalAddress("k"), base)
 
-	if _, ok := e.effectCache.residentEffect(base); ok {
+	if _, ok := e.residentEffect(base); ok {
 		t.Fatal("fixture did not reclaim ancestry")
 	}
 
@@ -277,15 +272,15 @@ func TestClosureReclamationDuringPublicationRetry(t *testing.T) {
 
 	attempts := 0
 
-	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+	op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		attempts++
 		if attempts == 1 {
-			e.effectCache.detach(logicalAddress("k"), base)
+			e.detach(logicalAddress("k"), base)
 
 			return old, false
 		}
 
-		return e.index.InsertInternal(key, old, next)
+		return op.commit(key, leaf, old, next)
 	}
 	if _, complete, err := op.publish(logicalAddress("k"), []Tip{incoming}, true); !complete || err != nil {
 		t.Fatalf("parent links did not survive reclamation: complete=%t err=%v", complete, err)
@@ -341,15 +336,15 @@ func TestClosureRetryPreservesRecoveryVerdict(t *testing.T) {
 			defer op.release()
 
 			attempts := 0
-			op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+			op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 				attempts++
 				if attempts == 1 {
-					e.effectCache.detach(logicalAddress("k"), disposable)
+					e.detach(logicalAddress("k"), disposable)
 
 					return old, false
 				}
 
-				return e.index.InsertInternal(key, old, next)
+				return op.commit(key, leaf, old, next)
 			}
 			frontiers := make(ingestedFrontiers)
 			frontiers.add(logicalAddress("k"), bind)

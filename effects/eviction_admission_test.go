@@ -3,7 +3,9 @@ package effects
 import (
 	"context"
 	"log/slog"
+	"runtime"
 	"testing"
+	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
@@ -54,7 +56,6 @@ func TestEvictionWaitsForSnapshotReconstruction(t *testing.T) {
 		key:     logicalAddress("k"),
 		sweep: func() {
 			evicted = e.index.EvictBatch(1)
-			e.reclaimUnreferenced()
 		},
 	}))
 	defer slog.SetDefault(previous)
@@ -68,14 +69,12 @@ func TestEvictionWaitsForSnapshotReconstruction(t *testing.T) {
 		t.Fatal("key remained pinned after the read")
 	}
 
-	e.reclaimUnreferenced()
-
-	if _, ok := e.effectCache.residentEffect(tip); ok {
+	if _, ok := e.residentEffect(tip); ok {
 		t.Fatal("evicted tip survived reclamation")
 	}
 }
 
-func TestDeferredReleaseAfterReadmission(t *testing.T) {
+func TestReadmissionAfterEviction(t *testing.T) {
 	for _, shape := range []string{"boundary", "shared ancestor", "deep boundary", "disjoint", "two evictions"} {
 		t.Run(shape, func(t *testing.T) {
 			e := newSnapshotEngine(nil)
@@ -88,6 +87,7 @@ func TestDeferredReleaseAfterReadmission(t *testing.T) {
 
 			e.index.SetEvictHooksInternal(evictableLeaf, e.onLeafEvicted, nil)
 			preSubscribe(e, "k")
+			retainTestRecords(t, e)
 
 			recv := func(id uint64, deps ...uint64) {
 				t.Helper()
@@ -109,7 +109,7 @@ func TestDeferredReleaseAfterReadmission(t *testing.T) {
 			resident := func(id uint64, want bool) {
 				t.Helper()
 
-				v := e.effectCache.vertex(Tip{7, id})
+				v := e.fixtureVertex(Tip{7, id})
 				if (v != nil) != want {
 					t.Fatalf("vertex %d: resident=%t want=%t", id, v != nil, want)
 				}
@@ -131,7 +131,7 @@ func TestDeferredReleaseAfterReadmission(t *testing.T) {
 
 				value = 1
 
-				resident(1, true)
+				resident(1, false)
 			case "deep boundary":
 				recv(3, 2)
 				resident(1, true)
@@ -151,8 +151,6 @@ func TestDeferredReleaseAfterReadmission(t *testing.T) {
 				recv(4, 1)
 				resident(1, true)
 			}
-
-			e.drainPendingReleases()
 
 			if shape == "disjoint" {
 				resident(1, false)
@@ -176,6 +174,69 @@ func TestDeferredReleaseAfterReadmission(t *testing.T) {
 				t.Fatalf("read after drain = %v, %v; want %d", got, err, value)
 			}
 		})
+	}
+}
+
+func TestPublisherStartingDuringDetachUsesCurrentPayload(t *testing.T) {
+	e := newTestEngine(nil)
+	defer func() { _ = e.Close() }()
+
+	e.index.SetEvictHooksInternal(evictableLeaf, e.onLeafEvicted, nil)
+	ctx := e.NewContext()
+	pendingTestEmit(t, ctx, "k")
+
+	if err := ctx.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	key := logicalAddress("k")
+
+	old := e.index.DataInternal(key)
+	if old == nil {
+		t.Fatal("expected a resident payload")
+	}
+
+	// Stop after the owner has checked for writers and before the trie
+	// drops the payload. A writer arriving here must retry on the new leaf.
+	checked, resume := make(chan struct{}), make(chan struct{})
+
+	e.index.SetEvictDetachInternal(func(key string, ls *leafState) bool {
+		ok := e.detachEvictedKey(key, ls)
+
+		close(checked)
+		<-resume
+
+		return ok
+	})
+
+	evicted := make(chan bool, 1)
+	go func() { evicted <- e.index.EvictBounded() }()
+
+	select {
+	case <-checked:
+	case <-evicted:
+		t.Fatal("expected the owner to be consulted")
+	}
+
+	acquired := make(chan *leafState, 1)
+	go func() { acquired <- e.beginPublication(key) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for old.dag.writers.Load() == 0 && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+
+	if old.dag.writers.Load() == 0 {
+		t.Error("publisher did not reach the in-progress detach")
+	}
+
+	close(resume)
+
+	ls := <-acquired
+	defer e.endPublication(key, ls)
+
+	if !<-evicted || ls == nil || ls == old || e.index.DataInternal(key) != ls || old.dag.writers.Load() != 0 {
+		t.Fatal("publisher retained the detached payload")
 	}
 }
 
@@ -210,9 +271,7 @@ func TestEvictionWaitsForLocalPublication(t *testing.T) {
 		t.Fatal("published key remained pinned")
 	}
 
-	e.reclaimUnreferenced()
-
-	if _, ok := e.effectCache.residentEffect(tip); ok {
+	if _, ok := e.residentEffect(tip); ok {
 		t.Fatal("eviction retained published tip")
 	}
 }

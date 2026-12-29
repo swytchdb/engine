@@ -92,7 +92,7 @@ type subscriptionReply struct {
 	nack     *pb.NackNotify
 	err      error
 	provider bool
-	staged   []Tip
+	staged   vertices
 }
 
 // RefreshSubscriptionFrom resends an existing local subscription tip to a
@@ -129,7 +129,6 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 			discovery: &bootstrapCollector{causal: make(chan struct{})},
 			history:   subscriptionHistory{key: key},
 		}
-		defer func() { e.effectCache.discardBatch(round.history.staged) }()
 
 		e.collectSubscription(key, notify, []pb.NodeID{peer}, &round)
 
@@ -149,15 +148,18 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 
 func (e *Engine) enrollPeer(key string, notify *pb.OffsetNotify, peer pb.NodeID, provider bool) subscriptionReply {
 	reply := subscriptionReply{peer: peer, provider: provider}
+	if provider {
+		reply.staged = make(vertices)
+	}
 
 	reply.nack, reply.err = e.broadcaster.SubscribeAncestry(key, notify, peer, provider,
-		func(tip Tip) bool { return e.effectCache.vertex(tip) != nil },
+		func(tip Tip) bool { return e.vertex(key, tip) != nil },
 		func(tip Tip, data []byte, root bool) error {
 			if !provider {
 				return fmt.Errorf("unsolicited ancestry from peer %d", peer)
 			}
 
-			return e.receiveAncestry(tip, data, root, &reply.staged)
+			return e.receiveAncestry(key, tip, data, root, reply.staged)
 		})
 	if reply.err == nil && reply.nack == nil {
 		reply.err = ErrBootstrapIncomplete
@@ -213,7 +215,7 @@ func (s *subscriptionRound) handoff(e *Engine, key string, tips []Tip) {
 	// Two first-time subscribers can exchange announcements before either
 	// has heard from an existing holder. Those replies establish membership
 	// but cannot by themselves supply an initial value or prove absence.
-	if !e.subscriptionOnlyTips(tips) && Hooks.ApplyMaySubscribe(e, key, SubscriptionDiscovered) == nil {
+	if !e.subscriptionOnlyTips(key, tips) && Hooks.ApplyMaySubscribe(e, key, SubscriptionDiscovered) == nil {
 		close(s.discovery.causal)
 	}
 }
@@ -234,9 +236,9 @@ func (e *Engine) notifySubscriptionProgress(key string) {
 // A concurrent delivery may already have published the advertised history.
 // Use exploration only to decide whether to try now. The usual checked
 // installation still has to verify coverage of this projection.
-func (e *Engine) subscriptionHistoryAvailable(tips []Tip) bool {
+func (e *Engine) subscriptionHistoryAvailable(key string, tips []Tip) bool {
 	for _, tip := range tips {
-		v := e.effectCache.vertex(tip)
+		v := e.vertex(key, tip)
 		if v == nil || !v.Explored() {
 			return false
 		}
@@ -271,7 +273,7 @@ func (e *Engine) collectSubscription(key string, notify *pb.OffsetNotify, peers 
 		select {
 		case <-progress:
 			pending = slices.DeleteFunc(pending, func(tips []Tip) bool {
-				if !e.subscriptionHistoryAvailable(tips) {
+				if !e.subscriptionHistoryAvailable(key, tips) {
 					return false
 				}
 
@@ -303,7 +305,7 @@ func (e *Engine) collectSubscription(key string, notify *pb.OffsetNotify, peers 
 				}
 			}
 
-			if waiting && !e.subscriptionHistoryAvailable(tips) {
+			if waiting && !e.subscriptionHistoryAvailable(key, tips) {
 				pending = append(pending, tips)
 			} else {
 				round.handoff(e, key, tips)
@@ -536,6 +538,7 @@ func (e *Engine) verdictOutstanding(bind *pb.TransactionalBindEffect, defeated m
 	for _, record := range defeated {
 		binds = append(binds, record.Effect.GetTxnBind())
 	}
+
 	outstanding := e.competitionOutstanding(binds, responded)
 	if outstanding == nil {
 		return nil

@@ -69,8 +69,6 @@ func TestTransactionReadsCreateStateSnapshots(t *testing.T) {
 				t.Fatalf("live value=%v err=%v", got, err)
 			}
 
-			e.reclaimUnreferenced()
-
 			got, _, err = older.GetSnapshot("key")
 			if err != nil || string(got.GetScalar().GetRaw()) != "old" {
 				t.Fatalf("frozen value=%v err=%v", got, err)
@@ -128,10 +126,10 @@ func TestTransactionBuildsOnReadSnapshot(t *testing.T) {
 
 				pending := tx.keys[logicalAddress("key")]
 
-				observation, err := e.getEffect(logicalAddress("key"), pending.lastOffset)
-				if err != nil || !tipsEqual(pending.initialTips.Tips(), frontier) ||
+				observation, ok := pending.pendingEffect()
+				if !ok || !tipsEqual(pending.initialTips.Tips(), frontier) ||
 					!tipsEqual(fromPbRefs(observation.GetDeps()), frontier) {
-					t.Fatalf("transaction did not build on the read snapshot: %v, %v", observation, err)
+					t.Fatalf("transaction did not build on the read snapshot: %v", observation)
 				}
 
 				if err := tx.Emit(scalarSet("key", "mine")); err != nil {

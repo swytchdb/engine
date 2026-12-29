@@ -29,55 +29,23 @@ import (
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/keytrie"
 )
 
-func TestMemorySharedPrimaryKeyOwners(t *testing.T) {
+func TestMemorySubscriptionAndLeafKeys(t *testing.T) {
 	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
-
-	t.Cleanup(func() {
-		if err := e.Close(); err != nil {
-			t.Error(err)
-		}
-	})
+	defer closeTestEngine(t, e)
 
 	key := strings.Repeat("shared", 100)
-	owned := e.retainKey(logicalAddress(key))
-	e.subscriptions.Store(owned, &subscriptionState{ownedKey: true})
-	e.index.Insert(key, nil, keytrie.NewTipSet(Tip{1, 1}))
-	e.index.Range(func(indexKey string) bool {
-		if indexKey != key {
-			t.Fatal("logical iteration changed key")
-		}
-
-		return true
-	})
-	before := e.keyBytes
-
-	e.dropSubscription(logicalAddress(key))
-
-	if e.keyBytes >= before {
-		t.Fatal("subscription allocation was not released")
-	}
-
-	before = e.keyBytes
-
-	e.index.SetEvictHooksInternal(func(string) bool { return true }, nil, nil)
-
-	if e.index.EvictBatch(1) != 1 {
-		t.Fatal("no eviction")
-	}
-
-	if e.keyBytes != before {
-		t.Fatal("ghost lost its key charge")
-	}
-
-	if err := e.index.Close(); err != nil {
+	if err := e.Subscribe(key); err != nil {
 		t.Fatal(err)
 	}
 
-	if e.keyBytes != 0 || len(e.keyOwners) != 0 {
-		t.Fatal("last key owner was not released")
+	before := e.MemoryStats()
+	e.dropSubscription(logicalAddress(key))
+
+	after := e.MemoryStats()
+	if before.KeyBytes <= after.KeyBytes || after.IndexBytes != before.IndexBytes || e.index.Contains(key) == nil {
+		t.Fatal("dropping the subscription must leave the trie key in place")
 	}
 }
 

@@ -35,6 +35,7 @@ func Register() {
 				}
 			}
 		}
+
 		return current
 	})
 	effects.Hooks.StoreEffects.Add(0, func(e *effects.Engine, _ string, records ...effects.EffectRecord) {

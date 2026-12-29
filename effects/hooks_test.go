@@ -91,6 +91,7 @@ func TestStartupFilterFailureDrainsBeforeServing(t *testing.T) {
 	Hooks.StartupOffset.Add(1, func(*Engine, EngineConfig, uint64) (uint64, error) { return 0, failure })
 	Hooks.ModStart.Add(1, func(*Engine) error {
 		t.Fatal("started after reservation failed")
+
 		return nil
 	})
 	Hooks.Drain.Add(1, func(*Engine) { drained = true })
@@ -130,13 +131,12 @@ func TestGetEffectHook(t *testing.T) {
 	e = NewEngine(EngineConfig{})
 	defer closeTestEngine(t, e)
 
-	var staged []Tip
+	staged := make(vertices)
 
 	tip := Tip{7, 1}
-	if _, err := e.getEffectForWalk(key, tip, &staged); err != nil || len(staged) != 1 || staged[0] != tip {
+	if _, err := e.getEffectForWalk(key, tip, staged); err != nil || len(staged) != 1 || staged[tip] == nil {
 		t.Fatalf("standalone acquisition: %v staged=%v", err, staged)
 	}
-	defer e.effectCache.discardStaged(tip)
 
 	if _, err := e.getEffect(key, tip); err != nil || calls[tip] != 2 {
 		t.Fatalf("cache hit: %v calls=%v", err, calls)
@@ -145,12 +145,12 @@ func TestGetEffectHook(t *testing.T) {
 	e.broadcaster = &mockBroadcaster{}
 
 	root := Tip{7, 2}
-	if _, err := e.stageFrontierRoot(key, root, Hooks.ApplyGetEffects(e, key, false, root)[root], nil); err != nil || calls[root] != 1 {
+	if _, err := e.stageFrontierRoot(key, root, Hooks.ApplyGetEffects(e, key, false, root)[root], staged); err != nil || calls[root] != 1 {
 		t.Fatalf("frontier fallback: %v calls=%v", err, calls)
 	}
 
 	ancestor := Tip{7, 3}
-	if _, err := e.getEffectForWalk(key, ancestor, &staged); err != nil || calls[ancestor] != 1 || e.effectCache.vertex(ancestor) == nil {
+	if _, err := e.getEffectForWalk(key, ancestor, staged); err != nil || calls[ancestor] != 1 || staged[ancestor] == nil || e.HasProjection(key, ancestor) {
 		t.Fatalf("ancestry fallback: %v calls=%v", err, calls)
 	}
 }
@@ -164,6 +164,7 @@ func provideTestEffects(priority int, lookup func(*Engine, string, Tip, *pb.Effe
 				current[id] = eff
 			}
 		}
+
 		return current
 	})
 }
@@ -208,16 +209,15 @@ func TestGetEffectPeerComposition(t *testing.T) {
 	e.broadcaster = peer
 	defer func() { e.broadcaster = nil }()
 
-	var staged []Tip
-	defer func() { e.effectCache.discardBatch(staged) }()
+	staged := make(vertices)
 
 	for _, id := range []Tip{tip, tip, {7, 2}} {
-		if got, err := e.getEffectForWalk(key, id, &staged); err != nil || got != replacement {
+		if got, err := e.getEffectForWalk(key, id, staged); err != nil || got != replacement {
 			t.Fatalf("filter result %p, err %v", got, err)
 		}
 	}
 
-	if calls != 2 || len(seen) != 3 || seen[0] == nil || seen[0] == replacement || seen[1] != replacement || seen[2] != nil {
+	if calls != 3 || len(seen) != 3 || seen[0] == nil || seen[0] == replacement || seen[1] == replacement || seen[2] != nil {
 		t.Fatalf("peer calls = %d, filter inputs = %v", calls, seen)
 	}
 }
@@ -258,9 +258,11 @@ func TestStorageHookAddressesAndIndependentDAGLifetime(t *testing.T) {
 		if engine != e || len(tips) != 1 || tips[0] != tip {
 			t.Fatal("changed reclaimed identity")
 		}
+
 		reclaimed[key]++
 	})
-	if err := e.effectCache.Put(tip, eff); err != nil {
+
+	if err := e.putFixture(tip, eff); err != nil {
 		t.Fatal(err)
 	}
 
@@ -268,24 +270,24 @@ func TestStorageHookAddressesAndIndependentDAGLifetime(t *testing.T) {
 		t.Fatalf("store addresses %v", stored)
 	}
 
-	v := e.effectCache.vertex(tip)
+	v := e.vertex(b, tip)
 	if v.Effect() != eff {
 		t.Fatal("eviction invalidated the active DAG")
 	}
 
-	e.effectCache.detach(a, tip)
+	e.detach(a, tip)
 
-	if reclaimed[a] != 1 || reclaimed[b] != 0 || e.effectCache.vertex(tip) == nil {
+	if reclaimed[a] != 1 || reclaimed[b] != 0 || e.vertex(b, tip) == nil {
 		t.Fatal("retiring a projection must leave the other projection live")
 	}
 
-	e.effectCache.detach(b, tip)
+	e.detach(b, tip)
 
 	if len(reclaimed) != 2 || reclaimed[a] != 1 || reclaimed[b] != 1 {
 		t.Fatalf("reclaim addresses %v", reclaimed)
 	}
 
-	if v.Effect() != eff || e.effectCache.vertex(tip) != nil {
+	if v.Effect() != eff || e.vertex(b, tip) != nil {
 		t.Fatal("reader and active history have different lifetimes")
 	}
 }
@@ -313,7 +315,7 @@ func TestReadOnlyDiscoveryWithoutStorageRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if e.effectCache.EntryCount() != 0 {
+	if e.VertexCount() != 0 {
 		t.Fatal("read-only discovery leaked a record")
 	}
 
@@ -349,8 +351,8 @@ func TestAncestryUsesProvidersWithoutAdmittingRecords(t *testing.T) {
 
 	var visits int
 
-	e.effectCache.VisitAncestryInternal(key, tip, func(id Tip, eff *pb.Effect, root bool) bool {
-		if eff == nil || eff != records[id] || root || e.effectCache.Contains(id) {
+	e.VisitAncestryInternal(key, tip, func(id Tip, eff *pb.Effect, root bool) bool {
+		if eff == nil || eff != records[id] || root || e.HasProjection(key, id) {
 			t.Fatalf("unexpected ancestry result for %v", id)
 		}
 
@@ -359,8 +361,8 @@ func TestAncestryUsesProvidersWithoutAdmittingRecords(t *testing.T) {
 		return true
 	})
 
-	if visits != 2 || e.effectCache.EntryCount() != 0 {
-		t.Fatalf("visited %d records, graph contains %d", visits, e.effectCache.EntryCount())
+	if visits != 2 || e.VertexCount() != 0 {
+		t.Fatalf("visited %d records, graph contains %d", visits, e.VertexCount())
 	}
 }
 
@@ -427,22 +429,15 @@ func TestIncomingFetchComposesWithoutForwarding(t *testing.T) {
 
 	var got *pb.Effect
 
-	e.effectCache.ServeFrontierInternal(key, []Tip{tip}, nil, func(_ Tip, record *pb.Effect, _ bool) bool {
+	e.ServeFrontierInternal(key, []Tip{tip}, nil, func(_ Tip, record *pb.Effect, _ bool) bool {
 		got = record
 
 		return false
 	})
 
-	if got != want || e.effectCache.Contains(tip) {
+	if got != want || e.HasProjection(key, tip) {
 		t.Fatal("later provider should answer without changing the DAG")
 	}
-}
-
-// residentEffect inspects a fixture without invoking storage or peer hooks.
-func (p *History) residentEffect(t Tip) (*pb.Effect, bool) {
-	eff := p.seed(t)
-
-	return eff, eff != nil
 }
 
 // retainTestRecords models storage that outlives a completed discovery.

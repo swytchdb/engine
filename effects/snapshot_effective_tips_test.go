@@ -84,7 +84,7 @@ func TestGetSnapshotReturnsEffectiveBindTips(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		eff, _ := e.effectCache.residentEffect(early.keys[logicalAddress(key)].lastOffset)
+		eff, _ := early.keys[logicalAddress(key)].pendingEffect()
 		if deps := fromPbRefs(eff.GetDeps()); !slices.Equal(deps, []Tip{base}) {
 			t.Fatalf("write depends on %v, want %v", deps, base)
 		}

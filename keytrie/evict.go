@@ -78,26 +78,8 @@ const (
 	// hitRateWindowSize: accesses per adaptation window.
 	hitRateWindowSize = 2000
 
-	// minSweep: floor for the per-call sweep window so a small trie still scans a
-	// useful sample rather than a sub-1% sliver. The window is now bounded to a
-	// small multiple of want (see EvictBatch) rather than a fraction of the whole
-	// keyspace, so eviction is O(want) and can run inline on the write path; the
-	// persistent clock hand covers the rest of the arena across successive calls.
+	// Small batches still need a useful selection of eviction candidates.
 	minSweep = 128
-
-	// sweepSegments: the sweep window is taken as this many contiguous runs
-	// whose origins are spread evenly across the arena, not one contiguous
-	// run. Arena position correlates with insertion cohort (allocation order
-	// plus whole-chunk recycling), so a single contiguous window is
-	// age-biased sampled LRU: when the hand transits a young cohort, the
-	// "oldest in window" is itself young, and on low-reuse traces a young
-	// victim takes its only future hit with it. Measured on a reuse-≈1.3
-	// replay at the same 128-leaf budget: contiguous window −4.6pp hit rate
-	// vs true LRU (60% vs 81% of achievable re-reads); 8 spread segments
-	// recover ~97% of that gap while keeping cache locality within each run.
-	// Full 128-way striding recovers ~100% but pays a random memory access
-	// per leaf under evictMu + the reap read-lock, for ~0.1pp more.
-	sweepSegments = 8
 
 	// defaultDecayInterval: reclaims between eviction-driven frequency decay
 	// steps. Each step walks a live leaf's freq down by 1 (floor 1) as the
@@ -127,8 +109,8 @@ func (c *Critbit[T]) SetEvictDeciderInternal(decider func(string) bool) {
 // currently over its eviction target — the instantaneous condition that gates
 // graduation counting in bumpAccess (see underPressure). Keep all hooks prompt.
 // notify runs outside trie locks and may re-enter the trie; concurrent eviction
-// calls may deliver notifications concurrently. decider and pressure run under
-// the lifetime read lock and must not re-enter operations that acquire trie locks.
+// calls may deliver notifications concurrently. The decider runs during
+// insertion and must not re-enter trie mutations.
 //
 // decider must be installed before any Insert: the sweep reads each leaf's pin
 // verdict (critNode.pinned) cached at creation, so a leaf written before the
@@ -147,7 +129,7 @@ func (c *Critbit[T]) SetEvictHooksInternal(decider func(key string) bool, notify
 
 // SetEvictDetachInternal installs an ownership handoff that runs before a
 // detached key can be readmitted. It can veto eviction while a publisher
-// holds the key. It runs under the trie lifetime lock and cannot re-enter it.
+// holds the key. It must not re-enter trie mutations.
 func (c *Critbit[T]) SetEvictDetachInternal(fn func(string, *T) bool) {
 	c.evictDetach = fn
 }
@@ -226,29 +208,14 @@ func (c *Critbit[T]) EvictBounded() bool {
 	return c.EvictBatch(1) > 0
 }
 
-// EvictBatch reclaims up to want leaves from a bounded sample of the leaf arena.
-// Live leaves and ghosts share the sample budget, amortizing scan cost across
-// evictions without scanning the whole ghost population for each batch.
-//
-// It evicts the LRU `want` of the cold (freq <= k) leaves in the window: keeping
-// the *oldest* cold leaves means a just-written key (high lastAccess) is spared,
-// preserving read-your-writes. If the window holds no cold leaf, it falls back —
-// once — to reclaiming the oldest ghost (already-evicted dead weight pinning a
-// chunk), then to evicting the LRU protected leaf. Returns the count reclaimed.
+// EvictBatch samples a bounded window, preferring the least recently used
+// cold leaves, then ghosts, then a protected leaf. Maintenance yields to
+// active mutations and may reclaim fewer than want.
 func (c *Critbit[T]) EvictBatch(want int) int {
-	if c.closed.Load() || want <= 0 {
+	if c.closed.Load() || want <= 0 || !c.evictMu.TryLock() {
 		return 0
 	}
 
-	c.evictMu.Lock()
-
-	// Window: wide enough to choose the want oldest cold leaves with some
-	// selectivity (so recent writes are spared), but bounded to a small multiple
-	// of want rather than a fraction of the whole keyspace. The persistent clock
-	// hand (evictHand in sweepLeaves) advances across calls, so successive sweeps
-	// still cover the entire arena — capping the per-call window just keeps an
-	// eviction O(want) so it can run inline on the write path as back-pressure
-	// rather than paying an O(keyspace) sweep per batch.
 	window := max(want*2, minSweep)
 
 	// The usual 128-leaf window needs no heap scratch. Larger requests grow
@@ -260,19 +227,12 @@ func (c *Critbit[T]) EvictBatch(want int) int {
 		candidates = make([]evictionCandidate[T], window)
 	}
 
-	// Keep the fallback separate from scratch storage so escape analysis does
-	// not move the buffer to the heap when the fallback enters the reap queue.
 	oldest := evictionCandidate[T]{access: math.MaxUint64}
 	sample := evictionSample[T]{
 		candidates: candidates, ghostStart: len(candidates),
 		oldest:    &oldest,
 		threshold: c.evictK.Load(), epoch: c.decayEpoch(),
 	}
-
-	// Keep claims, detached contents, and ghost/deletion accounting atomic with
-	// respect to Insert. A shared lock would let Insert revive a claimed leaf
-	// before eviction finishes clearing it and choosing its completed state.
-	c.reapMu.Lock()
 
 	c.sweepLeaves(window, sample.consider)
 	cold, ghosts := candidates[:sample.coldEnd], candidates[sample.ghostStart:]
@@ -294,13 +254,21 @@ func (c *Critbit[T]) EvictBatch(want int) int {
 		victims = make([]evictedLeaf[T], 0, len(cold))
 	}
 
+	// Only the transition from live to ghost or absent excludes writers.
+	// Sampling and sorting operate on ordinary references without that lock.
 	for _, cd := range cold {
+		if !c.mutationMu.TryLock() {
+			continue
+		}
 		leaf := cd.leaf
-		if !c.claimForEviction(leaf) {
+
+		victim, ok := c.detachEvictedLeaf(leaf)
+		if !ok {
+			c.mutationMu.Unlock()
+
 			continue
 		}
 
-		victim := c.detachEvictedLeaf(leaf)
 		// Make room before ghosting the victim. Newly evicted leaves are not
 		// in the sample, so trimming cannot discard their warm-restart hint.
 		if c.ghostCount.Load() >= c.ghostCap() {
@@ -308,20 +276,12 @@ func (c *Critbit[T]) EvictBatch(want int) int {
 		}
 
 		if c.ghostCount.Load() < c.ghostCap() {
-			// Ghost: retain the frequency (negated) for a warm restart.
-			for {
-				f := leaf.freq.Load()
-				if leaf.freq.CompareAndSwap(f, -max(f, 1)) {
-					break
-				}
-			}
-
+			leaf.freq.Store(-max(leaf.freq.Load(), 1))
 			c.ghostCount.Add(1)
 		} else {
-			c.deletedCount.Add(1)
-			c.enqueueReap(leaf)
+			c.unlinkLeaf(leaf)
 		}
-
+		c.mutationMu.Unlock()
 		c.advanceDecay()
 
 		victims = append(victims, victim)
@@ -331,33 +291,29 @@ func (c *Critbit[T]) EvictBatch(want int) int {
 	// of evicting a hot key; only with neither do we take the LRU protected leaf.
 	reclaimedGhost := false
 
-	if len(victims) == 0 {
+	if len(victims) > 0 {
+		c.evictedUnprot.Add(uint64(len(victims)))
+	} else if c.mutationMu.TryLock() {
 		if c.reclaimOldestGhost(&sample) {
 			reclaimedGhost = true
-			// Count the reclaim as an unprotected eviction (a ghost is a
-			// previously-cold key) so the adaptive-k clock keeps advancing — without
-			// this, k freezes exactly when ghost reclaims dominate (cold-scarce).
+
 			c.evictedUnprot.Add(1)
 			c.advanceDecay()
-		} else if leaf := oldest.leaf; leaf != nil && c.claimForEviction(leaf) {
-			victim := c.detachEvictedLeaf(leaf)
-			c.deletedCount.Add(1)
-			c.enqueueReap(leaf)
+		} else if leaf := oldest.leaf; leaf != nil && len(cold) == 0 {
+			if victim, ok := c.detachEvictedLeaf(leaf); ok {
+				victims = append(victims, victim)
 
-			victims = append(victims, victim)
-
-			c.evictedProt.Add(1)
-			c.advanceDecay()
+				c.unlinkLeaf(leaf)
+				c.evictedProt.Add(1)
+				c.advanceDecay()
+			}
 		}
-	} else {
-		c.evictedUnprot.Add(uint64(len(victims)))
+		c.mutationMu.Unlock()
 	}
 
-	c.reapMu.Unlock()
 	c.maybeAdaptK()
 	c.evictMu.Unlock()
 
-	// Notifications need neither the arena lifetime lock nor the policy lock.
 	// Consumer callbacks may re-enter any trie operation, including eviction.
 	for _, v := range victims {
 		c.fireTipDelta(v.tips, nil, v.data)
@@ -367,8 +323,6 @@ func (c *Critbit[T]) EvictBatch(want int) int {
 		}
 	}
 
-	c.maybeReap()
-
 	if reclaimedGhost {
 		return 1
 	}
@@ -376,20 +330,30 @@ func (c *Critbit[T]) EvictBatch(want int) int {
 	return len(victims)
 }
 
-// evictedLeaf owns the values needed for notification after releasing the
-// locks. It must not retain an arena node: callbacks may reclaim that node.
+// evictedLeaf retains the values needed for notification after unlocking.
 type evictedLeaf[T any] struct {
 	key  string
 	tips *TipSet
 	data *T
 }
 
-// detachEvictedLeaf clears a claimed leaf and accounts its released contents.
-// The caller holds reapMu's write lock through ghost/deletion accounting.
-func (c *Critbit[T]) detachEvictedLeaf(leaf *critNode[T]) evictedLeaf[T] {
+const evicting = -1 // exclusive claim in the leaf's existing pin count
+
+// The caller excludes publication and unlink with mutationMu. Readers can
+// still pin unrelated leaves while this key's owner decides on eviction.
+func (c *Critbit[T]) detachEvictedLeaf(leaf *critNode[T]) (evictedLeaf[T], bool) {
+	if c.closed.Load() || leaf.isDeleted() || leaf.pinned || !leaf.pins.CompareAndSwap(0, evicting) {
+		return evictedLeaf[T]{}, false
+	}
+	defer leaf.pins.Store(0)
+
+	if c.evictDetach != nil && !c.evictDetach(leaf.key, leaf.data.Load()) {
+		return evictedLeaf[T]{}, false
+	}
+
 	tips := leaf.tips.Swap(nil)
 
-	return evictedLeaf[T]{key: leaf.key, tips: tips, data: c.clearLeaf(leaf, tips)}
+	return evictedLeaf[T]{key: leaf.key, tips: tips, data: c.clearLeaf(leaf, tips)}, true
 }
 
 // advanceDecay records one reclaim under evictMu. Forgetting is driven by
@@ -457,60 +421,20 @@ func decayLeaf[T any](leaf *critNode[T], epoch uint64) {
 	}
 }
 
-// claimForEviction claims a live, unpinned leaf with reapMu's write lock held.
-// The caller retains that lock until clearing and accounting are complete,
-// preventing Insert from reviving an unfinished eviction.
-func (c *Critbit[T]) claimForEviction(leaf *critNode[T]) bool {
-	if !leaf.deleted.CompareAndSwap(false, true) {
-		return false
-	}
-
-	if leaf.pins.Load() != 0 {
-		leaf.deleted.Store(false)
-
-		return false
-	}
-
-	if c.evictDetach != nil && c.evictNotify != nil && !c.evictDetach(leaf.key, leaf.data.Load()) {
-		leaf.deleted.Store(false)
-
-		return false
-	}
-
-	return true
-}
-
-// ghostCap bounds how many ghosts (freq-only memory of evicted keys) the trie
-// retains. A ghost is a still-linked dead leaf, so it pins its arena chunk from
-// reclamation — the cost cloxcache (fixed slots) never had. So this is kept to a
-// fraction of the live set rather than ~100% of it: enough to remember a recent
-// evicted working set for warm restart, without holding a large share of chunks
-// hostage. The eviction fallback (reclaimGhost) also draws ghosts back down when
-// cold candidates run short. Tunable.
+// ghostCap bounds the number of frequency hints retained for returning keys.
 func (c *Critbit[T]) ghostCap() int64 {
 	return max(c.size.Load()/8, 16)
 }
 
-// reclaimGhost converts a ghost (deleted, freq < 0) into a full delete so it is
-// unlinked and its chunk can be reclaimed. It is the eviction fallback used
-// ahead of evicting a live protected key: a ghost carries no tips/data (cleared
-// when it was first evicted), so there is nothing to release — it is pure dead
-// weight. The caller holds reapMu's write lock, excluding ghost promotion.
+// A publisher may have acquired a payload or promoted the ghost since sampling.
 func (c *Critbit[T]) reclaimGhost(g *critNode[T]) bool {
-	for {
-		f := g.freq.Load()
-		if f >= 0 {
-			return false // promoted back to a live leaf under us
-		}
-
-		if g.freq.CompareAndSwap(f, 0) {
-			c.ghostCount.Add(-1)
-			c.deletedCount.Add(1)
-			c.enqueueReap(g)
-
-			return true
-		}
+	if !g.isDeleted() || g.data.Load() != nil || g.freq.Load() >= 0 || !c.unlinkLeaf(g) {
+		return false
 	}
+
+	c.ghostCount.Add(-1)
+
+	return true
 }
 
 // promoteIfGhost reactivates a ghost leaf (freq < 0) into a live one with its
@@ -663,89 +587,23 @@ func (c *Critbit[T]) maybeAdaptK() {
 	}
 }
 
-// sweepLeaves forwards leaves to fn by advancing a persistent CLOCK hand over the
-// leaf arena's slots — the trie analogue of CloxCache's slot scan, with
-// sequential array reads instead of per-sample tree descent. It forwards live
-// leaves and ghosts (freq < 0), both counted toward the base budget. The caller
-// can pick the oldest sampled ghost as an eviction fallback. It skips uninitialized
-// slots, reclaimed-chunk holes, and unlink-pending leaves. It stops after base
-// occupied leaves or one full pass — there is no escalation: when the window has no
-// cold leaf the caller reclaims a ghost rather than hunting further. The hand
-// persists across calls. Runs under evictMu (sole mutator of evictHand) and the
-// reap lock (exclusive during eviction).
+// sweepLeaves advances a CLOCK hand in key order under evictMu. Seek once
+// and wrap at most once. Even a removed cursor is a valid exclusive boundary.
 func (c *Critbit[T]) sweepLeaves(base int, fn func(*critNode[T])) {
-	chunks, chunkSize := c.leafArena.list.Load().chunks, c.leafArena.chunkSize
+	root, start := c.root.Load(), c.evictHand
+	remaining := max(base, 1)
 
-	total := uint64(len(chunks)) * chunkSize
-	if total == 0 {
-		return
+	visit := func(leaf *critNode[T]) bool {
+		c.evictHand = leaf.key
+		fn(leaf)
+
+		remaining--
+
+		return remaining > 0
 	}
-
-	if base < 1 {
-		base = 1
+	if walkLeaves(root, start, true, 0, visit) {
+		walkLeaves(root, "", false, 0, func(leaf *critNode[T]) bool {
+			return leaf.key <= start && visit(leaf)
+		})
 	}
-
-	// Segment the window across the arena (see sweepSegments). When the whole
-	// live set fits in the window there is nothing to de-bias — a single
-	// contiguous pass keeps full deterministic coverage for small tries.
-	nSeg := sweepSegments
-	if int64(base) >= c.size.Load() || base < nSeg {
-		nSeg = 1
-	}
-
-	segLen := base / nSeg
-
-	segGap := total / uint64(nSeg) // origin spacing; also each segment's max span
-	if segGap == 0 {
-		segGap = total
-	}
-
-	hand := c.evictHand
-
-	var advance uint64
-
-	for s := 0; s < nSeg; s++ {
-		want := segLen
-		if s == nSeg-1 {
-			want = base - segLen*(nSeg-1) // remainder rides the last segment
-		}
-
-		origin := hand + uint64(s)*segGap
-		occupied := 0
-
-		var j uint64
-		for ; occupied < want && j < segGap; j++ {
-			idx := (origin + j) % total
-
-			chunk := chunks[idx/chunkSize]
-			if chunk == nil {
-				// Chunk was reclaimed and not recycled. Jump to the next
-				// chunk boundary in one step — paying one iteration per dead
-				// slot made the sweep O(high-water mark) on a churned arena,
-				// and the sweep runs under the reap read-lock with evictMu
-				// held, so every wasted iteration is serialized against
-				// writers.
-				j += chunkSize - 1 - idx%chunkSize
-
-				continue
-			}
-
-			n := &chunk.nodes[idx%chunkSize]
-			if n.deleted.Load() && n.freq.Load() >= 0 {
-				continue // uninitialized and unlink-pending slots consume no budget
-			}
-
-			fn(n)
-
-			occupied++
-		}
-
-		if s == 0 {
-			// The hand advances by segment 0's span only; every origin rotates
-			// with it, so successive sweeps still cover the entire arena.
-			advance = max(j, 1)
-		}
-	}
-
-	c.evictHand = hand + advance
 }

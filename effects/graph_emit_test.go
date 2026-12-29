@@ -85,7 +85,7 @@ func TestGraphEmissionIndependentFrontiers(t *testing.T) {
 				t.Fatalf("mixed node and descriptor: %v", state)
 			}
 
-			eff, _ := e.effectCache.residentEffect(tips[0])
+			eff, _ := e.residentEffect(tips[0])
 			for dep := range keyDeps(string(eff.GetIKey()), eff) {
 				parent, err := e.getEffect(string(eff.GetIKey()), r(dep))
 				if err != nil || !effectHasAddress(parent, string(eff.GetIKey())) {
@@ -146,8 +146,8 @@ type graphSource struct {
 	source *Engine
 }
 
-func (b *graphSource) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
-	eff, ok := b.source.effectCache.residentEffect(r(ref))
+func (b *graphSource) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
+	eff, ok := b.source.residentEffect(r(ref))
 	if !ok {
 		return nil, ErrEffectNotFound
 	}
@@ -157,7 +157,7 @@ func (b *graphSource) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, e
 		return nil, err
 	}
 
-	return BuildOffsetNotify(b.source.nodeID, r(ref), eff, data, nil).GetEffectData(), nil
+	return map[Tip][]byte{r(ref): BuildOffsetNotify(b.source.nodeID, r(ref), eff, data, nil).GetEffectData()}, nil
 }
 
 func TestGraphRemoteAndBackfillUseInternalIdentity(t *testing.T) {
@@ -188,7 +188,7 @@ func TestGraphRemoteAndBackfillUseInternalIdentity(t *testing.T) {
 	}
 
 	tips := sender.index.ContainsInternal(keytrie.InternalKey("animals", "n")).Tips()
-	eff, _ := sender.effectCache.residentEffect(tips[0])
+	eff, _ := sender.residentEffect(tips[0])
 
 	data, err := MarshalEffect(eff)
 	if err != nil {
@@ -269,7 +269,7 @@ func TestGraphTransactionBindsDistinctInternalNodes(t *testing.T) {
 	for i, address := range []string{"left", "right"} {
 		tips := e.index.ContainsInternal(keytrie.InternalKey("animals", address)).Tips()
 
-		eff := bindAtTip(t, e, tips[0])
+		eff := bindAtTip(t, e, keytrie.InternalKey("animals", address), tips[0])
 		if len(eff.GetTxnBind().GetKeys()) != 2 {
 			t.Fatal("collapsed internal key binds")
 		}
@@ -316,13 +316,13 @@ func TestGraphSharedDescriptorAndNodeBindRemainsANodeDependency(t *testing.T) {
 	// Local commits now emit a separate verdict snapshot for each address.
 	descriptorTips := e.index.Contains("animals")
 
-	snapshot, err := e.getEffect("", descriptorTips.Tips()[0])
+	snapshot, err := e.getEffect(logicalAddress("animals"), descriptorTips.Tips()[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	binds := snapshot.GetDeps()
-	if snapshot.GetSnapshot() == nil || len(binds) != 1 || bindAtTip(t, e, descriptorTips.Tips()[0]).GetTxnBind() == nil {
+	if snapshot.GetSnapshot() == nil || len(binds) != 1 || bindAtTip(t, e, logicalAddress("animals"), descriptorTips.Tips()[0]).GetTxnBind() == nil {
 		t.Fatalf("expected one shared bind dependency, got %v", binds)
 	}
 
@@ -395,7 +395,7 @@ func TestGraphCompactionUsesExactNodeSubscribers(t *testing.T) {
 
 	tip := e.index.ContainsInternal(address).Tips()[0]
 
-	eff, ok := e.effectCache.residentEffect(tip)
+	eff, ok := e.residentEffect(tip)
 	if !ok || eff.GetSnapshot() == nil {
 		t.Fatal("expected compaction snapshot")
 	}

@@ -24,13 +24,14 @@
 package cache
 
 import (
-	"github.com/swytchdb/engine/memsize"
 	"log/slog"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/swytchdb/engine/memsize"
 )
 
 // GetAvailableMemory returns the process memory budget.

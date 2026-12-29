@@ -13,7 +13,7 @@ import (
 // Effects are stored without per-record frontier updates. HandleRemote then
 // performs one shared closure operation for the bind's served projections.
 func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionReceiver) ([]*pb.NackNotify, error) {
-	if notify.GetOrigin() == nil || receive == nil || e.effectCache == nil {
+	if notify.GetOrigin() == nil || receive == nil {
 		return nil, fmt.Errorf("invalid transaction batch")
 	}
 
@@ -31,23 +31,9 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 	}
 
 	root := r(notify.GetOrigin())
-	records := make(map[Tip]*pb.Effect)
+	records := make(vertices)
 
 	var order []Tip
-
-	complete := false
-
-	defer func() {
-		if complete {
-			e.effectCache.discardBatch(order)
-
-			return
-		}
-
-		for tip := range records {
-			e.effectCache.discardStaged(tip)
-		}
-	}()
 
 	if err := receive(func(record *pb.FetchResponse) error {
 		if record.GetRef() == nil || len(record.GetEffectData()) == 0 {
@@ -69,11 +55,12 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 			return fmt.Errorf("invalid effect in transaction batch: %v", tip)
 		}
 
-		if err := e.effectCache.put(tip, eff, false, nil); err != nil {
+		v, err := e.makeVertex(tip, eff)
+		if err != nil {
 			return err
 		}
 
-		records[tip] = eff
+		records[tip] = v
 		order = append(order, tip)
 
 		return nil
@@ -84,15 +71,16 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 	// Every bound tip must have arrived in this transfer. A partial batch
 	// must not fall through to closure's older-history missing boundaries.
 	for _, kb := range bind.GetTxnBind().GetKeys() {
-		eff := records[r(kb.GetNewTip())]
+		eff := records[r(kb.GetNewTip())].Effect()
 		if eff == nil || !effectHasAddress(eff, string(kb.GetKey())) {
 			return nil, fmt.Errorf("transaction batch omitted bound tip %v", kb.GetNewTip())
 		}
 	}
 
 	for _, tip := range order {
-		eff := records[tip]
-		e.observeTemporal(tip, eff, true)
+		v := records[tip]
+		e.observeInGraph(tip, v, true, records, nil)
+		eff := v.Effect()
 
 		if sub := eff.GetSubscription(); sub != nil && eff.GetNodeId() != uint64(e.nodeID) {
 			key := string(eff.GetIKey())
@@ -100,7 +88,5 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 		}
 	}
 
-	complete = true
-
-	return e.HandleRemote(notify)
+	return e.handleRemote(notify, "", records)
 }

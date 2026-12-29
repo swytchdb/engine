@@ -141,14 +141,14 @@ type membershipFetchFault struct {
 	wire      []byte
 }
 
-func (p *membershipFetchFault) FetchFromAnyForKey(_ string, _ *pb.EffectRef) ([]byte, error) {
+func (p *membershipFetchFault) FetchAncestryForKey(_ string, ref *pb.EffectRef, acquired ...effects.Tip) (map[effects.Tip][]byte, error) {
 	if !p.available.Load() {
 		signal(p.failed)
 
 		return nil, errMembershipFetch
 	}
 
-	return p.wire, nil
+	return map[effects.Tip][]byte{{ref.GetNodeId(), ref.GetOffset()}: p.wire}, nil
 }
 
 // A membership tip arrives before its dependency can be fetched, as happens
@@ -224,12 +224,12 @@ func membershipWithMissingDependency(t *testing.T) (*Beacon, *membershipFetchFau
 
 	// The sender has observed the prior roster. Only the receiver lacks
 	// the new subscription dependency.
-	e.EffectCache().VisitAncestry(MembershipKey, tips[0], func(id effects.Tip, eff *pb.Effect, _ bool) bool {
-		if err := sender.EffectCache().Put(id, eff); err != nil {
-			t.Fatal(err)
-		}
+	e.VisitAncestry(MembershipKey, tips[0], func(id effects.Tip, eff *pb.Effect, _ bool) bool {
+		effects.Hooks.RunStoreEffects(sender, string(eff.GetIKey()), effects.EffectRecord{Tip: id, Effect: eff})
+
 		return true
 	})
+
 	changes := NewMembership()
 	changes.Members().Set(id, key)
 

@@ -110,31 +110,19 @@ func (e *Engine) clockEvidence() *stn.Clocks {
 	return e.temporal.current.Load()
 }
 
-// observeTemporal accumulates inequalities from resident DAG dependencies.
+// observeInGraph accumulates inequalities from resident DAG dependencies.
 // It never fetches history, gates a read, or chooses a transaction winner.
 // Only ingestion samples a receipt. A prepared DAG retries dependency evidence
 // until all parents have been observed; completed resident vertices are skipped.
-// Immutable versions let BeginTx retain evidence in O(1).
-func (e *Engine) observeTemporal(tip Tip, eff *pb.Effect, receipt bool) {
-	e.observeInGraph(tip, eff, receipt, nil)
-}
-
-// A prepared DAG can outlive every entry staged for its construction.
-func (e *Engine) observeInGraph(tip Tip, eff *pb.Effect, receipt bool, nodes map[Tip]*vertex) {
-	if eff.GetHlc() == nil || e.effectCache == nil {
+// A publisher already holds the projection for the effect's own address.
+// Each key in a bind has a separate projection.
+func (e *Engine) observeInGraph(tip Tip, v *vertex, receipt bool, nodes vertices, projection *keyDAG) {
+	eff := v.Effect()
+	if eff.GetHlc() == nil {
 		return
 	}
 
-	var observed uint32
-
-	v := nodes[tip]
-	if v == nil {
-		v, _ = e.effectCache.nodes.Load(tip)
-	}
-
-	if v != nil {
-		observed = v.Temporal()
-	}
+	observed := v.Temporal()
 
 	receipt = receipt && eff.GetNodeId() != uint64(e.nodeID) && observed&temporalReceiptObserved == 0
 	if observed&temporalDepsObserved != 0 && !receipt {
@@ -153,22 +141,33 @@ func (e *Engine) observeInGraph(tip Tip, eff *pb.Effect, receipt bool, nodes map
 	if observed&temporalDepsObserved == 0 {
 		completed |= temporalDepsObserved
 
-		for ref := range allDeps(eff) {
+		observeParent := func(key string, ref *pb.EffectRef, dag *keyDAG) {
 			parent := nodes[r(ref)].Effect()
 			if parent == nil {
-				parent = e.effectCache.vertex(r(ref)).Effect()
+				if dag == nil {
+					dag = e.dagFor(key)
+				}
+
+				parent = e.lookupVertex(dag, r(ref)).Effect()
 			}
 
 			if parent == nil {
 				completed &^= temporalDepsObserved
 
-				continue
+				return
 			}
 			// Immutable effects with no timestamp cannot supply numerical
 			// evidence; unlike an absent parent, retrying cannot fix them.
 			if parent.GetHlc() != nil {
 				observations = append(observations, temporalObservation{effectSample(r(ref), parent), child})
 			}
+		}
+		for _, ref := range eff.GetDeps() {
+			observeParent(string(eff.GetIKey()), ref, projection)
+		}
+
+		for _, kb := range eff.GetTxnBind().GetKeys() {
+			observeParent(bindKeyString(kb), kb.GetNewTip(), nil)
 		}
 	}
 
@@ -185,7 +184,7 @@ func (e *Engine) observeInGraph(tip Tip, eff *pb.Effect, receipt bool, nodes map
 		e.temporal.merge(e.clockEvidence(), observations)
 	}
 
-	if v != nil && completed != 0 {
+	if completed != 0 {
 		// Publish completion after merging. Concurrent observers may repeat
 		// work, but never skip evidence that is still waiting to publish.
 		v.MarkTemporal(completed)

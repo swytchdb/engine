@@ -49,8 +49,7 @@ func (e *Engine) configureIndexEviction(targetBytes int64) {
 	}
 }
 
-// startMemoryGovernor reclaims released vertices for every engine and evicts
-// owned capacity only when a memory budget is configured.
+// Evict cold keys only when a memory budget is configured.
 // Go handles collection/scavenging independently of cache policy.
 func (e *Engine) startMemoryGovernor(targetBytes int64) {
 	// The Go limit belongs to the operator and covers more than owned cache
@@ -62,6 +61,10 @@ func (e *Engine) startMemoryGovernor(targetBytes int64) {
 	}
 
 	e.cacheTarget = targetBytes
+	if targetBytes <= 0 {
+		return
+	}
+
 	e.memWake = make(chan struct{}, 1)
 	e.memGovStop = make(chan struct{})
 
@@ -102,23 +105,12 @@ func (e *Engine) memoryGovernorLoop() {
 		case <-ticker.C:
 		}
 
-		if e.cacheTarget > 0 {
-			e.evictToTarget(e.cacheTarget)
-		} else {
-			e.reclaimUnreferenced()
-		}
+		e.evictToTarget(e.cacheTarget)
 	}
 }
 
-// evictToTarget uses ownership/capacity accounting only. Each bounded batch
-// drains deferred releases before measuring again; GC timing cannot repeat a
-// deficit that logical reclamation has already satisfied.
+// Remeasure the budget after each bounded eviction batch.
 func (e *Engine) evictToTarget(target int64) MemoryStats {
-	// Apply pacing before draining: producers can otherwise keep an expensive
-	// reclaim pass busy while continuing to add owned state unchecked.
-	e.setMemoryPressure(e.residentMemory().ResidentBytes > target)
-	e.reclaimUnreferenced()
-
 	s := e.residentMemory()
 
 	e.setMemoryPressure(s.ResidentBytes > target)
@@ -146,7 +138,6 @@ func (e *Engine) evictToTarget(target int64) MemoryStats {
 
 		remaining -= int(drained)
 
-		e.reclaimUnreferenced()
 		s = e.residentMemory()
 		e.setMemoryPressure(s.ResidentBytes > target)
 	}
@@ -217,7 +208,7 @@ func (e *Engine) backpressure(ctx context.Context) {
 //
 // Stops early when the budget is exhausted (at/under target) or when a sweep finds
 // nothing evictable (all pinned / empty window this pass); the persistent clock
-// hand means the next call resumes elsewhere in the arena.
+// hand means the next call resumes elsewhere in the trie.
 func (e *Engine) drainEvictBudget(maxKeys int) {
 	for maxKeys > 0 {
 		b := e.evictBudget.Load()
@@ -235,54 +226,4 @@ func (e *Engine) drainEvictBudget(maxKeys int) {
 		e.evictBudget.Add(-int64(n))
 		maxKeys -= n
 	}
-	// The caller drains deferred chain walks and reclaim candidates before
-	// deciding whether another batch is needed.
 }
-
-// ReleaseQueueDepth returns the number of cold-evicted keys whose deferred
-// ref-release walk has not yet run. Each pending entry pins its key's cached
-// subdag and resident effect chain, so a persistently deep queue means the
-// governor's reclaim pass is falling behind eviction and live heap will read
-// high for memory eviction can't actually free yet.
-func (e *Engine) ReleaseQueueDepth() int {
-	e.releaseMu.Lock()
-	n := len(e.releaseItems)
-	e.releaseMu.Unlock()
-
-	return n
-}
-
-// drainPendingReleases releases detached key histories. Single-consumer:
-// only reclaimUnreferenced (on the governor goroutine) calls it. It swaps the
-// buffer out under the lock (entries enqueued during the walks land in the
-// spare and are drained next call), then zeroes every processed slot before
-// reusing the buffer — an evictedKey's leafState pins the key's whole cached
-// subdag → effect → payload chain, so a drained-but-unzeroed slot would keep
-// gigabytes of evicted state GC-reachable.
-func (e *Engine) drainPendingReleases() {
-	e.releaseMu.Lock()
-	batch := e.releaseItems
-	e.releaseItems = e.releaseSpare[:0]
-	e.releaseMu.Unlock()
-
-	if len(batch) == 0 {
-		e.releaseSpare = batch
-
-		return
-	}
-
-	for _, ek := range batch {
-		e.releaseLeafState(ek.key, ek.ls)
-		e.effectCache.ReleaseAdmission(ek.key, ek.admission)
-
-		if ek.ownedKey {
-			e.releaseKey(ek.key)
-		}
-	}
-
-	clear(batch)
-	e.releaseSpare = batch[:0]
-}
-
-// Release detached key histories outside the trie eviction path.
-func (e *Engine) reclaimUnreferenced() { e.drainPendingReleases() }

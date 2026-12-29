@@ -29,15 +29,12 @@ import (
 	"testing"
 )
 
-func TestReapRemovesDeadSubtreesInOnePass(t *testing.T) {
+func TestDeleteUnlinksDeadSubtrees(t *testing.T) {
 	for _, survivors := range []int{0, 1, 17} {
 		t.Run(fmt.Sprint(survivors), func(t *testing.T) {
 			c := NewCritbit[struct{}]()
 
 			t.Cleanup(func() { closeTestTrie(t, c) })
-
-			c.reapRunning.Store(true)
-			defer c.reapRunning.Store(false)
 
 			var want []string
 
@@ -52,22 +49,12 @@ func TestReapRemovesDeadSubtreesInOnePass(t *testing.T) {
 				}
 			}
 
-			if got := c.reap(); got != 128-survivors {
-				t.Fatalf("one pass removed %d leaves, want %d", got, 128-survivors)
-			}
-
 			if got := c.Keys(); !slices.Equal(got, want) {
 				t.Fatalf("survivors = %v, want %v", got, want)
 			}
 
-			if c.deletedCount.Load() != 0 {
-				t.Fatal("dead leaves remain linked")
-			}
-
-			drainAllReaps(c) // queued pointers to retired leaves must be harmless
-
-			if c.deletedCount.Load() != 0 || c.Size() != int64(survivors) {
-				t.Fatal("stale queued leaves changed accounting")
+			if c.leaves.Load() != int64(survivors) || c.Size() != int64(survivors) {
+				t.Fatal("linked and live leaf counts differ after deletion")
 			}
 		})
 	}
@@ -193,9 +180,6 @@ func BenchmarkEvictBatchReinsert(b *testing.B) {
 
 			b.Cleanup(func() { closeTestTrie(b, c) })
 
-			c.reapRunning.Store(true)
-			defer c.reapRunning.Store(false)
-
 			tips := NewTipSet(tip(1))
 
 			c.SetEvictHooks(nil, func(key string, _ []EffectRef, _ *struct{}) {
@@ -214,40 +198,6 @@ func BenchmarkEvictBatchReinsert(b *testing.B) {
 				}
 			}
 		})
-	}
-}
-
-func BenchmarkReapLiveTree(b *testing.B) {
-	c := NewCritbit[struct{}]()
-
-	b.Cleanup(func() { closeTestTrie(b, c) })
-
-	tips := NewTipSet(tip(1))
-	for i := range 4096 {
-		c.Insert(fmt.Sprintf("key:%04d", i), nil, tips)
-	}
-
-	b.ReportAllocs()
-
-	for b.Loop() {
-		c.reap()
-	}
-}
-
-func BenchmarkCompactDenseInternal(b *testing.B) {
-	c := NewCritbit[struct{}]()
-
-	b.Cleanup(func() { closeTestTrie(b, c) })
-
-	tips := NewTipSet(tip(1))
-	for i := range 8192 {
-		c.Insert(fmt.Sprintf("key:%04d", i), nil, tips)
-	}
-
-	b.ReportAllocs()
-
-	for b.Loop() {
-		c.compactInternalChunks(16)
 	}
 }
 

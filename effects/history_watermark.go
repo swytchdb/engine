@@ -317,7 +317,7 @@ func (c *compactionCoverage) project(e *Engine, key string, tips []Tip, when tim
 
 		c.seen[t] = struct{}{}
 
-		eff := e.effectCache.vertex(t).Effect()
+		eff := e.vertex(key, t).Effect()
 		if eff == nil {
 			return false
 		}

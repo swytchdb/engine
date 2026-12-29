@@ -293,7 +293,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 
 	rt.ingress = cluster.NewEngineEffectHandler(engine)
 
-	pm, err := cluster.NewPeerManager(peerCfg, rt.ingress, cluster.NewEngineLogReader(engine.EffectCache()))
+	pm, err := cluster.NewPeerManager(peerCfg, rt.ingress, cluster.NewEngineLogReader(engine))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create peer manager: %w", err)
 	}

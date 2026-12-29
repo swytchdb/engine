@@ -190,7 +190,7 @@ func TestReadWriteMissSubscribesAtWrite(t *testing.T) {
 		t.Fatalf("expected the data effect as the sole tip, got %v", tips)
 	}
 
-	eff, ok := e.effectCache.residentEffect(tips.Tips()[0])
+	eff, ok := e.residentEffect(tips.Tips()[0])
 	if !ok {
 		t.Fatal("flushed effect not in cache")
 	}

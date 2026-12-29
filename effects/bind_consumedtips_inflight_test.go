@@ -57,7 +57,7 @@ func TestBindConsumedTipsExcludeForeignInflightTip(t *testing.T) {
 			Value:      &pb.DataEffect_Raw{Raw: []byte("90")},
 		}},
 	}
-	if err := e.effectCache.Put(base, baseEff); err != nil {
+	if err := e.putFixture(base, baseEff); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
@@ -127,7 +127,7 @@ func findBindOnKey(t *testing.T, e *Engine, key string) *pb.TransactionalBindEff
 	}
 
 	for _, off := range tips.Tips() {
-		eff := bindAtTip(t, e, off)
+		eff := bindAtTip(t, e, logicalAddress(key), off)
 
 		if bind := eff.GetTxnBind(); bind != nil {
 			return bind

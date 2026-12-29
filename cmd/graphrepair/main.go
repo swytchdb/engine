@@ -78,7 +78,7 @@ func (out *report) dump(ctx context.Context, e *effects.Engine, key string, tips
 	var err error
 
 	for _, tip := range tips {
-		e.EffectCache().VisitAncestryInternal(key, tip, func(t effects.Tip, v *pb.Effect, root bool) bool {
+		e.VisitAncestryInternal(key, tip, func(t effects.Tip, v *pb.Effect, root bool) bool {
 			if ctx.Err() != nil {
 				return false
 			}

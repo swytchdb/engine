@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
 func TestGraphDurabilityTransactions(t *testing.T) {
@@ -28,7 +30,6 @@ func TestGraphDurabilityTransactions(t *testing.T) {
 	}
 
 	for _, key := range []string{"a", "b"} {
-
 		if got := durableValue(t, e, key); got != "committed" {
 			t.Fatal(key, got)
 		}
@@ -45,7 +46,6 @@ func TestGraphDurabilityTransactions(t *testing.T) {
 	c.Abort()
 
 	for _, key := range []string{"a", "b"} {
-
 		if got := durableValue(t, e, key); got != "committed" {
 			t.Fatal(key, got)
 		}
@@ -71,13 +71,17 @@ func TestGraphDurabilityIndependentCompaction(t *testing.T) {
 
 	var shared Tip
 
-	e.effectCache.Range(func(id Tip, v *vertex) bool {
-		if v.Effect().GetTxnBind() != nil {
-			shared = id
-		}
+	for _, head := range e.index.Contains("a").Tips() {
+		e.VisitAncestry("a", head, func(id Tip, eff *pb.Effect, _ bool) bool {
+			if eff.GetTxnBind() != nil {
+				shared = id
 
-		return true
-	})
+				return false
+			}
+
+			return true
+		})
+	}
 
 	if shared == (Tip{}) {
 		t.Fatal("no bind")
@@ -112,6 +116,7 @@ func TestGraphDurabilityIndependentCompaction(t *testing.T) {
 	}
 
 	closeTestEngine(t, e)
+
 	e = durableTestEngine(t, dir)
 	if durableValue(t, e, "a") != "3" || durableValue(t, e, "b") != "shared" {
 		t.Fatal("recovery changed data")
@@ -151,7 +156,6 @@ func TestGraphDurabilityConflictAbort(t *testing.T) {
 	tx.Abort()
 
 	for key, want := range map[string]string{"a": "concurrent", "b": "before"} {
-
 		if got := durableValue(t, e, key); got != want {
 			t.Fatalf("%s=%s, want %s", key, got, want)
 		}

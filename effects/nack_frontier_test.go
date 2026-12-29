@@ -57,11 +57,11 @@ type frontierBroadcaster struct {
 	fetched map[Tip]bool
 }
 
-func (b *frontierBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
+func (b *frontierBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
 	b.fetched[r(ref)] = true
 
 	if data := b.fetchable[r(ref)]; data != nil {
-		return data, nil
+		return map[Tip][]byte{r(ref): data}, nil
 	}
 
 	return nil, ErrEffectNotFound
@@ -276,7 +276,7 @@ func checkNackFrontier(t *testing.T, tc nackFrontierCase, reverseTips, reverseDe
 		}
 
 		eff.ForkChoiceHash = ComputeForkChoiceHash(7, eff.GetHlc())
-		if err := local.effectCache.Put(tip, eff); err != nil {
+		if err := local.putFixture(tip, eff); err != nil {
 			t.Fatal(err)
 		}
 
@@ -325,7 +325,7 @@ func checkNackFrontier(t *testing.T, tc nackFrontierCase, reverseTips, reverseDe
 			t.Errorf("closure treated the snapshot as a reclamation marker for %s", name)
 		}
 
-		if _, resident := remote.effectCache.residentEffect(tip); resident {
+		if _, resident := remote.residentEffect(tip); resident {
 			t.Errorf("absent boundary %s unexpectedly became resident", name)
 		}
 	}
@@ -355,7 +355,7 @@ func checkNackFrontier(t *testing.T, tc nackFrontierCase, reverseTips, reverseDe
 		}
 
 		for tip := range d.nodes {
-			if _, ok := remote.effectCache.residentEffect(tip); !ok {
+			if _, ok := remote.residentEffect(tip); !ok {
 				t.Errorf("closure missed a replay dependency %v", tip)
 			}
 		}
@@ -364,7 +364,7 @@ func checkNackFrontier(t *testing.T, tc nackFrontierCase, reverseTips, reverseDe
 		// above). Cross-key adjudication needs that participant's history.
 		if tc.name == "per-key-bind" {
 			other := &pb.Effect{Key: []byte("other"), IKey: []byte(logicalAddress("other")), NodeId: 7, Hlc: sTs(1), TxnId: "txn", Kind: &pb.Effect_Data{Data: scalarInsertInt(pb.MergeRule_ADDITIVE_INT, 1)}}
-			if err := engine.effectCache.Put(ref("other-key"), other); err != nil {
+			if err := engine.putFixture(ref("other-key"), other); err != nil {
 				t.Fatal(err)
 			}
 		}

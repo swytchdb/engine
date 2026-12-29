@@ -107,6 +107,7 @@ type observationCheck struct {
 	frontier     *keytrie.TipSet
 	validated    map[Tip]bool
 	load         func(Tip) (*pb.Effect, error)
+	pending      *contextKey
 	newTip       Tip // nonzero enables bind admission in addition to write validation
 	competingTxn string
 	abort        *TxnAbortError
@@ -134,7 +135,7 @@ func (e *Engine) newAdmissionCheck(key string, observed []Tip, txnID string, new
 	// Admission may decline a stale observation, but it must never hydrate
 	// history or wait on peers to establish that a candidate is safe.
 	w.load = func(t Tip) (*pb.Effect, error) {
-		if eff := e.effectCache.vertex(t).Effect(); eff != nil {
+		if eff := e.vertex(key, t).Effect(); eff != nil {
 			return eff, nil
 		}
 
@@ -278,7 +279,17 @@ func (w *observationCheck) bindConflict(bound []*pb.Effect) string {
 	}
 
 	complete := true
+
+	var private vertices
+	if w.pending != nil {
+		private = w.pending.pendingNodes()
+	}
+
 	ours := collectTxnEffects(w.txnID, w.key, func(t Tip) (*pb.Effect, error) {
+		if v := private[t]; v != nil {
+			return v.Effect(), nil
+		}
+
 		eff, err := w.load(t)
 		if err != nil {
 			complete = false
@@ -449,9 +460,11 @@ func (e *Engine) evaluateNacksWithVerdicts(ptxn *pendingTxn, groups []keyNacks, 
 
 		if verdicts.adjudicated(c.txn) {
 			entry := verdicts[c.txn]
+
 			if ptxn.proofSources == nil {
 				ptxn.proofSources = make(map[Tip]*pb.SubscriberSet)
 			}
+
 			ptxn.proofSources[entry.snapshotTip] = entry.outstanding
 
 			continue
@@ -567,10 +580,8 @@ func (e *Engine) nackOrder(txn *pendingTxn, key string, details ...*pb.NackTipDe
 	var ours Tip
 	if k := findPendingKey(txn, key); k != nil {
 		ours = k.newTip
-	} else if e.effectCache != nil {
-		if e.effectCache.Contains(txn.bindOffset) {
-			ours = txn.bindOffset
-		}
+	} else if e.HasProjection(key, txn.bindOffset) {
+		ours = txn.bindOffset
 	}
 
 	tips := make([]Tip, 0, 1+len(details))

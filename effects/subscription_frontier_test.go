@@ -115,7 +115,7 @@ func TestSubscriptionObservationNormalization(t *testing.T) {
 					}
 
 					for tip, eff := range map[Tip]*pb.Effect{u: sub, s: snap, c: residentFrontierEffect(c[1], s[1])} {
-						if err := e.effectCache.Put(tip, eff); err != nil {
+						if err := e.putFixture(tip, eff); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -126,7 +126,7 @@ func TestSubscriptionObservationNormalization(t *testing.T) {
 						switch arrival {
 						case "normalize":
 							tips, _, err := NormalizeCloudTipCandidates("k", []Tip{u, c, d}, nil, func(tip Tip) (*pb.Effect, error) {
-								return e.getEffect("k", tip)
+								return e.getEffect(logicalAddress("k"), tip)
 							})
 							if err != nil || !slices.Equal(tips, []Tip{d}) {
 								t.Fatalf("normalization = %v, %v; want [%v], nil", tips, err, d)

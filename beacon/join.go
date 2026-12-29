@@ -147,12 +147,12 @@ func (b *Beacon) exchangeMembership(ctx context.Context, peers []cluster.NodeId)
 	notifies := make([]*pb.OffsetNotify, 0, len(tips))
 
 	for _, tip := range tips {
-		eff := b.engine.EffectCache().GetEffect(keytrie.LogicalAddress(MembershipKey), tip)
+		eff := b.engine.GetEffect(keytrie.LogicalAddress(MembershipKey), tip)
 		if eff == nil {
 			return fmt.Errorf("membership tip %v unavailable", tip)
 		}
 
-		wire, err := b.engine.EffectCache().MarshalEffect(eff)
+		wire, err := b.engine.MarshalEffect(eff)
 		if err != nil {
 			return err
 		}

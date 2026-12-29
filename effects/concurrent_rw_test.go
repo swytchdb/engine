@@ -84,7 +84,7 @@ func TestConcurrentRowWritesSharedBase_WeWin(t *testing.T) {
 			Columns: []*pb.TypedValue{{Kind: pb.TypedValue_INT, IntVal: 42}},
 		}},
 	}
-	if err := e.effectCache.Put(theirRWOffset, theirRW); err != nil {
+	if err := e.putFixture(theirRWOffset, theirRW); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
@@ -114,7 +114,7 @@ func TestConcurrentRowWritesSharedBase_WeWin(t *testing.T) {
 			},
 		}},
 	}
-	if err := e.effectCache.Put(theirBindOffset, theirBind); err != nil {
+	if err := e.putFixture(theirBindOffset, theirBind); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 

@@ -13,22 +13,25 @@ type SubscriptionFetcher interface {
 }
 
 // VisitAncestry walks a logical key through the registered providers.
-func (p *History) VisitAncestry(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool) {
+func (p *Engine) VisitAncestry(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool) {
 	p.VisitAncestryInternal(logicalAddress(key), root, visit)
 }
 
 // VisitAncestryInternal accepts a complete trie address.
-func (p *History) VisitAncestryInternal(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool) {
+func (p *Engine) VisitAncestryInternal(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool) {
 	p.visitFrontier(key, []Tip{root}, nil, visit, false)
 }
 
 // ServeFrontierInternal answers an incoming peer request. A single-record
 // request stops the visitor after the first result.
-func (p *History) ServeFrontierInternal(key string, roots, acquired []Tip, visit func(Tip, *pb.Effect, bool) bool) {
+func (p *Engine) ServeFrontierInternal(key string, roots, acquired []Tip, visit func(Tip, *pb.Effect, bool) bool) {
 	p.visitFrontier(key, roots, acquired, visit, true)
 }
 
-func (p *History) visitFrontier(key string, stack, acquired []Tip, visit func(Tip, *pb.Effect, bool) bool, isLocalOnly bool) {
+func (p *Engine) visitFrontier(key string, stack, acquired []Tip, visit func(Tip, *pb.Effect, bool) bool, isLocalOnly bool) {
+	// Retain the sending leaf's DAG for the whole stream. Eviction can
+	// detach it between frames without changing this operation's source.
+	d := p.dagFor(key)
 	// Process requested branches first. Below a known root we only
 	// enumerate remaining DAG members, without reopening reclaimed history.
 	var below []Tip
@@ -56,15 +59,10 @@ func (p *History) visitFrontier(key string, stack, acquired []Tip, visit func(Ti
 
 		var eff *pb.Effect
 
-		if !optional || p.Contains(tip) {
-			if p.engine == nil {
-				eff = p.seed(tip)
-			} else {
-				eff = Hooks.ApplyGetEffects(p.engine, key, isLocalOnly, tip)[tip]
-			}
+		v := d.vertex(tip)
+		if !optional || v != nil {
+			eff = Hooks.getEffects(p, key, isLocalOnly, d, make(Effects, 1), tip)[tip]
 		}
-
-		v := p.vertex(tip)
 
 		root := v != nil && v.Effect() == eff && v.Root()
 		if !visit(tip, eff, root) {
@@ -87,15 +85,20 @@ func (p *History) visitFrontier(key string, stack, acquired []Tip, visit func(Ti
 
 // receiveAncestry makes an acquired record available to closure. Only a
 // provider's actual history boundary can mark a vertex as a root.
-func (e *Engine) receiveAncestry(tip Tip, data []byte, isRoot bool, staged *[]Tip) error {
+func (e *Engine) receiveAncestry(key string, tip Tip, data []byte, isRoot bool, staged vertices) error {
 	if len(data) > 0 {
-		if err := e.storeWireData(tip, data, staged); err != nil {
+		if err := e.storeWireData(key, tip, data, staged); err != nil {
 			return err
 		}
 	}
 
 	if isRoot {
-		if v := e.effectCache.vertex(tip); v != nil {
+		v := staged[tip]
+		if v == nil {
+			v = e.vertex(key, tip)
+		}
+
+		if v != nil {
 			v.MarkRoot()
 		}
 	}

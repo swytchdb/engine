@@ -12,6 +12,8 @@ import (
 )
 
 func TestInternalAddressCloudReconcileAndPin(t *testing.T) {
+	resetHooks(t)
+
 	e := cloudTestEngine(t)
 	if err := e.Subscribe("animals"); err != nil {
 		t.Fatal(err)
@@ -24,9 +26,16 @@ func TestInternalAddressCloudReconcileAndPin(t *testing.T) {
 		Op: pb.EffectOp_INSERT_OP, Collection: pb.CollectionKind_SCALAR,
 		Value: &pb.DataEffect_Raw{Raw: []byte("otter")},
 	}}}
-	if err := e.EffectCache().Put(tip, eff); err != nil {
-		t.Fatal(err)
-	}
+
+	effects.Hooks.GetEffects.Add(0, func(engine *effects.Engine, k string, _ bool, current effects.Effects, tips ...effects.Tip) effects.Effects {
+		for _, id := range tips {
+			if engine == e && k == address && id == tip {
+				current[id] = eff
+			}
+		}
+
+		return current
+	})
 
 	keyNameKey := DeriveKeyNameKey("graph-cloud-test")
 	client := &sequencedTipsClient{responses: []*dp.GetTipsResponse{{Keys: []*dp.KeyTips{{

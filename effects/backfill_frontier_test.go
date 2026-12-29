@@ -40,15 +40,16 @@ func (e *Engine) handleBackfill(notify *pb.OffsetNotify) error {
 		return err
 	}
 
-	if err := e.putIngested(tip, eff, nil); err != nil {
+	op := newClosureOperation(e)
+	defer op.release()
+
+	if err := e.putIngested(tip, eff, op.staged); err != nil {
 		return err
 	}
 
-	frontiers := make(ingestedFrontiers)
-	frontiers.add(string(eff.GetIKey()), tip)
-	_, err = e.receiveFrontiers(frontiers)
+	op.publishBatch(ingestedFrontiers{string(eff.GetIKey()): {tip: {}}}, nil)
 
-	return err
+	return nil
 }
 
 func TestBackfillFrontierMissingLink(t *testing.T) {
@@ -160,7 +161,7 @@ func TestBackfillFrontierBindKeys(t *testing.T) {
 
 				child.Key, child.IKey = []byte("other"), []byte(logicalAddress("other"))
 				for i, eff := range []*pb.Effect{residentFrontierEffect(1), other, bind, child} {
-					if err := e.effectCache.Put(Tip{7, uint64(i + 1)}, eff); err != nil {
+					if err := e.putFixture(Tip{7, uint64(i + 1)}, eff); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -215,7 +216,7 @@ func TestBackfillFrontierSingleAdvertisedTip(t *testing.T) {
 				bc.fetchable[tip] = wireEffect(eff)
 				if cached {
 					eff.IKey = []byte(logicalAddress("k"))
-					if err := e.effectCache.Put(tip, eff); err != nil {
+					if err := e.putFixture(tip, eff); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -237,7 +238,7 @@ func TestBackfillFrontierSingleAdvertisedTip(t *testing.T) {
 			}
 
 			for id := uint64(1); id <= n; id++ {
-				if _, ok := e.effectCache.residentEffect(Tip{7, id}); !ok {
+				if _, ok := e.residentEffect(Tip{7, id}); !ok {
 					t.Fatalf("recovery omitted ancestor %d", id)
 				}
 			}

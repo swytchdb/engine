@@ -13,7 +13,7 @@ func TestClosureParentLinksBoundIncrementalDiscovery(t *testing.T) {
 			e := newSnapshotEngine(nil)
 			defer func() { _ = e.Close() }()
 
-			before, _, _ := e.effectCache.Stats()
+			before, _, _ := e.DAGStats()
 			total := 0
 
 			for n := 1; n <= length; n++ {
@@ -41,7 +41,7 @@ func TestClosureParentLinksBoundIncrementalDiscovery(t *testing.T) {
 
 			// Include publication maintenance in the work bound. This
 			// chain has no snapshots, so it cannot yield a reclamation cut.
-			after, _, _ := e.effectCache.Stats()
+			after, _, _ := e.DAGStats()
 			if after-before > uint64(12*length) {
 				t.Fatalf("%d arrivals caused %d vertex lookups", length, after-before)
 			}

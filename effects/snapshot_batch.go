@@ -37,6 +37,7 @@ import (
 type snapshotReadView struct {
 	engine       *Engine
 	ctx          context.Context
+	acquired     vertices
 	frontiers    map[string]snapshotFrontier
 	invisible    map[string]bool
 	sawInvisible bool
@@ -125,14 +126,16 @@ func (v *snapshotReadView) discover(keys []string, frontier func(string) ([]Tip,
 
 	walks := make(map[string]*bindWalk)
 
-	v.anchors, v.verdicts, err = v.engine.bindKeyClosureWithVerdicts(keys, frontier, walks, v.verdicts, v.isInvisible)
+	v.acquired = make(vertices)
+
+	v.anchors, v.verdicts, err = v.engine.bindKeyClosureWithVerdicts(keys, frontier, walks, v.verdicts, v.isInvisible, v.acquired)
 	if err != nil {
 		return err
 	}
 
 	v.lost, v.walked, err = v.engine.losersOnKeysAt(v.anchors, func(key string) []Tip {
 		return v.frontiers[key].resolved
-	}, v.verdicts, v.isInvisible, !v.historical, walks, nil)
+	}, v.verdicts, v.isInvisible, !v.historical, walks, v.acquired, nil)
 
 	return err
 }

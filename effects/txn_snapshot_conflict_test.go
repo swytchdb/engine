@@ -253,7 +253,7 @@ func TestNackConflictFetchesWrappedCompetitors(t *testing.T) {
 			bc.fetchable[tip] = wireEffect(snap)
 			// A second data branch keeps the wrapper above the common boundary.
 			base := log.putEffect(scalarSet("k", "other"))
-			baseEff, _ := peer.effectCache.residentEffect(base)
+			baseEff, _ := peer.residentEffect(base)
 			bc.fetchable[base] = wireEffect(baseEff)
 
 			nack := peer.buildEnrichedNack(logicalAddress("k"), nil, []Tip{tip, base})
@@ -438,7 +438,7 @@ func TestNackForkStopsAtCommonState(t *testing.T) {
 							return closureBind(log, txn, 2, []string{"k"}, map[string]Tip{"k": parent})
 						}
 						ours, rival := branch(localDepth, "ours"), branch(peerDepth, "rival")
-						ourEff, _ := e.effectCache.residentEffect(ours)
+						ourEff, _ := e.residentEffect(ours)
 						p := &pendingTxn{txnID: "ours", bindOffset: ours, forkChoiceHash: []byte{0}, keys: []pendingTxnKey{{key: key, newTip: r(ourEff.GetTxnBind().GetKeys()[0].GetNewTip())}}}
 
 						peer := rival
@@ -446,7 +446,7 @@ func TestNackForkStopsAtCommonState(t *testing.T) {
 							peer = state(peer)
 						}
 
-						eff, _ := e.effectCache.residentEffect(peer)
+						eff, _ := e.residentEffect(peer)
 						detail := nackCandidateDetail(peer, eff)
 						bc := &frontierBroadcaster{fetched: make(map[Tip]bool)}
 						e.broadcaster = bc
@@ -482,7 +482,7 @@ func TestNackForkStopsAtCommonState(t *testing.T) {
 
 						clear(bc.fetched)
 
-						rivalEff, _ := e.effectCache.residentEffect(rival)
+						rivalEff, _ := e.residentEffect(rival)
 						if got := e.priorityPredecessors([]*pendingTxn{p}, rival, rivalEff); len(got) != 1 {
 							t.Fatal("concurrent predecessor ignored")
 						}
@@ -622,9 +622,11 @@ func (e *Engine) evaluateNacks(ptxn *pendingTxn, nacks []*pb.NackNotify) (map[st
 	}
 
 	defeated, err := e.evaluateNacksWithVerdicts(ptxn, groups, verdicts)
+
 	refs := make(map[string]Tip, len(defeated))
 	for txn, r := range defeated {
 		refs[txn] = r.Tip
 	}
+
 	return refs, err
 }

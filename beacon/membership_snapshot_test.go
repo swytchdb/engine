@@ -96,9 +96,7 @@ func testMembershipSnapshotUpdatesTopology(t *testing.T, path string) {
 	if path == "backfill" {
 		// Model a fetched snapshot already cached before NACK ingestion.
 		// Cache presence alone must not update the topology projection.
-		if err := rt.Engine.EffectCache().Put(offset, eff); err != nil {
-			t.Fatal(err)
-		}
+		effects.Hooks.RunStoreEffects(rt.Engine, keytrie.LogicalAddress(MembershipKey), effects.EffectRecord{Tip: offset, Effect: eff})
 
 		if err := rt.Engine.HandleNack(&pb.NackNotify{
 			Key: keytrie.LogicalAddressBytes(eff.GetKey()), TipDetails: []*pb.NackTipDetail{{

@@ -58,24 +58,14 @@ func (e *Engine) historicalFrontier(ctx context.Context, key string, tips []Tip,
 
 		seen[t] = true
 
-		var v *vertex
-		if e.effectCache != nil {
-			v = e.effectCache.vertex(t)
-		}
-
+		v := e.vertex(key, t)
 		if v == nil {
 			eff, err := e.getEffect(key, t)
 			if err != nil {
 				return nil, fmt.Errorf("historical frontier %q: %w", key, err)
 			}
 
-			if e.effectCache != nil {
-				v = e.effectCache.vertex(t)
-			}
-
-			if v == nil {
-				v = newVertex(eff)
-			}
+			v = newVertex(eff)
 		}
 		// Cross-key observations carry causality, not this key's value.
 		if !v.HasAddress(key) {

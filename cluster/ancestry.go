@@ -15,22 +15,22 @@ import (
 const streamTypeAncestry byte = 0x05
 
 // Keep requests small even when a provider supplied a large graph.
-const maxAcquiredTips = 64
+const maxAcquiredTips = effects.MaxAcquiredTips
 
 // ReadFrontier streams one projection of the retained graph for all requested roots.
 func (r *EngineLogReader) ReadFrontier(key string, roots, acquired []effects.Tip, send func(*pb.AncestryResponse) error) error {
-	if r.effectCache == nil {
-		return fmt.Errorf("effect cache not initialized")
+	if r.engine == nil {
+		return fmt.Errorf("engine not initialized")
 	}
 
 	var sendErr error
 
 	count, bytes := 0, 0
 
-	r.effectCache.ServeFrontierInternal(key, roots, acquired, func(tip effects.Tip, eff *pb.Effect, isRoot bool) bool {
+	r.engine.ServeFrontierInternal(key, roots, acquired, func(tip effects.Tip, eff *pb.Effect, isRoot bool) bool {
 		resp := &pb.AncestryResponse{Ref: &pb.EffectRef{NodeId: tip[0], Offset: tip[1]}, IsRoot: isRoot}
 		if eff != nil {
-			resp.EffectData, sendErr = MarshalEffectWire(eff, r.effectCache)
+			resp.EffectData, sendErr = MarshalEffectWire(eff, r.engine)
 			if sendErr != nil {
 				return false
 			}
@@ -144,6 +144,32 @@ func handleAncestryStream(stream *quic.Stream, reader LogReader, handler EffectH
 	if err := writeMessage(stream, end); err != nil {
 		stream.CancelWrite(0)
 	}
+}
+
+// FetchAncestryForKey collects a complete response from one holder. Replies
+// are scoped to this request, including when another holder wins the race.
+func (pm *PeerManager) FetchAncestryForKey(key string, ref *pb.EffectRef, acquired ...effects.Tip) (map[effects.Tip][]byte, error) {
+	req := &pb.AncestryRequest{Key: []byte(key), Root: ref}
+	for _, tip := range acquired[:min(maxAcquiredTips, len(acquired))] {
+		req.Acquired = append(req.Acquired, &pb.EffectRef{NodeId: tip[0], Offset: tip[1]})
+	}
+
+	return firstPeerReply(pm.ctx, pm.fetchConns(), func(ctx context.Context, c *quic.Conn) (map[effects.Tip][]byte, error) {
+		records := make(map[effects.Tip][]byte)
+
+		_, err := exchangeAncestry(ctx, c, req, func(t effects.Tip) bool { return records[t] != nil }, func(t effects.Tip, data []byte, _ bool) error {
+			if len(data) > 0 {
+				records[t] = data
+			}
+
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		return records, nil
+	})
 }
 
 // SubscribeAncestry enrolls this subscriber at one peer. A reset, including

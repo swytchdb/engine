@@ -538,14 +538,17 @@ func TestSubscriptionRepairAfterCausalRead(t *testing.T) {
 				// Publication can be observed before the repair marks the
 				// subscription ready. Verify eventual readiness separately.
 				deadline := time.Now().Add(5 * time.Second)
+
 				for {
 					err := c.Subscribe(key)
 					if err == nil {
 						break
 					}
+
 					if !errors.Is(err, effects.ErrBootstrapIncomplete) || time.Now().After(deadline) {
 						t.Fatal(err)
 					}
+
 					time.Sleep(time.Millisecond)
 				}
 			}

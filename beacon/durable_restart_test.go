@@ -363,9 +363,7 @@ func TestDurablePublicationAcquiresRequiredHistory(t *testing.T) {
 	prior := effects.Tip{uint64(first.Engine.NodeID()), 1 << 45}
 
 	value := &pb.Effect{NodeId: prior[0], Key: key, IKey: keytrie.LogicalAddressBytes(key), Kind: &pb.Effect_Data{Data: &pb.DataEffect{Op: pb.EffectOp_INSERT_OP, Merge: pb.MergeRule_LAST_WRITE_WINS, Collection: pb.CollectionKind_SCALAR, Value: &pb.DataEffect_Raw{Raw: []byte("persisted")}}}}
-	if err := first.Engine.EffectCache().Put(prior, value); err != nil {
-		t.Fatal(err)
-	}
+	effects.Hooks.RunStoreEffects(first.Engine, string(value.GetIKey()), effects.EffectRecord{Tip: prior, Effect: value})
 
 	c := second.Engine.NewContext()
 	if err := c.Emit(&pb.Effect{Key: key, Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}}, []effects.Tip{prior}); err != nil {
@@ -376,7 +374,7 @@ func TestDurablePublicationAcquiresRequiredHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !second.Engine.EffectCache().Contains(prior) {
+	if !second.Engine.HasProjection(string(value.GetIKey()), prior) {
 		t.Fatal("published without the required predecessor")
 	}
 

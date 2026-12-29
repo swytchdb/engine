@@ -39,9 +39,9 @@ func (b *bindPublicationBroadcaster) ReplicateTransaction(body []byte, records [
 	return b.peer.HandleTransaction(n, batchReceiver(records, nil))
 }
 
-func (b *bindPublicationBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
-	if eff, ok := b.peer.effectCache.residentEffect(r(ref)); ok {
-		return wireEffect(eff), nil
+func (b *bindPublicationBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
+	if eff, ok := b.peer.residentEffect(r(ref)); ok {
+		return map[Tip][]byte{r(ref): wireEffect(eff)}, nil
 	}
 
 	return nil, fmt.Errorf("missing effect %v", ref)
@@ -199,18 +199,24 @@ func TestIncomingDiscoveryAllowsLocalPublication(t *testing.T) {
 	defer resume()
 
 	defer restoreStorageHooks()
+
 	provideTestEffects(1, func(_ *Engine, key string, tip Tip, current *pb.Effect) *pb.Effect {
 		if current != nil {
 			return current
 		}
+
 		if key != logicalAddress("k") || tip != missing {
 			t.Errorf("unexpected request %q %v", key, tip)
+
 			return nil
 		}
+
 		close(started)
 		<-release
+
 		return op
 	})
+
 	done := make(chan error, 1)
 
 	var responses []*pb.NackNotify

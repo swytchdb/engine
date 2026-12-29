@@ -30,8 +30,8 @@ type evictionCandidate[T any] struct {
 	access uint64
 }
 
-// evictionSample classifies one bounded sweep. Its node pointers are valid only
-// while reapMu is held. Storage belongs to the calling batch, never to the trie.
+// evictionSample classifies one bounded sweep. Candidates can be detached
+// or promoted before the eviction attempt, so the caller rechecks them.
 type evictionSample[T any] struct {
 	// Cold leaves fill the front, ghosts fill the back. Their combined count
 	// cannot exceed the sweep budget, so one buffer suffices for any mixture.
@@ -44,8 +44,11 @@ type evictionSample[T any] struct {
 
 func (s *evictionSample[T]) consider(leaf *critNode[T]) {
 	candidate := evictionCandidate[T]{leaf: leaf, access: leaf.lastAccess.Load()}
-	if leaf.deleted.Load() {
-		// The arena sweep only forwards deleted slots with ghost frequency.
+	if leaf.isDeleted() {
+		if leaf.freq.Load() >= 0 || leaf.data.Load() != nil {
+			return // pending publication
+		}
+
 		s.ghostStart--
 		s.candidates[s.ghostStart] = candidate
 

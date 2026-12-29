@@ -28,20 +28,24 @@ func TestStorageHooks(t *testing.T) {
 	if got[first] != x || got[second] != z || h.ApplyGetEffects(b, other, false, first)[first] != y {
 		t.Fatal("lost batch member or crossed engine boundaries")
 	}
-	if a.EffectCache().EntryCount() != 0 {
+
+	if a.VertexCount() != 0 {
 		t.Fatal("storage inserted a vertex into the DAG")
 	}
 
 	h.RunReclaimEffects(a, key, first, second)
+
 	got = h.ApplyGetEffects(a, key, false, first, second)
 	if got[first] != nil || got[second] != nil || h.ApplyGetEffects(b, other, false, first)[first] != y {
 		t.Fatal("reclaim affected the wrong entries")
 	}
 
 	h.RunStoreEffects(a, key, effects.EffectRecord{Tip: first, Effect: x})
+
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
+
 	if h.ApplyGetEffects(a, key, false, first)[first] != nil {
 		t.Fatal("drain retained the cache")
 	}

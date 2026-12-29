@@ -1,6 +1,7 @@
 package effects
 
 import (
+	"maps"
 	"runtime"
 	"slices"
 	"sync/atomic"
@@ -19,9 +20,9 @@ type contextChange struct {
 	key           string
 	before, after *contextKey
 	tip           Tip // zero for metadata changes
-	history       *History
+	publisher     *Engine
 	node          *vertex
-	support       *closureOperation
+	support       vertices
 	readTxn       string         // transaction that observed this first-read marker
 	read          *contextChange // history entry sharing a transaction-owned read marker
 	published     bool
@@ -226,7 +227,7 @@ func (c *Context) restoreKey(key string, state *contextKey) {
 func (c *Context) recordChange(key string, before, after *contextKey, tip Tip) {
 	change := &contextChange{
 		key: key, before: before, after: after,
-		tip: tip, history: c.engine.effectCache,
+		tip: tip, publisher: c.engine,
 	}
 	c.pushChange(change)
 
@@ -266,7 +267,7 @@ func (c *Context) retainReadMarker(change *contextChange) {
 	state := *change.after
 	read := &contextChange{
 		key: change.key, after: &state, tip: change.tip,
-		history: change.history, node: change.node, published: change.published, observation: change.observation,
+		publisher: change.publisher, support: change.support, node: change.node, published: change.published, observation: change.observation,
 	}
 	state.change = read
 	read.refs.Store(2) // the original history entry and the transaction
@@ -294,9 +295,30 @@ func (c *Context) releaseReadMarkers() {
 	c.reads = nil
 }
 
-// Saved positions retain the vertex directly. Replaying a saved write
-// after eviction can reattach it without a storage lookup.
-func (c *Context) publishPending(key string, state *contextKey, records ...EffectRecord) *pb.Effect {
+// Pending records are visible to their own reader and admission check.
+func (state *contextKey) pendingNodes() vertices {
+	nodes := make(vertices)
+
+	for state != nil && state.change != nil {
+		change := state.change
+		if change.read != nil {
+			change = change.read
+		}
+
+		if change.tip != (Tip{}) {
+			nodes[change.tip] = change.node
+			maps.Copy(nodes, change.support)
+		}
+
+		state = change.before
+	}
+
+	return nodes
+}
+
+// Install the selected support before the index exposes its new tips.
+// Storage observes the completed publication outside the node lock.
+func (c *Context) publishPending(state *contextKey, records ...EffectRecord) (*pb.Effect, []EffectRecord) {
 	var head *pb.Effect
 
 	last := state.lastOffset
@@ -306,11 +328,15 @@ func (c *Context) publishPending(key string, state *contextKey, records ...Effec
 			change = change.read
 		}
 
-		if change.tip != (Tip{}) && change.history != nil {
+		if change.tip != (Tip{}) {
 			if change.support != nil {
-				records = change.support.attachProjection(key, records)
+				d := &state.leaf.dag
+				d.mu.Lock()
+				records = d.attachProjectionLocked(c.engine, change.support, records)
+				d.mu.Unlock()
 			}
-			if change.history.attach(change.key, change.tip, change.node) {
+
+			if c.engine.attach(state.leaf, change.tip, change.node) {
 				records = append(records, EffectRecord{change.tip, change.node.Effect()})
 			}
 
@@ -325,10 +351,7 @@ func (c *Context) publishPending(key string, state *contextKey, records ...Effec
 		state = change.before
 	}
 
-	if len(records) > 0 {
-		Hooks.RunStoreEffects(c.engine, key, records...)
-	}
-	return head
+	return head, records
 }
 
 func (c *Context) releasePending() {
@@ -360,17 +383,8 @@ func clearContextAppends(previous, after *contextKey) {
 // savepoint cleanup to run concurrently with emission, rollback, and Flush.
 func releaseContextHistory(change *contextChange) {
 	for change != nil && change.refs.Add(-1) == 0 {
-		if change.tip != (Tip{}) && change.history != nil {
-			if change.support != nil {
-				change.support.release()
-			}
-			if !change.published {
-				change.history.discardStaged(change.tip)
-			}
-
-			if change.before == nil {
-				change.history.FinishPublication(change.key)
-			}
+		if change.tip != (Tip{}) && change.before == nil {
+			change.publisher.endPublication(change.key, change.after.leaf)
 		}
 
 		if change.read != nil {
@@ -381,7 +395,7 @@ func releaseContextHistory(change *contextChange) {
 		}
 
 		previous := change.prev
-		change.prev, change.before, change.after, change.history = nil, nil, nil, nil
+		change.prev, change.before, change.after, change.publisher = nil, nil, nil, nil
 		change = previous
 	}
 }

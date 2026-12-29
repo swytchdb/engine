@@ -40,7 +40,7 @@ func TestWatchEmitsObservationOnlyInTransaction(t *testing.T) {
 		t.Fatal("missing transactional observation")
 	}
 
-	noop, ok := e.effectCache.residentEffect(pending.lastOffset)
+	noop, ok := pending.pendingEffect()
 	if !ok || noop.GetNoop() == nil || noop.GetTxnId() != c.txnID || !refsContain(noop.GetDeps(), tip) {
 		t.Fatalf("unexpected transactional observation: %v", noop)
 	}
@@ -106,7 +106,7 @@ func TestNoopEmissionMakesContextWritable(t *testing.T) {
 		t.Fatal("context that emitted NOOPs still skips compaction")
 	}
 
-	eff, ok := e.effectCache.residentEffect(pending.lastOffset)
+	eff, ok := pending.pendingEffect()
 	if !ok || eff.GetSnapshot().GetState() == nil {
 		t.Fatal("compaction did not produce a state snapshot")
 	}

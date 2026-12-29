@@ -31,7 +31,7 @@ func TestBootstrapCompletedBindDoesNotRecoverOtherKeys(t *testing.T) {
 			}
 
 			owner := source.index.Contains("wanted").Tips()[0]
-			verdict, _ := source.effectCache.residentEffect(owner)
+			verdict, _ := source.residentEffect(owner)
 			verdict = proto.Clone(verdict).(*pb.Effect)
 
 			switch completion {
@@ -55,7 +55,7 @@ func TestBootstrapCompletedBindDoesNotRecoverOtherKeys(t *testing.T) {
 					return nil, transport
 				}
 
-				eff, ok := source.effectCache.residentEffect(tip)
+				eff, ok := source.residentEffect(tip)
 				if !ok {
 					return nil, ErrEffectNotFound
 				}
@@ -64,7 +64,7 @@ func TestBootstrapCompletedBindDoesNotRecoverOtherKeys(t *testing.T) {
 					eff = verdict
 				}
 
-				data, err := source.effectCache.MarshalEffect(eff)
+				data, err := source.MarshalEffect(eff)
 				if err != nil {
 					return nil, err
 				}
@@ -134,7 +134,7 @@ func completedClosureFixture(tb testing.TB, width int) (*Engine, string, Tip) {
 			TxnVerdicts: map[string]pb.Verdict{"txn-0": pb.Verdict_WON}, OutstandingSubscribers: &pb.SubscriberSet{},
 		}},
 	}
-	if err := e.effectCache.Put(owner, eff); err != nil {
+	if err := e.putFixture(owner, eff); err != nil {
 		tb.Fatal(err)
 	}
 
@@ -165,11 +165,11 @@ func TestCompletedClosureWorkIsIndependentOfBindWidth(t *testing.T) {
 
 func TestBootstrapFindsCompletionAfterBind(t *testing.T) {
 	e, key, owner := completedClosureFixture(t, 16)
-	snapshot, _ := e.effectCache.residentEffect(owner)
+	snapshot, _ := e.residentEffect(owner)
 	bind := r(snapshot.GetDeps()[0])
 	// Make the verdict arrive through a different, initially missing path.
 	// Seeing the resident bind first must not open its other key histories.
-	e.effectCache.detach(key, owner)
+	e.detach(key, owner)
 	e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 		if tip != owner {
 			t.Fatalf("unexpected fetch %v", tip)
@@ -179,7 +179,7 @@ func TestBootstrapFindsCompletionAfterBind(t *testing.T) {
 	}}
 
 	gap := Tip{98, 1}
-	if err := e.effectCache.Put(gap, &pb.Effect{
+	if err := e.putFixture(gap, &pb.Effect{
 		Key: []byte(wireKey(key)), IKey: []byte(key), Deps: toPbRefs([]Tip{owner}),
 		Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
 	}); err != nil {

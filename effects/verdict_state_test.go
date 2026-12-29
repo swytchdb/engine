@@ -68,14 +68,12 @@ func TestStateBearingVerdictPublication(t *testing.T) {
 		t.Fatalf("wrong state or dependencies: %v", wire)
 	}
 
-	e.reclaimUnreferenced()
-
 	got, _, walked, err := e.GetSnapshot("k")
 	if err != nil || walked != 1 || string(got.GetScalar().GetRaw()) != "after" {
 		t.Fatalf("value=%v walked=%d err=%v", got, walked, err)
 	}
 
-	_, verdicts, err := e.bindKeyClosure(key, e.index.ContainsInternal(key).Tips(), nil, nil)
+	_, verdicts, err := e.bindKeyClosure(key, e.index.ContainsInternal(key).Tips(), nil, nil, make(vertices))
 	if err != nil || verdicts[id].verdict != pb.Verdict_WON {
 		t.Fatalf("boundary lost verdict: %v %v", verdicts, err)
 	}

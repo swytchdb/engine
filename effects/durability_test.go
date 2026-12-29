@@ -174,9 +174,8 @@ func TestDurabilityExplicitDeletionSurvivesRestart(t *testing.T) {
 	stopMemoryGovernorForTest(e)
 
 	tips := e.index.Contains("evict-me")
-	e.releaseChainRefs(logicalAddress("evict-me"), tips.Tips(), nil)
+	e.dropFixtureDAG(logicalAddress("evict-me"), nil)
 	e.index.Delete("evict-me", tips)
-	e.reclaimUnreferenced()
 
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
@@ -222,6 +221,7 @@ func TestDurabilityRejectsUnconvertedLogWithoutChangingIt(t *testing.T) {
 		closeTestEngine(t, e)
 		t.Fatal("opened an empty database over an unconverted log")
 	}
+
 	after, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

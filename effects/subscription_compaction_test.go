@@ -59,27 +59,24 @@ func TestCompactionReclaimsCoveredSubscriptions(t *testing.T) {
 						t.Fatal(err)
 					}
 
-					e.reclaimUnreferenced()
-
 					for _, tip := range []Tip{sub, old} {
-						if _, present := e.effectCache.residentEffect(tip); present != (protection != "none") {
+						if _, present := e.residentEffect(tip); present != (protection != "none") {
 							t.Fatalf("covered ancestor %v resident=%t, protection=%s", tip, present, protection)
 						}
 					}
 
 					for _, tip := range []Tip{cut, concurrent, latest} {
-						if _, present := e.effectCache.residentEffect(tip); !present {
+						if _, present := e.residentEffect(tip); !present {
 							t.Fatalf("reclaimed retained snapshot or concurrent subscription %v", tip)
 						}
 					}
 
 					ls := e.index.LoadData("k")
-					tips := e.index.DeleteAndSnapshot("k", e.index.Contains("k"))
-					e.releaseChainRefs(logicalAddress("k"), tips.Tips(), ls)
-					e.reclaimUnreferenced()
+					e.index.DeleteAndSnapshot("k", e.index.Contains("k"))
+					e.dropFixtureDAG(logicalAddress("k"), ls)
 
 					for tip := range nodes {
-						if _, present := e.effectCache.residentEffect(tip); present {
+						if _, present := e.residentEffect(tip); present {
 							t.Fatalf("removing key left orphaned effect %v", tip)
 						}
 					}
@@ -167,7 +164,7 @@ func TestSubscriptionSnapshotsBoundChurn(t *testing.T) {
 			t.Fatal("read did not emit a compaction snapshot")
 		}
 
-		eff, ok := e.effectCache.residentEffect(ck.lastOffset)
+		eff, ok := ck.pendingEffect()
 		if !ok || eff.GetSnapshot().GetState() == nil {
 			t.Fatal("missing compaction snapshot")
 		}
@@ -199,10 +196,8 @@ func TestSubscriptionSnapshotsBoundChurn(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.reclaimUnreferenced()
-
 	for _, tip := range subscriptions[:len(subscriptions)-1] {
-		if _, ok := e.effectCache.residentEffect(tip); ok {
+		if _, ok := e.residentEffect(tip); ok {
 			t.Fatalf("long-lived key retained covered subscription %v", tip)
 		}
 	}
@@ -233,10 +228,8 @@ func TestSubscriptionBootstrapAfterCompaction(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.reclaimUnreferenced()
-
 	for _, tip := range []Tip{sub, unsub} {
-		if _, ok := e.effectCache.residentEffect(tip); ok {
+		if _, ok := e.residentEffect(tip); ok {
 			t.Fatalf("covered membership effect %v remains resident", tip)
 		}
 	}
@@ -244,9 +237,9 @@ func TestSubscriptionBootstrapAfterCompaction(t *testing.T) {
 	joiner := newTestEngine(&mockBroadcaster{peerIDs: []pb.NodeID{2}})
 	defer func() { _ = joiner.Close() }()
 
-	e.effectCache.VisitAncestry(logicalAddress("k"), latest, func(tip Tip, eff *pb.Effect, _ bool) bool {
+	e.VisitAncestry("k", latest, func(tip Tip, eff *pb.Effect, _ bool) bool {
 		if eff != nil {
-			if err := joiner.effectCache.Put(tip, eff); err != nil {
+			if err := joiner.putFixture(tip, eff); err != nil {
 				t.Fatal(err)
 			}
 		}

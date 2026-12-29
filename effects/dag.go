@@ -200,6 +200,8 @@ type dag struct {
 	discoverLosses bool
 	lost           map[string]struct{} // read-specific cross-key verdicts; shared structural walks leave this nil
 	checkpoint     *pendingSnapshot
+	acquired       vertices     // records held by a shared snapshot view
+	private        vertices     // pending changes or acquired records for this walk
 	discovery      *closureWork // borrowed during preparation, before the walk is released
 	engine         *Engine
 	key            string
@@ -342,12 +344,17 @@ func (d *dag) ingest(tips []Tip) error {
 	defer op.release()
 
 	op.readOnly = true
+	if d.private != nil {
+		op.staged = d.private
+	}
+
 	if _, _, err := op.run(d.key, tips, false, false); err != nil {
 		return err
 	}
 
 	d.discovery = op.work[d.key]
 	defer func() { d.discovery = nil }()
+
 	return d.prepare(tips)
 }
 
@@ -466,6 +473,7 @@ func walkDataFrontier(key string, tips []Tip, load func(Tip) (*vertex, error), l
 	nodes := make(map[Tip]*vertex, len(tips)*8)
 
 	var loadErrors []error
+
 	walkError := func() error { return errors.Join(loadErrors...) }
 
 	queue := make([]Tip, 0, len(tips)*2)
@@ -581,7 +589,7 @@ func (d *dag) trimAncestorsOfLCA() error {
 
 // Maintenance cannot change the outcome of an already published operation.
 func (e *Engine) reclaimPublished(key string) {
-	if e.effectCache == nil || !e.effectCache.CanReclaim(key) {
+	if !e.canReclaim(key) {
 		return
 	}
 
@@ -644,11 +652,37 @@ func (e *Engine) reclaimHistory(key string) error {
 		cut = paths[cut].parent
 	}
 
-	if cut != (Tip{}) && e.index.ContainsInternal(key) == frontier && e.effectCache.CanReclaim(key) {
-		if v := e.effectCache.vertex(cut); v != nil {
-			v.MarkRoot()
+	if cut != (Tip{}) {
+		d := e.dagFor(key)
+		if d == nil {
+			return nil
+		}
 
-			release := coverage.ancestors(history.topoOrder, paths[cut].order)
+		release := coverage.ancestors(history.topoOrder, paths[cut].order)
+		// Commit the cut against the same frontier and leaf. A publisher
+		// may have started, or eviction may have detached this graph during
+		// discovery. Never continue the cut on a replacement leaf.
+		d.mu.Lock()
+
+		v := d.vertexLocked(cut)
+		if v == nil || d.writers.Load() != 0 || e.index.ContainsInternal(key) != frontier {
+			d.mu.Unlock()
+
+			return nil
+		}
+
+		v.MarkRoot()
+
+		var removed []Tip
+
+		for _, tip := range release {
+			if d.detachLocked(e, tip) {
+				removed = append(removed, tip)
+			}
+		}
+		d.mu.Unlock()
+
+		if len(removed) > 0 {
 			if traceReclamation && len(release) > 0 {
 				slog.Info("graph history release", "node_id", e.nodeID, "key", key,
 					"common_lca", history.lcaTip, "cut", cut, "release", release)
@@ -661,10 +695,7 @@ func (e *Engine) reclaimHistory(key string) error {
 					"common_lca", history.lcaTip, "cut", cut, "release", release)
 			}
 
-			for _, tip := range release {
-				e.effectCache.detach(key, tip)
-			}
-
+			Hooks.RunReclaimEffects(e, key, removed...)
 		}
 	}
 
@@ -759,7 +790,7 @@ func (c *compactionCoverage) addBindRoots(d *dag, paths dagPaths) {
 				continue
 			}
 
-			if !d.engine.effectCache.containsProjection(other, tip) {
+			if !d.engine.HasProjection(other, tip) {
 				continue
 			}
 
@@ -888,19 +919,27 @@ func (d *dag) collectPaths(tips []Tip, stopAtSnapshot bool, coverage *compaction
 		paths = dagPathPool.Get().(dagPaths)
 	}
 
+	projection := d.engine.dagFor(d.key)
 	load := func(tip Tip) *vertex {
-		// Another operation can finish and discard its staging entry
-		// between discovery and preparation. Keep the vertex we followed.
+		if v := d.private[tip]; v != nil {
+			return v
+		}
+
+		if v := d.acquired[tip]; v != nil {
+			return v
+		}
+
 		if w := d.discovery; w != nil {
 			if _, entry := w.lookup(tip); entry != 0 && w.visits[entry-1].vertex != nil {
 				return w.visits[entry-1].vertex
 			}
 		}
-		if d.engine == nil || d.engine.effectCache == nil {
+
+		if d.engine == nil {
 			return nil
 		}
 
-		return d.engine.effectCache.vertex(tip)
+		return d.engine.lookupVertex(projection, tip)
 	}
 
 	resident := func(tip Tip) *vertex {

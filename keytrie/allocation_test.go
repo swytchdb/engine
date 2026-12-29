@@ -106,17 +106,6 @@ func BenchmarkMatchPatternSparse(b *testing.B) {
 	}
 }
 
-func BenchmarkArenaGrow(b *testing.B) {
-	for b.Loop() {
-		var arena critbitArena[uint64]
-		arena.init(64, nil)
-
-		for range 4096 {
-			arena.alloc()
-		}
-	}
-}
-
 func BenchmarkTipDeltaReplace(b *testing.B) {
 	for _, overlap := range []int{0, 8, 16} {
 		b.Run(fmt.Sprintf("overlap=%d", overlap), func(b *testing.B) {

@@ -200,13 +200,11 @@ func (cs *CloudSync) expandAncestry(eff *pb.Effect) []effects.Tip {
 			continue
 		}
 
-		key := string(eff.GetIKey())
-		for _, projection := range eff.GetTxnBind().GetKeys() {
-			if projection.GetNewTip().GetNodeId() == tip[0] && projection.GetNewTip().GetOffset() == tip[1] {
-				key = string(projection.GetKey())
-				break
-			}
+		key := dependencyAddress(eff, tip)
+		if key == "" {
+			continue
 		}
+
 		anc := effects.Hooks.ApplyGetEffects(cs.engine, key, true, tip)[tip]
 		if anc == nil {
 			continue

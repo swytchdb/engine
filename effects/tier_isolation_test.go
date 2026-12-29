@@ -20,5 +20,4 @@ func TestTierRestartPublishesOnlyReachableEvidence(t *testing.T) {
 	if got := durableValue(t, e, "k"); got != "published" {
 		t.Fatal(got)
 	}
-
 }

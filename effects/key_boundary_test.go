@@ -182,7 +182,18 @@ func TestBoundaryAuditOrdinaryNoopRouting(t *testing.T) {
 			auditWrite(t, e, logicalAddress("main"), "ordinary scalar, not GRAPH")
 			observed := e.index.ContainsInternal(logicalAddress("main")).Tips()
 			c := e.NewContext()
-			// Model a legacy cross-key dependency; it must not alter subscriber selection.
+			// Only legacy records have an unaddressed cross-key dependency.
+			records := make(Effects)
+
+			for _, t := range observed {
+				e.VisitAncestry("main", t, func(id Tip, eff *pb.Effect, _ bool) bool {
+					records[id] = eff
+					return true
+				})
+			}
+
+			supplyRecords(t, e, records)
+
 			if err := c.Emit(addressedValue(addresses[0], "child"), observed); err != nil {
 				t.Fatal(err)
 			}
@@ -261,7 +272,7 @@ func TestBoundaryAuditCompactionValue(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			eff, ok := e.effectCache.residentEffect(e.index.ContainsInternal(key).Tips()[0])
+			eff, ok := e.residentEffect(e.index.ContainsInternal(key).Tips()[0])
 			if !ok || eff.GetSnapshot().GetState() == nil {
 				t.Fatal("compaction did not run")
 			}
@@ -281,7 +292,7 @@ func TestBoundaryAuditNackWireAlias(t *testing.T) {
 	bind := &pb.Effect{Key: []byte(internal), IKey: []byte(internal), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{Keys: []*pb.TransactionalBindEffect_KeyBind{{Key: []byte(application)}, {Key: []byte(internal)}}}}}
 
 	tip := Tip{uint64(e.nodeID), 123456}
-	if err := e.effectCache.Put(tip, bind); err != nil {
+	if err := e.putFixture(tip, bind); err != nil {
 		t.Fatal(err)
 	}
 
@@ -348,7 +359,7 @@ type replicationAddressProbe struct {
 	tips []Tip
 }
 
-func (b *replicationAddressProbe) FetchFromAnyForKey(key string, ref *pb.EffectRef) ([]byte, error) {
+func (b *replicationAddressProbe) FetchAncestryForKey(key string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
 	b.keys = append(b.keys, key)
 	b.tips = append(b.tips, r(ref))
 

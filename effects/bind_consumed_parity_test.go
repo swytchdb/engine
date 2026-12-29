@@ -62,7 +62,7 @@ func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 			Value:      &pb.DataEffect_Raw{Raw: []byte("base")},
 		}},
 	}
-	if err := e.effectCache.Put(base, baseEff); err != nil {
+	if err := e.putFixture(base, baseEff); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
@@ -114,7 +114,7 @@ func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 	)
 
 	for _, off := range committedTips.Tips() {
-		eff := bindAtTip(t, e, off)
+		eff := bindAtTip(t, e, logicalAddress(key), off)
 
 		if b := eff.GetTxnBind(); b != nil && eff.GetTxnId() == txnID {
 			bindEff = eff
@@ -124,7 +124,7 @@ func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 					continue
 				}
 
-				if d, ok := e.effectCache.residentEffect(r(kb.GetNewTip())); ok {
+				if d, ok := e.residentEffect(r(kb.GetNewTip())); ok {
 					dataEff = d
 				}
 			}

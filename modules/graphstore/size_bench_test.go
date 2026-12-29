@@ -36,14 +36,17 @@ func BenchmarkPhysicalReplace(b *testing.B) {
 				if _, err = s.Append("large", []Record{{ID: id, Data: value}}); err != nil {
 					b.Fatal(err)
 				}
+
 				if _, err = s.Publish("large", []ID{id}); err != nil {
 					b.Fatal(err)
 				}
+
 				if i != 0 {
 					if _, err = s.Compact("large", []ID{{42, uint64(i)}}); err != nil {
 						b.Fatal(err)
 					}
 				}
+
 				if err = s.Sync(); err != nil {
 					b.Fatal(err)
 				}

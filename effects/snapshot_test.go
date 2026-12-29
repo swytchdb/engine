@@ -46,10 +46,10 @@ func sTs(nanos int64) *timestamppb.Timestamp {
 // --- snapshotLog: test helper for pre-populating the effect DAG ---
 
 type snapshotLog struct {
-	effectCache *History
-	entries     map[Tip][]byte // raw proto bytes, for tests that inspect wire data
-	nextOff     uint64
-	nodeID      uint64
+	engine  *Engine
+	entries map[Tip][]byte // raw proto bytes, for tests that inspect wire data
+	nextOff uint64
+	nodeID  uint64
 }
 
 func decodeFixture(t testing.TB, data []byte) *pb.Effect {
@@ -65,10 +65,10 @@ func decodeFixture(t testing.TB, data []byte) *pb.Effect {
 
 func newSnapshotLog() *snapshotLog {
 	return &snapshotLog{
-		effectCache: newHistory(),
-		entries:     make(map[Tip][]byte),
-		nextOff:     100,
-		nodeID:      1,
+		engine:  &Engine{},
+		entries: make(map[Tip][]byte),
+		nextOff: 100,
+		nodeID:  1,
 	}
 }
 
@@ -90,7 +90,7 @@ func (l *snapshotLog) putEffect(eff *pb.Effect) Tip {
 	data, _ := MarshalEffect(eff)
 
 	l.entries[t] = data
-	if err := l.effectCache.Put(t, proto.Clone(eff).(*pb.Effect)); err != nil {
+	if err := l.engine.putFixture(t, proto.Clone(eff).(*pb.Effect)); err != nil {
 		panic(fmt.Errorf("populate snapshot log: %w", err))
 	}
 
@@ -100,25 +100,20 @@ func (l *snapshotLog) putEffect(eff *pb.Effect) Tip {
 // --- helpers ---
 
 func newSnapshotEngine(log *snapshotLog) *Engine {
-	var ec *History
+	e := &Engine{}
 	if log != nil {
-		ec = log.effectCache
-	} else {
-		ec = newHistory()
+		e = log.engine
 	}
 
-	e := &Engine{
-		index:             keytrie.NewCritbit[leafState](),
-		effectCache:       ec,
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
+	if e.index == nil {
+		e.index = keytrie.NewCritbit[leafState]()
 	}
-	if log == nil {
-		e.effectCache.engine = e
-	}
+
+	e.nodeID = 1
+	e.clock = crdt.NewHLC()
+	e.subscriptions = xsync.NewMap[string, *subscriptionState]()
+	e.pendingTxns = xsync.NewMap[Tip, *pendingTxn]()
+	e.pendingBootstraps = xsync.NewMap[Tip, *bootstrapCollector]()
 
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
 	SetTestPolicy(e, false)
@@ -1142,7 +1137,7 @@ func TestEmitWithoutSnapshotTips_ReadsIndex(t *testing.T) {
 
 	newOff := tips.Tips()[0]
 
-	cached, ok := e.effectCache.residentEffect(newOff)
+	cached, ok := e.residentEffect(newOff)
 	if !ok {
 		t.Fatal("emitted effect not in effectCache")
 	}
@@ -1169,14 +1164,14 @@ func (b *bootstrapBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify,
 	return subscribeTestPeer(b.remoteEngine, key, n, history, have, receive)
 }
 
-func (b *bootstrapBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
+func (b *bootstrapBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
 	if b.remoteEngine == nil {
 		return nil, nil
 	}
 
 	offset := r(ref)
 	// Read from remote engine's effect cache
-	cached, ok := b.remoteEngine.effectCache.residentEffect(offset)
+	cached, ok := b.remoteEngine.residentEffect(offset)
 	if !ok {
 		return nil, fmt.Errorf("effect %v not found in remote cache", offset)
 	}
@@ -1192,23 +1187,14 @@ func (b *bootstrapBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) (
 	copy(wire[4:4+len(keyBytes)], keyBytes)
 	copy(wire[4+len(keyBytes):], protoData)
 
-	return wire, nil
+	return map[Tip][]byte{r(ref): wire}, nil
 }
 
 func TestSubscriptionBootstrap_FetchesRemoteState(t *testing.T) {
 	// Set up "remote" engine (node 2) with pre-existing data.
 	// Use a different offset range to avoid collision with local log.
-	remoteLog := newSnapshotLog()
-	remoteLog.nextOff = 10000
-	remoteEngine := &Engine{
-		effectCache:       remoteLog.effectCache,
-		index:             keytrie.NewCritbit[leafState](),
-		nodeID:            2,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-	}
+	remoteEngine := newSnapshotEngine(nil)
+	remoteEngine.nodeID = 2
 	SetTestPolicy(remoteEngine, false)
 
 	// Write data on remote node
@@ -1230,22 +1216,12 @@ func TestSubscriptionBootstrap_FetchesRemoteState(t *testing.T) {
 	}
 
 	// Set up "local" engine (node 1) with no data
-	localLog := newSnapshotLog()
-
 	bc := &bootstrapBroadcaster{
 		peerIDs:                 []pb.NodeID{2},
 		allRegionPeersReachable: true,
 	}
-	localEngine := &Engine{
-		effectCache:       localLog.effectCache,
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       bc,
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-	}
+	localEngine := newSnapshotEngine(nil)
+	localEngine.broadcaster = bc
 	SetTestPolicy(localEngine, false)
 
 	bc.remoteEngine = remoteEngine
@@ -1323,16 +1299,8 @@ func TestSubscriptionBootstrap_AllPeersEmpty(t *testing.T) {
 func TestHandleRemote_SubscriptionEffect_SendsNack(t *testing.T) {
 	log := newSnapshotLog()
 	bc := &mockBroadcaster{}
-	e := &Engine{
-		effectCache:       log.effectCache,
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       bc,
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-	}
+	e := newSnapshotEngine(log)
+	e.broadcaster = bc
 	SetTestPolicy(e, false)
 
 	// Pre-populate: node 1 has data for "k"
@@ -1385,16 +1353,8 @@ func TestHandleRemote_SubscriptionEffect_SendsNack(t *testing.T) {
 func TestHandleRemote_SubscriptionEffect_NoAuthority_EmptyAck(t *testing.T) {
 	log := newSnapshotLog()
 	bc := &mockBroadcaster{}
-	e := &Engine{
-		effectCache:       log.effectCache,
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       bc,
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-	}
+	e := newSnapshotEngine(log)
+	e.broadcaster = bc
 	SetTestPolicy(e, false)
 
 	// No data for "newkey", and the engine has not subscribed to it.
@@ -1435,16 +1395,8 @@ func TestHandleRemote_SubscriptionEffect_NoAuthority_EmptyAck(t *testing.T) {
 func TestHandleRemote_TxnBind_AuthorityViaNonCanonicalKey(t *testing.T) {
 	log := newSnapshotLog()
 	bc := &mockBroadcaster{}
-	e := &Engine{
-		effectCache:       log.effectCache,
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       bc,
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-	}
+	e := newSnapshotEngine(log)
+	e.broadcaster = bc
 	SetTestPolicy(e, false)
 
 	// Subscribed only to "B" (non-canonical). No subscription, no
@@ -1948,7 +1900,7 @@ func TestGetSnapshot_JepsenDAG14(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[off[id]] = data
-		if err := log.effectCache.Put(off[id], decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(off[id], decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 	}
@@ -2465,7 +2417,7 @@ func TestGetSnapshot_AbortedCrossKeyBind_JepsenG1aRepro(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2585,7 +2537,7 @@ func TestLosersOnKey_TwoConcurrentBindsLowerHashWins(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2677,7 +2629,7 @@ func TestLosersOnKey_XDependsOnYsAncestorsButNotNewTip(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2848,7 +2800,7 @@ func TestLosersOnKey_SharedAncestorConcurrentBinds(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2986,7 +2938,7 @@ func TestLosersOnKey_SideChannelMakesSequential(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3109,7 +3061,7 @@ func TestIsRealConflict_TransitiveReachMakesSequential(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3220,7 +3172,7 @@ func TestBindKeyClosure_ExpandsViaBindKeysField(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3248,7 +3200,7 @@ func TestBindKeyClosure_ExpandsViaBindKeysField(t *testing.T) {
 	})
 	e.index.Insert("el-3", nil, keytrie.NewTipSet(bind))
 
-	closure, _, err := e.bindKeyClosure(logicalAddress("el-3"), e.index.ContainsInternal(logicalAddress("el-3")).Tips(), nil, nil)
+	closure, _, err := e.bindKeyClosure(logicalAddress("el-3"), e.index.ContainsInternal(logicalAddress("el-3")).Tips(), nil, nil, make(vertices))
 	if err != nil {
 		t.Fatalf("bindKeyClosure: %v", err)
 	}
@@ -3291,7 +3243,7 @@ func TestReconstruct_VerdictSnapshotSurvivesCompaction(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3539,7 +3491,7 @@ func TestReconstruct_TxCutoffDoesNotHideCrossKeyForkLoser(t *testing.T) {
 		}
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 

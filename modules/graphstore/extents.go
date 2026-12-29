@@ -44,6 +44,7 @@ func (sh *shard) read(db *sql.DB, key string, shared map[ID]bool) ([]Record, []I
 	const sharedQuery = `SELECT r.seq,0,length(e.data),length(e.data),e.data,r.id
  FROM shared_refs r JOIN shared_effects e ON e.id=r.id
  WHERE r.key=?1 AND r.epoch=?2 AND r.seq<?3`
+
 	rows, err := db.Query(`SELECT seq,offset,size,capacity,NULL,NULL FROM blocks WHERE key=?1 AND epoch=?2 AND seq<?3
 		UNION ALL SELECT seq,0,length(data),length(data),data,NULL FROM deltas WHERE key=?1 AND epoch=?2 AND seq<?3
 		UNION ALL `+sharedQuery+` ORDER BY seq`, []byte(key), m.epoch, m.next)
@@ -90,6 +91,7 @@ func (sh *shard) read(db *sql.DB, key string, shared map[ID]bool) ([]Record, []I
 
 			sharedID = ids[0]
 		}
+
 		if x.offset < 0 || x.size <= 0 || x.size > x.capacity || x.size > maxBlockSize {
 			return nil, nil, errors.New("invalid graph extent")
 		}
@@ -593,10 +595,12 @@ func (sh *mutation) writeRecords(key string, m manifest, records []Record, share
 		} else {
 			err = w.emit(r)
 		}
+
 		if err != nil {
 			return err
 		}
 	}
+
 	if err := w.encodeBlock(); err != nil {
 		return err
 	}

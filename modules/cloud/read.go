@@ -49,12 +49,7 @@ func (cs *CloudSync) FetchFromCDN(ctx context.Context, ref *pb.EffectRef) ([]byt
 		return nil, err
 	}
 
-	var pool *effects.History
-	if cs.engine != nil {
-		pool = cs.engine.EffectCache()
-	}
-
-	return pool.MarshalEffectWire(eff)
+	return cs.engine.MarshalEffectWire(eff)
 }
 
 // MayHold implements effects.CloudReader: the free, no-RPC filter gate the

@@ -8,10 +8,10 @@ import (
 )
 
 // bindAtTip follows a verdict snapshot to the committed bind it retains.
-func bindAtTip(t *testing.T, e *Engine, tip Tip) *pb.Effect {
+func bindAtTip(t *testing.T, e *Engine, key string, tip Tip) *pb.Effect {
 	t.Helper()
 
-	eff, err := e.getEffect("", tip)
+	eff, err := e.getEffect(key, tip)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +22,7 @@ func bindAtTip(t *testing.T, e *Engine, tip Tip) *pb.Effect {
 			t.Fatalf("expected one committed bind at %v, got %v", tip, refs)
 		}
 
-		eff, err = e.getEffect("", r(refs[0]))
+		eff, err = e.getEffect(key, r(refs[0]))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -91,7 +91,7 @@ func TestFlushTx_StandaloneEmitsVerdictSnapshots(t *testing.T) {
 						t.Fatalf("%s: missing WON verdict for %s: %v", key, txnID, snap)
 					}
 
-					if snap.GetEvidence() != nil || len(eff.GetDeps()) != 1 || bindAtTip(t, e, tips[0]).GetTxnId() != txnID {
+					if snap.GetEvidence() != nil || len(eff.GetDeps()) != 1 || bindAtTip(t, e, logicalAddress(key), tips[0]).GetTxnId() != txnID {
 						t.Fatalf("%s: expected one committed bind dependency at %v", key, tips[0])
 					}
 

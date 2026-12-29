@@ -20,8 +20,10 @@ type cutBroadcaster struct {
 	load func(Tip) ([]byte, error)
 }
 
-func (b *cutBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
-	return b.load(r(ref))
+func (b *cutBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
+	data, err := b.load(r(ref))
+
+	return map[Tip][]byte{r(ref): data}, err
 }
 
 func residentCutEffect(tip Tip, deps ...Tip) *pb.Effect {
@@ -41,16 +43,22 @@ func cutEffect(tip Tip, deps ...Tip) *pb.Effect {
 
 func putCutEffects(t *testing.T, e *Engine, effects map[Tip]*pb.Effect) {
 	t.Helper()
-	storeCutEffects(t, effects, e.effectCache.Put)
+	storeCutEffects(t, effects, e.putFixture)
 }
 
 // Receipt of an advertised branch makes its records available without
 // granting creation ownership to a projection before publication.
 func receiveCutEffects(t *testing.T, e *Engine, effects map[Tip]*pb.Effect) {
 	t.Helper()
+
+	records := make(Effects)
+
 	storeCutEffects(t, effects, func(tip Tip, eff *pb.Effect) error {
-		return e.putIngested(tip, eff, nil)
+		records[tip] = eff
+
+		return nil
 	})
+	supplyRecords(t, e, records)
 }
 
 func storeCutEffects(t *testing.T, effects map[Tip]*pb.Effect, put func(Tip, *pb.Effect) error) {
@@ -152,7 +160,7 @@ func TestFrontierCutSingleTipLoadsRequiredHistory(t *testing.T) {
 			requireFrontier(t, e, Tip{7, 3})
 
 			for _, tip := range []Tip{{7, 1}, {7, 2}} {
-				if _, resident := e.effectCache.residentEffect(tip); !resident || loads[tip] != 1 {
+				if _, resident := e.residentEffect(tip); !resident || loads[tip] != 1 {
 					t.Fatalf("after ingestion: dependency %v resident=%t loads=%d", tip, resident, loads[tip])
 				}
 			}
@@ -293,7 +301,7 @@ func TestFrontierCutReclaimedParentWithoutBoundary(t *testing.T) {
 	// Retire payloads from the established region while X survives. Its
 	// reverse link remains evidence; it does not own the retired parent.
 	for _, tip := range []Tip{middle, old} {
-		e.effectCache.detach(logicalAddress("k"), tip)
+		e.detach(logicalAddress("k"), tip)
 	}
 
 	incoming := Tip{8, 1}
@@ -340,7 +348,7 @@ func TestFrontierCutSharedBindNavigationStaysOnItsKey(t *testing.T) {
 			e.installIngestedTips(logicalAddress("k"), kTip, separate)
 
 			if reclaim {
-				e.effectCache.detach(logicalAddress("other"), otherTip)
+				e.detach(logicalAddress("other"), otherTip)
 			}
 
 			incoming := Tip{11, 1}
@@ -524,13 +532,14 @@ func TestFrontierCutSharedHistoryWorkRemainsLinear(t *testing.T) {
 		if tip != (Tip{7, 0}) {
 			t.Fatalf("unexpected fetch %v", tip)
 		}
+
 		return wireEffect(cutEffect(tip)), nil
 	}}
 	for attempt := range 3 {
-		before, _, _ := e.effectCache.Stats()
+		before, _, _ := e.DAGStats()
 		e.installIngestedTips(logicalAddress("k"), a, b)
 		requireFrontier(t, e, a, b)
-		after, _, _ := e.effectCache.Stats()
+		after, _, _ := e.DAGStats()
 		// A repeated closure sees established reverse links throughout the
 		// chain. Following each one to the tip would make work quadratic.
 		limit := uint64(30 * length)
@@ -651,7 +660,7 @@ func TestFrontierCutReclaimedWhileOpening(t *testing.T) {
 			})
 			e.installIngestedTips(key, current)
 			receiveCutEffects(t, e, map[Tip]*pb.Effect{
-				middle: cutEffect(middle, base), separate: cutEffect(separate, middle),
+				separate: cutEffect(separate, middle),
 			})
 
 			op := newClosureOperation(e)
@@ -662,12 +671,8 @@ func TestFrontierCutReclaimedWhileOpening(t *testing.T) {
 				if tip != separate || ref != nil || reclaimed {
 					return
 				}
-				// Only the new branch needs middle. It is still a borrowed
-				// acquisition until the publisher follows the edge and pins it.
-
-				e.effectCache.discardStaged(middle)
-
-				if e.effectCache.vertex(middle) != nil {
+				// Only the new branch needs middle. No other DAG holds it.
+				if e.fixtureVertex(middle) != nil {
 					t.Fatal("middle still resident")
 				}
 
@@ -712,7 +717,7 @@ func TestFrontierCutReclaimedWhileOpening(t *testing.T) {
 			requireCutTips(t, live, []Tip{current, separate})
 			requireFrontier(t, e, current, separate)
 
-			if _, ok := e.effectCache.residentEffect(middle); ok != (tc.reply == nil) {
+			if _, ok := e.residentEffect(middle); ok != (tc.reply == nil) {
 				t.Fatalf("middle resident=%v", ok)
 			}
 		})

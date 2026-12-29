@@ -157,13 +157,11 @@ func TestCompetitionOutstandingIncludesOtherBindParticipants(t *testing.T) {
 	e := newSnapshotEngine(log)
 
 	refs := make([]*pb.TransactionalBindEffect, 0, 3)
-	for _, bind := range []*pb.TransactionalBindEffect{
+	refs = append(refs, []*pb.TransactionalBindEffect{
 		{OriginatorNodeId: 1, Subscribers: &pb.SubscriberSet{NodeIds: []uint64{9}}},
 		{OriginatorNodeId: 9, Subscribers: &pb.SubscriberSet{NodeIds: []uint64{1, 11}}},
 		{OriginatorNodeId: 12, Subscribers: &pb.SubscriberSet{NodeIds: []uint64{9}}},
-	} {
-		refs = append(refs, bind)
-	}
+	}...)
 
 	got := e.competitionOutstanding(refs, map[uint64]bool{1: true, 9: true})
 	if !slices.Equal(got.GetNodeIds(), []uint64{11, 12}) {
@@ -222,7 +220,7 @@ func TestVerdictWithoutGeneratedEvidence(t *testing.T) {
 					t.Fatal("omitting evidence lost competition closure")
 				}
 
-				wire, err := e.effectCache.MarshalEffect(eff)
+				wire, err := e.MarshalEffect(eff)
 				if err != nil {
 					t.Fatal(err)
 				}

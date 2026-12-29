@@ -172,7 +172,7 @@ func TestNackAdjudicatedReplayKeepsOtherFrontiers(t *testing.T) {
 				}
 
 				owner := Tip{99, 2}
-				if err := e.effectCache.Put(owner, &pb.Effect{IKey: []byte(logicalAddress("evidence")), Key: []byte("evidence"), Kind: &pb.Effect_Snapshot{Snapshot: snap}}); err != nil {
+				if err := e.putFixture(owner, &pb.Effect{IKey: []byte(logicalAddress("evidence")), Key: []byte("evidence"), Kind: &pb.Effect_Snapshot{Snapshot: snap}}); err != nil {
 					t.Fatal(err)
 				}
 
@@ -207,7 +207,7 @@ func TestNackAdjudicatedReplayKeepsOtherFrontiers(t *testing.T) {
 
 func TestClosureLostBindDoesNotReopenOtherKeys(t *testing.T) {
 	e, key, owner := completedClosureFixture(t, 2)
-	snapshot, _ := e.effectCache.residentEffect(owner)
+	snapshot, _ := e.residentEffect(owner)
 	// The winner may still be open, but this bind's loss is already known.
 	snapshot.GetSnapshot().TxnVerdicts["txn-0"] = pb.Verdict_LOST
 	snapshot.GetSnapshot().OutstandingSubscribers = &pb.SubscriberSet{NodeIds: []uint64{9}}

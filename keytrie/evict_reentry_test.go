@@ -28,6 +28,149 @@ import (
 	"time"
 )
 
+func TestReadsProceedDuringEviction(t *testing.T) {
+	c := NewCritbit[int]()
+	defer closeTestTrie(t, c)
+
+	started, resume := make(chan struct{}), make(chan struct{})
+
+	c.SetEvictHooks(func(key string) bool { return key == "victim" }, nil, nil)
+	c.SetEvictDetachInternal(func(string, *int) bool {
+		close(started)
+		<-resume
+
+		return true
+	})
+
+	tips, value := NewTipSet(tip(1)), 42
+	c.Insert("stable", nil, tips)
+	c.LoadOrStoreData("stable", &value)
+	c.Insert("victim", nil, NewTipSet(tip(2)))
+
+	evicted := make(chan bool, 1)
+	go func() { evicted <- c.EvictBounded() }()
+
+	select {
+	case <-started:
+	case <-evicted:
+		t.Fatal("eviction skipped detach")
+	}
+
+	done := make(chan bool, 1)
+
+	go func() {
+		data, loaded := c.LoadOrStoreData("stable", new(int))
+		key, found, _ := c.FirstWithPrefix("sta", false)
+
+		var count int
+
+		c.RangePrefix("sta", func(string) bool {
+			count++
+			return true
+		})
+
+		done <- c.Pin("stable") && c.Unpin("stable") && loaded && data == &value && found && key == "stable" && count == 1 &&
+			c.DataInternal(LogicalKeyPrefix+"stable") == &value && c.LoadData("stable") == &value &&
+			c.Contains("stable") == tips
+	}()
+
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Error("reads lost the stable key during eviction")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("read waited for eviction")
+	}
+
+	close(resume)
+
+	if !<-evicted {
+		t.Fatal("victim survived eviction")
+	}
+}
+
+func TestPinDuringEvictionSeesDetachDecision(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		c := NewCritbit[int]()
+
+		t.Cleanup(func() { closeTestTrie(t, c) })
+
+		started, resume := make(chan struct{}), make(chan struct{})
+
+		c.SetEvictDetachInternal(func(string, *int) bool {
+			close(started)
+			<-resume
+
+			return allow
+		})
+		c.Insert("key", nil, NewTipSet(tip(1)))
+
+		evicted := make(chan bool)
+		go func() { evicted <- c.EvictBounded() }()
+
+		<-started
+
+		pinned := make(chan bool)
+		go func() { pinned <- c.Pin("key") }()
+
+		close(resume)
+
+		if got, held := <-evicted, <-pinned; got != allow || held == allow {
+			t.Fatalf("allow=%t, eviction=%t pin=%t", allow, got, held)
+		}
+
+		if !allow && !c.Unpin("key") {
+			t.Fatal("lost hold after eviction veto")
+		}
+	}
+}
+
+func TestEvictionYieldsToActiveInsert(t *testing.T) {
+	c := NewCritbit[int]()
+	defer closeTestTrie(t, c)
+
+	started, resume := make(chan struct{}), make(chan struct{})
+
+	c.SetEvictHooks(func(key string) bool {
+		if key == "new" {
+			close(started)
+			<-resume
+		}
+
+		return true
+	}, nil, nil)
+	c.Insert("old", nil, NewTipSet(tip(1)))
+
+	done := make(chan struct{})
+
+	go func() {
+		c.Insert("new", nil, NewTipSet(tip(2)))
+		close(done)
+	}()
+
+	<-started
+
+	evicted := make(chan bool, 1)
+	go func() { evicted <- c.EvictBounded() }()
+
+	select {
+	case ok := <-evicted:
+		if ok {
+			t.Error("eviction ran during active insertion")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("eviction waited for insertion")
+	}
+
+	close(resume)
+	<-done
+
+	if c.Size() != 2 || !c.EvictBounded() {
+		t.Fatal("expected a successful retry after the insert")
+	}
+}
+
 func TestEvictionCallbacksCanEvict(t *testing.T) {
 	for _, hook := range []string{"notify", "refDelta"} {
 		t.Run(hook, func(t *testing.T) {

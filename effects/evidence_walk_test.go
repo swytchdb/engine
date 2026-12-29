@@ -28,10 +28,12 @@ func TestBindEvidenceUsesReconstructionBoundary(t *testing.T) {
 		},
 	} {
 		eff.IKey = []byte(logicalAddress(string(eff.GetKey())))
-		if err := e.effectCache.Put(tip, eff); err != nil {
+		if err := e.putFixture(tip, eff); err != nil {
 			t.Fatal(err)
 		}
 	}
+
+	supplyRecords(t, e, Effects{foreign: e.vertex(logicalAddress("descriptor"), foreign).Effect()})
 
 	visited := make(map[Tip]bool)
 

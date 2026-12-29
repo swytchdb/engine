@@ -16,7 +16,7 @@ func subscribeTestPeer(peer *Engine, key string, n *pb.OffsetNotify, history boo
 		return reply, err
 	}
 
-	peer.EffectCache().ServeFrontierInternal(key, fromPbRefs(reply.GetTips()), nil, func(tip Tip, eff *pb.Effect, root bool) bool {
+	peer.ServeFrontierInternal(key, fromPbRefs(reply.GetTips()), nil, func(tip Tip, eff *pb.Effect, root bool) bool {
 		if tip == r(n.GetOrigin()) {
 			return true
 		}
@@ -30,7 +30,7 @@ func subscribeTestPeer(peer *Engine, key string, n *pb.OffsetNotify, history boo
 		} else {
 			var body []byte
 
-			body, err = peer.EffectCache().MarshalEffect(eff)
+			body, err = peer.MarshalEffect(eff)
 			if err == nil {
 				err = receive(tip, BuildOffsetNotify(peer.NodeID(), tip, eff, body, nil).GetEffectData(), root)
 			}

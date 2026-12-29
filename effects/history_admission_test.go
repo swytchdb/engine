@@ -32,7 +32,7 @@ import (
 )
 
 func TestCreationOwnershipReleasesCapacity(t *testing.T) {
-	p := newHistory()
+	p := &Engine{}
 
 	bind := &pb.TransactionalBindEffect{}
 	for i := range 128 {
@@ -43,11 +43,11 @@ func TestCreationOwnershipReleasesCapacity(t *testing.T) {
 	eff := &pb.Effect{IKey: []byte(keytrie.LogicalAddress("")), Kind: &pb.Effect_TxnBind{TxnBind: bind}}
 
 	tip := Tip{1, 1}
-	if err := p.Put(tip, eff); err != nil {
+	if err := p.putFixture(tip, eff); err != nil {
 		t.Fatal(err)
 	}
 
-	if len(p.vertex(tip).projections) != 128 {
+	if p.VertexCount() != 128 {
 		t.Fatal("duplicate key acquired a second projection")
 	}
 
@@ -55,88 +55,14 @@ func TestCreationOwnershipReleasesCapacity(t *testing.T) {
 		p.detach(string(key.GetKey()), tip)
 	}
 
-	var count, capacity int
-	for i := range p.admissionShards {
-		count += len(p.admissionShards[i].entries)
-		capacity += p.admissionShards[i].capacity
+	last := string(bind.GetKeys()[127].GetKey())
+	if p.VertexCount() != 1 || !p.HasProjection(last, tip) {
+		t.Fatal("removing sibling projections dropped the remaining bind")
 	}
 
-	if count != 1 || capacity > 8 {
-		t.Fatalf("one remaining owner retained %d entries and capacity %d", count, capacity)
-	}
+	p.detach(last, tip)
 
-	p.detach(string(bind.GetKeys()[127].GetKey()), tip)
-
-	for i := range p.admissionShards {
-		if s := &p.admissionShards[i]; s.entries != nil || s.capacity != 0 {
-			t.Fatal("released ownership retained shard storage")
-		}
-	}
-
-	if p.EntryCount() != 0 || p.vertexBytes.Load() != 0 {
+	if p.VertexCount() != 0 || p.vertexBytes.Load() != 0 {
 		t.Fatal("released vertex retained storage or accounting")
-	}
-}
-
-func TestDurabilityReingestionWinsConcurrentReclaim(t *testing.T) {
-	p := newHistory()
-
-	for i := range 256 {
-		tip := Tip{71, uint64(i) * 64}
-
-		eff := &pb.Effect{IKey: []byte(keytrie.LogicalAddress("race"))}
-		if err := p.PutSizedCache(tip, eff, 0); err != nil {
-			t.Fatal(err)
-		}
-
-		start := make(chan struct{})
-		done := make(chan error, 2)
-
-		go func() { <-start; p.discardStaged(tip); done <- nil }()
-		go func() { <-start; done <- p.Put(tip, eff) }()
-
-		close(start)
-
-		for range 2 {
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-		}
-
-		_, ok := p.nodes.Load(tip)
-		if !ok || !p.containsProjection(keytrie.LogicalAddress("race"), tip) {
-			t.Fatalf("successful re-ingestion lost to reclaim: %v", tip)
-		}
-	}
-}
-
-func TestDetachedAdmissionKeepsSharedBindUntilLastRelease(t *testing.T) {
-	p := newHistory()
-	tip := Tip{1, 2}
-	a, b := keytrie.LogicalAddress("a"), keytrie.LogicalAddress("b")
-	bind := &pb.TransactionalBindEffect{Keys: []*pb.TransactionalBindEffect_KeyBind{
-		{Key: []byte(a)}, {Key: []byte(b)},
-	}}
-
-	eff := &pb.Effect{Kind: &pb.Effect_TxnBind{TxnBind: bind}}
-	if err := p.Put(tip, eff); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, key := range []string{a, b} {
-		admission, ok := p.DetachAdmission(key, nil)
-		if !ok || admission == nil {
-			t.Fatal("missing admission")
-		}
-
-		if got, ok := p.residentEffect(tip); !ok || got != eff {
-			t.Fatal("detaching lost a pending reference")
-		}
-
-		p.ReleaseAdmission(key, admission)
-
-		if _, ok := p.residentEffect(tip); ok != (key == a) {
-			t.Fatalf("unexpected residency after releasing %q", key)
-		}
 	}
 }

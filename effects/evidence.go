@@ -37,15 +37,28 @@ func snapshotAddress(eff *pb.Effect) string {
 	if key := eff.GetIKey(); len(key) > 0 {
 		return string(key)
 	}
+
 	return logicalAddress(string(eff.GetKey()))
 }
 
 // proofRecords reads explicit ownership edges only. Value ancestry is neither
 // fetched nor interpreted here; the snapshot already owns these vertices.
-func (p *History) proofRecords(eff *pb.Effect) (map[Tip]*pb.Effect, error) {
+func (p *Engine) proofRecords(owner Tip, eff *pb.Effect) (map[Tip]*pb.Effect, error) {
+	if len(eff.GetEvidencePackage()) != 0 {
+		// A response can be evaluated before publication. Its private proof
+		// travels with the snapshot and needs no prior DAG membership.
+		v := newVertex(eff)
+		if err := p.resolveProof(owner, v); err != nil {
+			return nil, err
+		}
+
+		return v.proof, nil
+	}
+
 	records := make(map[Tip]*pb.Effect)
 
 	key := snapshotAddress(eff)
+
 	queue := uniqueEvidence(eff)
 	for len(queue) != 0 {
 		tip := queue[len(queue)-1]
@@ -55,7 +68,7 @@ func (p *History) proofRecords(eff *pb.Effect) (map[Tip]*pb.Effect, error) {
 			continue
 		}
 
-		proof := p.GetEffect(key, tip)
+		proof := Hooks.ApplyGetEffects(p, key, false, tip)[tip]
 		if proof == nil {
 			return nil, fmt.Errorf("snapshot evidence %v: %w", tip, ErrEffectNotFound)
 		}
@@ -145,7 +158,7 @@ func (e *Engine) proofVerdicts(owner Tip, eff *pb.Effect) (verdictMap, error) {
 		return verdicts, nil
 	}
 
-	records, err := e.effectCache.proofRecords(eff)
+	records, err := e.proofRecords(owner, eff)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +185,7 @@ func (e *Engine) proofVerdicts(owner Tip, eff *pb.Effect) (verdictMap, error) {
 		}
 	}
 
-	lost, _, err := e.losersOnKeysAt(keys, func(string) []Tip { return nil }, nil, nil, false, nil, records)
+	lost, _, err := e.losersOnKeysAt(keys, func(string) []Tip { return nil }, nil, nil, false, nil, nil, records)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +250,7 @@ func uniqueEvidence(eff *pb.Effect) []Tip {
 // MarshalEffect preserves proof references on recovered snapshots. New verdicts
 // never generate proof graphs. Each recovered record precedes its owner and
 // shared nested proofs appear once.
-func (p *History) MarshalEffect(eff *pb.Effect) ([]byte, error) {
+func (p *Engine) MarshalEffect(eff *pb.Effect) ([]byte, error) {
 	if eff.GetSnapshot().GetEvidence() == nil || len(eff.GetEvidencePackage()) != 0 {
 		return MarshalEffect(eff)
 	}
@@ -263,7 +276,7 @@ func (p *History) MarshalEffect(eff *pb.Effect) ([]byte, error) {
 			return fmt.Errorf("cyclic snapshot evidence at %v", tip)
 		}
 
-		proof := p.localEffect(key, tip)
+		proof := Hooks.ApplyGetEffects(p, key, true, tip)[tip]
 		if proof == nil {
 			return fmt.Errorf("snapshot evidence %v: %w", tip, ErrEffectNotFound)
 		}
@@ -300,7 +313,7 @@ func (p *History) MarshalEffect(eff *pb.Effect) ([]byte, error) {
 
 // Decode into the owner's private graph. No partially validated package
 // becomes visible to a concurrent importer, even on a failed transfer.
-func (p *History) resolveProof(owner Tip, v *vertex) error {
+func (p *Engine) resolveProof(owner Tip, v *vertex) error {
 	records := make(map[Tip]*pb.Effect)
 
 	for _, record := range v.eff.GetEvidencePackage() {
@@ -342,7 +355,7 @@ func (p *History) resolveProof(owner Tip, v *vertex) error {
 			// Validate the proof against this package or an existing DAG
 			// member. Acquiring history here would re-enter the provider
 			// that is still installing this very package.
-			member = p.seed(id)
+			member = p.seed(snapshotAddress(v.eff), id)
 		}
 
 		if member == nil {

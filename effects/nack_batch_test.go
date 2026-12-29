@@ -172,7 +172,7 @@ func TestDiscoveryNackCannotCrossKeys(t *testing.T) {
 	e, _ := newDiscoveryReader(t, func(n *pb.OffsetNotify) ([]*pb.NackNotify, error) {
 		return []*pb.NackNotify{{Key: []byte(logicalAddress("leaf-a")), Conflicting: n.GetOrigin(), Tips: toPbRefs([]Tip{tip})}}, nil
 	})
-	if err := e.effectCache.Put(tip, residentScalarSet("leaf-a", "a")); err != nil {
+	if err := e.putFixture(tip, residentScalarSet("leaf-a", "a")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -222,8 +222,10 @@ func (b *batchReplyBroadcaster) ReplicateTransaction(body []byte, _ []*pb.Offset
 	return b.reply(n, target)
 }
 
-func (b *batchReplyBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
-	return b.fetch(ref)
+func (b *batchReplyBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
+	data, err := b.fetch(ref)
+
+	return map[Tip][]byte{r(ref): data}, err
 }
 
 func TestFlushTxDefersNackIngestionUntilFanoutCompletes(t *testing.T) {
@@ -355,14 +357,14 @@ func TestNackCandidatesDeduplicateAcrossPeerWrappers(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	bind := closureBind(log, "competitor", 2, []string{"k"}, nil)
-	eff, _ := e.effectCache.residentEffect(bind)
+	eff, _ := e.residentEffect(bind)
 	ptxn := &pendingTxn{txnID: "local", forkChoiceHash: []byte{0}, keys: []pendingTxnKey{{key: logicalAddress("k")}}}
 
 	nacks := make([]*pb.NackNotify, 0, 5)
 
 	for range 4 {
 		wrapper := log.putEffect(&pb.Effect{Key: []byte("k"), Deps: toPbRefs([]Tip{bind}), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}})
-		wrapperEff, _ := e.effectCache.residentEffect(wrapper)
+		wrapperEff, _ := e.residentEffect(wrapper)
 		nacks = append(nacks, &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{nackCandidateDetail(wrapper, wrapperEff)}})
 	}
 
@@ -386,7 +388,7 @@ func TestNackBatchDoesNotTurnMissingPriorityEvidenceIntoAbort(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	bind := closureBind(log, "competitor", 1, []string{"k"}, nil)
-	eff, _ := e.effectCache.residentEffect(bind)
+	eff, _ := e.residentEffect(bind)
 	nack := &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{nackCandidateDetail(bind, eff)}}
 	// Extending the actual advertised hash gives us strictly lower priority.
 	ptxn := &pendingTxn{txnID: "local", forkChoiceHash: append(slices.Clone(nack.GetTipDetails()[0].GetBindForkChoiceHash()), 0), keys: []pendingTxnKey{{key: logicalAddress("k")}}}
@@ -402,7 +404,7 @@ type keyedNackBroadcaster struct {
 	loads []Tip
 }
 
-func (b *keyedNackBroadcaster) FetchFromAnyForKey(key string, ref *pb.EffectRef) ([]byte, error) {
+func (b *keyedNackBroadcaster) FetchAncestryForKey(key string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
 	if key != logicalAddress("k") {
 		b.t.Fatalf("wrong key hint %q", key)
 	}
@@ -412,12 +414,12 @@ func (b *keyedNackBroadcaster) FetchFromAnyForKey(key string, ref *pb.EffectRef)
 	b.loads = append(b.loads, tip)
 	switch tip {
 	case Tip{7, 3}:
-		return wireEffect(frontierEffect(3, 2)), nil
+		return map[Tip][]byte{r(ref): wireEffect(frontierEffect(3, 2))}, nil
 	case Tip{7, 2}:
 		s := frontierEffect(2, 1)
 		s.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
 
-		return wireEffect(s), nil
+		return map[Tip][]byte{r(ref): wireEffect(s)}, nil
 	default:
 		return nil, ErrEffectNotFound
 	}

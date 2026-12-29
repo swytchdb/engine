@@ -48,15 +48,14 @@ func TestGraphBackfillDoesNotAcquireOtherKeys(t *testing.T) {
 				}
 
 				owner := log.putEffect(&pb.Effect{Key: []byte("animals"), NodeId: 1, Hlc: sTs(101), Deps: toPbRefs([]Tip{bind}), Kind: &pb.Effect_Snapshot{Snapshot: snap}})
-				bindEffect, _ := e.effectCache.residentEffect(bind)
+				bindEffect, _ := e.residentEffect(bind)
 				bindWire := wireEffect(bindEffect)
 
 				if !resident {
-					e.effectCache.detach(key, bind)
-					e.effectCache.detach(other, bind)
-					e.reclaimUnreferenced()
+					e.detach(key, bind)
+					e.detach(other, bind)
 
-					if _, ok := e.effectCache.residentEffect(bind); ok {
+					if _, ok := e.residentEffect(bind); ok {
 						t.Fatal("fixture retained bind")
 					}
 				}
@@ -92,7 +91,7 @@ func TestGraphBackfillDoesNotAcquireOtherKeys(t *testing.T) {
 				}
 
 				if tc.adjudicated {
-					if _, ok := e.effectCache.residentEffect(bind); !ok {
+					if _, ok := e.residentEffect(bind); !ok {
 						t.Fatal("recovery did not install the bind")
 					}
 

@@ -79,7 +79,7 @@ func TestSubscriptionNackDoesNotExpandBind(t *testing.T) {
 		for _, discovery := range []bool{false, true} {
 			t.Run(fmt.Sprintf("keys=%d/discovery=%t", width, discovery), func(t *testing.T) {
 				e, key, owner := completedClosureFixture(t, width)
-				snapshot, _ := e.effectCache.residentEffect(owner)
+				snapshot, _ := e.residentEffect(owner)
 				bind := r(snapshot.GetDeps()[0])
 				e.updateIndex(key, nil, bind)
 
@@ -162,12 +162,12 @@ func TestSubscriptionNackReferencesRecoverHistory(t *testing.T) {
 	receiver := newTxnTestEngine(&cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 		loads++
 
-		eff, ok := source.effectCache.residentEffect(tip)
+		eff, ok := source.residentEffect(tip)
 		if !ok {
 			return nil, ErrEffectNotFound
 		}
 
-		data, err := source.effectCache.MarshalEffect(eff)
+		data, err := source.MarshalEffect(eff)
 		if err != nil {
 			return nil, err
 		}

@@ -45,7 +45,9 @@ type Broadcaster interface {
 	// Only a complete transfer can receive a response.
 	ReplicateTransaction(body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error)
 	SubscriptionFetcher
-	FetchFromAnyForKey(key string, ref *pb.EffectRef) ([]byte, error)
+	// FetchAncestryForKey receives the requested effect and any ancestry
+	// streamed with it. An incomplete stream cannot supply a reply.
+	FetchAncestryForKey(key string, ref *pb.EffectRef, acquired ...Tip) (map[Tip][]byte, error)
 	PeerIDs() []pb.NodeID
 	// AllRegionPeersReachable returns true if every same-region peer is
 	// alive and has a verified symmetric path.

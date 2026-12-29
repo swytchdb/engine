@@ -23,12 +23,12 @@ func TestIngestedFrontierResolvesUncachedHistory(t *testing.T) {
 				bc.fetchable = map[Tip][]byte{{7, 2}: wireEffect(frontierEffect(2, 1))}
 				e.broadcaster = bc
 
-				if err := e.effectCache.Put(Tip{7, 1}, residentFrontierEffect(1)); err != nil {
+				if err := e.putFixture(Tip{7, 1}, residentFrontierEffect(1)); err != nil {
 					t.Fatal(err)
 				}
 
 				if cached {
-					if err := e.effectCache.Put(Tip{7, 2}, residentFrontierEffect(2, 1)); err != nil {
+					if err := e.putFixture(Tip{7, 2}, residentFrontierEffect(2, 1)); err != nil {
 						t.Fatal(err)
 					}
 				}

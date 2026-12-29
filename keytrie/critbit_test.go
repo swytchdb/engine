@@ -26,10 +26,8 @@ package keytrie
 import (
 	"fmt"
 	"io"
-	"runtime"
 	"sync"
 	"testing"
-	"time"
 )
 
 // r is a test helper: r(v) creates an EffectRef with nodeID=0 and offset=v.
@@ -292,23 +290,45 @@ func TestCritbitConcurrentFirstFrontierPreservesCAS(t *testing.T) {
 	c := NewCritbit[struct{}]()
 	defer closeTestTrie(t, c)
 
-	// Pause the first writer after linking its leaf, before publishing it
-	// to readers. A second writer still sees an absent key.
-	first := NewTipSet(r(100))
-	leaf := c.allocLeafNode("key", first)
-	c.root.Store(leaf)
-
-	if seen := c.ContainsInternal("key"); seen != nil {
-		t.Fatal("expected the first frontier to be hidden until publication")
+	data := c.EnsureDataInternal("key")
+	if data == nil || c.ContainsInternal("key") != nil {
+		t.Fatal("pending first publication must be invisible")
 	}
 
-	conflict, ok := c.InsertInternal("key", nil, NewTipSet(r(200)))
+	tips := [2]*TipSet{NewTipSet(r(100)), NewTipSet(r(200))}
 
-	leaf.deleted.Store(false)
-	c.addSize("key", 1)
+	var (
+		conflicts [2]*TipSet
+		inserted  [2]bool
+		writers   sync.WaitGroup
+	)
 
-	if ok || conflict != first || c.ContainsInternal("key") != first {
-		t.Fatal("a stale empty frontier overwrote the first writer")
+	start := make(chan struct{})
+
+	for i := range tips {
+		writers.Go(func() {
+			<-start
+
+			conflicts[i], inserted[i] = c.InsertInternal("key", nil, tips[i])
+		})
+	}
+
+	close(start)
+	writers.Wait()
+
+	winner := c.ContainsInternal("key")
+	for i := range tips {
+		if inserted[i] {
+			if winner != tips[i] || conflicts[i] != nil {
+				t.Fatal("first frontier overwritten")
+			}
+		} else if conflicts[i] != winner || winner == nil {
+			t.Fatal("missing CAS conflict with the winner")
+		}
+	}
+
+	if inserted[0] == inserted[1] || c.SizeInternal() != 1 || c.DataInternal("key") != data {
+		t.Fatal("expected one publication on the original payload")
 	}
 }
 
@@ -2239,205 +2259,24 @@ func TestCritbitRemoveTipsBinaryKeys(t *testing.T) {
 	c.RemoveTips("\x80", []EffectRef{r(5)})
 }
 
-// --- Reaper tests ---
-
-func TestReap_EmptyTree(t *testing.T) {
+func TestDeleteReinsertRejectsStaleFrontier(t *testing.T) {
 	c := NewCritbit[struct{}]()
-	if n := c.reap(); n != 0 {
-		t.Fatalf("expected 0 reaped from empty tree, got %d", n)
-	}
-}
+	defer closeTestTrie(t, c)
 
-func TestReap_SingleDeletedRoot(t *testing.T) {
-	c := NewCritbit[struct{}]()
-	c.Insert("a", nil, NewTipSet(r(1)))
-	c.Delete("a", c.Contains("a"))
-	// Delete triggers auto-reap; wait for the goroutine to finish
-	for c.reapRunning.Load() {
-		runtime.Gosched()
-	}
-
-	if c.root.Load() != nil {
-		t.Fatal("root should be nil after auto-reap of single deleted leaf")
-	}
-}
-
-func TestReap_SingleLiveRoot(t *testing.T) {
-	c := NewCritbit[struct{}]()
-	c.Insert("a", nil, NewTipSet(r(1)))
-
-	if n := c.reap(); n != 0 {
-		t.Fatalf("expected 0 reaped from live root, got %d", n)
-	}
-
-	if c.Contains("a") == nil {
-		t.Fatal("live key should still exist")
-	}
-}
-
-func TestReap_UnlinksDeletedLeaf(t *testing.T) {
-	c := NewCritbit[struct{}]()
-	c.Insert("a", nil, NewTipSet(r(1)))
+	first := NewTipSet(r(1))
+	c.Insert("a", nil, first)
 	c.Insert("b", nil, NewTipSet(r(2)))
-	c.Delete("a", c.Contains("a"))
 
-	// Delete may kick off the async reaper (maybeReap), which drains the deleted
-	// leaf in the background and races this synchronous reap(). Either reaper
-	// unlinks "a" — so asserting reap()'s own count is nondeterministic. Drive
-	// reaping to completion (deletedCount back to 0) and assert the durable
-	// invariant instead: "a" gone, "b" survives. Both reapers serialize on
-	// reapMu and unlinkLeaf is idempotent, so this converges regardless of timing.
-	deadline := time.Now().Add(2 * time.Second)
-	for c.deletedCount.Load() > 0 && time.Now().Before(deadline) {
-		c.reap()
+	if !c.Delete("a", first) || c.lookup(LogicalKeyPrefix+"a") != nil {
+		t.Fatal("deleted leaf still linked")
 	}
 
-	if dc := c.deletedCount.Load(); dc != 0 {
-		t.Fatalf("deleted leaf not reaped: deletedCount=%d", dc)
+	next := NewTipSet(r(3))
+	if _, ok := c.Insert("a", first, next); ok {
+		t.Fatal("stale CAS resurrected a deleted key")
 	}
 
-	if c.Contains("b") == nil {
-		t.Fatal("live key 'b' should survive reap")
-	}
-
-	if c.Contains("a") != nil {
-		t.Fatal("deleted key 'a' should not be reachable after reap")
-	}
-}
-
-func TestReap_PreservesAllLiveKeys(t *testing.T) {
-	c := NewCritbit[struct{}]()
-	for i := range 100 {
-		c.Insert(fmt.Sprintf("key-%03d", i), nil, NewTipSet(r(uint64(i))))
-	}
-	// Delete every other key
-	for i := 0; i < 100; i += 2 {
-		key := fmt.Sprintf("key-%03d", i)
-		c.Delete(key, c.Contains(key))
-	}
-
-	for c.reap() > 0 {
-	}
-
-	// Verify all odd keys survive
-	for i := 1; i < 100; i += 2 {
-		key := fmt.Sprintf("key-%03d", i)
-		if c.Contains(key) == nil {
-			t.Errorf("live key %q missing after reap", key)
-		}
-	}
-	// Verify all even keys are gone
-	for i := 0; i < 100; i += 2 {
-		key := fmt.Sprintf("key-%03d", i)
-		if c.Contains(key) != nil {
-			t.Errorf("deleted key %q still reachable after reap", key)
-		}
-	}
-
-	if c.Size() != 50 {
-		t.Errorf("expected size 50, got %d", c.Size())
-	}
-}
-
-func TestReap_MultiplePassesNeeded(t *testing.T) {
-	c := NewCritbit[struct{}]()
-	for i := range 20 {
-		c.Insert(fmt.Sprintf("k%02d", i), nil, NewTipSet(r(uint64(i))))
-	}
-	// Delete all but one — auto-reap fires from DeleteAndSnapshot
-	for i := range 19 {
-		key := fmt.Sprintf("k%02d", i)
-		c.Delete(key, c.Contains(key))
-	}
-
-	// Wait for auto-reap goroutine to finish
-	for c.reapRunning.Load() {
-		runtime.Gosched()
-	}
-
-	if c.Contains("k19") == nil {
-		t.Fatal("sole survivor k19 should still exist")
-	}
-
-	if c.Size() != 1 {
-		t.Errorf("expected size 1, got %d", c.Size())
-	}
-}
-
-func TestReap_ReinsertAfterReap(t *testing.T) {
-	c := NewCritbit[struct{}]()
-	c.Insert("a", nil, NewTipSet(r(1)))
-	c.Insert("b", nil, NewTipSet(r(2)))
-	c.Delete("a", c.Contains("a"))
-
-	for c.reap() > 0 {
-	}
-
-	// Re-insert the deleted key
-	c.Insert("a", nil, NewTipSet(r(10)))
-
-	ts := c.Contains("a")
-	if ts == nil {
-		t.Fatal("re-inserted key should exist")
-	}
-
-	if ts.Tips()[0] != r(10) {
-		t.Fatalf("expected tip r(10), got %v", ts.Tips()[0])
-	}
-}
-
-func TestReap_ConcurrentInsertAndReap(t *testing.T) {
-	c := NewCritbit[struct{}]()
-
-	// Pre-populate
-	for i := range 1000 {
-		c.Insert(fmt.Sprintf("k%04d", i), nil, NewTipSet(r(uint64(i))))
-	}
-
-	var wg sync.WaitGroup
-
-	// Writer goroutine: continuously insert/delete
-	wg.Go(func() {
-		for round := range 200 {
-			key := fmt.Sprintf("k%04d", round%1000)
-			c.Delete(key, c.Contains(key))
-			c.Insert(key, nil, NewTipSet(r(uint64(round+10000))))
-		}
-	})
-
-	// Reaper goroutine: continuously reap
-	wg.Go(func() {
-		for range 200 {
-			c.reap()
-		}
-	})
-
-	// Reader goroutine: continuously read
-	wg.Go(func() {
-		for range 200 {
-			for i := range 100 {
-				c.Contains(fmt.Sprintf("k%04d", i))
-			}
-		}
-	})
-
-	wg.Wait()
-
-	// Wait for any in-flight auto-reap to complete
-	for c.reapRunning.Load() {
-		runtime.Gosched()
-	}
-
-	// Tree should still be valid — no panics, all surviving keys accessible
-	count := int64(0)
-
-	c.Range(func(key string) bool {
-		count++
-
-		return true
-	})
-
-	if count != c.Size() {
-		t.Errorf("Range count %d != Size %d", count, c.Size())
+	if _, ok := c.Insert("a", nil, next); !ok || c.Contains("a") != next || c.Contains("b") == nil {
+		t.Fatal("reinsertion failed or lost the surviving sibling")
 	}
 }

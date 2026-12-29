@@ -37,7 +37,7 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 
 	pms := startConfiguredNNodeCluster(t,
 		[]EffectHandler{NewEngineEffectHandler(source), NewEngineEffectHandler(target)},
-		[]LogReader{NewEngineLogReader(source.EffectCache()), NewEngineLogReader(target.EffectCache())},
+		[]LogReader{NewEngineLogReader(source), NewEngineLogReader(target)},
 		func(i int, pm *PeerManager) {
 			if i == 1 {
 				target.SetBroadcaster(pm)
@@ -89,7 +89,7 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 	// Receipt must acquire both branches even while the bind is invisible.
 	for _, projection := range envelope.GetTxnBind().GetKeys() {
 		ref := projection.GetNewTip()
-		if !target.EffectCache().Contains(effects.Tip{ref.GetNodeId(), ref.GetOffset()}) {
+		if !target.HasProjection(string(projection.GetKey()), effects.Tip{ref.GetNodeId(), ref.GetOffset()}) {
 			t.Fatalf("bind did not acquire %q", projection.GetKey())
 		}
 	}
@@ -101,7 +101,7 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 		t.Fatalf("source graph tips = %v, error = %v", tips, err)
 	}
 
-	verdict := source.EffectCache().GetEffect("", tips[0])
+	verdict := source.GetEffect(address, tips[0])
 	ok := verdict != nil
 
 	snap := verdict.GetSnapshot()
@@ -210,7 +210,7 @@ func TestFetchRecoveredTransactionEffect(t *testing.T) {
 		t.Fatal("missing data tip")
 	}
 
-	want, err := NewEngineLogReader(source.EffectCache()).ReadEffectForKey(address, ref)
+	want, err := NewEngineLogReader(source).ReadEffectForKey(address, ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,9 +227,11 @@ func TestFetchRecoveredTransactionEffect(t *testing.T) {
 		}
 	})
 	pm := startNNodeCluster(t, []EffectHandler{&recordingHandler{}, &recordingHandler{}},
-		[]LogReader{newStaticLogReader(), NewEngineLogReader(peer.EffectCache())})[0]
+		[]LogReader{newStaticLogReader(), NewEngineLogReader(peer)})[0]
+
 	for range 2 {
 		key := address
+
 		got, err := pm.FetchFromAnyForKey(key, ref)
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("fetch %q: got %d bytes, want %d, err=%v", key, len(got), len(want), err)

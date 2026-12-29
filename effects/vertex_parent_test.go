@@ -3,32 +3,32 @@ package effects
 import "testing"
 
 func TestBindExplorationEndsWithResidency(t *testing.T) {
-	p := newHistory()
+	p := &Engine{}
 
 	tip := Tip{7, 1}
-	if err := p.Put(tip, residentCutEffect(tip)); err != nil {
+	if err := p.putFixture(tip, residentCutEffect(tip)); err != nil {
 		t.Fatal(err)
 	}
 
-	v := p.vertex(tip)
+	v := p.vertex(logicalAddress("k"), tip)
 	v.MarkExplored()
 	p.detach(logicalAddress("k"), tip)
 
-	if p.ResidentBytes() != 0 || p.EntryCount() != 0 {
+	if p.vertexBytes.Load() != 0 || p.VertexCount() != 0 {
 		t.Fatal("reclamation retained vertex memory")
 	}
 
-	if err := p.Put(tip, residentCutEffect(tip)); err != nil {
+	if err := p.putFixture(tip, residentCutEffect(tip)); err != nil {
 		t.Fatal(err)
 	}
 
-	if p.vertex(tip).Explored() {
+	if p.vertex(logicalAddress("k"), tip).Explored() {
 		t.Fatal("new residency inherited exploration")
 	}
 }
 
-func (p *History) lookupHits() uint64 {
-	hits, _, _ := p.Stats()
+func (p *Engine) lookupHits() uint64 {
+	hits, _, _ := p.DAGStats()
 
 	return hits
 }

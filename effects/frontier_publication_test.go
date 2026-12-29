@@ -61,7 +61,7 @@ func TestClosurePublicationCrossKeyErrorSurvivesCASRetry(t *testing.T) {
 	defer op.release()
 
 	attempts := 0
-	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+	op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		attempts++
 		if attempts <= 3 {
 			if _, ok := e.index.InsertInternal(key, old, keytrie.NewTipSet(old.Tips()...)); !ok {
@@ -69,7 +69,7 @@ func TestClosurePublicationCrossKeyErrorSurvivesCASRetry(t *testing.T) {
 			}
 		}
 
-		return e.index.InsertInternal(key, old, next)
+		return op.commit(key, leaf, old, next)
 	}
 
 	_, complete, err := op.publish(logicalAddress("k"), []Tip{bind}, false)
@@ -104,14 +104,14 @@ func TestAssociatedPublicationRetriesAgainstConcurrentDescendant(t *testing.T) {
 
 	other := logicalAddress("other")
 	advanced := false
-	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+	op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		if key == other && !advanced {
 			advanced = true
 
 			e.updateIndex(key, old, child)
 		}
 
-		return e.index.InsertInternal(key, old, next)
+		return op.commit(key, leaf, old, next)
 	}
 	frontiers := make(ingestedFrontiers)
 	frontiers.add(logicalAddress("k"), bind)
@@ -145,7 +145,7 @@ func TestHistoricalBindAcrossCompactedGapStaysOffFrontier(t *testing.T) {
 			child.Hlc = sTs(42)
 			child.ForkChoiceHash = ComputeForkChoiceHash(pb.NodeID(child.GetNodeId()), child.GetHlc())
 			putCutEffects(t, e, map[Tip]*pb.Effect{cut: snapshot, arrival: child})
-			e.effectCache.vertex(cut).MarkRoot()
+			e.vertex(logicalAddress("a"), cut).MarkRoot()
 			e.index.Insert("a", nil, keytrie.NewTipSet(cut))
 
 			if path == "nack" {
@@ -225,7 +225,7 @@ func TestClosurePublicationRetryResumesUnresolvedBoundary(t *testing.T) {
 	vertices, edges := countClosureWork(op)
 	attempts := 0
 
-	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+	op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		attempts++
 		if attempts == 1 {
 			putCutEffects(t, e, map[Tip]*pb.Effect{missing: records[missing]})
@@ -235,7 +235,7 @@ func TestClosurePublicationRetryResumesUnresolvedBoundary(t *testing.T) {
 			}
 		}
 
-		return e.index.InsertInternal(key, old, next)
+		return op.commit(key, leaf, old, next)
 	}
 	if _, complete, err := op.publish(logicalAddress("k"), []Tip{incoming}, false); !complete || err != nil {
 		t.Fatalf("available boundary was not resumed: complete=%t err=%v", complete, err)
@@ -285,7 +285,7 @@ func TestClosurePublicationCASRetriesReuseDiscovery(t *testing.T) {
 
 	attempts := 0
 
-	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+	op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		attempts++
 		if attempts <= failures {
 			// Replace the pointer without changing causal history. Force the
@@ -295,7 +295,7 @@ func TestClosurePublicationCASRetriesReuseDiscovery(t *testing.T) {
 			}
 		}
 
-		return e.index.InsertInternal(key, old, next)
+		return op.commit(key, leaf, old, next)
 	}
 	if _, complete, err := op.publish(logicalAddress("k"), []Tip{incoming}, false); err != nil || !complete {
 		t.Fatalf("publication: complete=%t err=%v", complete, err)
@@ -340,7 +340,7 @@ func TestClosurePublicationConcurrentTipExtendsCuts(t *testing.T) {
 			vertices, edges := countClosureWork(op)
 			attempts := 0
 
-			op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+			op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 				attempts++
 				if attempts == 1 {
 					// This local publication consumes the former indexed tip.
@@ -348,7 +348,7 @@ func TestClosurePublicationConcurrentTipExtendsCuts(t *testing.T) {
 					e.updateIndex(key, old, concurrent)
 				}
 
-				return e.index.InsertInternal(key, old, next)
+				return op.commit(key, leaf, old, next)
 			}
 			if _, complete, err := op.publish(logicalAddress("k"), []Tip{incoming}, false); err != nil || !complete {
 				t.Fatalf("publication: complete=%t err=%v", complete, err)

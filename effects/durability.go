@@ -26,6 +26,7 @@ package effects
 import (
 	"context"
 	"errors"
+
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
@@ -45,6 +46,7 @@ func OpenEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
 	e := newEngineBase()
 
 	var err error

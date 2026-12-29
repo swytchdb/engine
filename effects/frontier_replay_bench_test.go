@@ -19,8 +19,14 @@ func BenchmarkFrontierPublication(b *testing.B) {
 
 				var hits, expansions, arrivals, retained int64
 
-				deliver := func(e *Engine, tip Tip) {
+				deliver := func(e *Engine, tip Tip, arrival ...*pb.Effect) {
 					op := newClosureOperation(e)
+					if len(arrival) != 0 {
+						if err := e.putIngested(tip, arrival[0], op.staged); err != nil {
+							b.Fatal(err)
+						}
+					}
+
 					op.observe = func(_ Tip, ref *pb.EffectRef) {
 						if ref == nil {
 							expansions++
@@ -53,11 +59,7 @@ func BenchmarkFrontierPublication(b *testing.B) {
 							deps = []Tip{{7, uint64(parent)}}
 						}
 
-						if err := e.effectCache.PutSizedCache(tip, residentCutEffect(tip, deps...), 0); err != nil {
-							b.Fatal(err)
-						}
-
-						deliver(e, tip)
+						deliver(e, tip, residentCutEffect(tip, deps...))
 					}
 
 					return e
@@ -69,8 +71,8 @@ func BenchmarkFrontierPublication(b *testing.B) {
 					e := build()
 					defer closeTestEngine(b, e)
 
-					before, misses, _ := e.effectCache.Stats()
-					start := e.effectCache.ResidentBytes()
+					before, misses, _ := e.DAGStats()
+					start := e.vertexBytes.Load()
 					// Exclude chain construction from replay measurements.
 					arrivals, expansions = 0, 0
 
@@ -80,16 +82,16 @@ func BenchmarkFrontierPublication(b *testing.B) {
 						deliver(e, Tip{7, 1})
 					}
 
-					after, missed, _ := e.effectCache.Stats()
+					after, missed, _ := e.DAGStats()
 					hits = int64(after - before + missed - misses)
-					retained = e.effectCache.ResidentBytes() - start
+					retained = e.vertexBytes.Load() - start
 				} else {
 					for b.Loop() {
 						e := build()
-						count, missed, _ := e.effectCache.Stats()
+						count, missed, _ := e.DAGStats()
 						hits += int64(count + missed)
 
-						retained += e.effectCache.ResidentBytes()
+						retained += e.vertexBytes.Load()
 						if err := e.Close(); err != nil {
 							b.Fatal(err)
 						}

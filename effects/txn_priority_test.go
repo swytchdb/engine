@@ -211,10 +211,10 @@ type priorityTestBroadcaster struct {
 }
 
 func (b *priorityTestBroadcaster) Broadcast(*pb.OffsetNotify) {}
-func (b *priorityTestBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef) ([]byte, error) {
+func (b *priorityTestBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
 	if e := b.net.engines[pb.NodeID(ref.GetNodeId())]; e != nil {
-		if eff, ok := e.effectCache.residentEffect(r(ref)); ok {
-			data, err := e.effectCache.MarshalEffect(eff)
+		if eff, ok := e.residentEffect(r(ref)); ok {
+			data, err := e.MarshalEffect(eff)
 			if err != nil {
 				return nil, err
 			}
@@ -224,7 +224,7 @@ func (b *priorityTestBroadcaster) FetchFromAnyForKey(_ string, ref *pb.EffectRef
 			copy(wire[4:], eff.GetKey())
 			copy(wire[4+len(eff.GetKey()):], data)
 
-			return wire, nil
+			return map[Tip][]byte{r(ref): wire}, nil
 		}
 	}
 
@@ -304,7 +304,7 @@ func TestPriorityChainCommitsDisjointEnds(t *testing.T) {
 				base[1] = 2
 			}
 
-			if err := e.effectCache.Put(base, residentScalarSet(key, "base")); err != nil {
+			if err := e.putFixture(base, residentScalarSet(key, "base")); err != nil {
 				t.Fatal(err)
 			}
 
@@ -451,14 +451,14 @@ func TestPriorityReconstructionRetainsPerKeyVerdicts(t *testing.T) {
 
 	walks := make(map[string]*bindWalk)
 
-	anchors, verdicts, err := e.bindKeyClosureFrom([]string{"k"}, func(string) ([]Tip, error) {
+	anchors, verdicts, err := e.bindKeyClosureFrom([]string{logicalAddress("k")}, func(string) ([]Tip, error) {
 		return []Tip{loser}, nil
 	}, walks)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	lost, _, choiceErr := e.losersOnKeysAt(anchors, func(string) []Tip { return []Tip{snap} }, verdicts, nil, false, walks, nil)
+	lost, _, choiceErr := e.losersOnKeysAt(anchors, func(string) []Tip { return []Tip{snap} }, verdicts, nil, false, walks, make(vertices), nil)
 	if choiceErr != nil {
 		t.Fatal(choiceErr)
 	}

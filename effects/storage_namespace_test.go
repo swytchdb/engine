@@ -11,6 +11,7 @@ func TestInternalAndLogicalGraphRestart(t *testing.T) {
 	durableSet(t, e, a, "opaque")
 	durableSet(t, e, "active", "current")
 	closeTestEngine(t, e)
+
 	e = durableTestEngine(t, dir)
 	if durableValue(t, e, a) != "opaque" || durableValue(t, e, "active") != "current" {
 		t.Fatal("keys aliased after restart")
