@@ -164,11 +164,11 @@ func waitForBroadcast(t *testing.T, bc *mockBroadcaster) {
 
 func newTestEngine(bc Broadcaster) *Engine {
 	e := &Engine{
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       bc,
-		nodeID:            42,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
+		index:       keytrie.NewCritbit[leafState](),
+		broadcaster: bc,
+		nodeID:      42,
+		clock:       crdt.NewHLC(),
+
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
@@ -185,9 +185,7 @@ func newTestEngine(bc Broadcaster) *Engine {
 // expectations.
 func preSubscribe(e *Engine, keys ...string) {
 	for _, k := range keys {
-		st := &subscriptionState{}
-		st.ready.Store(true)
-		e.subscriptions.Store(logicalAddress(k), st)
+		e.index.Insert(k, nil, keytrie.NewTipSet())
 	}
 }
 
@@ -223,7 +221,7 @@ func TestEmitSingle(t *testing.T) {
 	}
 
 	// index NOT updated yet
-	if tips := e.index.Contains("foo"); tips != nil {
+	if tips := e.index.Contains("foo"); tips.Len() != 0 {
 		t.Fatal("index should not be updated before Flush")
 	}
 
@@ -280,7 +278,7 @@ func TestEmitForkResolution(t *testing.T) {
 	preSubscribe(e, "k")
 
 	// Pre-populate index with 2 tips (simulating fork)
-	e.index.Insert("k", nil, keytrie.NewTipSet(Tip{0, 10}, Tip{0, 20}))
+	e.index.Insert("k", e.index.Contains("k"), keytrie.NewTipSet(Tip{0, 10}, Tip{0, 20}))
 
 	ctx := e.NewContext()
 	if err := ctx.Emit(dataEffect("k")); err != nil {
@@ -533,7 +531,7 @@ func TestAbort(t *testing.T) {
 	}
 
 	// Index unchanged
-	if tips := e.index.Contains("k"); tips != nil {
+	if tips := e.index.Contains("k"); tips.Len() != 0 {
 		t.Fatal("index should not be updated after Abort")
 	}
 }
@@ -628,7 +626,7 @@ func TestCASRetry(t *testing.T) {
 	}
 
 	// Simulate concurrent writer: inject a new tip before Flush
-	e.index.Insert("k", nil, keytrie.NewTipSet(Tip{0, 999}))
+	e.index.Insert("k", e.index.Contains("k"), keytrie.NewTipSet(Tip{0, 999}))
 
 	if err := ctx.Flush(); err != nil {
 		t.Fatal(err)
@@ -737,7 +735,7 @@ func TestIndexInvisibleBeforeFlush(t *testing.T) {
 	}
 
 	// Before flush: index still empty
-	if tips := e.index.Contains("k"); tips != nil {
+	if tips := e.index.Contains("k"); tips.Len() != 0 {
 		t.Fatal("index should not be updated before Flush")
 	}
 
@@ -795,11 +793,11 @@ func newTxnTestEngine(bc Broadcaster) *Engine {
 	}
 
 	e := &Engine{
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       bc,
-		nodeID:            42,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
+		index:       keytrie.NewCritbit[leafState](),
+		broadcaster: bc,
+		nodeID:      42,
+		clock:       crdt.NewHLC(),
+
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}

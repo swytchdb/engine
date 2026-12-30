@@ -182,7 +182,7 @@ func TestDurabilityExplicitDeletionSurvivesRestart(t *testing.T) {
 	}
 
 	e = durableTestEngine(t, dir)
-	if e.index.Contains("evict-me").Len() != 0 {
+	if e.index.Contains("evict-me") != nil {
 		t.Fatal("deleted key recovered")
 	}
 }

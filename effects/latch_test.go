@@ -69,7 +69,6 @@ func TestLatchHistories(t *testing.T) {
 
 					for range 2 {
 						eng := newSnapshotEngine(log)
-						preSubscribe(eng, "value")
 						slices.Reverse(frontier)
 						eng.index.Insert("value", nil, keytrie.NewTipSet(frontier...))
 
@@ -161,7 +160,6 @@ func TestLatchSnapshotBoundary(t *testing.T) {
 func TestLatchInWinningBindAtFork(t *testing.T) {
 	log := newSnapshotLog()
 	eng := newSnapshotEngine(log)
-	preSubscribe(eng, "counter")
 
 	put := func(eff *pb.Effect, hash byte, deps ...Tip) Tip {
 		eff.Key = []byte("counter")

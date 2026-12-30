@@ -32,7 +32,15 @@ type EffectRef = [2]uint64
 // Once created, a TipSet is never modified — all mutations produce a new TipSet (copy-on-write).
 type TipSet struct {
 	tips []EffectRef // deduplicated, immutable once created
+	stub bool
 }
+
+// NewStub keeps a published leaf addressable without retaining its frontier.
+// Each eviction gets a distinct identity so a stale lookup cannot win a CAS
+// after another publication and eviction.
+func NewStub() *TipSet { return &TipSet{stub: true} }
+
+func (ts *TipSet) IsStub() bool { return ts != nil && ts.stub }
 
 // smallTipSetDedup is the size below which NewTipSet deduplicates with a linear
 // scan instead of a map. Tip sets are almost always one or two tips, so the

@@ -96,16 +96,18 @@ func TestClosureIncrementalHistory(t *testing.T) {
 			}
 
 			total := 0
+			arrivals := make(Effects)
+			supplyRecords(t, e, arrivals)
 
 			for i := 1; i <= n; i++ {
 				tip := Tip{7, uint64(i + 1)}
 
-				eff := cutEffect(tip, Tip{7, uint64(i)})
+				eff := residentCutEffect(tip, Tip{7, uint64(i)})
 				if i%8 == 0 {
 					eff.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
 				}
 
-				putCutEffects(t, e, map[Tip]*pb.Effect{tip: eff})
+				arrivals[tip] = eff
 
 				walked, err := publishCountedClosure(t, e, tip)
 				if err != nil {
@@ -132,7 +134,8 @@ func TestClosureBranchMerge(t *testing.T) {
 	defer func() { _ = e.Close() }()
 
 	base, left, right, merge := Tip{7, 1}, Tip{7, 2}, Tip{8, 1}, Tip{8, 2}
-	putCutEffects(t, e, map[Tip]*pb.Effect{base: cutEffect(base), left: cutEffect(left, base), right: cutEffect(right, base), merge: cutEffect(merge, left, right)})
+	preSubscribe(e, "k")
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{base: cutEffect(base), left: cutEffect(left, base), right: cutEffect(right, base), merge: cutEffect(merge, left, right)})
 
 	for _, tip := range []Tip{base, left, right} {
 		if _, err := publishCountedClosure(t, e, tip); err != nil {
@@ -211,7 +214,7 @@ func TestClosureReclaimedDependencyOnNewBranch(t *testing.T) {
 	e.broadcaster = &cutBroadcaster{load: func(Tip) ([]byte, error) { return nil, errors.New("offline") }}
 
 	sibling := Tip{8, 1}
-	putCutEffects(t, e, map[Tip]*pb.Effect{sibling: cutEffect(sibling, base)})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{sibling: cutEffect(sibling, base)})
 
 	_, err := publishCountedClosure(t, e, sibling)
 	if err == nil {
@@ -257,8 +260,9 @@ func TestClosureReclamationDuringPublicationRetry(t *testing.T) {
 
 	base, tip, incoming := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}
 	putCutEffects(t, e, map[Tip]*pb.Effect{
-		base: cutEffect(base), tip: cutEffect(tip, base), incoming: cutEffect(incoming, tip),
+		base: cutEffect(base), tip: cutEffect(tip, base),
 	})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{incoming: cutEffect(incoming, tip)})
 
 	if _, err := publishCountedClosure(t, e, tip); err != nil {
 		t.Fatal(err)
@@ -366,8 +370,9 @@ func TestClosureSuffixFollowsDownwardEdges(t *testing.T) {
 	base, middle, successor, incoming := Tip{7, 1}, Tip{7, 2}, Tip{8, 1}, Tip{9, 1}
 	putCutEffects(t, e, map[Tip]*pb.Effect{
 		base: cutEffect(base), middle: cutEffect(middle, base),
-		successor: cutEffect(successor, middle), incoming: cutEffect(incoming, middle),
+		successor: cutEffect(successor, middle),
 	})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{incoming: cutEffect(incoming, middle)})
 
 	if _, err := publishCountedClosure(t, e, base); err != nil {
 		t.Fatal(err)
@@ -387,6 +392,9 @@ func TestClosureMatchesGraphLeaves(t *testing.T) {
 			defer func() { _ = e.Close() }()
 
 			leaves := make(map[Tip]bool)
+			preSubscribe(e, "k")
+			arrivals := make(Effects)
+			supplyRecords(t, e, arrivals)
 			random := rand.New(rand.NewPCG(seed, seed+1))
 
 			for n := range 128 {
@@ -400,12 +408,12 @@ func TestClosureMatchesGraphLeaves(t *testing.T) {
 					}
 				}
 
-				eff := cutEffect(tip, deps...)
+				eff := residentCutEffect(tip, deps...)
 				if n%7 == 0 {
 					eff.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
 				}
 
-				putCutEffects(t, e, map[Tip]*pb.Effect{tip: eff})
+				arrivals[tip] = eff
 
 				if _, err := publishCountedClosure(t, e, tip); err != nil {
 					t.Fatal(err)

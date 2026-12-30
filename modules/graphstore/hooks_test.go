@@ -9,6 +9,18 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 )
 
+func TestRetainSubscriptionsOnlyOnActiveEngines(t *testing.T) {
+	key := keytrie.LogicalAddress("k")
+	database := effects.NewEngine(effects.EngineConfig{DataDir: t.TempDir()})
+	defer database.Close()
+	cache := effects.NewEngine(effects.EngineConfig{})
+	defer cache.Close()
+
+	if effects.Hooks.ApplyShouldUnsubscribe(database, key) || !effects.Hooks.ApplyShouldUnsubscribe(cache, key) {
+		t.Fatal("Graphstore must only retain interest on the engine it serves")
+	}
+}
+
 func TestStorageHooksWithoutFrontier(t *testing.T) {
 	cfg := effects.EngineConfig{DataDir: t.TempDir()}
 	e := effects.NewEngine(cfg)

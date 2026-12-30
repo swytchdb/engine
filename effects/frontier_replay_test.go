@@ -417,7 +417,7 @@ func TestReplayAfterRestart(t *testing.T) {
 			e := durableTestEngine(t, dir)
 			stopMemoryGovernorForTest(e)
 			durableSet(t, e, "k", "first")
-			first := e.index.Contains("k").Tips()[0]
+			first := publishedTips(t, e, "k").Tips()[0]
 
 			eff := e.GetEffect(logicalAddress("k"), first)
 			if eff == nil {
@@ -432,11 +432,13 @@ func TestReplayAfterRestart(t *testing.T) {
 			notify := BuildOffsetNotify(e.NodeID(), first, eff, body, nil)
 			durableSet(t, e, "k", "middle")
 			durableSet(t, e, "k", "last")
-			last := e.index.Contains("k").Tips()[0]
+			last := publishedTips(t, e, "k").Tips()[0]
 
 			closeTestEngine(t, e)
 			e = durableTestEngine(t, dir)
-			preSubscribe(e, "k")
+			if !e.index.Contains("k").IsStub() || e.VertexCount() != 0 {
+				t.Fatal("restart materialized the stored DAG")
+			}
 
 			var requests atomic.Int32
 

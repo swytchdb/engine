@@ -41,11 +41,13 @@ func TestMemorySubscriptionAndLeafKeys(t *testing.T) {
 	}
 
 	before := e.MemoryStats()
-	e.dropSubscription(logicalAddress(key))
+	if err := e.UnsubscribeBeforeLeave(logicalAddress(key)); err != nil {
+		t.Fatal(err)
+	}
 
 	after := e.MemoryStats()
-	if before.KeyBytes <= after.KeyBytes || after.IndexBytes != before.IndexBytes || e.index.Contains(key) == nil {
-		t.Fatal("dropping the subscription must leave the trie key in place")
+	if after.IndexBytes >= before.IndexBytes || before.MetadataBytes != after.MetadataBytes || e.index.Contains(key) != nil {
+		t.Fatal("subscription did not share the trie's key lifetime")
 	}
 }
 

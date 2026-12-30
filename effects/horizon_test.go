@@ -37,10 +37,10 @@ import (
 
 func newHorizonTestEngine() *Engine {
 	e := &Engine{
-		index:             keytrie.NewCritbit[leafState](),
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
+		index:  keytrie.NewCritbit[leafState](),
+		nodeID: 1,
+		clock:  crdt.NewHLC(),
+
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
@@ -52,10 +52,10 @@ func newHorizonTestEngine() *Engine {
 
 func TestHorizonSet_StandaloneEngineNilHorizon(t *testing.T) {
 	e := &Engine{
-		index:             keytrie.NewCritbit[leafState](),
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
+		index:  keytrie.NewCritbit[leafState](),
+		nodeID: 1,
+		clock:  crdt.NewHLC(),
+
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}

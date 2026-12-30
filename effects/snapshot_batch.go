@@ -76,7 +76,10 @@ func (v *snapshotReadView) capture(key string) ([]Tip, error) {
 			}
 		}
 
-		tips := v.engine.index.ContainsInternal(key)
+		tips, err := v.engine.frontier(key, false)
+		if err != nil {
+			return nil, err
+		}
 		frontier = snapshotFrontier{index: tips, resolved: tips.Tips()}
 		v.frontiers[key] = frontier
 	}

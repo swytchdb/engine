@@ -218,7 +218,7 @@ func (e *Engine) drainEvictBudget(maxKeys int) {
 
 		want := int(min(b, int64(maxKeys), evictBatchSize))
 
-		n := e.index.EvictBatch(want)
+		n := e.index.EvictBatchInternal(want, e.evictResidentData)
 		if n == 0 {
 			return // nothing evictable right now; leave the budget for next time
 		}
@@ -226,4 +226,53 @@ func (e *Engine) drainEvictBudget(maxKeys int) {
 		e.evictBudget.Add(-int64(n))
 		maxKeys -= n
 	}
+}
+
+// Only whole-key eviction relinquishes subscription responsibility.
+func (e *Engine) evictResidentData(key string, ls *leafState) (keep, released bool) {
+	if Hooks.ApplyShouldUnsubscribe(e, key) {
+		return false, false
+	}
+
+	if ls == nil || e.closed.Load() || !ls.dag.mu.TryLock() {
+		return true, false
+	}
+	defer ls.dag.mu.Unlock()
+
+	if ls.dag.writers.Load() != 0 {
+		return true, false
+	}
+	if !e.releaseResidencyLocked(key, ls) {
+		return true, false
+	}
+
+	e.coldEvictions.Add(1)
+	return true, true
+}
+
+// The caller holds dag.mu. Old readers keep their own references. The leaf
+// remains live, so a later read may cache a freshly prepared DAG.
+func (e *Engine) releaseResidencyLocked(key string, ls *leafState) bool {
+	previous := e.index.EvictFrontierInternal(key, ls)
+	if previous == nil {
+		return false
+	}
+	// A batch read can finish preparing a cache entry after an earlier
+	// eviction. Release that entry even if the leaf is already cold.
+	cached := ls.subdag.Swap(nil)
+	if cached != nil {
+		e.cachedDagBytes.Add(-cached.bytes)
+	}
+
+	d := &ls.dag
+	if d.node == nil && len(d.more) == 0 {
+		return previous.Len() != 0 || cached != nil
+	}
+
+	e.unchargeDAGLocked(d)
+	d.dagMembers = dagMembers{}
+	d.bytes, d.capacity, d.snapshots = 0, 0, 0
+	e.evictionEpoch.Add(1)
+
+	return true
 }

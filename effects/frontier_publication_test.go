@@ -144,9 +144,10 @@ func TestHistoricalBindAcrossCompactedGapStaysOffFrontier(t *testing.T) {
 			child.Key = []byte("b")
 			child.Hlc = sTs(42)
 			child.ForkChoiceHash = ComputeForkChoiceHash(pb.NodeID(child.GetNodeId()), child.GetHlc())
-			putCutEffects(t, e, map[Tip]*pb.Effect{cut: snapshot, arrival: child})
+			putCutEffects(t, e, map[Tip]*pb.Effect{cut: snapshot})
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{arrival: child})
 			e.vertex(logicalAddress("a"), cut).MarkRoot()
-			e.index.Insert("a", nil, keytrie.NewTipSet(cut))
+			e.index.Insert("a", e.index.Contains("a"), keytrie.NewTipSet(cut))
 
 			if path == "nack" {
 				if err := e.HandleNack(&pb.NackNotify{Key: []byte(logicalAddress("b")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(arrival)}}}); err != nil {
@@ -205,7 +206,8 @@ func TestClosurePublicationRetryResumesUnresolvedBoundary(t *testing.T) {
 	records := map[Tip]*pb.Effect{
 		base: cutEffect(base), incoming: cutEffect(incoming, missing), missing: cutEffect(missing, base),
 	}
-	putCutEffects(t, e, map[Tip]*pb.Effect{base: records[base], incoming: records[incoming]})
+	putCutEffects(t, e, map[Tip]*pb.Effect{base: records[base]})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{incoming: records[incoming]})
 	e.installTips("k", []Tip{base})
 
 	loads := 0
@@ -273,7 +275,7 @@ func TestClosurePublicationCASRetriesReuseDiscovery(t *testing.T) {
 	records := map[Tip]*pb.Effect{
 		base: cutEffect(base), middle: cutEffect(middle, base), incoming: cutEffect(incoming, middle),
 	}
-	putCutEffects(t, e, records)
+	receiveCutEffects(t, e, records)
 	e.installTips("k", []Tip{base})
 
 	op := newClosureOperation(e)
@@ -331,7 +333,7 @@ func TestClosurePublicationConcurrentTipExtendsCuts(t *testing.T) {
 				base: cutEffect(base), left: cutEffect(left, base), incoming: cutEffect(incoming, left),
 				right: cutEffect(right, rightDep), concurrent: cutEffect(concurrent, right),
 			}
-			putCutEffects(t, e, records)
+			receiveCutEffects(t, e, records)
 			e.installTips("k", []Tip{base})
 
 			op := newClosureOperation(e)
@@ -395,7 +397,7 @@ func (e *Engine) installTips(key string, tips []Tip) {
 		offsets = append(offsets, tips...)
 
 		newTips := keytrie.NewTipSet(offsets...)
-		if _, ok := e.index.InsertInternal(key, current, newTips); ok {
+		if _, ok := e.index.Insert(key, current, newTips); ok {
 			if current.Len() != newTips.Len() || !current.ContainsAll(newTips.Tips()) {
 				e.notifyKeyChanged(key)
 			}

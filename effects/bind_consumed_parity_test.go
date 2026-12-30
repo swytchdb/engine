@@ -66,7 +66,7 @@ func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 		t.Fatalf("Put: %v", err)
 	}
 
-	e.index.Insert(key, nil, keytrie.NewTipSet(base))
+	e.index.Insert(key, e.index.Contains(key), keytrie.NewTipSet(base))
 
 	// The foreign batch holds a private record while the local writer commits.
 	foreignEff := &pb.Effect{

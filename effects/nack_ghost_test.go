@@ -146,7 +146,7 @@ func TestBuildEnrichedNack_SkipsTipsWithoutLocalBytes(t *testing.T) {
 		currentTips = current.Tips()
 	}
 
-	e.index.Insert(key, nil, keytrie.NewTipSet(append(currentTips, tipB)...))
+	e.index.Insert(key, current, keytrie.NewTipSet(append(currentTips, tipB)...))
 
 	// Trigger NACK construction by simulating a remote subscribe
 	// arriving via HandleRemote. The peer's subscribe will route
@@ -176,17 +176,12 @@ func TestBuildEnrichedNack_SkipsTipsWithoutLocalBytes(t *testing.T) {
 
 	// NACK should mention tipA (we have its bytes) but NOT tipB
 	// (ghost — we'd be lying about authority).
-	if len(nack.GetTips()) != 1 {
-		t.Fatalf("expected NACK with exactly 1 tip (the cache-resident one), got %d tips: %v",
-			len(nack.GetTips()), nack.GetTips())
+	if len(nack.GetTips()) != 2 || !refsContain(nack.GetTips(), tipA) || !refsContain(nack.GetTips(), r(notify.GetOrigin())) {
+		t.Fatalf("expected only the data and enrollment, got %v", nack.GetTips())
 	}
 
-	if r(nack.GetTips()[0]) != tipA {
-		t.Fatalf("expected NACK to advertise %v, got %v", tipA, r(nack.GetTips()[0]))
-	}
-
-	if len(nack.GetTipDetails()) != 1 {
-		t.Fatalf("expected 1 TipDetail, got %d", len(nack.GetTipDetails()))
+	if len(nack.GetTipDetails()) != 2 {
+		t.Fatalf("expected 2 TipDetails, got %d", len(nack.GetTipDetails()))
 	}
 }
 
@@ -250,12 +245,12 @@ func TestEnsureSubscribed_InstallsOnlyWalkableTips(t *testing.T) {
 	}
 
 	// Subscription state must be ready (no retryBootstrap goroutine).
-	state, ok := e.subscriptions.Load(logicalAddress(key))
+	state, ok := e.subscription(logicalAddress(key))
 	if !ok {
 		t.Fatal("no subscription state for key after successful bootstrap")
 	}
 
-	if !state.ready.Load() {
+	if state.pending.Load() {
 		t.Fatal("subscription marked incomplete despite partial bootstrap success")
 	}
 }
@@ -321,12 +316,12 @@ func TestEnsureSubscribed_AllTipsUnreachable_RetriesBootstrap(t *testing.T) {
 	}
 
 	// Subscription state is incomplete with retry in flight.
-	state, ok := e.subscriptions.Load(logicalAddress(key))
+	state, ok := e.subscription(logicalAddress(key))
 	if !ok {
 		t.Fatal("no subscription state after failed bootstrap")
 	}
 
-	if state.ready.Load() || state.discovery.Load() == nil {
+	if !state.pending.Load() || state.discovery.Load() == nil {
 		t.Fatal("expected an unfinished subscription with repair in flight")
 	}
 }
@@ -355,8 +350,8 @@ func TestEnsureSubscribed_Partition_FailsCleanly(t *testing.T) {
 		t.Fatalf("expected ErrRegionPartitioned, got %v", err)
 	}
 
-	if _, ok := e.subscriptions.Load(logicalAddress(key)); ok {
-		t.Fatal("subscription state not deleted after partition failure; future calls won't re-bootstrap")
+	if state, ok := e.subscription(logicalAddress(key)); !ok || !state.pending.Load() {
+		t.Fatal("partition dropped the subscription or established coverage")
 	}
 }
 
@@ -384,12 +379,12 @@ func TestEnsureSubscribed_Partition_UnsafeProceeds(t *testing.T) {
 		t.Fatalf("unsafe minority subscribe must not error, got %v", err)
 	}
 
-	state, ok := e.subscriptions.Load(logicalAddress(key))
+	state, ok := e.subscription(logicalAddress(key))
 	if !ok {
 		t.Fatal("subscription state missing after successful unsafe bootstrap")
 	}
 
-	if !state.ready.Load() {
+	if state.pending.Load() {
 		t.Fatal("subscription state not marked ready")
 	}
 }
@@ -423,7 +418,7 @@ func TestEnsureSubscribed_Unsafe_UnreachablePeersDoNotBlock(t *testing.T) {
 		t.Fatalf("unsafe subscribe must not spin the bootstrap retry loop, took %v", elapsed)
 	}
 
-	if state, ok := e.subscriptions.Load(logicalAddress(key)); !ok || !state.ready.Load() {
+	if state, ok := e.subscription(logicalAddress(key)); !ok || state.pending.Load() {
 		t.Fatal("subscription state should be present and complete")
 	}
 }
@@ -448,7 +443,7 @@ func TestRetryBootstrap_ShutdownDrainsRepair(t *testing.T) {
 		t.Fatalf("expected ErrBootstrapIncomplete, got %v", err)
 	}
 
-	state, ok := e.subscriptions.Load(logicalAddress(key))
+	state, ok := e.subscription(logicalAddress(key))
 	if !ok {
 		t.Fatal("no subscription state after incomplete bootstrap")
 	}
@@ -457,11 +452,11 @@ func TestRetryBootstrap_ShutdownDrainsRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if state.ready.Load() || state.discovery.Load() != nil || e.pendingBootstraps.Size() != 0 {
+	if !state.pending.Load() || state.discovery.Load() != nil || e.pendingBootstraps.Size() != 0 {
 		t.Fatal("shutdown left failed subscription ready or repair in flight")
 	}
 
-	if _, ok := e.subscriptions.Load(logicalAddress(key)); ok {
-		t.Fatal("shutdown retained failed subscription")
+	if _, ok := e.subscription(logicalAddress(key)); !ok {
+		t.Fatal("failed acquisition erased the participant's interest")
 	}
 }

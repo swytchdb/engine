@@ -604,7 +604,12 @@ func (c *Context) ObserveInternal(key string) ([]Tip, error) {
 		return nil, err
 	}
 
-	return slices.Clone(c.engine.index.ContainsInternal(key).Tips()), nil
+	frontier, stub, err := c.engine.lookupFrontier(key, false)
+	if stub != nil {
+		// The cold lookup already copied the provider's tips into a private set.
+		return frontier.Tips(), nil
+	}
+	return slices.Clone(frontier.Tips()), err
 }
 
 // Watch saves the current frontier for optimistic locking at EXEC.
@@ -686,7 +691,8 @@ func (c *Context) CheckWatches() bool {
 	}
 
 	for key, observed := range c.watchedKeys {
-		if !tipsEqual(observed, c.engine.index.ContainsInternal(key).Tips()) && c.engine.hasWritesSince(key, observed, c.txnID) {
+		current := c.engine.index.ContainsInternal(key)
+		if (current.IsStub() || !tipsEqual(observed, current.Tips())) && c.engine.hasWritesSince(key, observed, c.txnID) {
 			c.Abort()
 
 			return false
@@ -807,6 +813,17 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 		return subscribeErr
 	}
 
+	// The publication hold spans dependency selection through Flush, even
+	// when the caller supplied a historical observation.
+	var live *keytrie.TipSet
+	if !exists {
+		var err error
+		live, err = c.engine.frontier(key, false)
+		if err != nil {
+			return err
+		}
+	}
+
 	if tracing.Enabled() {
 		_, emitSpan := tracing.Tracer().Start(c.TraceCtx(), "effects.emit",
 			trace.WithAttributes(attribute.String("effect.key", tracing.Key(key))))
@@ -857,7 +874,7 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 				tips = keytrie.NewTipSet(selected...)
 			}
 		} else {
-			tips = c.engine.index.ContainsInternal(key)
+			tips = live
 		}
 
 		consumed := tips

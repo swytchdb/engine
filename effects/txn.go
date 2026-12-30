@@ -150,7 +150,12 @@ func (w *observationCheck) changed() bool {
 	w.abort = nil
 
 	e, key, txnID := w.engine, w.key, w.txnID
-	w.frontier = e.index.ContainsInternal(key)
+	var err error
+	w.frontier, err = e.frontier(key, w.newTip != (Tip{}))
+	if err != nil {
+		w.abort = &TxnAbortError{Reason: "ancestry_unavailable"}
+		return true
+	}
 
 	current := w.frontier.Tips()
 	if len(current) == 0 && len(w.observed) != 0 {
@@ -559,8 +564,14 @@ func (e *Engine) finishPriorityResponse(ref *pb.EffectRef, nacks []*pb.NackNotif
 			nacks = append(nacks, forwarded)
 		}
 
+		// These heads supplement the divergence already captured for the
+		// incoming bind. A miss leaves that NACK and any forwarded evidence
+		// intact for certification, just as a timeout does.
 		for _, pk := range txn.keys {
-			nacks = append(nacks, e.buildEnrichedNack(pk.key, ref, e.index.ContainsInternal(pk.key).Tips()))
+			current, err := e.frontier(pk.key, true)
+			if err == nil {
+				nacks = append(nacks, e.buildEnrichedNack(pk.key, ref, current.Tips()))
+			}
 		}
 	}
 

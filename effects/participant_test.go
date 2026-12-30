@@ -18,7 +18,7 @@ func TestSubscriptionTransferAcrossOffsetRanges(t *testing.T) {
 	id, off := e.NodeID(), e.nextOff.Load()
 	oldClock := e.newTransactionSnapshot().at
 
-	tips := slices.Clone(e.index.ContainsInternal(k).Tips())
+	tips := slices.Clone(publishedTips(t, e, "a\x00b").Tips())
 
 	interest := slices.Collect(e.Subscriptions())
 	if err := e.Close(); err != nil {
@@ -36,7 +36,7 @@ func TestSubscriptionTransferAcrossOffsetRanges(t *testing.T) {
 		t.Fatal("identity or offset range not restored")
 	}
 
-	if _, ok := e.subscriptions.Load(k); !ok {
+	if _, ok := e.subscription(k); !ok {
 		t.Fatal("restored key has no subscription")
 	}
 
@@ -48,7 +48,7 @@ func TestSubscriptionTransferAcrossOffsetRanges(t *testing.T) {
 		t.Fatal(got)
 	}
 
-	if !slices.Equal(tips, e.index.ContainsInternal(k).Tips()) {
+	if !slices.Equal(tips, publishedTips(t, e, "a\x00b").Tips()) {
 		t.Fatal("restart manufactured effects")
 	}
 
@@ -122,7 +122,7 @@ func TestSubscriptionPendingRestart(t *testing.T) {
 		}
 	}
 
-	state, ok := e.subscriptions.Load(k)
+	state, ok := e.subscription(k)
 	if !ok || state.announcement != nil || g.rounds.Load() != 1 || before != e.nextOff.Load() {
 		t.Fatalf("discovery incomplete or duplicated: subscribed=%v rounds=%d", ok, g.rounds.Load())
 	}

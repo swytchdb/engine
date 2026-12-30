@@ -450,7 +450,6 @@ func TestNackForkStopsAtCommonState(t *testing.T) {
 						detail := nackCandidateDetail(peer, eff)
 						bc := &frontierBroadcaster{fetched: make(map[Tip]bool)}
 						e.broadcaster = bc
-						preSubscribe(e, "k")
 						e.index.InsertInternal(key, nil, keytrie.NewTipSet(ours))
 						groups := []keyNacks{{key: key, details: []*pb.NackTipDetail{detail}}}
 

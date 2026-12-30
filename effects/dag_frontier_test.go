@@ -161,7 +161,6 @@ func TestReconstructionPreservesIndexedFrontier(t *testing.T) {
 		t.Run(fmt.Sprintf("committed=%t", committed), func(t *testing.T) {
 			log := newSnapshotLog()
 			e := newSnapshotEngine(log)
-			preSubscribe(e, "k")
 
 			root := log.putEffect(&pb.Effect{
 				Key: []byte("k"), Hlc: sTs(1), NodeId: 1,

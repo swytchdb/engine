@@ -212,6 +212,13 @@ func (c *Critbit[T]) EvictBounded() bool {
 // cold leaves, then ghosts, then a protected leaf. Maintenance yields to
 // active mutations and may reclaim fewer than want.
 func (c *Critbit[T]) EvictBatch(want int) int {
+	return c.EvictBatchInternal(want, nil)
+}
+
+// EvictBatchInternal lets the owner release data while retaining a sampled
+// key. The callback runs before taking the mutation lock. A retained key only
+// counts toward the budget when the owner actually released data.
+func (c *Critbit[T]) EvictBatchInternal(want int, release func(key string, data *T) (keep, released bool)) int {
 	if c.closed.Load() || want <= 0 || !c.evictMu.TryLock() {
 		return 0
 	}
@@ -227,21 +234,17 @@ func (c *Critbit[T]) EvictBatch(want int) int {
 		candidates = make([]evictionCandidate[T], window)
 	}
 
-	oldest := evictionCandidate[T]{access: math.MaxUint64}
 	sample := evictionSample[T]{
 		candidates: candidates, ghostStart: len(candidates),
-		oldest:    &oldest,
 		threshold: c.evictK.Load(), epoch: c.decayEpoch(),
 	}
 
 	c.sweepLeaves(window, sample.consider)
 	cold, ghosts := candidates[:sample.coldEnd], candidates[sample.ghostStart:]
 
-	// Keep the want oldest cold candidates (LRU); recent writes have higher
-	// lastAccess and are left alone.
+	// Try the oldest first. An already empty leaf consumes no budget.
 	if len(cold) > want {
 		slices.SortFunc(cold, oldestCandidateFirst[T])
-		cold = cold[:want]
 	}
 	// Oldest-first, so the trim below and the reclaim fallback always take the
 	// least-recent ghost.
@@ -250,23 +253,31 @@ func (c *Critbit[T]) EvictBatch(want int) int {
 	var notifications [minSweep / 2]evictedLeaf[T]
 
 	victims := notifications[:0]
-	if len(cold) > cap(victims) {
-		victims = make([]evictedLeaf[T], 0, len(cold))
+	if n := min(len(cold), want); n > cap(victims) {
+		victims = make([]evictedLeaf[T], 0, n)
 	}
 
-	// Only the transition from live to ghost or absent excludes writers.
-	// Sampling and sorting operate on ordinary references without that lock.
-	for _, cd := range cold {
-		if !c.mutationMu.TryLock() {
-			continue
+	evict := func(leaf *critNode[T], protected bool) bool {
+		if release != nil {
+			if keep, released := release(leaf.key, leaf.data.Load()); keep {
+				return released
+			}
 		}
-		leaf := cd.leaf
+
+		if !c.mutationMu.TryLock() {
+			return false
+		}
+		defer c.mutationMu.Unlock()
 
 		victim, ok := c.detachEvictedLeaf(leaf)
 		if !ok {
-			c.mutationMu.Unlock()
+			return false
+		}
+		victims = append(victims, victim)
 
-			continue
+		if protected {
+			c.unlinkLeaf(leaf)
+			return true
 		}
 
 		// Make room before ghosting the victim. Newly evicted leaves are not
@@ -281,34 +292,43 @@ func (c *Critbit[T]) EvictBatch(want int) int {
 		} else {
 			c.unlinkLeaf(leaf)
 		}
-		c.mutationMu.Unlock()
-		c.advanceDecay()
 
-		victims = append(victims, victim)
+		return true
 	}
 
-	// Fallback when the window held no cold leaf: reclaim the oldest ghost ahead
-	// of evicting a hot key; only with neither do we take the LRU protected leaf.
-	reclaimedGhost := false
-
-	if len(victims) > 0 {
-		c.evictedUnprot.Add(uint64(len(victims)))
-	} else if c.mutationMu.TryLock() {
-		if c.reclaimOldestGhost(&sample) {
-			reclaimedGhost = true
-
-			c.evictedUnprot.Add(1)
+	n := 0
+	for _, cd := range cold {
+		if evict(cd.leaf, false) {
 			c.advanceDecay()
-		} else if leaf := oldest.leaf; leaf != nil && len(cold) == 0 {
-			if victim, ok := c.detachEvictedLeaf(leaf); ok {
-				victims = append(victims, victim)
-
-				c.unlinkLeaf(leaf)
-				c.evictedProt.Add(1)
-				c.advanceDecay()
+			n++
+			if n == want {
+				break
 			}
 		}
+	}
+
+	// Reclaim an old ghost before falling back to one protected leaf.
+	if n == 0 && len(ghosts) > 0 && c.mutationMu.TryLock() {
+		if c.reclaimOldestGhost(&sample) {
+			n++
+			c.advanceDecay()
+		}
 		c.mutationMu.Unlock()
+	}
+
+	if n > 0 {
+		c.evictedUnprot.Add(uint64(n))
+	} else {
+		protected := candidates[sample.coldEnd:sample.liveEnd]
+		slices.SortFunc(protected, oldestCandidateFirst[T])
+		for _, cd := range protected {
+			if evict(cd.leaf, true) {
+				n++
+				c.evictedProt.Add(1)
+				c.advanceDecay()
+				break
+			}
+		}
 	}
 
 	c.maybeAdaptK()
@@ -323,11 +343,7 @@ func (c *Critbit[T]) EvictBatch(want int) int {
 		}
 	}
 
-	if reclaimedGhost {
-		return 1
-	}
-
-	return len(victims)
+	return n
 }
 
 // evictedLeaf retains the values needed for notification after unlocking.

@@ -23,9 +23,6 @@ func init() { Register() }
 type provider struct {
 	store     *Store
 	namespace string
-	replayKey string
-	replay    map[ID][]byte
-	frontiers *xsync.Map[string, []ID]
 }
 
 // Existing graph directories can carry a frozen physical namespace.
@@ -51,7 +48,7 @@ func openProvider(dir string) (*provider, error) {
 		}
 	}
 
-	p := &provider{frontiers: xsync.NewMap[string, []ID]()}
+	p := &provider{}
 
 	data, err := os.ReadFile(filepath.Join(path, "namespace"))
 	if err == nil {
@@ -72,10 +69,6 @@ func openProvider(dir string) (*provider, error) {
 }
 
 func (p *provider) start(e *effects.Engine) error {
-	// Inventory contains published frontiers only. Decode records on demand
-	// through GetEffects, sharing one physical package read during each replay.
-	defer func() { p.replayKey, p.replay = "", nil }()
-
 	return p.store.Inventory(context.Background(), func(address string, tips []ID) error {
 		if len(tips) == 0 {
 			return nil
@@ -98,9 +91,8 @@ func (p *provider) start(e *effects.Engine) error {
 			return fmt.Errorf("graphstore: invalid address %q", key)
 		}
 
-		p.replayKey, p.replay = key, nil
-
-		return e.InstallFrontierInternal(key, tips...)
+		e.InstallStubInternal(key)
+		return nil
 	})
 }
 
@@ -130,6 +122,26 @@ func Register() {
 
 		return p.start(e)
 	})
+	effects.Hooks.ShouldUnsubscribe.Add(5, func(e *effects.Engine, _ string, current bool) bool {
+		_, enabled := active.Load(e)
+
+		return current && !enabled
+	})
+	effects.Hooks.GetFrontier.Add(5, func(e *effects.Engine, key string, _ bool, current []ID) []ID {
+		p, ok := active.Load(e)
+		if !ok || current != nil {
+			return current
+		}
+		tips, err := p.store.Frontier(p.address(key))
+		if err != nil {
+			slog.Error("graphstore frontier read", "key", key, "error", err)
+			return current
+		}
+		if len(tips) == 0 {
+			return current
+		}
+		return tips
+	})
 	effects.Hooks.GetEffects.Add(5, func(e *effects.Engine, key string, _ bool, current effects.Effects, tips ...ID) effects.Effects {
 		p, ok := active.Load(e)
 		if !ok {
@@ -137,18 +149,14 @@ func Register() {
 		}
 
 		var data map[ID][]byte
-		if key == p.replayKey {
-			data = p.replay
-		} else if !slices.ContainsFunc(tips, func(t ID) bool { return current[t] == nil }) {
+		if !slices.ContainsFunc(tips, func(t ID) bool { return current[t] == nil }) {
 			return current
 		}
 
 		address := p.address(key)
 		pending := p.store.pendingRecords(address)
 		for _, t := range tips {
-			// Replay reads the local package once even for shared tips
-			// already supplied by the DAG, so they are not appended twice.
-			if current[t] != nil && key != p.replayKey {
+			if current[t] != nil {
 				continue
 			}
 
@@ -166,9 +174,6 @@ func Register() {
 					data[r.ID] = r.Data
 				}
 
-				if key == p.replayKey {
-					p.replay = data
-				}
 			}
 
 			if raw == nil {
@@ -198,12 +203,6 @@ func Register() {
 
 		batch := make([]Record, 0, len(records))
 		for _, r := range records {
-			// A replay can include contributions from other providers.
-			// Skip only records already present in this package.
-			if key == p.replayKey && p.replay[r.Tip] != nil {
-				continue
-			}
-
 			data, err := effects.MarshalEffect(r.Effect)
 			if err != nil {
 				slog.Error("graphstore encode", "key", key, "tip", r.Tip, "error", err)
@@ -224,9 +223,19 @@ func Register() {
 	})
 	// Retain the immutable history of a key until deletion. A physical
 	// hole alone cannot tell a recovering reader which boundary was valid.
-	effects.Hooks.OnStorageFrontier.Add(5, func(e *effects.Engine, key string, deleted bool, tips ...ID) {
-		if p, ok := active.Load(e); ok && key != p.replayKey {
-			p.frontiers.Store(p.address(key), tips)
+	effects.Hooks.PublishFrontier.Add(5, func(e *effects.Engine, key string, deleted bool, tips ...ID) {
+		p, ok := active.Load(e)
+		if !ok {
+			return
+		}
+		var err error
+		if deleted {
+			_, err = p.store.Delete(p.address(key))
+		} else {
+			_, err = p.store.Publish(p.address(key), tips)
+		}
+		if err != nil {
+			slog.Error("graphstore frontier", "key", key, "error", err)
 		}
 	})
 	effects.Hooks.Drain.Add(20, func(e *effects.Engine) {
@@ -234,21 +243,6 @@ func Register() {
 		if !ok {
 			return
 		}
-
-		p.frontiers.Range(func(key string, tips []ID) bool {
-			var err error
-			if len(tips) > 0 {
-				_, err = p.store.Publish(key, tips)
-			} else {
-				_, err = p.store.Delete(key)
-			}
-
-			if err != nil {
-				slog.Error("graphstore frontier", "key", key, "error", err)
-			}
-
-			return true
-		})
 
 		if err := p.store.Close(); err != nil {
 			slog.Error("graphstore drain", "error", err)

@@ -176,7 +176,7 @@ func TestTransactionBatchIncompleteDoesNotPublish(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if e.index.Contains("batch:0") != nil || e.index.Contains("batch:1") != nil {
+			if e.index.Contains("batch:0").Len() != 0 || e.index.Contains("batch:1").Len() != 0 {
 				t.Fatal("partial transfer published a frontier")
 			}
 
@@ -204,8 +204,6 @@ func TestBindNACKDoesNotEchoIncomingBind(t *testing.T) {
 
 		for i := range count {
 			key := fmt.Sprintf("batch:%d", i)
-			preSubscribe(e, key)
-
 			tip := Tip{88, uint64(i + 1)}
 
 			eff := &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key), NodeId: 88, Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 88}}}

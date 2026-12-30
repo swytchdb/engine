@@ -48,9 +48,7 @@ import (
 
 // isServed reports local subscription membership.
 func (e *Engine) isServed(key []byte) bool {
-	_, sub := e.subscriptions.Load(string(key))
-
-	return sub
+	return e.index.ContainsInternal(string(key)) != nil
 }
 
 // A transfer and any closure work it starts share these ordinary references.
@@ -121,9 +119,7 @@ type Engine struct {
 	historyMu       sync.Mutex
 	historyOverlays *historyOverlay
 
-	// Local subscriptions and their bootstrap state.
-	subscriptions *xsync.Map[string, *subscriptionState]
-	rttProvider   PeerRTTProvider
+	rttProvider PeerRTTProvider
 
 	// Transaction state
 	pendingTxns *xsync.Map[keytrie.EffectRef, *pendingTxn]
@@ -158,13 +154,12 @@ type Engine struct {
 
 	// memTarget is the resolved byte budget for resident engine data
 	// (0 = unbounded). Exposed via MemoryTarget for heartbeat telemetry.
-	memTarget            int64
-	cacheTarget          int64
-	goMemoryLimit        int64
-	cachedDagBytes       atomic.Int64
-	subscriberBytes      atomic.Int64
-	memWake              chan struct{}
-	subscriptionKeyBytes atomic.Int64
+	memTarget       int64
+	cacheTarget     int64
+	goMemoryLimit   int64
+	cachedDagBytes  atomic.Int64
+	subscriberBytes atomic.Int64
+	memWake         chan struct{}
 
 	// compressValues makes Emit store data values zstd-compressed inside the
 	// effect (--compress). Write-side only: reading inflates unconditionally,
@@ -220,8 +215,8 @@ type subscriptionState struct {
 	discovery    atomic.Pointer[bootstrapCollector]
 	covered      atomic.Uint64 // peer returns covered by checked acquisition
 	hasHistory   bool          // a holder was installed before a later discovery failure
-	ownedKey     bool
-	ready        atomic.Bool // successful enrollment; active callers wait on discovery
+	retry        bool          // a failed attempt must be retried even for an ordinary read
+	pending      atomic.Bool   // incomplete coverage, independent of subscription
 }
 
 // NewTestEngine creates a minimal Engine for use in tests outside this package.
@@ -294,7 +289,6 @@ func newEngineBase() *Engine {
 		index:             keytrie.NewCritbit[leafState](),
 		nodeID:            pb.NewNodeID(),
 		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
 		pendingTxns:       xsync.NewMap[keytrie.EffectRef, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
@@ -306,8 +300,8 @@ func newEngineBase() *Engine {
 func (e *Engine) announceFrontier(key string, frontier *keytrie.TipSet) {
 	// The index releases its lock before notifying observers. If a
 	// newer publication overtook this one, finish with the current frontier.
-	for {
-		Hooks.OnStorageFrontier.Run(func(cb func(*Engine, string, bool, ...Tip)) {
+	for !frontier.IsStub() {
+		Hooks.PublishFrontier.Run(func(cb FrontierAction) {
 			cb(e, key, frontier == nil, frontier.Tips()...)
 		})
 
@@ -590,41 +584,112 @@ func (e *Engine) InstallCloudTipsInternal(key string, tips []Tip, sidecar []Clou
 	return nil
 }
 
-// InstallFrontierInternal submits previously published tips for ordinary
-// closure. Only this canonical projection is offered for publication.
-// Subscription responsibility is established separately.
-func (e *Engine) InstallFrontierInternal(key string, tips ...Tip) error {
-	op := newClosureOperation(e)
-	defer op.release()
-	// The supplied records must exist. Previously published evidence can
-	// have unresolved ancestry (for example a verdict about an unserved
-	// projection). Receipt does not promise a complete subscription.
-	records := Hooks.ApplyGetEffects(e, key, false, tips...)
+// InstallStubInternal restores an enumerable subscription from a published
+// inventory entry. Its first user will acquire the actual frontier.
+func (e *Engine) InstallStubInternal(key string) {
+	if _, ok := e.index.InsertInternal(key, nil, keytrie.NewStub()); ok {
+		e.ownFilterAdd(key)
+	}
+}
+
+// lookupFrontier discovers the published identities without acquiring effects.
+// For a cold key, stub identifies the exact publication we looked up. A
+// concurrent change invalidates the answer, including a provider miss.
+func (e *Engine) lookupFrontier(key string, localOnly bool) (ids, stub *keytrie.TipSet, err error) {
+	for {
+		current := e.index.ContainsInternal(key)
+		if !current.IsStub() {
+			return current, nil, nil
+		}
+		tips := Hooks.ApplyGetFrontier(e, key, localOnly)
+		if e.index.ContainsInternal(key) != current {
+			continue
+		}
+		if len(tips) == 0 {
+			return nil, nil, fmt.Errorf("frontier %q: %w", key, ErrEffectNotFound)
+		}
+		return keytrie.NewTipSet(tips...), current, nil
+	}
+}
+
+// frontier materializes the published tips for operations that need a DAG.
+// Failed acquisition leaves the subscription intact for retry.
+func (e *Engine) frontier(key string, localOnly bool) (*keytrie.TipSet, error) {
+	for {
+		next, stub, err := e.lookupFrontier(key, localOnly)
+		if err != nil || stub == nil {
+			return next, err
+		}
+		projection, err := e.acquireFrontier(key, localOnly, next.Tips())
+		if err != nil {
+			if e.index.ContainsInternal(key) != stub {
+				continue
+			}
+			return nil, err
+		}
+		ls := e.index.DataInternal(key)
+		if ls == nil {
+			ls, _ = e.index.LoadOrStoreDataInternal(key, &leafState{})
+		}
+		if ls == nil {
+			continue
+		}
+		d := &ls.dag
+		d.mu.Lock()
+		_, ok := e.index.InsertInternal(key, stub, next)
+		if ok {
+			for tip, v := range projection {
+				d.attachLocked(e, tip, v)
+			}
+		}
+		d.mu.Unlock()
+		if ok {
+			return next, nil
+		}
+		if e.index.Closed() {
+			return nil, ErrClosed
+		}
+	}
+}
+
+// A provider may return ancestry alongside the requested tips. Retain the
+// reachable part of that response in one pass. Ordinary closure still owns
+// discovery of any further dependencies.
+func (e *Engine) acquireFrontier(key string, localOnly bool, tips []Tip) (vertices, error) {
+	records := Hooks.ApplyGetEffects(e, key, localOnly, tips...)
 	for _, tip := range tips {
+		if records[tip] == nil {
+			return nil, fmt.Errorf("frontier %q %v: %w", key, tip, ErrEffectNotFound)
+		}
+	}
+
+	projection := make(vertices, len(tips))
+	tips = tips[:len(tips):len(tips)] // keep the published tip set immutable
+	for len(tips) > 0 {
+		tip := tips[0]
+		tips = tips[1:]
+		if projection[tip] != nil {
+			continue
+		}
 		eff := records[tip]
-		if eff == nil {
-			return fmt.Errorf("frontier %q %v: %w", key, tip, ErrEffectNotFound)
-		}
-
 		if !effectHasAddress(eff, key) {
-			return fmt.Errorf("frontier %q: invalid projection %v", key, tip)
+			return nil, fmt.Errorf("frontier %q: invalid projection %v", key, tip)
+		}
+		v, err := e.makeVertex(tip, eff)
+		if err != nil {
+			return nil, err
+		}
+		projection[tip] = v
+		if len(projection) == len(records) {
+			break
+		}
+		for ref := range keyDeps(key, eff) {
+			if dep := r(ref); records[dep] != nil && projection[dep] == nil {
+				tips = append(tips, dep)
+			}
 		}
 	}
-
-	if err := e.retainBatch(key, records, op.staged); err != nil {
-		return err
-	}
-
-	op.projectionKey = key
-
-	_, _, err := op.publish(key, tips, false)
-	if err != nil && !errors.Is(err, ErrEffectNotFound) {
-		return err
-	}
-
-	e.ownFilterAdd(key)
-
-	return nil
+	return projection, nil
 }
 
 func (op *closureOperation) installFrontier(key string, tips []Tip) error {
@@ -646,6 +711,10 @@ func (op *closureOperation) installFrontier(key string, tips []Tip) error {
 // mintVerdict publishes the verdict locally before notifying peers.
 func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Effect, support []EffectRecord) (Tip, error) {
 	leaf := e.beginPublication(key)
+	if _, err := e.frontier(key, false); err != nil {
+		e.endPublication(key, leaf)
+		return Tip{}, err
+	}
 
 	data, err := MarshalEffect(eff)
 	if err != nil {
@@ -850,7 +919,9 @@ func (e *Engine) publishVerdict(key string, verdicts map[string]pb.Verdict, outs
 	var frontier snapshotFrontier
 	if view != nil {
 		frontier = view.frontiers[key]
-	} else if set := e.index.ContainsInternal(key); set != nil {
+	} else if set, err := e.frontier(key, false); err != nil {
+		return err
+	} else if set != nil {
 		frontier = snapshotFrontier{index: set, resolved: set.Tips()}
 	}
 
@@ -997,7 +1068,11 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 	// itself so each holder's response is attributable even for an empty key.
 	if sub := eff.GetSubscription(); sub != nil && sub.GetDiscovery() {
 		key := immutableKeyString(eff.GetIKey())
-		tips := e.index.ContainsInternal(key).Tips()
+		frontier, err := e.frontier(key, true)
+		if err != nil {
+			return nil, err
+		}
+		tips := frontier.Tips()
 
 		nack := e.buildSubscriptionNack(key, notify.GetOrigin(), tips)
 		if len(nack.GetTips()) != len(tips) {
@@ -1062,9 +1137,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 		}
 	}
 
-	// Authority gate: accept the effect only if we already track the
-	// key locally — either subscribed to it, or the index already has
-	// tips (a previous local write installed them).
+	// A published leaf, including a cold one, is our local subscription.
 	//
 	// SubscriptionEffects are exempt and respond with an empty ACK so
 	// ensureSubscribed isn't deadlocked when nobody yet has authority
@@ -1075,15 +1148,15 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 	// the bind when authority holds for any key in bind.Keys (not just
 	// eff.Key, the canonical first key).
 	key := immutableKeyString(eff.GetIKey())
-	_, subscribed := e.subscriptions.Load(key)
+	subscribed := e.isServed(eff.GetIKey())
 	{
-		authoritative := subscribed || e.index.ContainsInternal(key) != nil
+		authoritative := subscribed
 
 		if !authoritative {
 			if bind := eff.GetTxnBind(); bind != nil {
 				for _, kb := range bind.GetKeys() {
 					kbKey := bindKeyString(kb)
-					if _, sub := e.subscriptions.Load(kbKey); sub || e.index.ContainsInternal(kbKey) != nil {
+					if e.index.ContainsInternal(kbKey) != nil {
 						authoritative = true
 
 						break
@@ -1127,6 +1200,9 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 	if membership {
 		leaf = e.beginPublication(key)
 		defer e.endPublication(key, leaf)
+		if _, err := e.frontier(key, true); err != nil {
+			return nil, err
+		}
 	}
 
 	if staged == nil {
@@ -1171,7 +1247,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 
 		for _, kb := range bind.GetKeys() {
 			kbKey := bindKeyString(kb)
-			if _, ok := e.subscriptions.Load(kbKey); ok {
+			if e.index.ContainsInternal(kbKey) != nil {
 				frontiers.add(kbKey, r(notify.GetOrigin()))
 			}
 		}
@@ -1223,12 +1299,21 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 	// bind published first is visible here. A later publisher must validate
 	// against the installed frontier, even if it began before this receipt.
 	if bind := eff.GetTxnBind(); bind != nil {
+	recheck:
 		lock := e.takeNodeLock()
 
 		for _, kb := range bind.GetKeys() {
 			kbKey := bindKeyString(kb)
 
 			kbTips := e.index.ContainsInternal(kbKey)
+			if kbTips.IsStub() {
+				lock.release()
+				if _, err := e.frontier(kbKey, true); err != nil {
+					return nil, err
+				}
+				nacks = nil
+				goto recheck
+			}
 			if kbTips == nil {
 				continue
 			}
@@ -1288,7 +1373,11 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 			}
 		}
 
-		subscriptionTips := e.index.ContainsInternal(key).Tips()
+		frontier, err := e.frontier(key, true)
+		if err != nil {
+			return nil, err
+		}
+		subscriptionTips := frontier.Tips()
 
 		nack := e.buildSubscriptionNack(key, notify.GetOrigin(), subscriptionTips)
 		if handoffKey != "" && len(nack.GetTips()) != len(subscriptionTips) {
@@ -1362,7 +1451,7 @@ func (e *Engine) receiveFrontiers(frontiers ingestedFrontiers) (verdictMap, erro
 	defer op.release()
 
 	for key, tips := range frontiers {
-		_, subscribed := e.subscriptions.Load(key)
+		subscribed := e.index.ContainsInternal(key) != nil
 		roots := slices.Collect(maps.Keys(tips))
 
 		batch := Hooks.ApplyGetEffects(e, key, false, roots...)
@@ -1406,7 +1495,7 @@ func (e *Engine) receiveFrontiers(frontiers ingestedFrontiers) (verdictMap, erro
 	}
 
 	if len(frontiers) > 0 {
-		op.publishBatch(frontiers, verdicts)
+		err = errors.Join(err, op.publishBatch(frontiers, verdicts))
 	}
 
 	return verdicts, err
@@ -1585,7 +1674,6 @@ func (e *Engine) detachEvictedKey(key string, ls *leafState) bool {
 		return false
 	}
 
-	e.dropSubscription(key)
 	e.evictionEpoch.Add(1)
 
 	return true
@@ -1631,7 +1719,14 @@ func (e *Engine) broadcastUnsubscribe(key string) {
 // The caller must stop using the key and leave the cluster immediately after.
 // The resident graph is discarded with the runtime.
 func (e *Engine) UnsubscribeBeforeLeave(key string) error {
-	e.dropSubscription(key)
+	for tips := e.index.ContainsInternal(key); tips != nil; tips = e.index.ContainsInternal(key) {
+		ls := e.index.DataInternal(key)
+		if e.index.DetachInternal(key, tips) {
+			e.releaseLeafState(key, ls)
+			e.evictionEpoch.Add(1)
+			break
+		}
+	}
 
 	return e.announceUnsubscribe(key, true)
 }

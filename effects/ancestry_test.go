@@ -61,7 +61,14 @@ func TestPeerAcquisitionStagesStreamedParents(t *testing.T) {
 
 	source.index.SetEvictHooksInternal(evictableLeaf, source.onLeafEvicted, nil)
 
-	if err := dest.InstallFrontierInternal(key, child); err != nil {
+	Hooks.GetFrontier.Add(1, func(e *Engine, k string, local bool, current []Tip) []Tip {
+		if e == dest && k == key && !local {
+			return []Tip{child}
+		}
+		return current
+	})
+	dest.InstallStubInternal(key)
+	if _, err := dest.frontier(key, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -76,9 +83,16 @@ func TestPeerAcquisitionStagesStreamedParents(t *testing.T) {
 }
 
 func TestAncestryStreamKeepsDAGAcrossEviction(t *testing.T) {
+	t.Run("detach", func(t *testing.T) { streamAcrossEviction(t, true) })
+	t.Run("retain subscription", func(t *testing.T) { streamAcrossEviction(t, false) })
+}
+
+func streamAcrossEviction(t *testing.T, unsubscribe bool) {
 	Hooks.Reset()
 
 	defer restoreStorageHooks()
+
+	Hooks.ShouldUnsubscribe.Add(1, func(*Engine, string, bool) bool { return unsubscribe })
 
 	e := NewEngine(EngineConfig{})
 	defer closeTestEngine(t, e)
@@ -102,8 +116,11 @@ func TestAncestryStreamKeepsDAGAcrossEviction(t *testing.T) {
 		}
 
 		seen = append(seen, id)
-		if id == child && e.index.EvictBatch(1) != 1 {
-			t.Fatal("stream pinned the leaf")
+		if id == child {
+			e.evictToTarget(e.residentMemory().ResidentBytes - 1)
+			if e.ColdEvictions() != 1 || (e.index.ContainsInternal(key) == nil) != unsubscribe {
+				t.Fatal("stream prevented the expected eviction")
+			}
 		}
 
 		return true

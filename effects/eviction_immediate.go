@@ -12,15 +12,11 @@ func (m *evictionTestMode) configure(cfg EngineConfig) { *m = cfg.DataDir != "" 
 func (m evictionTestMode) immediate() bool             { return bool(m) }
 
 // The last publisher still holds dag.mu. Drop the leaf's resident references
-// without deleting the frontier, changing subscriptions or waiting for storage.
+// including its tip IDs, while preserving the subscription.
 func (e *Engine) evictForTest(key string, ls *leafState) {
-	if !e.evictionTest.immediate() || !e.index.UnpinnedInternal(key, ls) {
+	if !e.evictionTest.immediate() {
 		return
 	}
 
-	d := &ls.dag
-	e.unchargeDAGLocked(d)
-	d.first, d.node, d.more = Tip{}, nil, nil
-	d.bytes, d.capacity, d.proofs, d.snapshots = 0, 0, 0, 0
-	e.evictionEpoch.Add(1)
+	e.releaseResidencyLocked(key, ls)
 }

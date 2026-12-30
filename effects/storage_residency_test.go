@@ -2,10 +2,175 @@
 package effects
 
 import (
+	"slices"
 	"testing"
+	"testing/synctest"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
+
+func TestValueDeletionRetainsSubscription(t *testing.T) {
+	dir := t.TempDir()
+	e := durableTestEngine(t, dir)
+	key := logicalAddress("k")
+	durableSet(t, e, "k", "before")
+	e.addPeerSubscriber(key, 7)
+	sub, _ := e.subscription(key)
+	c := e.NewContext()
+	remove := &pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
+		Op: pb.EffectOp_REMOVE_OP, Collection: pb.CollectionKind_SCALAR,
+	}}}
+	if err := c.Emit(remove); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := e.subscription(key); !ok || sub != got || !slices.Contains(e.PeerSubscribers("k"), 7) {
+		t.Fatal("value deletion discarded local or peer interest")
+	}
+	tombstone := publishedTips(t, e, "k")
+	closeTestEngine(t, e)
+	e = durableTestEngine(t, dir)
+	if !e.index.Contains("k").IsStub() || e.VertexCount() != 0 || tombstone.Len() != 1 {
+		t.Fatal("expected cold subscription to a deleted value")
+	}
+	if v, tips, _, err := e.GetSnapshot("k"); err != nil || v != nil || !slices.Equal(tips, tombstone.Tips()) {
+		t.Fatalf("deleted value %v, tips %v: %v", v, tips, err)
+	}
+	next := scalarSet("k", "after")
+	next.NodeId, next.Hlc, next.Deps = 7, sTs(42), toPbRefs(tombstone.Tips())
+	next.ForkChoiceHash = ComputeForkChoiceHash(7, next.Hlc)
+	data, err := MarshalEffect(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.HandleRemote(BuildOffsetNotify(7, Tip{7, 42}, next, data, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if got := durableValue(t, e, "k"); got != "after" {
+		t.Fatalf("did not participate after deletion: %q", got)
+	}
+}
+
+func TestGovernorKeepsGraphstoreSubscription(t *testing.T) {
+	dir := t.TempDir()
+	e := NewEngine(EngineConfig{DataDir: dir, MemoryLimit: 64 << 20})
+	defer closeTestEngine(t, e)
+	stopMemoryGovernorForTest(e)
+	key := logicalAddress("k")
+
+	if err := e.Subscribe("k"); err != nil {
+		t.Fatal(err)
+	}
+	if !e.PinKey("k") {
+		t.Fatal("cannot pin key")
+	}
+	durableSet(t, e, "k", "first")
+	e.addPeerSubscriber(key, 7)
+	if got := durableValue(t, e, "k"); got != "first" {
+		t.Fatal(got)
+	}
+
+	tips := e.index.ContainsInternal(key)
+	sub, ok := e.subscription(key)
+	before := e.residentMemory()
+	if !ok || before.EffectBytes == 0 || !e.evictionTest.immediate() && before.CachedDagBytes == 0 {
+		t.Fatal("expected a subscribed, resident key")
+	}
+
+	target := before.ResidentBytes - 1
+	if e.evictToTarget(target).EffectBytes != before.EffectBytes || !e.UnpinKey("k") {
+		t.Fatal("governor touched a pinned key")
+	}
+
+	after := e.evictToTarget(target)
+	if after.EffectBytes != 0 || after.CachedDagBytes != 0 || e.VertexCount() != 0 || e.ColdEvictions() != 1 {
+		t.Fatalf("resident data after eviction: %+v", after)
+	}
+	if current, _ := e.subscription(key); current != sub || !e.index.ContainsInternal(key).IsStub() ||
+		!slices.Contains(e.PeerSubscribersInternal(key), 7) {
+		t.Fatal("expected a cold subscription with the original peers")
+	}
+
+	e.evictToTarget(after.ResidentBytes - 1)
+	if e.ColdEvictions() != 1 {
+		t.Fatal("counted an already cold key twice")
+	}
+	e.setMemoryPressure(false)
+
+	// Deliver an ordinary update before any local read can reheat the DAG.
+	next := scalarSet("k", "second")
+	next.NodeId, next.Hlc, next.Deps = 7, sTs(42), toPbRefs(tips.Tips())
+	next.ForkChoiceHash = ComputeForkChoiceHash(7, next.Hlc)
+	data, err := MarshalEffect(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := Tip{7, 42}
+	if _, err := e.HandleRemote(BuildOffsetNotify(7, id, next, data, nil)); err != nil {
+		t.Fatal(err)
+	}
+	requireFrontier(t, e, id)
+	if got := durableValue(t, e, "k"); got != "second" {
+		t.Fatal(got)
+	}
+	if current, _ := e.subscription(key); current != sub {
+		t.Fatal("update or read needed a fresh subscription")
+	}
+}
+
+func TestShouldUnsubscribePerKey(t *testing.T) {
+	Hooks.Reset()
+	defer restoreStorageHooks()
+
+	synctest.Test(t, func(t *testing.T) {
+		bc := &mockBroadcaster{}
+		e := newTestEngine(bc)
+		defer closeTestEngine(t, e)
+		e.configureIndexEviction(1)
+		keep, drop := logicalAddress("keep"), logicalAddress("drop")
+		if !Hooks.ApplyShouldUnsubscribe(e, keep) {
+			t.Fatal("default eviction retained the subscription")
+		}
+
+		Hooks.ShouldUnsubscribe.Add(1, func(engine *Engine, key string, current bool) bool {
+			if engine != e || !current || key != keep && key != drop {
+				t.Fatalf("unexpected decision for %q, current %t", key, current)
+			}
+			return key != keep
+		})
+		Hooks.ShouldUnsubscribe.Add(2, func(_ *Engine, key string, current bool) bool {
+			if current != (key == drop) {
+				t.Fatalf("lost previous decision for %q", key)
+			}
+			return current
+		})
+
+		preSubscribe(e, "keep", "drop")
+		for i, k := range []string{"keep", "drop"} {
+			tip := Tip{7, uint64(i + 1)}
+			if err := e.putFixture(tip, residentScalarSet(k, "value")); err != nil {
+				t.Fatal(err)
+			}
+			e.updateIndex(logicalAddress(k), nil, tip)
+		}
+
+		e.evictBudget.Store(2)
+		e.drainEvictBudget(2)
+		synctest.Wait()
+		if e.evictBudget.Load() != 0 || e.VertexCount() != 0 || !e.isServed([]byte(keep)) || e.isServed([]byte(drop)) ||
+			!e.index.ContainsInternal(keep).IsStub() || e.index.ContainsInternal(drop) != nil {
+			t.Fatal("governor did not apply the per-key decisions")
+		}
+		if len(bc.broadcasts) != 1 || string(bc.broadcasts[0].GetKey()) != "drop" {
+			t.Fatalf("unsubscribe broadcasts: %v", bc.broadcasts)
+		}
+		if err := e.UnsubscribeBeforeLeave(keep); err != nil || e.isServed([]byte(keep)) {
+			t.Fatalf("explicit departure: %v", err)
+		}
+	})
+}
 
 func TestColdAdmissionAndCertificationUseLocalProviders(t *testing.T) {
 	Hooks.Reset()
@@ -83,7 +248,7 @@ func TestSubscriptionAfterDurableRead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !e.index.ContainsInternal(key).Contains(member) || !e.isServed([]byte(key)) {
+	if !publishedTips(t, e, "k").Contains(member) || !e.isServed([]byte(key)) {
 		t.Fatal("lost subscription or announcement frontier")
 	}
 
@@ -112,7 +277,7 @@ func TestConcurrentDurableBranches(t *testing.T) {
 	dir := t.TempDir()
 	e := durableTestEngine(t, dir)
 	durableSet(t, e, "k", "original")
-	old := e.index.Contains("k").Tips()
+	old := publishedTips(t, e, "k").Tips()
 
 	// Both writers observed exactly the same frontier.
 	results := make(chan error, 2)
@@ -132,7 +297,7 @@ func TestConcurrentDurableBranches(t *testing.T) {
 		t.Fatalf("writes: %v, %v", a, b)
 	}
 
-	tips := e.index.Contains("k").Tips()
+	tips := publishedTips(t, e, "k").Tips()
 	if len(tips) != 2 {
 		t.Fatalf("lost branch: %v", tips)
 	}
@@ -156,7 +321,7 @@ func TestDurableFrontierOnArrival(t *testing.T) {
 		t.Run(branch, func(t *testing.T) {
 			e := durableTestEngine(t, t.TempDir())
 			durableSet(t, e, "k", "first")
-			old := e.index.Contains("k").Tips()
+			old := publishedTips(t, e, "k").Tips()
 			incoming := Tip{7, 42}
 			eff := scalarSet("k", "second")
 			eff.NodeId, eff.Hlc = 7, sTs(42)
@@ -216,7 +381,7 @@ func TestDurableBindWithPinnedSibling(t *testing.T) {
 	var shared Tip
 	for _, k := range []string{"a", "b"} {
 		var bind Tip
-		e.ServeFrontierInternal(logicalAddress(k), e.index.Contains(k).Tips(), nil, func(id Tip, eff *pb.Effect, _ bool) bool {
+		e.ServeFrontierInternal(logicalAddress(k), publishedTips(t, e, k).Tips(), nil, func(id Tip, eff *pb.Effect, _ bool) bool {
 			if eff.GetTxnBind() == nil {
 				return true
 			}

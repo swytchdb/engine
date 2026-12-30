@@ -74,7 +74,7 @@ func TestSnapshotEvidenceReconstructsPriorityChainWithoutLabels(t *testing.T) {
 		t.Fatalf("fresh-node reconstruction=%v err=%v, want A", got, err)
 	}
 
-	if _, ok := fresh.subscriptions.Load(logicalAddress("bc")); ok {
+	if _, ok := fresh.subscription(logicalAddress("bc")); ok {
 		t.Fatal("proof evaluation subscribed to another key")
 	}
 
@@ -204,7 +204,7 @@ func TestSnapshotEvidencePackage(t *testing.T) {
 		t.Fatalf("closure tried to reconstruct the foreign proof: complete=%t err=%v", complete, err)
 	}
 
-	if _, subscribed := e.subscriptions.Load(logicalAddress("foreign")); subscribed {
+	if _, subscribed := e.subscription(logicalAddress("foreign")); subscribed {
 		t.Fatal("receiving proof subscribed to the foreign key")
 	}
 
@@ -320,7 +320,7 @@ func TestSnapshotEvidenceDurabilityKeepsProofOutOfFrontiers(t *testing.T) {
 	closeTestEngine(t, e)
 
 	e = durableTestEngine(t, dir)
-	if !e.index.Contains("k").Contains(owner) {
+	if !publishedTips(t, e, "k").Contains(owner) {
 		t.Fatal("proof owner not restored")
 	}
 

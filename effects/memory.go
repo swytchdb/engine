@@ -36,7 +36,7 @@ import (
 // transitions.
 type MemoryStats struct {
 	ResidentBytes, EffectBytes, IndexBytes, CachedDagBytes           int64
-	SubscriberBytes, MetadataBytes, KeyBytes                         int64
+	SubscriberBytes, MetadataBytes                                   int64
 	KeyFilterBytes                                                   int64 // independent cluster hints; excluded from ResidentBytes
 	CacheTargetBytes, GoMemoryLimitBytes                             int64
 	LiveHeapBytes, HeapObjectsBytes, HeapFreeBytes, RuntimeUsedBytes int64
@@ -77,16 +77,11 @@ func (e *Engine) residentMemory() MemoryStats {
 
 	s.CachedDagBytes = e.cachedDagBytes.Load()
 	s.SubscriberBytes = e.subscriberBytes.Load()
-	// Keep the map entry and bucket slack estimate separate from the state.
-	const subscriptionEntryBytes = 80
-
-	stateBytes := memsize.Alloc(int64(unsafe.Sizeof(subscriptionState{})))
 	// Pending transaction contents and transport/read buffers
 	// use transient headroom and Go's collector, rather than cache eviction.
-	s.MetadataBytes = int64(unsafe.Sizeof(*e)) + int64(e.subscriptions.Size())*(subscriptionEntryBytes+stateBytes)
-	s.KeyBytes = e.subscriptionKeyBytes.Load()
+	s.MetadataBytes = int64(unsafe.Sizeof(*e))
 
-	s.ResidentBytes = s.KeyBytes + s.EffectBytes + s.IndexBytes + s.CachedDagBytes + s.SubscriberBytes + s.MetadataBytes
+	s.ResidentBytes = s.EffectBytes + s.IndexBytes + s.CachedDagBytes + s.SubscriberBytes + s.MetadataBytes
 	s.UnderPressure = e.memTarget > 0 && s.ResidentBytes > e.cacheTarget
 
 	return s
@@ -108,12 +103,6 @@ func (e *Engine) wakeMemoryGovernor() {
 		case e.memWake <- struct{}{}:
 		default:
 		}
-	}
-}
-
-func (e *Engine) dropSubscription(key string) {
-	if state, ok := e.subscriptions.LoadAndDelete(key); ok && state.ownedKey {
-		e.subscriptionKeyBytes.Add(-memsize.Alloc(int64(len(key))))
 	}
 }
 

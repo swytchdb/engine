@@ -29,9 +29,16 @@ func (p *Engine) ServeFrontierInternal(key string, roots, acquired []Tip, visit 
 }
 
 func (p *Engine) visitFrontier(key string, stack, acquired []Tip, visit func(Tip, *pb.Effect, bool) bool, isLocalOnly bool) {
-	// Retain the sending leaf's DAG for the whole stream. Eviction can
-	// detach it between frames without changing this operation's source.
+	// Either the leaf or just its resident vertices can be evicted between
+	// frames. Keep the stream's original references through the last frame.
 	d := p.dagFor(key)
+	var members dagMembers
+	if d != nil {
+		d.mu.Lock()
+		members = d.dagMembers
+		d.mu.Unlock()
+	}
+
 	// Process requested branches first. Below a known root we only
 	// enumerate remaining DAG members, without reopening reclaimed history.
 	var below []Tip
@@ -57,11 +64,18 @@ func (p *Engine) visitFrontier(key string, stack, acquired []Tip, visit func(Tip
 
 		seen[tip] = struct{}{}
 
-		var eff *pb.Effect
-
-		v := d.vertex(tip)
+		var v *vertex
+		var eff, local *pb.Effect
+		if d != nil {
+			d.mu.Lock()
+			v = members.vertexLocked(tip)
+			local = members.seedLocked(tip)
+			d.mu.Unlock()
+		}
 		if !optional || v != nil {
-			eff = Hooks.getEffects(p, key, isLocalOnly, d, make(Effects, 1), tip)[tip]
+			current := make(Effects, 1)
+			current.seed(p, tip, local)
+			eff = Hooks.getEffects(p, key, isLocalOnly, current, tip)[tip]
 		}
 
 		root := v != nil && v.Effect() == eff && v.Root()

@@ -44,12 +44,10 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// leafState is the per-key payload attached to each critbit leaf (the trie's
-// T). It carries the cached subdag for the key so reads reuse the prepared
-// structure instead of rebuilding it. It is created once per key and mutated
-// in place; later stages add eviction metadata (freq, last-access) alongside
-// the subdag, which is why this is a struct rather than a bare subdag pointer.
+// A published leaf establishes interest. Its optional payload holds the
+// progress of synchronization, peer routing and any resident materialization.
 type leafState struct {
+	subscriptionState
 	dag    keyDAG
 	subdag atomic.Pointer[cachedDag]
 	// cloudConsulted marks that the Cloud read-miss backstop has received one
@@ -67,12 +65,12 @@ type leafState struct {
 	// the next miss retries.
 	cloudMu sync.Mutex
 
-	// In memory-only engines subscribers holds the peer IDs used by
+	// Subscribers holds the peer IDs used by
 	// flushTx to address bind broadcast without re-deriving it from the DAG
 	// (reconstruct's Subscribers accumulator can return empty for legitimate
 	// reasons — verdict-only snapshot at LCA, all-lost bind set, NoopEffect
-	// chain). It lives on the leaf so it is reclaimed automatically when the key
-	// is evicted. Permanent peer departure removes its entries; snapshot
+	// chain). The peer list survives residency changes. Permanent peer
+	// departure removes its entries. Snapshot
 	// production also prunes stale bootstrap/notification state against current
 	// membership. Guarded by subMu; lazily allocated.
 	subMu       sync.Mutex
@@ -493,7 +491,7 @@ func (e *Engine) awaitSubscription(key string, state *subscriptionState, mode su
 		}
 	}
 
-	if state.ready.Load() {
+	if !state.pending.Load() {
 		return nil
 	}
 
@@ -515,16 +513,20 @@ func (e *Engine) awaitSubscription(key string, state *subscriptionState, mode su
 		state.bootstrapMu.Unlock()
 
 		return b.wait(mode)
-	case state.announcement == nil && !state.ready.Load():
-		// Setup and completion hold bootstrapMu. A caller that retained
-		// this state across failed enrollment must still see the failure.
+	case state.announcement == nil && state.pending.Load():
+		// An existing projection can carry evidence without ever having
+		// announced our interest. Use the same enrollment as a new key.
 		state.bootstrapMu.Unlock()
-
-		return Hooks.ApplyMaySubscribe(e, key, SubscriptionIncomplete)
-	case state.announcement != nil && mode != subscriptionOrdinary:
+		return e.enroll(key, mode)
+	case state.announcement != nil && (mode != subscriptionOrdinary || state.retry):
 		// Upgrade the original announcement once, owning the caller's
 		// potentially borrowed key until all late replies have arrived.
 		leaf := e.beginPublication(key)
+		if leaf == nil || &leaf.subscriptionState != state {
+			state.bootstrapMu.Unlock()
+			e.endPublication(key, leaf)
+			return ErrAuthorityDropped
+		}
 
 		return e.startBootstrap(strings.Clone(key), leaf, state, state.announcement, mode)
 	default:
@@ -542,10 +544,6 @@ func (e *Engine) awaitSubscription(key string, state *subscriptionState, mode su
 // configured policy allows trusting this negative lookup.
 func (e *Engine) freeMissEligible(key string) bool {
 	if e.index.ContainsInternal(key) != nil {
-		return false
-	}
-
-	if _, ok := e.subscriptions.Load(key); ok {
 		return false
 	}
 
@@ -577,12 +575,8 @@ func (e *Engine) subscriptionOnlyTips(key string, tips []Tip) bool {
 	return true
 }
 
-// reconstructLocal builds a key's materialized state from the tips already in
-// the local index (installed by subscription bootstrap, peer arrivals, or a
-// Cloud rehydrate). It never reaches outside the node for the frontier, so a nil
-// result with no error means the cluster — as this node currently sees it —
-// holds no committed value. Split out of GetSnapshot so the Cloud read-miss
-// backstop can retry it after installing Cloud's frontier.
+// reconstructLocal reads the published frontier, including a cold subscription.
+// A missing required frontier must never look like an absent value.
 func (e *Engine) reconstructLocal(key string) (*pb.ReducedEffect, []Tip, int, error) {
 	// Keep the leaf resident from frontier selection through reconstruction.
 	// Eviction can otherwise release the last reference to a selected tip.
@@ -593,12 +587,11 @@ func (e *Engine) reconstructLocal(key string) (*pb.ReducedEffect, []Tip, int, er
 
 	// Read index tips once — these are the tips the returned snapshot
 	// corresponds to.
-	indexTips := e.index.ContainsInternal(key)
-
-	var snapshotTips []Tip
-	if indexTips != nil {
-		snapshotTips = indexTips.Tips()
+	indexTips, err := e.frontier(key, false)
+	if err != nil {
+		return nil, nil, 0, err
 	}
+	snapshotTips := indexTips.Tips()
 
 	// Check index for tips
 	if len(snapshotTips) == 0 {
@@ -675,18 +668,24 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 		return nil
 	}
 
-	if state, ok := e.subscriptions.Load(key); ok {
+	if state, ok := e.subscription(key); ok {
 		return e.awaitSubscription(key, state, mode)
 	}
 
+	return e.enroll(key, mode)
+}
+
+func (e *Engine) enroll(key string, mode subscriptionMode) error {
 	if err := Hooks.ApplyMaySubscribe(e, key, SubscriptionEnrollment); err != nil {
 		return err
 	}
 
-	// Callers on the Redis hot path may borrow key from a pooled command
-	// buffer. A new subscription outlives that command, so own the map/trie key
-	// before publishing any state.
+	// The first publisher owns enrollment. Other callers join its discovery
+	// through this same leaf, even when it is still pending publication.
 	leaf := e.beginPublication(key)
+	if leaf == nil {
+		return ErrClosed
+	}
 
 	transferred := false
 	defer func() {
@@ -695,31 +694,33 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 		}
 	}()
 
-	ownedKey := strings.Clone(key)
+	// If another event was published before enrollment, retain its tips
+	// when adding the independent membership announcement.
+	if _, err := e.frontier(key, false); err != nil {
+		return err
+	}
 
-	state := &subscriptionState{ownedKey: true}
+	state := &leaf.subscriptionState
+	state.bootstrapMu.Lock()
+	current := e.index.ContainsInternal(key)
+	if current != nil && (!state.pending.Load() || state.announcement != nil || state.discovery.Load() != nil) {
+		state.bootstrapMu.Unlock()
+		return e.awaitSubscription(key, state, mode)
+	}
+
 	// Cold enrollment already contacts the holders available at its start.
 	// A return during enrollment must still be visible on the next access.
 	if e.rttProvider != nil {
 		state.covered.Store(e.rttProvider.RecoveryVersion())
 	}
 
-	state.bootstrapMu.Lock()
-	if existing, loaded := e.subscriptions.LoadOrStore(ownedKey, state); loaded {
-		state.bootstrapMu.Unlock()
-
-		return e.awaitSubscription(key, existing, mode)
-	}
-
-	e.subscriptionKeyBytes.Add(memsize.Alloc(int64(len(ownedKey))))
-
 	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
-		slog.Debug("ensureSubscribed: bootstrapping", "key", ownedKey)
+		slog.Debug("ensureSubscribed: bootstrapping", "key", key)
 	}
 
 	hlc := timestamppb.New(e.clock.Now())
 	eff := &pb.Effect{
-		Key: []byte(wireKey(ownedKey)), IKey: []byte(ownedKey),
+		Key: []byte(wireKey(key)), IKey: []byte(key),
 		Hlc:            hlc,
 		NodeId:         uint64(e.nodeID),
 		ForkChoiceHash: ComputeForkChoiceHash(e.nodeID, hlc),
@@ -730,9 +731,6 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 
 	data, err := MarshalEffect(eff)
 	if err != nil {
-		// Marshal failure is a code bug; remove state so a fresh call
-		// retries from scratch and concurrent waiters re-bootstrap.
-		e.dropSubscription(ownedKey)
 		state.bootstrapMu.Unlock()
 
 		return err
@@ -742,7 +740,6 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 
 	node, err := e.makeVertex(offset, eff)
 	if err != nil {
-		e.dropSubscription(ownedKey)
 		state.bootstrapMu.Unlock()
 
 		return err
@@ -750,21 +747,23 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 
 	e.attach(leaf, offset, node)
 
+	// Providers and late replies may outlive the caller's command buffer.
+	key = immutableKeyString(eff.GetIKey())
 	var notify *pb.OffsetNotify
 	if e.broadcaster != nil {
 		notify = BuildOffsetNotify(e.nodeID, offset, eff, data, nil)
 	}
 
-	async := notify != nil && mode == subscriptionOrdinary &&
-		Hooks.ApplyCanTrustNegativeLookup(e, ownedKey) && !e.clusterMaybeHasKey(ownedKey)
+	async := current == nil && notify != nil && mode == subscriptionOrdinary &&
+		Hooks.ApplyCanTrustNegativeLookup(e, key) && !e.clusterMaybeHasKey(key)
 
-	e.updateIndex(ownedKey, nil, offset)
-	Hooks.RunStoreEffects(e, ownedKey, EffectRecord{offset, eff})
+	state.pending.Store(notify != nil)
+	e.updateIndex(key, nil, offset)
+	Hooks.RunStoreEffects(e, key, EffectRecord{offset, eff})
 	e.observeInGraph(offset, node, false, nil, &leaf.dag)
 	e.fireLocalEffect(offset, eff)
 
 	if e.broadcaster == nil {
-		state.ready.Store(true)
 		state.bootstrapMu.Unlock()
 
 		return nil
@@ -783,7 +782,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 
 	transferred = true
 
-	return e.startBootstrap(ownedKey, leaf, state, notify, mode)
+	return e.startBootstrap(key, leaf, state, notify, mode)
 }
 
 // startBootstrap takes over the key's admission and bootstrapMu from the
@@ -816,15 +815,12 @@ func (e *Engine) startBootstrap(key string, leaf *leafState, state *subscription
 		state.discovery.Store(nil)
 		state.hasHistory = state.hasHistory || b.hasHistory()
 
-		switch {
-		case err == nil:
-			state.ready.Store(true)
-		case state.hasHistory:
-			// A later admission attempt can resume this very announcement.
-			// Preserve the responsibility already used by causal callers.
+		state.retry = err != nil
+		if err == nil {
+			state.pending.Store(false)
+		} else {
+			// Failed acquisition leaves the published subscription intact.
 			state.announcement = notify
-		default:
-			e.dropSubscription(key)
 		}
 
 		e.endPublication(key, leaf)
@@ -958,8 +954,8 @@ func (round *subscriptionRound) finish(e *Engine, key string) ([]Tip, error) {
 // Replay the same boundary as data reconstruction: the LCA snapshot supplies
 // one subscription per member, and effects above it carry the changes.
 func (e *Engine) seedSubscribersFromDag(key string) {
-	cs := e.index.ContainsInternal(key)
-	if cs == nil {
+	cs, err := e.frontier(key, false)
+	if err != nil || cs == nil {
 		return
 	}
 
@@ -977,7 +973,7 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 
 	balance := make(map[pb.NodeID]int)
 
-	err := d.iterate(func(_ Tip, eff *pb.Effect) error {
+	err = d.iterate(func(_ Tip, eff *pb.Effect) error {
 		if state := eff.GetSnapshot().GetState(); state != nil {
 			// The snapshot stores its author's remote peers. The author itself
 			// is also subscribed at this frontier.
@@ -1212,7 +1208,7 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 				return tips
 			}
 
-			return e.index.ContainsInternal(k).Tips()
+			return walks[k].frontier
 		}, snapshotVerdicts, visibility.isInvisible, true, walks, private, nil)
 		if err != nil {
 			return nil, 0, err
@@ -1592,7 +1588,8 @@ func (e *Engine) bindKeyClosure(startKey string, startTips []Tip, walks map[stri
 			return nil, err
 		}
 
-		return e.index.ContainsInternal(key).Tips(), nil
+		set, err := e.frontier(key, false)
+		return set.Tips(), err
 	}, walks, nil, isInvisible, acquired)
 }
 
@@ -1780,7 +1777,11 @@ func (e *Engine) losersOnKey(key string, extraTips []Tip, snapshotVerdicts verdi
 		isInvisible = e.horizon.IsInvisible
 	}
 
-	return e.losersOnKeyAt(key, e.index.ContainsInternal(key).Tips(), extraTips, snapshotVerdicts, isInvisible, true)
+	current, err := e.frontier(key, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	return e.losersOnKeyAt(key, current.Tips(), extraTips, snapshotVerdicts, isInvisible, true)
 }
 
 func (e *Engine) losersOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdicts verdictMap, isInvisible func(string) bool, reportConflicts bool) (map[string]struct{}, int, error) {
@@ -2011,9 +2012,17 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 	if reportConflicts && !strings.HasPrefix(key, conflictKeyPrefix) && len(candidates) > 1 {
 		reportable = make(map[Tip]bool, len(candidates))
 		for _, b := range candidates {
-			if verdicts[b.txnID].verdict == pb.Verdict_WON {
-				reportable[b.bindOffset] = e.unresolvedConflictTip(key, b.bindOffset, startTips, nodes, ancestry, walks, acquired)
+			if verdicts[b.txnID].verdict != pb.Verdict_WON {
+				continue
 			}
+			unresolved, err := e.unresolvedConflictTip(key, b.bindOffset, startTips, nodes, ancestry, walks, acquired)
+			if err != nil {
+				// Only reporting needs the latest sibling heads. Adjudicate
+				// the captured view and leave the report open for a later read.
+				slog.Warn("conflict report check failed", "key", key, "txn", b.txnID, "error", err)
+				continue
+			}
+			reportable[b.bindOffset] = unresolved
 		}
 	}
 

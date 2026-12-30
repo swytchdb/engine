@@ -101,15 +101,15 @@ func (nodes evidenceGraph) conflictHeads(tips []Tip) []Tip {
 	return heads
 }
 
-func (e *Engine) unresolvedConflictTip(key string, bind Tip, tips []Tip, nodes evidenceGraph, ancestry *causalIndex, walks map[string]*bindWalk, acquired vertices) bool {
+func (e *Engine) unresolvedConflictTip(key string, bind Tip, tips []Tip, nodes evidenceGraph, ancestry *causalIndex, walks map[string]*bindWalk, acquired vertices) (bool, error) {
 	heads := nodes.conflictHeads(tips)
 	if !slices.Contains(heads, bind) {
-		return false
+		return false, nil
 	}
 
 	for _, head := range heads {
 		if head != bind && ancestry.reaches(head, bind) {
-			return false
+			return false, nil
 		}
 	}
 	// A dependency on another participant also resolves a report. Use that
@@ -120,7 +120,11 @@ func (e *Engine) unresolvedConflictTip(key string, bind Tip, tips []Tip, nodes e
 			continue
 		}
 
-		frontier := e.index.ContainsInternal(other).Tips()
+		current, _, err := e.lookupFrontier(other, false)
+		if err != nil {
+			return false, err
+		}
+		frontier := current.Tips()
 		if len(frontier) == 0 {
 			continue
 		}
@@ -130,11 +134,9 @@ func (e *Engine) unresolvedConflictTip(key string, bind Tip, tips []Tip, nodes e
 			graph = w.nodes
 		} else {
 			// Single-key callers and newly advanced heads lack a matching walk.
-			var err error
-
 			graph, err = e.walkEvidence(other, frontier, acquired, nil)
 			if err != nil {
-				return false
+				return false, err
 			}
 		}
 
@@ -150,12 +152,12 @@ func (e *Engine) unresolvedConflictTip(key string, bind Tip, tips []Tip, nodes e
 			}
 
 			if index.reaches(head, bind) {
-				return false
+				return false, nil
 			}
 		}
 	}
 
-	return true
+	return true, nil
 }
 
 // hasConflictDocument reads the ordinary JSON document. There is no separate

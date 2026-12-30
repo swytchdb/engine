@@ -71,7 +71,7 @@ func TestGraphDurabilityIndependentCompaction(t *testing.T) {
 
 	var shared Tip
 
-	for _, head := range e.index.Contains("a").Tips() {
+	for _, head := range publishedTips(t, e, "a").Tips() {
 		e.VisitAncestry("a", head, func(id Tip, eff *pb.Effect, _ bool) bool {
 			if eff.GetTxnBind() != nil {
 				shared = id

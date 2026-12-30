@@ -15,6 +15,9 @@ func TestClosureParentLinksBoundIncrementalDiscovery(t *testing.T) {
 
 			before, _, _ := e.DAGStats()
 			total := 0
+			preSubscribe(e, "k")
+			arrivals := make(Effects)
+			supplyRecords(t, e, arrivals)
 
 			for n := 1; n <= length; n++ {
 				tip := Tip{7, uint64(n)}
@@ -24,7 +27,7 @@ func TestClosureParentLinksBoundIncrementalDiscovery(t *testing.T) {
 					deps = []Tip{{7, uint64(n - 1)}}
 				}
 
-				putCutEffects(t, e, map[Tip]*pb.Effect{tip: cutEffect(tip, deps...)})
+				arrivals[tip] = residentCutEffect(tip, deps...)
 
 				walked, err := publishCountedClosure(t, e, tip)
 				if err != nil {
@@ -58,8 +61,9 @@ func TestClosureParentLinksPreserveDelayedAncestorAndSibling(t *testing.T) {
 	base, middle, current, sibling := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}, Tip{8, 1}
 	putCutEffects(t, e, map[Tip]*pb.Effect{
 		base: cutEffect(base), middle: cutEffect(middle, base),
-		current: cutEffect(current, middle), sibling: cutEffect(sibling, base),
+		current: cutEffect(current, middle),
 	})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{sibling: cutEffect(sibling, base)})
 	e.installIngestedTips(logicalAddress("k"), current)
 
 	op := newClosureOperation(e)

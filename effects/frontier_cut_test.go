@@ -294,7 +294,7 @@ func TestFrontierCutReclaimedParentWithoutBoundary(t *testing.T) {
 		separate: cutEffect(separate),
 	})
 	e.installIngestedTips(logicalAddress("k"), old, separate)
-	putCutEffects(t, e, map[Tip]*pb.Effect{current: cutEffect(current, old)})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{current: cutEffect(current, old)})
 	e.installIngestedTips(logicalAddress("k"), current)
 	requireFrontier(t, e, current, separate)
 
@@ -305,7 +305,7 @@ func TestFrontierCutReclaimedParentWithoutBoundary(t *testing.T) {
 	}
 
 	incoming := Tip{8, 1}
-	putCutEffects(t, e, map[Tip]*pb.Effect{incoming: cutEffect(incoming, x)})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{incoming: cutEffect(incoming, x)})
 	e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 		if tip != old {
 			t.Fatalf("reverse navigation fetched reclaimed parent %v", tip)
@@ -352,7 +352,7 @@ func TestFrontierCutSharedBindNavigationStaysOnItsKey(t *testing.T) {
 			}
 
 			incoming := Tip{11, 1}
-			putCutEffects(t, e, map[Tip]*pb.Effect{incoming: cutEffect(incoming, bind)})
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{incoming: cutEffect(incoming, bind)})
 			e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 				t.Fatalf("key-scoped resident closure unexpectedly fetched %v", tip)
 
@@ -475,8 +475,9 @@ func TestFrontierCutPublicationRetryIncludesConcurrentTip(t *testing.T) {
 
 	old, gap, incoming, concurrent := Tip{7, 1}, Tip{8, 1}, Tip{8, 2}, Tip{9, 1}
 	putCutEffects(t, e, map[Tip]*pb.Effect{
-		old: cutEffect(old), incoming: cutEffect(incoming, gap), concurrent: cutEffect(concurrent),
+		old: cutEffect(old), concurrent: cutEffect(concurrent),
 	})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{incoming: cutEffect(incoming, gap)})
 	e.installIngestedTips(logicalAddress("k"), old)
 
 	loads := 0
@@ -591,9 +592,10 @@ func TestFrontierCutIngestionMatchesReachability(t *testing.T) {
 
 		for _, reverseFork := range []bool{false, true} {
 			e := newSnapshotEngine(nil)
+			arrival := make(vertices)
 
 			for i, tip := range tips {
-				eff := cutEffect(tip, deps[i]...)
+				eff := residentCutEffect(tip, deps[i]...)
 
 				fork := i
 				if reverseFork {
@@ -601,6 +603,12 @@ func TestFrontierCutIngestionMatchesReachability(t *testing.T) {
 				}
 
 				eff.ForkChoiceHash = []byte{byte(fork)}
+				if i == 4 {
+					if err := e.putIngested(tip, eff, arrival); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
 				putCutEffects(t, e, map[Tip]*pb.Effect{tip: eff})
 			}
 
@@ -608,7 +616,9 @@ func TestFrontierCutIngestionMatchesReachability(t *testing.T) {
 
 			for phase, candidates := range [][]int{{0, 2}, {0, 2, 4}} {
 				if phase == 1 {
-					e.installIngestedTips(logicalAddress("k"), tips[4])
+					if _, _, err := e.installArrivals(logicalAddress("k"), true, arrival, tips[4]); err != nil {
+						t.Fatal(err)
+					}
 				}
 
 				var want []Tip

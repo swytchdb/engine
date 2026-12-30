@@ -71,7 +71,7 @@ func TestNackBatchPublishesOnlyAdvertisedKeysAfterAllGroups(t *testing.T) {
 	e, binds, _ := backfillHistory(4, []string{"a", "b", "unserved"})
 	defer func() { _ = e.Close() }()
 
-	e.subscriptions.Delete(logicalAddress("unserved"))
+	e.index.Delete("unserved", e.index.Contains("unserved"))
 	preSubscribe(e, "last")
 
 	latest := binds[len(binds)-1]
@@ -285,7 +285,7 @@ func TestBatchHistoryProgressWithPartialClosure(t *testing.T) {
 			putCutEffects(t, e, records)
 
 			if tc.indexedFailure {
-				e.index.Insert("b", nil, keytrie.NewTipSet(b))
+				e.index.Insert("b", e.index.Contains("b"), keytrie.NewTipSet(b))
 			}
 
 			f := make(ingestedFrontiers)

@@ -55,7 +55,7 @@ func TestBoundaryAuditSubscriptionIdentity(t *testing.T) {
 				t.Error("subscription was not indexed under the requested address")
 			}
 
-			if _, ok := e.subscriptions.Load(addresses[1]); ok {
+			if _, ok := e.subscription(addresses[1]); ok {
 				t.Error("subscribing to A also marks unrelated B subscribed")
 			}
 		})
@@ -342,13 +342,15 @@ func TestBoundaryAuditBinaryApplicationSubscription(t *testing.T) {
 		}
 	}
 
-	e.dropSubscription(internal)
+	if err := e.UnsubscribeBeforeLeave(internal); err != nil {
+		t.Fatal(err)
+	}
 
-	if _, ok := e.subscriptions.Load(internal); ok {
+	if _, ok := e.subscription(internal); ok {
 		t.Fatal("internal subscription survived teardown")
 	}
 
-	if _, ok := e.subscriptions.Load(application); !ok {
+	if _, ok := e.subscription(application); !ok {
 		t.Fatal("internal teardown removed binary application subscription")
 	}
 }

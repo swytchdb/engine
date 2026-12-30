@@ -33,7 +33,7 @@ func TestOfflineLossPublication(t *testing.T) {
 
 			if owned {
 				durableSet(t, e, "k", "before")
-				prior = e.index.ContainsInternal(key).Tips()[0]
+				prior = publishedTips(t, e, "k").Tips()[0]
 			}
 
 			b := residentCutEffect(bind, proposed)
@@ -47,7 +47,7 @@ func TestOfflineLossPublication(t *testing.T) {
 
 			var err error
 
-			verdict, err = e.mintVerdict(key, e.index.ContainsInternal(key), v, []EffectRecord{{bind, b}})
+			verdict, err = e.mintVerdict(key, publishedTips(t, e, "k"), v, []EffectRecord{{bind, b}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -61,7 +61,7 @@ func TestOfflineLossPublication(t *testing.T) {
 			e = durableTestEngine(t, dir)
 			e.SetBroadcaster(offline)
 
-			requireCutTips(t, e.index.ContainsInternal(key).Tips(), []Tip{verdict})
+			requireFrontier(t, e, verdict)
 
 			loaded := make(vertices)
 			if _, err := e.acquireForWalk(key, bind, loaded, true); err != nil {

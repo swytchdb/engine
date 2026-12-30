@@ -111,7 +111,7 @@ func newSnapshotEngine(log *snapshotLog) *Engine {
 
 	e.nodeID = 1
 	e.clock = crdt.NewHLC()
-	e.subscriptions = xsync.NewMap[string, *subscriptionState]()
+
 	e.pendingTxns = xsync.NewMap[Tip, *pendingTxn]()
 	e.pendingBootstraps = xsync.NewMap[Tip, *bootstrapCollector]()
 
@@ -178,7 +178,7 @@ func TestEnsureSubscribed_OwnsBorrowedKey(t *testing.T) {
 
 	copy(buf, "overwritten!!")
 
-	if _, ok := e.subscriptions.Load(logicalAddress("borrowed-key")); !ok {
+	if _, ok := e.subscription(logicalAddress("borrowed-key")); !ok {
 		t.Fatal("subscription retained the caller's borrowed key buffer")
 	}
 
@@ -642,7 +642,7 @@ func TestGetSnapshot_SubscriptionTracked(t *testing.T) {
 
 	// A key nobody holds free-misses: no subscription is recorded.
 	_, _, _, _ = e.GetSnapshot("newkey")
-	if _, ok := e.subscriptions.Load(logicalAddress("newkey")); ok {
+	if _, ok := e.subscription(logicalAddress("newkey")); ok {
 		t.Fatal("a free miss must not record a subscription")
 	}
 
@@ -655,7 +655,7 @@ func TestGetSnapshot_SubscriptionTracked(t *testing.T) {
 	e.index.Insert("held", nil, keytrie.NewTipSet(off))
 
 	_, _, _, _ = e.GetSnapshot("held")
-	if _, ok := e.subscriptions.Load(logicalAddress("held")); !ok {
+	if _, ok := e.subscription(logicalAddress("held")); !ok {
 		t.Fatal("expected subscription to be recorded for a key we hold")
 	}
 }
@@ -996,11 +996,9 @@ func TestGetSnapshot_ReturnsTips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// GetSnapshot's ensureSubscribed installs the originator's own
-	// SubscriptionEffect locally, which becomes a third tip alongside off1
-	// and off2 (it has no descendant yet, so it stays at the head).
-	if len(tips) != 3 {
-		t.Fatalf("expected 3 tips (off1 + off2 + subscription), got %d", len(tips))
+	// A published leaf already owns the subscription.
+	if len(tips) != 2 {
+		t.Fatalf("expected exactly the two published tips, got %v", tips)
 	}
 
 	tipSet := make(map[Tip]bool, len(tips))
@@ -1106,7 +1104,6 @@ func TestEmitWithSnapshotTips_PreventsStaleDepRace(t *testing.T) {
 func TestEmitWithoutSnapshotTips_ReadsIndex(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
-	preSubscribe(e, "k")
 
 	off := log.putEffect(&pb.Effect{
 		Key: []byte("k"), Hlc: sTs(10), NodeId: 1,
@@ -1287,7 +1284,7 @@ func TestSubscriptionBootstrap_AllPeersEmpty(t *testing.T) {
 		t.Fatalf("nowhere-key miss must not block on ReplicateTo rounds, got %d", len(bc.replicateToPeers))
 	}
 
-	if _, ok := e.subscriptions.Load(logicalAddress("missing-key")); ok {
+	if _, ok := e.subscription(logicalAddress("missing-key")); ok {
 		t.Fatal("a free miss must not record a subscription")
 	}
 
@@ -1336,8 +1333,8 @@ func TestHandleRemote_SubscriptionEffect_SendsNack(t *testing.T) {
 		t.Fatalf("expected NACK for key 'k', got %q", nack.GetKey())
 	}
 
-	if len(nack.GetTips()) != 1 || r(nack.GetTips()[0]) != off {
-		t.Fatalf("expected NACK tips [%v], got %v", off, nack.GetTips())
+	if len(nack.GetTips()) != 2 || !refsContain(nack.GetTips(), off) || !refsContain(nack.GetTips(), r(notify.GetOrigin())) {
+		t.Fatalf("expected data and enrollment in NACK, got %v", nack.GetTips())
 	}
 }
 

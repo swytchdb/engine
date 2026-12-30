@@ -81,7 +81,7 @@ func TestSubscriptionEnrollmentVeto(t *testing.T) {
 		t.Fatalf("subscribe: %v", err)
 	}
 
-	if _, ok := e.subscriptions.Load(logicalAddress("x")); ok || e.VertexCount() != 0 {
+	if _, ok := e.subscription(logicalAddress("x")); ok || e.VertexCount() != 0 {
 		t.Fatal("published denied subscription")
 	}
 }

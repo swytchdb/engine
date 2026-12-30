@@ -12,14 +12,21 @@ import (
 // A key's published DAG holds its vertices directly. The common single
 // vertex case needs no map. A bind may occur in several independent DAGs.
 type keyDAG struct {
-	mu                sync.Mutex
-	writers           atomic.Int32
-	snapshots, proofs int
-	first             Tip
-	node              *vertex
-	more              map[Tip]*vertex
-	capacity          int
-	bytes             int64
+	mu      sync.Mutex
+	writers atomic.Int32
+	dagMembers
+	snapshots int
+	capacity  int
+	bytes     int64
+}
+
+// A stream can retain these references when the leaf sheds its DAG. The
+// shared map remains protected by the owning keyDAG's mutex.
+type dagMembers struct {
+	first  Tip
+	node   *vertex
+	more   map[Tip]*vertex
+	proofs int
 }
 
 func (e *Engine) dagFor(key string) *keyDAG {
@@ -45,7 +52,7 @@ func (d *keyDAG) vertex(t Tip) *vertex {
 	return d.vertexLocked(t)
 }
 
-func (d *keyDAG) vertexLocked(t Tip) *vertex {
+func (d *dagMembers) vertexLocked(t Tip) *vertex {
 	if d.node != nil && t == d.first {
 		return d.node
 	}
@@ -82,6 +89,10 @@ func (d *keyDAG) seed(t Tip) *pb.Effect {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	return d.seedLocked(t)
+}
+
+func (d *dagMembers) seedLocked(t Tip) *pb.Effect {
 	if v := d.vertexLocked(t); v != nil {
 		return v.eff
 	}
@@ -204,7 +215,13 @@ func (e *Engine) beginPublication(key string) *leafState {
 
 	for ls != nil {
 		ls.dag.mu.Lock()
-		ls.dag.writers.Add(1)
+		// A verdict can publish a new projection without having enrolled
+		// for it. Accept traffic as soon as the leaf is visible, but leave
+		// coverage outstanding until the ordinary enrollment path runs.
+		writers := ls.dag.writers.Add(1)
+		if writers == 1 && e.broadcaster != nil && e.index.ContainsInternal(key) == nil {
+			ls.pending.Store(true)
+		}
 		ls.dag.mu.Unlock()
 		// An eviction that already saw zero writers can still detach ls.
 		// Ensure participates in mutations, so it sees the result of that

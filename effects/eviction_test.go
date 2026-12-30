@@ -152,7 +152,7 @@ func TestHistory_SubscriptionLifecycleEvictAll(t *testing.T) {
 		}
 	}
 
-	if sz := e.subscriptions.Size(); sz != n {
+	if sz := e.index.SizeInternal(); sz != n {
 		t.Fatalf("expected %d subscriptions, got %d", n, sz)
 	}
 
@@ -170,15 +170,8 @@ func TestHistory_SubscriptionLifecycleEvictAll(t *testing.T) {
 		t.Fatalf("pool not empty after evicting all subscribed keys: %d vertices / %d bytes",
 			cnt, e.vertexBytes.Load())
 	}
-	// broadcastUnsubscribe (which deletes the subscriptions entry) runs async off
-	// onLeafEvicted; give it a bounded window to drain.
-	deadline := time.Now().Add(2 * time.Second)
-	for e.subscriptions.Size() > 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	if sz := e.subscriptions.Size(); sz != 0 {
-		t.Fatalf("subscriptions map leaked %d entries after evicting every key", sz)
+	if sz := e.index.SizeInternal(); sz != 0 {
+		t.Fatalf("%d subscriptions remained after eviction", sz)
 	}
 }
 
@@ -432,7 +425,7 @@ func TestBroadcastUnsubscribe_EmitsUnsub(t *testing.T) {
 	const key = "user:k"
 	preSubscribe(e, key)
 
-	e.detachEvictedKey(logicalAddress(key), nil)
+	e.index.DetachInternal(logicalAddress(key), e.index.Contains(key))
 	hits, misses, _ := e.DAGStats()
 	e.broadcastUnsubscribe(logicalAddress(key))
 
@@ -440,7 +433,7 @@ func TestBroadcastUnsubscribe_EmitsUnsub(t *testing.T) {
 		t.Fatal("wire-only unsubscribe looked up a vertex in the evicted DAG")
 	}
 
-	if _, ok := e.subscriptions.Load(logicalAddress(key)); ok {
+	if _, ok := e.subscription(logicalAddress(key)); ok {
 		t.Fatal("did not drop subscription state")
 	}
 
@@ -529,7 +522,7 @@ func TestBroadcastUnsubscribe_ShutdownShortCircuit(t *testing.T) {
 
 	e.broadcastUnsubscribe(logicalAddress(key))
 
-	if _, ok := e.subscriptions.Load(logicalAddress(key)); !ok {
+	if _, ok := e.subscription(logicalAddress(key)); !ok {
 		t.Fatal("shutdown short-circuit failed; subscription was dropped")
 	}
 

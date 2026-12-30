@@ -82,9 +82,9 @@ func (e *Engine) installBindFrontiers(frontiers ingestedFrontiers, staged vertic
 	return op.publishBatchChecked(frontiers, true)
 }
 
-func (op *closureOperation) publishBatch(frontiers ingestedFrontiers, verdicts verdictMap) {
+func (op *closureOperation) publishBatch(frontiers ingestedFrontiers, verdicts verdictMap) error {
 	op.verdicts = verdicts
-	_ = op.publishBatchChecked(frontiers, false)
+	return op.publishBatchChecked(frontiers, false)
 }
 
 func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, failOnError bool) error {
@@ -118,7 +118,11 @@ func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, fai
 		if len(keys) > 1 {
 			// Check every advertised projection before publishing any of them.
 			// Reuse the per-key work when reconciling against the current index.
-			tips := slices.Concat(op.engine.index.ContainsInternal(key).Tips(), arrivalsByKey[i])
+			current, err := op.engine.frontier(key, true)
+			if err != nil {
+				return err
+			}
+			tips := slices.Concat(current.Tips(), arrivalsByKey[i])
 			if _, _, err := op.run(key, tips, false, true); failOnError && err != nil {
 				return err
 			}
@@ -131,8 +135,8 @@ func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, fai
 		arrivals := arrivalsByKey[i]
 		// Associated-key discovery from earlier publications remains in op.
 		// publish still reloads the current frontier.
-		if _, _, err := op.publish(key, arrivals, failOnError); err != nil {
-			if failOnError {
+		if live, _, err := op.publish(key, arrivals, failOnError); err != nil {
+			if failOnError || len(live) == 0 {
 				return err
 			}
 
@@ -484,6 +488,13 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		}
 
 		current := e.index.ContainsInternal(key)
+		if publish && current.IsStub() {
+			resolved, err := e.frontier(key, true)
+			if err != nil {
+				return nil, false, err
+			}
+			current = resolved
+		}
 		if op.batchEvidence != nil {
 			op.batchEvidence.recordIndex(key, current)
 		}
@@ -522,7 +533,10 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 				op.evidence.batchEvidence = op.batchEvidence
 				op.evidence.binds = op.binds
 
-				indexed := e.index.ContainsInternal(other)
+				indexed, err := e.frontier(other, true)
+				if err != nil {
+					return nil, false, err
+				}
 				if op.batchEvidence != nil {
 					op.batchEvidence.recordIndex(other, indexed)
 				}
@@ -618,6 +632,9 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			op.work[key].rememberExploration()
 		}
 
+		if complete {
+			op.noteProgress(key, live, failOnError)
+		}
 		e.endPublication(key, leaf)
 
 		if changed {
@@ -629,10 +646,6 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			}
 
 			e.notifyKeyChanged(key)
-		}
-
-		if complete {
-			op.noteProgress(key, live, failOnError)
 		}
 
 		return live, complete, err

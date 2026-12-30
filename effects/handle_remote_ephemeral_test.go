@@ -39,11 +39,11 @@ func newTestEngineForEphemeral(t *testing.T) *Engine {
 	t.Helper()
 
 	e := &Engine{
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       &mockBroadcaster{},
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
+		index:       keytrie.NewCritbit[leafState](),
+		broadcaster: &mockBroadcaster{},
+		nodeID:      1,
+		clock:       crdt.NewHLC(),
+
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}

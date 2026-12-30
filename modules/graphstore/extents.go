@@ -390,7 +390,8 @@ func (sh *mutation) mutate(key string, batch []request) error {
 	}
 
 	if !changed {
-		if m.epoch == 0 || bytes.Equal(frontier, m.frontier) {
+		// The engine can announce a new key before the first append.
+		if bytes.Equal(frontier, m.frontier) {
 			return nil
 		}
 

@@ -13,7 +13,7 @@ func TestPendingPublicationHasNoFrontier(t *testing.T) {
 
 	defer restoreStorageHooks()
 
-	Hooks.OnStorageFrontier.Add(1, func(*Engine, string, bool, ...Tip) { t.Fatal("unpublished frontier") })
+	Hooks.PublishFrontier.Add(1, func(*Engine, string, bool, ...Tip) { t.Fatal("unpublished frontier") })
 
 	e := NewEngine(EngineConfig{})
 	defer closeTestEngine(t, e)
@@ -41,7 +41,7 @@ func TestFrontierObserverCanReadNewDAGWithoutStorage(t *testing.T) {
 
 	var observed []Tip
 
-	Hooks.OnStorageFrontier.Add(1, func(e *Engine, k string, deleted bool, tips ...Tip) {
+	Hooks.PublishFrontier.Add(1, func(e *Engine, k string, deleted bool, tips ...Tip) {
 		if k != key || deleted {
 			return
 		}
@@ -88,7 +88,7 @@ func TestPublicationWithoutProviderCompletion(t *testing.T) {
 		drained, bindBatch bool
 	)
 
-	Hooks.OnStorageFrontier.Add(1, func(e *Engine, k string, deleted bool, tips ...Tip) {
+	Hooks.PublishFrontier.Add(1, func(e *Engine, k string, deleted bool, tips ...Tip) {
 		if k == key {
 			frontier = tips
 		}
@@ -182,7 +182,7 @@ func TestFrontierWithoutStorageAfterOverlappingPublication(t *testing.T) {
 
 	var last []Tip
 
-	Hooks.OnStorageFrontier.Add(1, func(e *Engine, k string, _ bool, tips ...Tip) {
+	Hooks.PublishFrontier.Add(1, func(e *Engine, k string, _ bool, tips ...Tip) {
 		// The second CAS and both of its callbacks finish while the first
 		// notification is still in progress.
 		if slices.Equal(tips, first.Tips()) {
@@ -193,7 +193,7 @@ func TestFrontierWithoutStorageAfterOverlappingPublication(t *testing.T) {
 			e.announceFrontier(k, second)
 		}
 	})
-	Hooks.OnStorageFrontier.Add(2, func(_ *Engine, _ string, _ bool, tips ...Tip) {
+	Hooks.PublishFrontier.Add(2, func(_ *Engine, _ string, _ bool, tips ...Tip) {
 		last = tips
 	})
 
@@ -211,6 +211,57 @@ func TestFrontierWithoutStorageAfterOverlappingPublication(t *testing.T) {
 	}
 }
 
+func TestOverlappingPublicationAndColdEviction(t *testing.T) {
+	Hooks.Reset()
+	defer restoreStorageHooks()
+	e := NewEngine(EngineConfig{DataDir: t.TempDir()})
+	defer closeTestEngine(t, e)
+	key := logicalAddress("k")
+	preSubscribe(e, "k")
+	Hooks.ShouldUnsubscribe.Add(1, func(*Engine, string, bool) bool { return false })
+	var received []Tip
+	var latest Tip
+	first := true
+	Hooks.PublishFrontier.Add(1, func(_ *Engine, k string, _ bool, _ ...Tip) {
+		if !first {
+			return
+		}
+		first = false
+		// B reaches the provider before A. Try to make the leaf cold
+		// after B has finished and before A's callback can continue.
+		durableSet(t, e, "k", "B")
+		current := e.index.ContainsInternal(k)
+		if current.Len() != 1 {
+			t.Fatalf("expected B's frontier, got %v", current)
+		}
+		latest = current.Tips()[0]
+		if _, released := e.evictResidentData(k, e.index.DataInternal(k)); released || e.index.ContainsInternal(k).IsStub() {
+			t.Fatal("eviction overtook A's announcement")
+		}
+	})
+	Hooks.PublishFrontier.Add(2, func(_ *Engine, _ string, _ bool, tips ...Tip) {
+		received = append(received, tips...)
+	})
+	Hooks.GetFrontier.Add(1, func(_ *Engine, _ string, _ bool, _ []Tip) []Tip {
+		return received[len(received)-1:]
+	})
+	durableSet(t, e, "k", "A")
+	if len(received) != 3 || received[0] != latest || received[1] == latest || received[2] != latest {
+		t.Fatalf("expected B, A, B announcements, got %v", received)
+	}
+	if !e.evictionTest.immediate() {
+		e.evictResidentData(key, e.index.DataInternal(key))
+	}
+	if !e.index.ContainsInternal(key).IsStub() {
+		t.Fatal("could not evict after both publications finished")
+	}
+	c := e.NewContext()
+	defer c.Abort()
+	if got, err := c.Observe("k"); err != nil || !slices.Equal(got, []Tip{latest}) {
+		t.Fatalf("recovered %v, want B %v: %v", got, latest, err)
+	}
+}
+
 func TestFrontierWithoutStorage(t *testing.T) {
 	Hooks.Reset()
 
@@ -223,7 +274,7 @@ func TestFrontierWithoutStorage(t *testing.T) {
 		removed   bool
 	)
 
-	Hooks.OnStorageFrontier.Add(1, func(_ *Engine, k string, deleted bool, tips ...Tip) {
+	Hooks.PublishFrontier.Add(1, func(_ *Engine, k string, deleted bool, tips ...Tip) {
 		if k != key {
 			t.Fatal(k)
 		}

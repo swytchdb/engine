@@ -51,6 +51,36 @@ import (
 	"testing"
 )
 
+func TestEvictionSkipsAlreadyEmptyPayloads(t *testing.T) {
+	c := NewCritbit[int]()
+	defer closeTestTrie(t, c)
+	c.SetEvictHooks(nil, nil, nil)
+	c.evictK.Store(2)
+	for i, k := range []string{"empty", "cold", "protected", "hot"} {
+		c.Insert(k, nil, NewTipSet(tip(uint64(i+1))))
+		leaf := c.liveLeaf(LogicalAddress(k))
+		leaf.lastAccess.Store(uint64(i + 1))
+		leaf.freq.Store(int32(i + 1))
+	}
+
+	// Both the ordinary pass and the protected fallback must get past
+	// their oldest leaf. Neither should count work on an empty payload.
+	resident := map[string]bool{LogicalAddress("cold"): true, LogicalAddress("hot"): true}
+	release := func(k string, _ *int) (bool, bool) {
+		present := resident[k]
+		delete(resident, k)
+		return true, present
+	}
+	for i, want := range []int{1, 1, 0} {
+		if got := c.EvictBatchInternal(1, release); got != want || c.Size() != 4 || c.ghostCount.Load() != 0 {
+			t.Fatalf("pass %d released %d, want %d, live %d, ghosts %d", i, got, want, c.Size(), c.ghostCount.Load())
+		}
+	}
+	if stats := c.EvictStats(); stats.EvictedUnprotected != 1 || stats.EvictedProtected != 1 {
+		t.Fatalf("eviction counters %+v", stats)
+	}
+}
+
 // Keep enough ghosts to exceed the stack scratch capacity, with pinned live
 // leaves mixed into the same window.
 func ghostWindowTrie(tb testing.TB) *Critbit[struct{}] {

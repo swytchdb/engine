@@ -50,11 +50,78 @@ func (l *crossKeyDeliveryLink) BroadcastVerdict(n *pb.OffsetNotify) {
 	l.verdicts = append(l.verdicts, n)
 }
 
-// Both transactions write x and a private key. Compacting x must never
-// expose an aborted write while its private key's verdict is in flight.
+// Both transactions write x and a private key. Delaying the private broadcast
+// still permits a transaction response to carry the same verdict.
 func TestCrossKeyVerdictDelivery(t *testing.T) {
 	t.Run("all", func(t *testing.T) { checkCrossKeyDelivery(t, false) })
 	t.Run("delayed", func(t *testing.T) { checkCrossKeyDelivery(t, true) })
+}
+
+// Only the shared key has a verdict. The private verdict does not exist until
+// after reclamation, so no peer, NACK or storage lookup can supply it early.
+func TestCompactionWithoutPrivateVerdict(t *testing.T) {
+	log := newSnapshotLog()
+	e := newSnapshotEngine(log)
+	defer closeTestEngine(t, e)
+
+	const private = "payout:bob"
+	shared := logicalAddress("winner")
+	base := log.putEffect(scalarSet(private, "base"))
+	alice := closureBind(log, "alice", 1, []string{"winner"}, nil)
+	log.nodeID = 2
+	bob := closureBind(log, "bob", 2, []string{"winner", private}, map[string]Tip{private: base})
+	e.updateIndex(shared, nil, alice)
+	e.updateIndex(shared, nil, bob)
+	e.updateIndex(logicalAddress(private), nil, bob)
+
+	outcomes := map[string]pb.Verdict{"alice": pb.Verdict_WON, "bob": pb.Verdict_LOST}
+	if err := e.publishVerdict(shared, outcomes, &pb.SubscriberSet{}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkAbortedWrite(t, e, private, "before compaction")
+
+	c := e.NewContext()
+	defer c.Abort()
+	compact := func(want string) {
+		t.Helper()
+		state, tips, _, err := e.GetSnapshot("winner")
+		if err != nil || string(state.GetScalar().GetRaw()) != want {
+			t.Fatalf("shared value %v, want %q: %v", state, want, err)
+		}
+		if err := c.emitStateSnapshot(shared, state, tips); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A second snapshot makes the competition eligible for reclamation
+	// on the shared key. The later write says nothing about Bob's payout.
+	compact("alice")
+	durableSet(t, e, "winner", "new")
+	compact("new")
+	if err := e.reclaimHistory(shared); err != nil {
+		t.Fatal(err)
+	}
+	checkAbortedWrite(t, e, private, "after reclamation")
+
+	if err := e.publishVerdict(logicalAddress(private), outcomes, &pb.SubscriberSet{}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkAbortedWrite(t, e, private, "after private verdict")
+}
+
+func checkAbortedWrite(t *testing.T, e *Engine, key, stage string) {
+	t.Helper()
+	v, _, _, err := e.GetSnapshot(key)
+	if got := string(v.GetScalar().GetRaw()); err != nil || got != "base" {
+		t.Errorf("%s: expected base, got %q err=%v", stage, got, err)
+	}
+
+	batch, err := e.GetSnapshots(t.Context(), []string{key})
+	if err != nil || len(batch) != 1 || string(batch[0].GetScalar().GetRaw()) != "base" {
+		t.Errorf("%s: batch expected base, got %v err=%v", stage, batch, err)
+	}
 }
 
 func checkCrossKeyDelivery(t *testing.T, delay bool) {
@@ -146,13 +213,13 @@ func checkCrossKeyDelivery(t *testing.T, delay bool) {
 		k := keys[loser]
 
 		var (
-			delayed *pb.OffsetNotify
-			shared  Tip
+			delayed   *pb.OffsetNotify
+			sawShared bool
 		)
 
 		for _, n := range links[1-loser].verdicts {
 			if string(n.GetKey()) == "x" {
-				shared = r(n.GetOrigin())
+				sawShared = true
 			}
 
 			if string(n.GetKey()) == k {
@@ -168,24 +235,11 @@ func checkCrossKeyDelivery(t *testing.T, delay bool) {
 			}
 		}
 
-		if delayed == nil || shared == (Tip{}) {
+		if delayed == nil || !sawShared {
 			t.Fatal("missing private or shared verdict")
 		}
 
-		check := func(stage string) {
-			v, _, _, err := receiver.GetSnapshot(k)
-
-			got := string(v.GetScalar().GetRaw())
-			if err != nil || got != "base" {
-				t.Errorf("%s: expected base, got %q err=%v", stage, got, err)
-			}
-
-			batch, err := receiver.GetSnapshots(t.Context(), []string{k})
-			if err != nil || len(batch) != 1 || string(batch[0].GetScalar().GetRaw()) != "base" {
-				t.Errorf("%s: batch expected base, got %v err=%v", stage, batch, err)
-			}
-		}
-		check("before compaction")
+		checkAbortedWrite(t, receiver, k, "before compaction")
 
 		c := receiver.NewContext()
 		defer c.Abort()
@@ -208,10 +262,10 @@ func checkCrossKeyDelivery(t *testing.T, delay bool) {
 		}
 
 		synctest.Wait()
-		check("after compaction")
+		checkAbortedWrite(t, receiver, k, "after compaction")
 
 		// Give x a second state snapshot and a processed witness on both nodes.
-		// The sibling verdict can still be in flight when the governor runs.
+		// The sibling broadcast can still be in flight when the governor runs.
 		for range 16 {
 			historicalTestWrite(t, receiver, map[string]string{"x": "new"}, false)
 		}
@@ -267,24 +321,16 @@ func checkCrossKeyDelivery(t *testing.T, delay bool) {
 		}
 		reclaim()
 
-		if delay && !receiver.HasProjection(logicalAddress("x"), shared) {
-			t.Fatal("x released its verdict while the private verdict was in flight")
-		}
-
-		check("after reclamation")
+		checkAbortedWrite(t, receiver, k, "after reclamation")
 
 		if delay {
 			if _, err := receiver.HandleRemote(delayed); err != nil {
 				t.Fatal(err)
 			}
 
-			check("after delivery")
+			checkAbortedWrite(t, receiver, k, "after delivery")
 			reclaim()
-			check("after verdict and reclamation")
-		}
-
-		if _, ok := receiver.residentEffect(shared); ok {
-			t.Error("shared verdict still retained after private verdict arrived")
+			checkAbortedWrite(t, receiver, k, "after verdict and reclamation")
 		}
 	})
 }

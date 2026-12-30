@@ -62,6 +62,39 @@ func TestNackPriorityEvidenceAcrossKeys(t *testing.T) {
 	}
 	bt := log.putEffect(b)
 	early := e.buildEnrichedNack(logicalAddress("ab"), toPbRef(a.bindOffset), []Tip{bt})
+	t.Run("unavailable predecessor frontier", func(t *testing.T) {
+		Hooks.Reset()
+		defer restoreStorageHooks()
+		responder := newSnapshotEngine(nil)
+		defer closeTestEngine(t, responder)
+		// Flush releases publication holds before waking responders. Both
+		// projections can now be cold, after the original NACK was built.
+		ab, bc := logicalAddress("ab"), logicalAddress("bc")
+		responder.InstallStubInternal(ab)
+		responder.InstallStubInternal(bc)
+		prior := &pendingTxn{keys: []pendingTxnKey{{key: ab}, {key: bc}}, resolved: make(chan struct{})}
+		close(prior.resolved)
+		var requested []string
+		Hooks.GetFrontier.Add(1, func(engine *Engine, k string, local bool, _ []Tip) []Tip {
+			if engine != responder || !local {
+				t.Fatalf("unexpected lookup %q local=%v", k, local)
+			}
+			requested = append(requested, k)
+			return nil
+		})
+		nacks := responder.finishPriorityResponse(toPbRef(a.bindOffset), []*pb.NackNotify{early}, []*pendingTxn{prior})
+		if !slices.Equal(requested, []string{ab, bc}) || !slices.Contains(nacks, early) {
+			t.Fatalf("lookups %q, nacks %v", requested, nacks)
+		}
+		groups := groupNacks(nacks)
+		known, err := e.receiveFrontiers(advertisedFrontiers(groups))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.evaluateNacksWithVerdicts(a, groups, known); !errors.Is(err, ErrTxnAmbiguous) {
+			t.Fatalf("unresolved priority returned %v", err)
+		}
+	})
 	// Knowing B's hash does not establish a loss for A.
 	if _, err := e.evaluateNacks(a, []*pb.NackNotify{early}); !errors.Is(err, ErrTxnAmbiguous) {
 		t.Fatalf("unresolved B: got %v, want ambiguous", err)
@@ -85,7 +118,7 @@ func TestNackPriorityEvidenceAcrossKeys(t *testing.T) {
 		}
 	}
 
-	if _, ok := e.subscriptions.Load(logicalAddress("bc")); ok {
+	if _, ok := e.subscription(logicalAddress("bc")); ok {
 		t.Fatal("evaluating forwarded evidence subscribed A to C's key")
 	}
 }
@@ -118,7 +151,6 @@ func checkBindResponseWaitsForPriorityEvidence(t *testing.T) {
 	ref := Tip{uint64(node), 700}
 
 	e.pendingTxns.Store(b.bindOffset, b)
-	e.subscriptions.Store(logicalAddress("ab"), &subscriptionState{})
 	e.updateIndex(logicalAddress("ab"), nil, base)
 
 	wire, err := MarshalEffect(incoming)
@@ -211,9 +243,14 @@ type priorityTestBroadcaster struct {
 }
 
 func (b *priorityTestBroadcaster) Broadcast(*pb.OffsetNotify) {}
-func (b *priorityTestBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
-	if e := b.net.engines[pb.NodeID(ref.GetNodeId())]; e != nil {
-		if eff, ok := e.residentEffect(r(ref)); ok {
+func (b *priorityTestBroadcaster) FetchAncestryForKey(key string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
+	// C can publish a verdict on ab before B's bind arrives. The base of
+	// ab is available from A and B even though its author (99) is gone.
+	for id, e := range b.net.engines {
+		if id == b.node {
+			continue
+		}
+		if eff := Hooks.ApplyGetEffects(e, key, true, r(ref))[r(ref)]; eff != nil {
 			data, err := e.MarshalEffect(eff)
 			if err != nil {
 				return nil, err
@@ -310,8 +347,6 @@ func TestPriorityChainCommitsDisjointEnds(t *testing.T) {
 
 			e.updateIndex(logicalAddress(key), nil, base)
 
-			preSubscribe(e, key)
-
 			for _, peer := range nodes {
 				if peer != id && slices.Contains(keys[peer], key) {
 					e.addPeerSubscriber(logicalAddress(key), peer)
@@ -361,7 +396,7 @@ func TestPriorityChainCommitsDisjointEnds(t *testing.T) {
 		}
 	}
 
-	if _, subscribed := net.engines[aID].subscriptions.Load(logicalAddress("bc")); subscribed {
+	if _, subscribed := net.engines[aID].subscription(logicalAddress("bc")); subscribed {
 		t.Fatal("A subscribed to C's key")
 	}
 }

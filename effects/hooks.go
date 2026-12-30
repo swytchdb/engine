@@ -14,6 +14,11 @@ type Effects map[Tip]*pb.Effect
 // providers leave local-only requests unchanged.
 type EffectFilter func(engine *Engine, key string, isLocalOnly bool, current Effects, tips ...Tip) Effects
 
+// A frontier is a complete set of published tips for one canonical key.
+// A provider with no answer passes the preceding result through unchanged.
+type FrontierFilter func(engine *Engine, key string, isLocalOnly bool, current []Tip) []Tip
+type FrontierAction func(engine *Engine, key string, deleted bool, tips ...Tip)
+
 type EffectRecord struct {
 	Tip    Tip
 	Effect *pb.Effect
@@ -57,16 +62,20 @@ type EngineHooks struct {
 	ModStart      hooks.Filter[func(*Engine) error]
 	Drain         hooks.Filter[func(*Engine)]
 
-	MayTransactionContinue    hooks.Filter[TransactionFilter]
-	CanTrustNegativeLookup    hooks.Filter[KeyDecisionFilter]
-	MaySubscribe              hooks.Filter[SubscriptionFilter]
+	MayTransactionContinue hooks.Filter[TransactionFilter]
+	CanTrustNegativeLookup hooks.Filter[KeyDecisionFilter]
+	MaySubscribe           hooks.Filter[SubscriptionFilter]
+	// ShouldUnsubscribe decides whether memory pressure can give up a key.
+	// False retains the subscription while dropping resident tips and data.
+	ShouldUnsubscribe         hooks.Filter[KeyDecisionFilter]
 	ShouldAwaitAcknowledgment hooks.Filter[KeyDecisionFilter]
 
 	GetEffects     hooks.Filter[EffectFilter]
 	StoreEffects   hooks.Filter[StoreAction]
 	ReclaimEffects hooks.Filter[ReclaimAction]
+	GetFrontier    hooks.Filter[FrontierFilter]
 	// Tip identities belong to this transition. Treat the slice as immutable.
-	OnStorageFrontier    hooks.Filter[func(engine *Engine, key string, deleted bool, tips ...Tip)]
+	PublishFrontier      hooks.Filter[FrontierAction]
 	OnKeyAdded           hooks.Filter[func(engine *Engine, key string)]
 	OnKeyDeleted         hooks.Filter[func(engine *Engine, key string)]
 	OnKeyChanged         hooks.Filter[func(engine *Engine, key string)]
@@ -84,27 +93,38 @@ func (h *EngineHooks) Reset() {
 	*h = EngineHooks{}
 }
 
+func (h *EngineHooks) ApplyGetFrontier(e *Engine, key string, isLocalOnly bool) []Tip {
+	return h.GetFrontier.Apply([]Tip(nil), func(f FrontierFilter, prior []Tip) []Tip {
+		return f(e, key, isLocalOnly, prior)
+	})
+}
+
 func (h *EngineHooks) ApplyGetEffects(e *Engine, key string, isLocalOnly bool, tips ...Tip) Effects {
 	return h.applyGetEffects(e, key, isLocalOnly, make(Effects, len(tips)), tips...)
 }
 
 func (h *EngineHooks) applyGetEffects(e *Engine, key string, isLocalOnly bool, current Effects, tips ...Tip) Effects {
-	return h.getEffects(e, key, isLocalOnly, e.dagFor(key), current, tips...)
-}
-
-func (h *EngineHooks) getEffects(e *Engine, key string, isLocalOnly bool, dag *keyDAG, current Effects, tips ...Tip) Effects {
+	d := e.dagFor(key)
 	for _, t := range tips {
-		if eff := dag.seed(t); eff != nil {
-			current[t] = eff
-
-			if e != nil {
-				e.hits.Add(1)
-			}
-		} else if e != nil {
-			e.misses.Add(1)
-		}
+		current.seed(e, t, d.seed(t))
 	}
 
+	return h.getEffects(e, key, isLocalOnly, current, tips...)
+}
+
+func (current Effects) seed(e *Engine, t Tip, eff *pb.Effect) {
+	if eff != nil {
+		current[t] = eff
+
+		if e != nil {
+			e.hits.Add(1)
+		}
+	} else if e != nil {
+		e.misses.Add(1)
+	}
+}
+
+func (h *EngineHooks) getEffects(e *Engine, key string, isLocalOnly bool, current Effects, tips ...Tip) Effects {
 	return h.GetEffects.Apply(current, func(f EffectFilter, prior Effects) Effects {
 		return f(e, key, isLocalOnly, prior, tips...)
 	})
@@ -128,6 +148,10 @@ func (h *EngineHooks) ApplyCanTrustNegativeLookup(e *Engine, key string) bool {
 
 func (h *EngineHooks) ApplyMaySubscribe(e *Engine, key string, stage SubscriptionStage) error {
 	return h.MaySubscribe.Apply(error(nil), func(f SubscriptionFilter, current error) error { return f(e, key, stage, current) })
+}
+
+func (h *EngineHooks) ApplyShouldUnsubscribe(e *Engine, key string) bool {
+	return h.ShouldUnsubscribe.Apply(true, func(f KeyDecisionFilter, current bool) bool { return f(e, key, current) })
 }
 
 func (h *EngineHooks) ApplyShouldAwaitAcknowledgment(e *Engine, key string) bool {

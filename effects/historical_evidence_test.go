@@ -21,8 +21,6 @@ func TestHistoricalReadRetainsLiveCompetition(t *testing.T) {
 			t.Run(fmt.Sprintf("chain=%t/cached=%t", chain, cached), func(t *testing.T) {
 				log := newSnapshotLog()
 				e := newSnapshotEngine(log)
-				preSubscribe(e, "winner")
-				preSubscribe(e, "other")
 
 				root := scalarSet("winner", "base")
 				root.NodeId, root.Hlc = 1, sTs(0)

@@ -284,7 +284,7 @@ func (s *Store) PendingWrite(key string) *Completion {
 
 // Capture the pending bytes before reading the manifest. Otherwise a write
 // completing between two tips could be absent from both views of the batch.
-// The provider only appends during service. It publishes or deletes at drain.
+// In-flight and queued records remain readable until the manifest commit.
 func (s *Store) pendingRecords(key string) map[ID][]byte {
 	l := s.lane(key)
 	l.Lock()
@@ -440,8 +440,24 @@ func (s *Store) Sync() error {
 	return s.Err()
 }
 
-// Frontier reads just the published manifest during startup.
+// A newer announcement can be queued while the previous one is writing.
+// The writer retains that batch until the manifest commit is visible.
 func (s *Store) Frontier(key string) ([]ID, error) {
+	l := s.lane(key)
+	l.Lock()
+	if w := l.work[key]; w != nil {
+		for _, batch := range [2][]request{w.queue, w.writing} {
+			for i := len(batch) - 1; i >= 0; i-- {
+				r := batch[i]
+				if r.kind == 'd' || r.kind == 'p' || r.published {
+					l.Unlock()
+					return r.tips, nil
+				}
+			}
+		}
+	}
+	l.Unlock()
+
 	m, err := readManifest(s.shard(key).readers, key)
 	if err != nil {
 		return nil, err

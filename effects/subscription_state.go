@@ -2,46 +2,56 @@ package effects
 
 import (
 	"iter"
-	"strings"
-
-	"github.com/swytchdb/engine/memsize"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
 // Subscription describes current interest in a canonical trie address.
-// A pending announcement must finish discovery on the next blocking read.
+// Retry means discovery is required even for an ordinary read. Without an
+// announcement it means enrollment has not yet started.
 type Subscription struct {
 	Key          string
 	Local        bool
 	Peers        []pb.NodeID
 	Announcement *pb.OffsetNotify
+	Retry        bool
+}
+
+// Only published leaves are subscriptions. A startup stub may have no
+// synchronization or peer state until the first operation on the key.
+func (e *Engine) subscription(key string) (*subscriptionState, bool) {
+	ls := e.index.LoadDataInternal(key)
+	if ls == nil {
+		if e.index.ContainsInternal(key) == nil {
+			return nil, false
+		}
+		ls, _ = e.index.LoadOrStoreDataInternal(key, &leafState{})
+		if ls == nil {
+			return nil, false
+		}
+	}
+	return &ls.subscriptionState, true
 }
 
 // Subscriptions enumerates local and peer interest without fetching records.
 func (e *Engine) Subscriptions() iter.Seq[Subscription] {
 	return func(yield func(Subscription) bool) {
-		for _, key := range e.index.KeysInternal() {
-			r := Subscription{Key: key, Peers: e.PeerSubscribersInternal(key)}
-			if state, ok := e.subscriptions.Load(key); ok {
-				state.bootstrapMu.Lock()
-
-				r.Announcement = state.announcement
-				r.Local = r.Announcement != nil || state.ready.Load()
-				state.bootstrapMu.Unlock()
+		e.index.RangeInternal(func(key string) bool {
+			r := Subscription{Key: key, Local: true, Peers: e.PeerSubscribersInternal(key)}
+			if ls := e.index.DataInternal(key); ls != nil {
+				ls.bootstrapMu.Lock()
+				r.Announcement = ls.announcement
+				r.Retry = ls.retry || ls.pending.Load() && ls.announcement == nil
+				ls.bootstrapMu.Unlock()
 			}
-
-			if (r.Local || len(r.Peers) > 0) && !yield(r) {
-				return
-			}
-		}
+			return yield(r)
+		})
 	}
 }
 
-// InstallSubscription installs existing interest before serving traffic.
-// It does not create a frontier or mint another subscription.
+// InstallSubscription restores routing and pending work for an existing leaf.
 func (e *Engine) InstallSubscription(r Subscription) bool {
-	if e.index.ContainsInternal(r.Key).Len() == 0 {
+	if e.index.ContainsInternal(r.Key) == nil {
 		return false
 	}
 
@@ -49,13 +59,13 @@ func (e *Engine) InstallSubscription(r Subscription) bool {
 		e.addPeerSubscriber(r.Key, peer)
 	}
 
-	if r.Local {
-		s := &subscriptionState{ownedKey: true, announcement: r.Announcement}
-		s.ready.Store(r.Announcement == nil)
-
-		if prev, loaded := e.subscriptions.LoadAndStore(strings.Clone(r.Key), s); !loaded || !prev.ownedKey {
-			e.subscriptionKeyBytes.Add(memsize.Alloc(int64(len(r.Key))))
+	if r.Announcement != nil || r.Retry {
+		state, ok := e.subscription(r.Key)
+		if !ok {
+			return false
 		}
+		state.announcement, state.retry = r.Announcement, r.Retry
+		state.pending.Store(true)
 	}
 
 	return true

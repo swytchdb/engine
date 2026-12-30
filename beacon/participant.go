@@ -35,6 +35,7 @@ type subscriptionRecord struct {
 	Local        bool
 	Peers        []pb.NodeID
 	Announcement []byte
+	Retry        bool
 }
 
 func (p *participant) write(dir string) error {
@@ -116,7 +117,7 @@ func (p *participant) join(e *effects.Engine) error {
 	}
 
 	for _, r := range p.Keys {
-		s := effects.Subscription{Key: r.Key, Local: r.Local, Peers: r.Peers}
+		s := effects.Subscription{Key: r.Key, Local: r.Local, Peers: r.Peers, Retry: r.Retry}
 		if len(r.Announcement) > 0 {
 			s.Announcement = new(pb.OffsetNotify)
 			if err := proto.Unmarshal(r.Announcement, s.Announcement); err != nil {
@@ -147,7 +148,10 @@ func (p *participant) retire() error {
 func (p *participant) checkpoint(e *effects.Engine) error {
 	if !p.retired {
 		for s := range e.Subscriptions() {
-			r := subscriptionRecord{Key: s.Key, Local: s.Local, Peers: s.Peers}
+			if !s.Retry && s.Announcement == nil && len(s.Peers) == 0 {
+				continue // the frontier inventory already establishes local interest
+			}
+			r := subscriptionRecord{Key: s.Key, Local: s.Local, Peers: s.Peers, Retry: s.Retry}
 			if s.Announcement != nil {
 				data, err := proto.Marshal(s.Announcement)
 				if err != nil {

@@ -169,7 +169,7 @@ func TestBackfillFrontierBindKeys(t *testing.T) {
 				otherWant := Tip{7, 3}
 				if advanced {
 					otherWant = Tip{7, 4}
-					e.index.Insert("other", nil, keytrie.NewTipSet(otherWant))
+					e.index.Insert("other", e.index.Contains("other"), keytrie.NewTipSet(otherWant))
 				}
 
 				_ = e.HandleNack(&pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 3})}}})
@@ -184,10 +184,24 @@ func TestBackfillFrontierBindKeys(t *testing.T) {
 	}
 }
 
+// Inspect the published tips without warming a cold projection.
+func publishedTips(t testing.TB, e *Engine, key string) *keytrie.TipSet {
+	t.Helper()
+	current := e.index.Contains(key)
+	if !current.IsStub() {
+		return current
+	}
+	tips := Hooks.ApplyGetFrontier(e, logicalAddress(key), true)
+	if len(tips) == 0 {
+		t.Fatalf("no frontier for cold key %q", key)
+	}
+	return keytrie.NewTipSet(tips...)
+}
+
 func requireFrontier(t *testing.T, e *Engine, want ...Tip) {
 	t.Helper()
 
-	got := e.index.Contains("k")
+	got := publishedTips(t, e, "k")
 	if got.Len() != len(want) || !got.ContainsAll(want) {
 		t.Fatalf("frontier = %v, want %v", got.Tips(), want)
 	}

@@ -155,7 +155,7 @@ func TestBootstrapMissingSequenceHolder(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if !slices.Contains(e.index.Contains(key).Tips(), tip) {
+			if !slices.Contains(publishedTips(t, e, key).Tips(), tip) {
 				t.Fatal("missing recovered holder's tip")
 			}
 		})

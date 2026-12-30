@@ -455,6 +455,16 @@ func (c *Critbit[T]) DeleteInternal(key string, old *TipSet) bool {
 // DeleteAndSnapshotInternal removes a raw trie key only if its current tips match old
 // (CAS). Returns the previous tip set on success, nil on failure.
 func (c *Critbit[T]) DeleteAndSnapshotInternal(key string, old *TipSet) *TipSet {
+	return c.removeLeaf(key, old, true)
+}
+
+// DetachInternal relinquishes local interest without announcing that the
+// published frontier was deleted.
+func (c *Critbit[T]) DetachInternal(key string, old *TipSet) bool {
+	return c.removeLeaf(key, old, false) != nil
+}
+
+func (c *Critbit[T]) removeLeaf(key string, old *TipSet, announce bool) *TipSet {
 	c.mutationMu.Lock()
 
 	leaf := c.liveLeaf(key)
@@ -474,7 +484,7 @@ func (c *Critbit[T]) DeleteAndSnapshotInternal(key string, old *TipSet) *TipSet 
 	c.unlinkLeaf(leaf)
 	c.mutationMu.Unlock()
 
-	if c.onFrontier != nil {
+	if announce && c.onFrontier != nil {
 		c.onFrontier(key, nil)
 	}
 

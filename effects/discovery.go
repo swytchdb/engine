@@ -70,7 +70,7 @@ func (e *Engine) acquireInterrupted(key string, state *subscriptionState, throug
 		e.pendingBootstraps.Store(origin, b)
 		state.bootstrapMu.Unlock()
 
-		switch current, ok := e.subscriptions.Load(key); {
+		switch current, ok := e.subscription(key); {
 		case e.closed.Load():
 			b.err = ErrClosed
 		case !ok || current != state:
@@ -147,7 +147,10 @@ func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) err
 
 		var missing []Tip
 
-		local := e.index.ContainsInternal(key)
+		local, _, lookupErr := e.lookupFrontier(key, false)
+		if lookupErr != nil {
+			return lookupErr
+		}
 		for _, ref := range nack.GetTips() {
 			if tip := r(ref); !local.Contains(tip) {
 				missing = append(missing, tip)

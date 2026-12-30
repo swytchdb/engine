@@ -100,7 +100,11 @@ type subscriptionReply struct {
 // peer's address over its inbound connection using checked history.
 func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 	key = logicalAddress(key)
-	if _, ok := e.subscriptions.Load(key); !ok {
+	frontier, err := e.frontier(key, false)
+	if err != nil {
+		return err
+	}
+	if frontier == nil {
 		return ErrAuthorityDropped
 	}
 
@@ -108,7 +112,7 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 		return ErrBootstrapIncomplete
 	}
 
-	for _, tip := range e.index.ContainsInternal(key).Tips() {
+	for _, tip := range frontier.Tips() {
 		if tip[0] != uint64(e.nodeID) {
 			continue
 		}
@@ -223,7 +227,7 @@ func (s *subscriptionRound) handoff(e *Engine, key string, tips []Tip) {
 // A publisher never waits for a subscriber. One pending wakeup covers
 // every change because the receiver rechecks the published history.
 func (e *Engine) notifySubscriptionProgress(key string) {
-	if state, ok := e.subscriptions.Load(key); ok {
+	if state, ok := e.subscription(key); ok {
 		if b := state.discovery.Load(); b != nil {
 			select {
 			case b.published <- struct{}{}:

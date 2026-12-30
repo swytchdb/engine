@@ -525,7 +525,7 @@ func TestPendingHistoryRecoveryExcludesAbortedSavepoint(t *testing.T) {
 	closeTestEngine(t, e)
 
 	recovered := durableTestEngine(t, dir)
-	if got := recovered.index.Contains("key"); got.Len() != 1 || !got.Contains(last) {
+	if got := publishedTips(t, recovered, "key"); got.Len() != 1 || !got.Contains(last) {
 		t.Fatalf("recovered frontier %v, want %v", got.Tips(), last)
 	}
 

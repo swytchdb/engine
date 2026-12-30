@@ -51,15 +51,23 @@ metadata wrapping the real data; it is the data.
 
 **Cache capacity should be a performance parameter, not a consistency parameter.**
 
-A subscription records responsibility for serving a key. Its frontier identifies the tips the engine must
-consider. The resident DAG holds effect references that can save work on the next access. A subscriber can
-keep its frontier while the DAG is cold. When it needs an effect, the engine asks the registered providers
-using the canonical key and tip. A missing required effect is an error. A storage hit alone grants no membership.
+A subscription records responsibility for serving a key. A subscriber can still be catching up. Each
+operation requires enough history and enrollment to fulfill its own promises. Failed bootstrap, eviction
+of local data and deletion of a value all leave that responsibility intact. Only unsubscribing relinquishes it.
+
+The frontier identifies the published tips the engine must consider. An observation can discover those
+identities by canonical key through `GetFrontier` while the key stays cold. Reads and incoming updates
+acquire the effects they need through `GetEffects`.
+A missing required frontier or effect is an error. A storage hit alone grants no DAG membership.
+
+The engine announces published tips through `PublishFrontier`. Graphstore makes pending publications and
+effects readable while it writes them. Under memory pressure the governor asks `ShouldUnsubscribe` for each
+candidate key. By default it unsubscribes and announces the departure. Graphstore requests continued interest
+so the engine can release the resident data while remaining subscribed.
 
 Run `go test -tags immediate_eviction ./...` to exercise this distinction. In this configuration, engines with
-a data directory drop resident vertices as the last publisher releases an eligible, unpinned key and skip
-prepared DAG caching. The tests keep the frontier and subscriptions and can read while provider writes are
-still pending. Run `go test ./...` for the ordinary configuration.
+a data directory drop resident tips and vertices as the last publisher releases an eligible, unpinned key
+and skip prepared DAG caching. Run `go test ./...` for the ordinary configuration.
 
 You drive it through an `Engine` and the `Context` objects it hands out:
 
@@ -222,6 +230,11 @@ idx.RemoveTips(key, refs) // atomic, safe under concurrency
 `Insert`, `Delete`, `RemoveTips` — all compare-and-swap and lock-free. The
 package also owns eviction (`evict.go`), glob matching (`MatchGlob`), and the `TipSet` type the whole engine passes
 around. Parts of it are dual-licensed under MIT.
+
+The engine uses a published trie leaf to represent each local subscription. The same index supports
+enumeration and routing. A cold leaf can keep synchronization progress and peer IDs without retaining
+tips, vertices or prepared reads. On restart Graphstore supplies the published keys for these stubs.
+The engine acquires each frontier on demand.
 
 ### cache — CloxCache
 

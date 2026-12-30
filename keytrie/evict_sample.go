@@ -33,13 +33,12 @@ type evictionCandidate[T any] struct {
 // evictionSample classifies one bounded sweep. Candidates can be detached
 // or promoted before the eviction attempt, so the caller rechecks them.
 type evictionSample[T any] struct {
-	// Cold leaves fill the front, ghosts fill the back. Their combined count
-	// cannot exceed the sweep budget, so one buffer suffices for any mixture.
-	candidates          []evictionCandidate[T]
-	coldEnd, ghostStart int
-	oldest              *evictionCandidate[T]
-	threshold           int32
-	epoch               uint64
+	// Cold and protected leaves fill the front, ghosts fill the back.
+	// A retained leaf may already be empty, even the oldest protected one.
+	candidates                   []evictionCandidate[T]
+	coldEnd, liveEnd, ghostStart int
+	threshold                    int32
+	epoch                        uint64
 }
 
 func (s *evictionSample[T]) consider(leaf *critNode[T]) {
@@ -65,15 +64,13 @@ func (s *evictionSample[T]) consider(leaf *critNode[T]) {
 		return
 	}
 
-	if candidate.access < s.oldest.access {
-		*s.oldest = candidate
-	}
-
 	// Zero disables frequency protection: every unpinned live leaf is eligible.
+	s.candidates[s.liveEnd] = candidate
 	if s.threshold == 0 || leaf.freq.Load() <= s.threshold {
-		s.candidates[s.coldEnd] = candidate
+		s.candidates[s.coldEnd], s.candidates[s.liveEnd] = candidate, s.candidates[s.coldEnd]
 		s.coldEnd++
 	}
+	s.liveEnd++
 }
 
 func oldestCandidateFirst[T any](a, b evictionCandidate[T]) int {

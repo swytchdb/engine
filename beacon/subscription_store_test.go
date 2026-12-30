@@ -105,7 +105,7 @@ func TestSubscriptionPendingRestart(t *testing.T) {
 	key := keytrie.LogicalAddress("pending")
 
 	want := &pb.OffsetNotify{Origin: &pb.EffectRef{NodeId: 7, Offset: 8}}
-	if !r.Engine.InstallSubscription(effects.Subscription{Key: key, Local: true, Announcement: want}) {
+	if !r.Engine.InstallSubscription(effects.Subscription{Key: key, Local: true, Announcement: want, Retry: true}) {
 		t.Fatal("missing graph")
 	}
 
@@ -114,12 +114,36 @@ func TestSubscriptionPendingRestart(t *testing.T) {
 	}
 
 	for s := range participantRuntime(t, dir).Engine.Subscriptions() {
-		if s.Key == key && s.Local && proto.Equal(s.Announcement, want) {
+		if s.Key == key && s.Local && s.Retry && proto.Equal(s.Announcement, want) {
 			return
 		}
 	}
 
 	t.Fatal("pending announcement lost on restart")
+}
+
+func TestSubscriptionInventoryComesFromPublishedLeaves(t *testing.T) {
+	dir := t.TempDir()
+	r := participantRuntime(t, dir)
+	if err := r.Engine.Subscribe("cold"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	key := keytrie.LogicalAddress("cold")
+	for _, s := range participantOnDisk(t, dir).Keys {
+		if s.Key == key {
+			t.Fatal("checkpoint duplicated a plain local subscription")
+		}
+	}
+	recovered := participantRuntime(t, dir)
+	for s := range recovered.Engine.Subscriptions() {
+		if s.Key == key && s.Local && s.Announcement == nil && len(s.Peers) == 0 {
+			return
+		}
+	}
+	t.Fatal("missing local interest after restart")
 }
 
 func TestSubscriptionFailedGraphShutdown(t *testing.T) {

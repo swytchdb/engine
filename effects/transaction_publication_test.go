@@ -340,7 +340,7 @@ func TestRecoveryKeepsUnboundRecordsOffFrontier(t *testing.T) {
 
 		recovered := durableTestEngine(t, dir)
 		for k, want := range before {
-			if got := recovered.index.Contains(k).Tips(); !slices.Equal(got, want) {
+			if got := publishedTips(t, recovered, k).Tips(); !slices.Equal(got, want) {
 				t.Errorf("recovered %s at %v, want %v", k, got, want)
 			}
 		}
@@ -359,7 +359,7 @@ func TestRecoveryKeepsUnboundRecordsOffFrontier(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		before := map[string][]Tip{"k": slices.Clone(e.index.Contains("k").Tips()), "empty": slices.Clone(e.index.Contains("empty").Tips())}
+		before := map[string][]Tip{"k": slices.Clone(publishedTips(t, e, "k").Tips()), "empty": slices.Clone(publishedTips(t, e, "empty").Tips())}
 		tx := e.NewContext()
 		tx.BeginTx()
 
