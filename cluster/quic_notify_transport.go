@@ -25,10 +25,13 @@ package cluster
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
@@ -437,18 +440,11 @@ func (t *QUICNotifyTransport) handleInboundUniStream(conn *quic.Conn, stream *qu
 		reader := bufio.NewReader(stream)
 		slots := make(chan struct{}, t.maxNotifyHandlers)
 
-		for {
-			packet, err := readReplicationFrame(reader)
-			if err != nil || !isNotifyFrame(packet) {
-				if err != io.EOF && conn.Context().Err() == nil {
-					RecordQUICStreamError()
-				}
-
-				return
-			}
-
-			t.dispatchPacket(conn.Context(), peerID, packet, slots)
+		if err := t.readNotifyStream(conn.Context(), peerID, reader, slots); err != io.EOF && conn.Context().Err() == nil {
+			RecordQUICStreamError()
 		}
+
+		return
 	}
 	// Read body (compressed body limited to maxFrameSize
 	// to prevent abuse; the decoder bounds the decompressed size).
@@ -474,6 +470,40 @@ func (t *QUICNotifyTransport) handleInboundUniStream(conn *quic.Conn, stream *qu
 	}
 
 	t.dispatchPlaintext(peerID, body)
+}
+
+var notifyReadBuffers = sync.Pool{New: func() any { return new(replicationBuffers) }}
+
+// Keep room for a framed 1 MiB value, but don't cache maximum-size frames.
+const maxNotifyBuffer = 2 << 20
+
+func (t *QUICNotifyTransport) readNotifyStream(ctx context.Context, peer NodeId, r io.Reader, slots chan struct{}) error {
+	var header [5]byte
+	for {
+		// Idle streams wait for the next header without holding a buffer.
+		if _, err := io.ReadFull(r, header[:]); err != nil {
+			return err
+		}
+
+		buf := notifyReadBuffers.Get().(*replicationBuffers)
+
+		packet, err := buf.readPayload(r, header)
+		if err != nil {
+			return err
+		}
+
+		if !isNotifyFrame(packet) {
+			return errors.New("invalid packet on notification stream")
+		}
+
+		// Notify protobufs own their decoded fields before dispatch launches
+		// a handler. Only a NACK handler receives the packet itself.
+		t.dispatchPacket(ctx, peer, packet, slots)
+
+		if cap(buf.wire) <= maxNotifyBuffer && cap(buf.decoded) <= maxNotifyBuffer {
+			notifyReadBuffers.Put(buf)
+		}
+	}
 }
 
 // dispatchPlaintext routes decrypted plaintext to the appropriate handler.
@@ -575,7 +605,7 @@ func (t *QUICNotifyTransport) dispatchPacket(ctx context.Context, peerID NodeId,
 
 		if t.handler != nil {
 			if status == 0x01 {
-				t.handler.HandleNotifyACKWithData(peerID, requestID, status, plaintext)
+				t.handler.HandleNotifyACKWithData(peerID, requestID, status, bytes.Clone(plaintext))
 			} else {
 				t.handler.HandleNotifyACK(peerID, requestID, status)
 			}

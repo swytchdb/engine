@@ -27,15 +27,7 @@ func (e *Engine) Subscriptions() iter.Seq[Subscription] {
 				state.bootstrapMu.Lock()
 
 				r.Announcement = state.announcement
-				if r.Announcement != nil {
-					r.Local = true
-				} else {
-					select {
-					case <-state.ready:
-						r.Local = !state.incomplete.Load()
-					default:
-					}
-				}
+				r.Local = r.Announcement != nil || state.ready.Load()
 				state.bootstrapMu.Unlock()
 			}
 
@@ -58,10 +50,8 @@ func (e *Engine) InstallSubscription(r Subscription) bool {
 	}
 
 	if r.Local {
-		s := &subscriptionState{ready: make(chan struct{}), ownedKey: true, announcement: r.Announcement}
-		if s.announcement == nil {
-			s.markReady()
-		}
+		s := &subscriptionState{ownedKey: true, announcement: r.Announcement}
+		s.ready.Store(r.Announcement == nil)
 
 		if prev, loaded := e.subscriptions.LoadAndStore(strings.Clone(r.Key), s); !loaded || !prev.ownedKey {
 			e.subscriptionKeyBytes.Add(memsize.Alloc(int64(len(r.Key))))

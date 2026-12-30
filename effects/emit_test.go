@@ -185,8 +185,8 @@ func newTestEngine(bc Broadcaster) *Engine {
 // expectations.
 func preSubscribe(e *Engine, keys ...string) {
 	for _, k := range keys {
-		st := &subscriptionState{ready: make(chan struct{})}
-		st.markReady()
+		st := &subscriptionState{}
+		st.ready.Store(true)
 		e.subscriptions.Store(logicalAddress(k), st)
 	}
 }

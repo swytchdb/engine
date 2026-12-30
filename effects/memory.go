@@ -77,10 +77,13 @@ func (e *Engine) residentMemory() MemoryStats {
 
 	s.CachedDagBytes = e.cachedDagBytes.Load()
 	s.SubscriberBytes = e.subscriberBytes.Load()
-	// Charge the subscription map for bucket slack, state and channel headers.
+	// Keep the map entry and bucket slack estimate separate from the state.
+	const subscriptionEntryBytes = 80
+
+	stateBytes := memsize.Alloc(int64(unsafe.Sizeof(subscriptionState{})))
 	// Pending transaction contents and transport/read buffers
 	// use transient headroom and Go's collector, rather than cache eviction.
-	s.MetadataBytes = int64(unsafe.Sizeof(*e)) + int64(e.subscriptions.Size())*256
+	s.MetadataBytes = int64(unsafe.Sizeof(*e)) + int64(e.subscriptions.Size())*(subscriptionEntryBytes+stateBytes)
 	s.KeyBytes = e.subscriptionKeyBytes.Load()
 
 	s.ResidentBytes = s.KeyBytes + s.EffectBytes + s.IndexBytes + s.CachedDagBytes + s.SubscriberBytes + s.MetadataBytes

@@ -188,6 +188,7 @@ func TestBoundaryAuditOrdinaryNoopRouting(t *testing.T) {
 			for _, t := range observed {
 				e.VisitAncestry("main", t, func(id Tip, eff *pb.Effect, _ bool) bool {
 					records[id] = eff
+
 					return true
 				})
 			}

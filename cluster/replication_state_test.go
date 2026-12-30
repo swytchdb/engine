@@ -24,6 +24,7 @@
 package cluster
 
 import (
+	"bytes"
 	"errors"
 	"maps"
 	"slices"
@@ -170,6 +171,64 @@ func TestReplicatePreservesSharedNotification(t *testing.T) {
 	if got := string(shared.GetEffectData()); got != "original" {
 		t.Fatalf("replication changed shared payload to %q", got)
 	}
+}
+
+func TestReplicationFanoutRetainsIndependentPackets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		type sent struct {
+			peer   NodeId
+			packet []byte
+		}
+
+		packets := make(chan sent, 3)
+		tx := notificationTransportFunc(func(peer NodeId, packet []byte) (int, error) {
+			packets <- sent{peer, packet}
+
+			return len(packet), nil
+		})
+		health := NewPeerHealthTable(ClockConfig{})
+
+		r := NewReplicator(1, "local", health, tx, nil, time.Second)
+		for _, id := range []NodeId{2, 3} {
+			r.AddPeer(id, "local")
+			peer := health.GetOrCreate(id)
+			peer.alive.Store(true)
+			peer.symmetric.Store(true)
+		}
+
+		r.AddPeer(4, "remote")
+
+		notify := &pb.OffsetNotify{Key: []byte("alice"), EffectData: []byte("original")}
+		future := r.Replicate(notify)
+
+		synctest.Wait()
+
+		if len(packets) != 3 {
+			t.Fatalf("got %d packets, want three peers", len(packets))
+		}
+
+		// Each writer finished, but retries still need the exact original
+		// bytes, including that peer's request ID.
+		for range 3 {
+			got := <-packets
+
+			request, msg, err := parseNotifyPacket(got.packet)
+			if err != nil || request == 0 || !bytes.Equal(msg.GetEffectData(), notify.GetEffectData()) {
+				t.Fatalf("bad packet for peer %d: request %d, err %v", got.peer, request, err)
+			}
+
+			tr, ok := r.tracker.pending.Load(request)
+			if !ok || tr.peerID != got.peer || !bytes.Equal(tr.packetData, got.packet) {
+				t.Fatalf("request %d lost the packet for peer %d", request, got.peer)
+			}
+
+			r.HandleNotifyACK(got.peer, request, 0)
+		}
+
+		if err := future.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestReplicationImmediateResponses(t *testing.T) {

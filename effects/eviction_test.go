@@ -430,7 +430,7 @@ func TestBroadcastUnsubscribe_EmitsUnsub(t *testing.T) {
 	e := newTestEngine(bc)
 
 	const key = "user:k"
-	e.subscriptions.Store(logicalAddress(key), &subscriptionState{ready: make(chan struct{})})
+	preSubscribe(e, key)
 
 	e.detachEvictedKey(logicalAddress(key), nil)
 	hits, misses, _ := e.DAGStats()
@@ -491,7 +491,7 @@ func TestBroadcastUnsubscribe_HookRetainsEffect(t *testing.T) {
 	e := newTestEngine(bc)
 
 	const key = "user:k"
-	e.subscriptions.Store(logicalAddress(key), &subscriptionState{ready: make(chan struct{})})
+	preSubscribe(e, key)
 
 	var hookTip Tip
 
@@ -524,7 +524,7 @@ func TestBroadcastUnsubscribe_ShutdownShortCircuit(t *testing.T) {
 	e := newTestEngine(bc)
 
 	const key = "user:k"
-	e.subscriptions.Store(logicalAddress(key), &subscriptionState{ready: make(chan struct{})})
+	preSubscribe(e, key)
 	e.closed.Store(true)
 
 	e.broadcastUnsubscribe(logicalAddress(key))

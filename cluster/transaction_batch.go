@@ -23,7 +23,7 @@ func (pm *PeerManager) ReplicateTransaction(body []byte, records []*pb.OffsetNot
 		return nil, ErrNoPeers
 	}
 
-	return pm.replicator.replicateBodyWith(body, target, func(packet []byte, written func(int, error)) {
+	return pm.replicator.replicatePacketWith(AssembleNotifyPacket(0, body), target, func(packet []byte, written func(int, error)) {
 		written(0, pm.replicator.transport.SendTransaction(target, packet, records))
 	})
 }
@@ -167,13 +167,29 @@ func readReplicationFrame(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 
+	var buffers replicationBuffers
+
+	return buffers.readPayload(r, header)
+}
+
+// A frame has one wire payload and, for zstd, separate decoded bytes.
+// The returned packet is valid until these buffers are reused.
+type replicationBuffers struct {
+	wire, decoded []byte
+}
+
+func (b *replicationBuffers) readPayload(r io.Reader, header [5]byte) ([]byte, error) {
 	size := binary.LittleEndian.Uint32(header[:4])
 	if size > maxFrameSize {
 		return nil, fmt.Errorf("replication frame exceeds limit: %d", size)
 	}
 
-	data := make([]byte, size)
-	if _, err := io.ReadFull(r, data); err != nil {
+	if cap(b.wire) < int(size) {
+		b.wire = make([]byte, size)
+	}
+
+	b.wire = b.wire[:size]
+	if _, err := io.ReadFull(r, b.wire); err != nil {
 		return nil, err
 	}
 
@@ -181,20 +197,21 @@ func readReplicationFrame(r io.Reader) ([]byte, error) {
 	case wireZstd:
 		var err error
 
-		data, err = effects.Decompress(data)
+		b.decoded, err = effects.DecompressInto(b.decoded, b.wire)
 		if err != nil {
 			return nil, err
 		}
+
+		if len(b.decoded) > maxFrameSize {
+			return nil, fmt.Errorf("decoded replication frame exceeds limit: %d", len(b.decoded))
+		}
+
+		return b.decoded, nil
 	case wireRaw:
+		return b.wire, nil
 	default:
 		return nil, fmt.Errorf("invalid replication frame compression")
 	}
-
-	if len(data) > maxFrameSize {
-		return nil, fmt.Errorf("decoded replication frame exceeds limit: %d", len(data))
-	}
-
-	return data, nil
 }
 
 func receiveTransactionRecords(r io.Reader, accept func(*pb.FetchResponse) error) error {

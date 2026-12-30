@@ -212,7 +212,6 @@ type Engine struct {
 }
 
 // subscriptionState tracks a subscription's readiness.
-// The ready channel is closed once bootstrapping completes.
 type subscriptionState struct {
 	bootstrapMu  sync.Mutex       // serializes setup and upgrade from an async announcement
 	announcement *pb.OffsetNotify // original announcement available for upgrade or recovery
@@ -220,24 +219,7 @@ type subscriptionState struct {
 	covered      atomic.Uint64 // peer returns covered by checked acquisition
 	hasHistory   bool          // a holder was installed before a later discovery failure
 	ownedKey     bool
-	ready        chan struct{}
-	incomplete   atomic.Bool // true if bootstrap saw unreachable effects
-	closeOnce    sync.Once   // guards close(ready)
-}
-
-// markReady unblocks any waiters on this subscription state. Safe to
-// call multiple times; subsequent calls are no-ops.
-func (s *subscriptionState) markReady() {
-	s.closeOnce.Do(func() { close(s.ready) })
-}
-
-// markFailed flips the state to incomplete and unblocks waiters. They
-// re-check incomplete after the wait and return ErrBootstrapIncomplete
-// rather than incorrectly interpreting a closed ready channel as
-// success.
-func (s *subscriptionState) markFailed() {
-	s.incomplete.Store(true)
-	s.markReady()
+	ready        atomic.Bool // successful enrollment; active callers wait on discovery
 }
 
 // NewTestEngine creates a minimal Engine for use in tests outside this package.
@@ -982,10 +964,13 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 		defer handleSpan.End()
 	}
 
-	slog.Debug("HandleRemote: received",
-		"offset", notify.GetOrigin().GetOffset(),
-		"node", notify.GetOrigin().GetNodeId(),
-		"key", notify.GetKey())
+	debug := slog.Default().Enabled(context.Background(), slog.LevelDebug)
+	if debug {
+		slog.Debug("HandleRemote: received",
+			"offset", notify.GetOrigin().GetOffset(),
+			"node", notify.GetOrigin().GetNodeId(),
+			"key", notify.GetKey())
+	}
 
 	eff, err := parseWireEffect(notify.GetEffectData())
 	if err != nil {
@@ -1106,14 +1091,18 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 
 		if !authoritative {
 			if sub := eff.GetSubscription(); sub != nil {
-				slog.Debug("HandleRemote: empty bootstrap response for no-authority subscription",
-					"key", key, "offset", notify.GetOrigin(), "unsubscribe", sub.GetUnsubscribe())
+				if debug {
+					slog.Debug("HandleRemote: empty bootstrap response for no-authority subscription",
+						"key", key, "offset", notify.GetOrigin(), "unsubscribe", sub.GetUnsubscribe())
+				}
 
 				return nil, nil
 			}
 
-			slog.Debug("HandleRemote: dropping notify for key with no local authority",
-				"key", key, "offset", notify.GetOrigin())
+			if debug {
+				slog.Debug("HandleRemote: dropping notify for key with no local authority",
+					"key", key, "offset", notify.GetOrigin())
+			}
 
 			return []*pb.NackNotify{{Key: eff.GetIKey(), NotSubscribed: true}}, nil
 		}
@@ -1151,13 +1140,18 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 	// Register visibility before installing any projection. Receipt alone
 	// makes no promise: a failed install cannot ACK a bind.
 	if bind := eff.GetTxnBind(); bind != nil {
-		slog.Debug("HandleRemote: processing remote bind", "offset", notify.GetOrigin())
+		if debug {
+			slog.Debug("HandleRemote: processing remote bind", "offset", notify.GetOrigin())
+		}
+
 		e.handleRemoteBind(bind, r(notify.GetOrigin()), eff.GetTxnId())
 	}
 
-	slog.Debug("HandleRemote: updating index",
-		"key", key, "offset", notify.GetOrigin().GetOffset(),
-		"deps", eff.GetDeps())
+	if debug {
+		slog.Debug("HandleRemote: updating index",
+			"key", key, "offset", notify.GetOrigin().GetOffset(),
+			"deps", eff.GetDeps())
+	}
 
 	var nacks []*pb.NackNotify
 
@@ -1250,10 +1244,12 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 			}
 
 			if diverged {
-				slog.Debug("HandleRemote: bind has unknown tips, NACK",
-					"key", kbKey, "consumed_tips", kb.GetConsumedTips(),
-					"new_tip", kb.GetNewTip(),
-					"current_tips", kbTips.Tips())
+				if debug {
+					slog.Debug("HandleRemote: bind has unknown tips, NACK",
+						"key", kbKey, "consumed_tips", kb.GetConsumedTips(),
+						"new_tip", kb.GetNewTip(),
+						"current_tips", kbTips.Tips())
+				}
 				// The sender already owns this bind. Return the other tips.
 				tips := make([]Tip, 0, kbTips.Len())
 				for _, tip := range kbTips.Tips() {
@@ -1277,8 +1273,10 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 	if sub := eff.GetSubscription(); sub != nil && eff.GetNodeId() != uint64(e.nodeID) {
 		e.applyPeerChange(key, subOp{peer: pb.NodeID(eff.GetNodeId()), unsubscribe: sub.GetUnsubscribe()})
 
-		slog.Debug("HandleRemote: remote subscription, bootstrap NACK",
-			"key", key, "from_node", eff.GetNodeId(), "unsubscribe", sub.GetUnsubscribe())
+		if debug {
+			slog.Debug("HandleRemote: remote subscription, bootstrap NACK",
+				"key", key, "from_node", eff.GetNodeId(), "unsubscribe", sub.GetUnsubscribe())
+		}
 
 		if handoffKey != "" {
 			// Include the announcement if it is still live.

@@ -69,7 +69,12 @@ func Compress(b []byte) []byte {
 // Decompress reverses Compress. Decoded size is bounded (see decoder init) to
 // guard against decompression bombs from a misbehaving peer.
 func Decompress(b []byte) ([]byte, error) {
-	out, err := wireZDec.DecodeAll(b, nil)
+	return DecompressInto(nil, b)
+}
+
+// DecompressInto decodes b into reusable storage. The result may alias dst.
+func DecompressInto(dst, b []byte) ([]byte, error) {
+	out, err := wireZDec.DecodeAll(b, dst[:0])
 	if err != nil {
 		return nil, fmt.Errorf("zstd decompress: %w", err)
 	}

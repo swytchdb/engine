@@ -1161,7 +1161,8 @@ func (c *Context) flush(leaving bool) error {
 func (c *Context) flushNonTx(leaving bool) error {
 	var departureErr error
 
-	if slog.Default().Enabled(c.TraceCtx(), slog.LevelDebug) {
+	debug := slog.Default().Enabled(c.TraceCtx(), slog.LevelDebug)
+	if debug {
 		slog.Debug("Flush: non-tx", "keys", len(c.keys))
 	}
 
@@ -1186,7 +1187,10 @@ func (c *Context) flushNonTx(leaving bool) error {
 			defer idxSpan.End()
 		}
 
-		slog.Debug("Flush: updating index", "key", key, "offset", ck.lastOffset)
+		if debug {
+			slog.Debug("Flush: updating index", "key", key, "offset", ck.lastOffset)
+		}
+
 		head, records := c.publishPending(ck)
 		c.engine.updateIndex(key, ck.initialTips, ck.lastOffset)
 

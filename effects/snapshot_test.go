@@ -1402,7 +1402,7 @@ func TestHandleRemote_TxnBind_AuthorityViaNonCanonicalKey(t *testing.T) {
 	// Subscribed only to "B" (non-canonical). No subscription, no
 	// index entry for "A" (canonical) — pre-fix this configuration
 	// triggers the gate drop.
-	e.subscriptions.Store(logicalAddress("B"), &subscriptionState{ready: make(chan struct{})})
+	preSubscribe(e, "B")
 
 	bindOffset := Tip{2, 7000}
 	bind := &pb.TransactionalBindEffect{
@@ -3372,9 +3372,7 @@ func TestGetSnapshot_NilResultZeroesChainLen(t *testing.T) {
 	// Pre-mark "k" subscribed so ensureSubscribed inside GetSnapshot
 	// doesn't install a SubscriptionEffect — we want the walk to see
 	// only our Noop chain so result genuinely stays nil.
-	sub := &subscriptionState{ready: make(chan struct{})}
-	sub.markReady()
-	e.subscriptions.Store(logicalAddress("k"), sub)
+	preSubscribe(e, "k")
 
 	const nodeA uint64 = 1
 
@@ -3425,9 +3423,7 @@ func TestContextGetSnapshot_NilResultDoesNotPanicCompaction(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 
-	sub := &subscriptionState{ready: make(chan struct{})}
-	sub.markReady()
-	e.subscriptions.Store(logicalAddress("k"), sub)
+	preSubscribe(e, "k")
 
 	const nodeA uint64 = 1
 

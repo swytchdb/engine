@@ -41,6 +41,67 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
+type retainingPacketHandler struct {
+	PacketHandler
+
+	notify chan *pb.OffsetNotify
+	nack   []byte
+}
+
+func (h *retainingPacketHandler) HandleNotify(_ NodeId, _ uint64, notify *pb.OffsetNotify, done func()) {
+	h.notify <- notify
+
+	done()
+}
+
+func (h *retainingPacketHandler) HandleNotifyACKWithData(_ NodeId, _ uint64, _ byte, packet []byte) {
+	h.nack = packet
+}
+
+func TestNotifyHandlersOwnDataAfterDispatch(t *testing.T) {
+	h := &retainingPacketHandler{notify: make(chan *pb.OffsetNotify, 1)}
+
+	transport := NewQUICNotifyTransport(1, h, nil, nil)
+	defer transport.Stop()
+
+	slots := make(chan struct{}, 1)
+
+	for _, size := range []int{32, 4096} {
+		data := bytes.Repeat([]byte("x"), size)
+
+		notify, err := MarshalNotifyPacket(uint64(size), &pb.OffsetNotify{Key: []byte("alice"), EffectData: data})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		nack := MarshalNotifyNACKPacket(2, 42, []*pb.NackNotify{{Key: data}})
+
+		var scratch replicationBuffers
+
+		for _, packet := range [][]byte{notify, nack} {
+			header, body := replicationFrame(packet)
+
+			got, err := scratch.readPayload(bytes.NewReader(body), header)
+			if err != nil || !bytes.Equal(got, packet) {
+				t.Fatalf("frame round trip for %d bytes: %v", size, err)
+			}
+
+			transport.dispatchPacket(t.Context(), 2, got, slots)
+			// Force reuse without relying on which buffer sync.Pool returns.
+			clear(got)
+		}
+
+		got := <-h.notify
+		if string(got.GetKey()) != "alice" || !bytes.Equal(got.GetEffectData(), data) {
+			t.Fatal("notification retained the reader's storage")
+		}
+
+		if !bytes.Equal(h.nack, nack) {
+			t.Fatal("NACK retained the reader's storage")
+		}
+	}
+}
+
 func TestNotifyStreams(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

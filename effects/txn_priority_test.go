@@ -310,9 +310,7 @@ func TestPriorityChainCommitsDisjointEnds(t *testing.T) {
 
 			e.updateIndex(logicalAddress(key), nil, base)
 
-			state := &subscriptionState{ready: make(chan struct{})}
-			state.markReady()
-			e.subscriptions.Store(logicalAddress(key), state)
+			preSubscribe(e, key)
 
 			for _, peer := range nodes {
 				if peer != id && slices.Contains(keys[peer], key) {

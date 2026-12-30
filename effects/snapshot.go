@@ -493,14 +493,8 @@ func (e *Engine) awaitSubscription(key string, state *subscriptionState, mode su
 		}
 	}
 
-	select {
-	case <-state.ready:
-		if state.incomplete.Load() {
-			return Hooks.ApplyMaySubscribe(e, key, SubscriptionIncomplete)
-		}
-
+	if state.ready.Load() {
 		return nil
-	default:
 	}
 
 	// Joining an active discovery requires no setup lock, even if the
@@ -521,7 +515,9 @@ func (e *Engine) awaitSubscription(key string, state *subscriptionState, mode su
 		state.bootstrapMu.Unlock()
 
 		return b.wait(mode)
-	case state.incomplete.Load():
+	case state.announcement == nil && !state.ready.Load():
+		// Setup and completion hold bootstrapMu. A caller that retained
+		// this state across failed enrollment must still see the failure.
 		state.bootstrapMu.Unlock()
 
 		return Hooks.ApplyMaySubscribe(e, key, SubscriptionIncomplete)
@@ -672,12 +668,6 @@ const (
 	subscriptionBlocking                         // require all applicable discovery evidence
 )
 
-func (e *Engine) failBootstrap(key string, state *subscriptionState) {
-	// Allow a later call to retry discovery.
-	e.dropSubscription(key)
-	state.markFailed()
-}
-
 func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	// A closed engine still permits projection of already resident tips.
 	// There is no discovery or replication to perform after shutdown.
@@ -707,7 +697,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 
 	ownedKey := strings.Clone(key)
 
-	state := &subscriptionState{ready: make(chan struct{}), ownedKey: true}
+	state := &subscriptionState{ownedKey: true}
 	// Cold enrollment already contacts the holders available at its start.
 	// A return during enrollment must still be visible on the next access.
 	if e.rttProvider != nil {
@@ -742,7 +732,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	if err != nil {
 		// Marshal failure is a code bug; remove state so a fresh call
 		// retries from scratch and concurrent waiters re-bootstrap.
-		e.failBootstrap(ownedKey, state)
+		e.dropSubscription(ownedKey)
 		state.bootstrapMu.Unlock()
 
 		return err
@@ -752,7 +742,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 
 	node, err := e.makeVertex(offset, eff)
 	if err != nil {
-		e.failBootstrap(ownedKey, state)
+		e.dropSubscription(ownedKey)
 		state.bootstrapMu.Unlock()
 
 		return err
@@ -774,7 +764,7 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 	e.fireLocalEffect(offset, eff)
 
 	if e.broadcaster == nil {
-		state.markReady()
+		state.ready.Store(true)
 		state.bootstrapMu.Unlock()
 
 		return nil
@@ -828,15 +818,13 @@ func (e *Engine) startBootstrap(key string, leaf *leafState, state *subscription
 
 		switch {
 		case err == nil:
-			state.incomplete.Store(false)
-			state.markReady()
+			state.ready.Store(true)
 		case state.hasHistory:
 			// A later admission attempt can resume this very announcement.
 			// Preserve the responsibility already used by causal callers.
-			state.incomplete.Store(false)
 			state.announcement = notify
 		default:
-			e.failBootstrap(key, state)
+			e.dropSubscription(key)
 		}
 
 		e.endPublication(key, leaf)
@@ -858,8 +846,6 @@ func (e *Engine) startBootstrap(key string, leaf *leafState, state *subscription
 
 			return
 		}
-
-		state.incomplete.Store(true)
 
 		b.repair = make(chan struct{})
 		close(b.done)
@@ -1165,7 +1151,10 @@ func (e *Engine) reconstructWithView(key string, tips []Tip, txID string, view *
 func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snapshotReadView, effective *[]Tip, pending *transactionSnapshot, private vertices) (*pb.ReducedEffect, int, error) {
 	withPending := len(private) > 0
 
-	slog.Debug("reconstruct: start", "key", key, "tips", tips, "txn_id", txID)
+	debug := slog.Default().Enabled(context.Background(), slog.LevelDebug)
+	if debug {
+		slog.Debug("reconstruct: start", "key", key, "tips", tips, "txn_id", txID)
+	}
 
 	var (
 		result           *pb.ReducedEffect
@@ -1231,7 +1220,6 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 	}
 
 	// Only diagnostics need a total across the other keys.
-	debug := slog.Default().Enabled(context.Background(), slog.LevelDebug)
 	if debug {
 		for k, walked := range walkedByKey {
 			if k != key {
@@ -1436,9 +1424,11 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 	// the result, so the single-clone invariant holds.
 	ensureResultOwned()
 
-	slog.Debug("reconstruct: done", "key", key, "txn_id", txID,
-		"count", count, "cross_key_walked", crossKeyWalked,
-		"result_nil", result == nil)
+	if debug {
+		slog.Debug("reconstruct: done", "key", key, "txn_id", txID,
+			"count", count, "cross_key_walked", crossKeyWalked,
+			"result_nil", result == nil)
+	}
 
 	// A partial value cannot stand in for the full frontier in a snapshot.
 	if len(dependsOnInvisible) != 0 {

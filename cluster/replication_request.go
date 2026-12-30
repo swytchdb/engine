@@ -24,6 +24,7 @@
 package cluster
 
 import (
+	"encoding/binary"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -141,13 +142,15 @@ type trackedRequest struct {
 	traceContext []byte // OTel trace context for correlating ACK spans
 }
 
-// register fully initializes a request before publishing it to ACK handlers and
-// the sweep. Callers set its delivery policy (deadline or retransmit) first.
-func (rt *requestTracker) register(tr *trackedRequest, body []byte) uint64 {
+// register takes ownership of a framed notification. Fill the private request
+// header before publishing the immutable packet to ACK handlers and the sweep.
+func (rt *requestTracker) register(tr *trackedRequest, packet []byte) uint64 {
 	requestID := rt.nextID.Add(1)
+	binary.LittleEndian.PutUint64(packet[1:notifyHeaderSize], requestID)
+
 	tr.createdAt = time.Now().UnixNano()
 	tr.lastSentAt.Store(tr.createdAt)
-	tr.packetData = AssembleNotifyPacket(requestID, body)
+	tr.packetData = packet
 	tr.future.expected.Add(1)
 	rt.pending.Store(requestID, tr)
 

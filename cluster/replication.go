@@ -24,6 +24,7 @@
 package cluster
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -38,7 +39,6 @@ import (
 	"github.com/swytchdb/engine/tracing"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
-	"google.golang.org/protobuf/proto"
 )
 
 // Sentinel errors for replication failures.
@@ -231,14 +231,14 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify) *ReplicationFuture {
 		return rejectedFuture(ErrNoPeers)
 	}
 
-	// Marshal the notify body once: it is byte-identical for every peer
-	// (only the per-request header varies), so AssembleNotifyPacket frames
-	// a packet per peer without re-serializing the effect. Re-marshalling
-	// per peer was O(peers × effectSize) of redundant work on every PUT.
-	body, err := proto.Marshal(notify)
+	// Marshal directly into the first peer's packet. Registration writes
+	// only its request ID. Other peers copy only the immutable body.
+	first, err := MarshalNotifyPacket(0, notify)
 	if err != nil {
 		return rejectedFuture(fmt.Errorf("marshal notify packet: %w", err))
 	}
+
+	body := first[notifyHeaderSize:]
 
 	// Share the serialized body across both regions. Avoid starting a
 	// goroutine at all when there are no cross-region recipients.
@@ -259,7 +259,7 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify) *ReplicationFuture {
 	var wg sync.WaitGroup
 	wg.Add(len(targets))
 
-	for _, targetID := range targets {
+	for i, targetID := range targets {
 		go func(targetID NodeId) {
 			defer wg.Done()
 
@@ -273,7 +273,13 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify) *ReplicationFuture {
 				reconcile:    true,
 				traceContext: notify.GetTraceContext(),
 			}
-			r.tracker.register(tr, body)
+
+			packet := first
+			if i != 0 {
+				packet = AssembleNotifyPacket(0, body)
+			}
+
+			r.tracker.register(tr, packet)
 
 			// A send failure here is almost always "the peer's connection
 			// isn't up yet" (startup race, mid-reconnect). The request stays
@@ -317,7 +323,7 @@ func (r *Replicator) sendCrossRegion(body []byte, regions map[NodeId]string) {
 			deadline:  deadlineNano,
 			peerID:    peerID,
 		}
-		requestID := r.tracker.register(tr, body)
+		requestID := r.tracker.register(tr, AssembleNotifyPacket(0, body))
 
 		r.transport.EnqueueNotify(peerID, tr.packetData, func(_ int, err error) {
 			if err != nil {
@@ -348,10 +354,13 @@ func (r *Replicator) HandleNotify(peerID NodeId, requestID uint64, notify *pb.Of
 		defer recvSpan.End()
 	}
 
-	slog.Debug("HandleNotify: received",
-		"peer", peerID, "requestID", requestID,
-		"key", string(notify.GetKey()),
-		"offset", notify.GetOrigin().GetOffset())
+	debug := slog.Default().Enabled(context.Background(), slog.LevelDebug)
+	if debug {
+		slog.Debug("HandleNotify: received",
+			"peer", peerID, "requestID", requestID,
+			"key", string(notify.GetKey()),
+			"offset", notify.GetOrigin().GetOffset())
+	}
 
 	RecordNotificationReceived()
 
@@ -362,10 +371,10 @@ func (r *Replicator) HandleNotify(peerID NodeId, requestID uint64, notify *pb.Of
 
 		nacks, err = r.handler.HandleOffsetNotify(notify)
 		if err != nil {
-			slog.Debug("HandleNotify: handler error",
-				"peer", peerID, "requestID", requestID,
-				"error", err,
-			)
+			if debug {
+				slog.Debug("HandleNotify: handler error",
+					"peer", peerID, "requestID", requestID, "error", err)
+			}
 			// An ingestion failure is not a conflict response or an ACK.
 			// Leave the request unresolved so existing peers retain their
 			// retry/ambiguous-outcome behavior.
@@ -381,12 +390,11 @@ func (r *Replicator) HandleNotify(peerID NodeId, requestID uint64, notify *pb.Of
 }
 
 func (r *Replicator) respondToNotify(peerID NodeId, requestID uint64, nacks []*pb.NackNotify, done func()) {
-	status := "ACK"
+	count := len(nacks)
 
 	var packet []byte
 
-	if len(nacks) > 0 {
-		status = "NACK"
+	if count > 0 {
 		packet = MarshalNotifyNACKPacket(r.nodeID, requestID, nacks)
 	} else {
 		packet = MarshalNotifyACKPacket(r.nodeID, requestID, 0x00)
@@ -397,12 +405,21 @@ func (r *Replicator) respondToNotify(peerID NodeId, requestID uint64, nacks []*p
 			done()
 		}
 
+		if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+			return
+		}
+
+		status := "ACK"
+		if count > 0 {
+			status = "NACK"
+		}
+
 		if err != nil {
 			slog.Debug("HandleNotify: failed to send response",
 				"peer", peerID, "requestID", requestID, "status", status, "error", err)
 		} else {
 			slog.Debug("HandleNotify: sent response",
-				"peer", peerID, "requestID", requestID, "status", status, "nacks", len(nacks))
+				"peer", peerID, "requestID", requestID, "status", status, "nacks", count)
 		}
 	})
 }
@@ -411,8 +428,10 @@ func (r *Replicator) respondToNotify(peerID NodeId, requestID uint64, nacks []*p
 func (r *Replicator) HandleNotifyACK(peerID NodeId, requestID uint64, status byte) {
 	tr, ok := r.tracker.pending.LoadAndDelete(requestID)
 	if !ok {
-		slog.Debug("HandleNotifyACK: late ACK (already timed out or resolved)",
-			"peer", peerID, "requestID", requestID)
+		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+			slog.Debug("HandleNotifyACK: late ACK (already timed out or resolved)",
+				"peer", peerID, "requestID", requestID)
+		}
 
 		return
 	}
@@ -435,9 +454,11 @@ func (r *Replicator) HandleNotifyACK(peerID NodeId, requestID uint64, status byt
 
 	RecordUDPNotifyACKLatency(latencyMs)
 
-	slog.Debug("HandleNotifyACK: received ACK",
-		"peer", peerID, "requestID", requestID,
-		"rtt_ms", latencyMs)
+	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+		slog.Debug("HandleNotifyACK: received ACK",
+			"peer", peerID, "requestID", requestID,
+			"rtt_ms", latencyMs)
+	}
 }
 
 // HandleNotifyACKWithData processes the full ACK/NACK packet including payload.
@@ -445,8 +466,10 @@ func (r *Replicator) HandleNotifyACK(peerID NodeId, requestID uint64, status byt
 func (r *Replicator) HandleNotifyACKWithData(peerID NodeId, requestID uint64, status byte, fullPacket []byte) {
 	tr, ok := r.tracker.pending.LoadAndDelete(requestID)
 	if !ok {
-		slog.Debug("HandleNotifyACKWithData: late NACK (already timed out or resolved)",
-			"peer", peerID, "requestID", requestID)
+		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+			slog.Debug("HandleNotifyACKWithData: late NACK (already timed out or resolved)",
+				"peer", peerID, "requestID", requestID)
+		}
 
 		return
 	}
@@ -455,9 +478,11 @@ func (r *Replicator) HandleNotifyACKWithData(peerID NodeId, requestID uint64, st
 	latencyMs := float64(now.UnixNano()-tr.createdAt) / 1e6
 	RecordUDPNotifyACKLatency(latencyMs)
 
-	slog.Debug("HandleNotifyACKWithData: received NACK",
-		"peer", peerID, "requestID", requestID,
-		"rtt_ms", latencyMs)
+	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+		slog.Debug("HandleNotifyACKWithData: received NACK",
+			"peer", peerID, "requestID", requestID,
+			"rtt_ms", latencyMs)
+	}
 
 	if status != 0x01 || len(fullPacket) <= notifyACKHeaderSize {
 		tr.future.reject(fmt.Errorf("missing NACK payload"))
@@ -548,17 +573,17 @@ func (r *Replicator) startWorker(work func()) bool {
 
 // ReplicateTo sends a notification to a specific peer and waits for ACK or NACK.
 func (r *Replicator) ReplicateTo(notify *pb.OffsetNotify, targetPeerID NodeId) ([]*pb.NackNotify, error) {
-	body, err := proto.Marshal(notify)
+	packet, err := MarshalNotifyPacket(0, notify)
 	if err != nil {
 		return nil, fmt.Errorf("marshal notify packet: %w", err)
 	}
 
-	return r.replicateBodyWith(body, targetPeerID, func(packet []byte, written func(int, error)) {
+	return r.replicatePacketWith(packet, targetPeerID, func(packet []byte, written func(int, error)) {
 		r.transport.EnqueueNotify(targetPeerID, packet, written)
 	})
 }
 
-func (r *Replicator) replicateBodyWith(notifyBody []byte, targetPeerID NodeId, send func([]byte, func(int, error))) ([]*pb.NackNotify, error) {
+func (r *Replicator) replicatePacketWith(packet []byte, targetPeerID NodeId, send func([]byte, func(int, error))) ([]*pb.NackNotify, error) {
 	// Populate every field — deadline and retransmit included — BEFORE storing,
 	// so the sweep can never observe a deadline=0 entry and expire it in the
 	// window before initialization. Stored before Send because a fast peer's
@@ -572,7 +597,7 @@ func (r *Replicator) replicateBodyWith(notifyBody []byte, targetPeerID NodeId, s
 		deadline: now + int64(r.replicationTimeout),
 		peerID:   targetPeerID,
 	}
-	requestID := r.tracker.register(tr, notifyBody)
+	requestID := r.tracker.register(tr, packet)
 
 	send(tr.packetData, func(_ int, err error) {
 		if err != nil {

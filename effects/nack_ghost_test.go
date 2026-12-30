@@ -255,15 +255,8 @@ func TestEnsureSubscribed_InstallsOnlyWalkableTips(t *testing.T) {
 		t.Fatal("no subscription state for key after successful bootstrap")
 	}
 
-	if state.incomplete.Load() {
+	if !state.ready.Load() {
 		t.Fatal("subscription marked incomplete despite partial bootstrap success")
-	}
-
-	select {
-	case <-state.ready:
-		// expected
-	default:
-		t.Fatal("subscription state.ready channel is not closed")
 	}
 }
 
@@ -333,25 +326,15 @@ func TestEnsureSubscribed_AllTipsUnreachable_RetriesBootstrap(t *testing.T) {
 		t.Fatal("no subscription state after failed bootstrap")
 	}
 
-	if !state.incomplete.Load() {
-		t.Fatal("expected state.incomplete = true after full bootstrap failure")
-	}
-
-	select {
-	case <-state.ready:
-		t.Fatal("state.ready was closed despite full failure")
-	default:
-		// expected
+	if state.ready.Load() || state.discovery.Load() == nil {
+		t.Fatal("expected an unfinished subscription with repair in flight")
 	}
 }
 
 // TestEnsureSubscribed_Partition_FailsCleanly verifies the partition
 // error path: an ErrRegionPartitioned return must delete the
 // subscription state (so a later call re-bootstraps when the
-// partition resolves) and mark the state failed (so any concurrent
-// waiter that already passed the incomplete-check now re-checks
-// after <-ready and surfaces ErrBootstrapIncomplete instead of
-// interpreting the closed channel as success).
+// partition resolves).
 func TestEnsureSubscribed_Partition_FailsCleanly(t *testing.T) {
 	const key = "membership"
 
@@ -406,14 +389,8 @@ func TestEnsureSubscribed_Partition_UnsafeProceeds(t *testing.T) {
 		t.Fatal("subscription state missing after successful unsafe bootstrap")
 	}
 
-	select {
-	case <-state.ready:
-	default:
+	if !state.ready.Load() {
 		t.Fatal("subscription state not marked ready")
-	}
-
-	if state.incomplete.Load() {
-		t.Fatal("subscription state should not be incomplete")
 	}
 }
 
@@ -446,16 +423,12 @@ func TestEnsureSubscribed_Unsafe_UnreachablePeersDoNotBlock(t *testing.T) {
 		t.Fatalf("unsafe subscribe must not spin the bootstrap retry loop, took %v", elapsed)
 	}
 
-	if state, ok := e.subscriptions.Load(logicalAddress(key)); !ok || state.incomplete.Load() {
+	if state, ok := e.subscriptions.Load(logicalAddress(key)); !ok || !state.ready.Load() {
 		t.Fatal("subscription state should be present and complete")
 	}
 }
 
-// TestRetryBootstrap_ShutdownUnblocksWaiters asserts that an engine
-// closed mid-retry transitions any parked subscription state to
-// markFailed: waiters unblock and re-check incomplete rather than
-// blocking until process exit.
-func TestRetryBootstrap_ShutdownUnblocksWaiters(t *testing.T) {
+func TestRetryBootstrap_ShutdownDrainsRepair(t *testing.T) {
 	const (
 		key                = "membership"
 		peerNode pb.NodeID = 7
@@ -480,26 +453,15 @@ func TestRetryBootstrap_ShutdownUnblocksWaiters(t *testing.T) {
 		t.Fatal("no subscription state after incomplete bootstrap")
 	}
 
-	// Simulate a waiter that has already passed the incomplete check
-	// and is now parked on <-state.ready. Engine.Close should release
-	// it via markFailed (closes ready + sets incomplete=true).
-	released := make(chan struct{})
-
-	go func() {
-		<-state.ready
-		close(released)
-	}()
-
-	e.closed.Store(true)
-
-	select {
-	case <-released:
-		// expected
-	case <-time.After(2 * time.Second):
-		t.Fatal("waiter did not unblock after engine close; retryBootstrap leak")
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
 	}
 
-	if !state.incomplete.Load() {
-		t.Fatal("state.incomplete should be true after shutdown so re-check returns ErrBootstrapIncomplete")
+	if state.ready.Load() || state.discovery.Load() != nil || e.pendingBootstraps.Size() != 0 {
+		t.Fatal("shutdown left failed subscription ready or repair in flight")
+	}
+
+	if _, ok := e.subscriptions.Load(logicalAddress(key)); ok {
+		t.Fatal("shutdown retained failed subscription")
 	}
 }

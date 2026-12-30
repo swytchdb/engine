@@ -66,6 +66,7 @@ func TestReadsProceedDuringEviction(t *testing.T) {
 
 		c.RangePrefix("sta", func(string) bool {
 			count++
+
 			return true
 		})
 

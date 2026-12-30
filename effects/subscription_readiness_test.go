@@ -67,10 +67,8 @@ func TestAsyncSubscriptionRequiresDiscoveryBeforeCommit(t *testing.T) {
 		synctest.Wait()
 
 		state, _ := e.subscriptions.Load(logicalAddress("fresh"))
-		select {
-		case <-state.ready:
+		if state.ready.Load() {
 			t.Error("async announcement claimed completed discovery")
-		default:
 		}
 		// Another ordinary caller may still use the async subscription.
 		if err := e.ensureSubscribed(logicalAddress("fresh")); err != nil {
@@ -119,9 +117,7 @@ func TestAsyncSubscriptionRequiresDiscoveryBeforeCommit(t *testing.T) {
 			t.Errorf("rounds=%d binds=%d, want 1 and 1", b.rounds.Load(), b.binds.Load())
 		}
 
-		select {
-		case <-state.ready:
-		default:
+		if !state.ready.Load() {
 			t.Error("successful discovery did not mark subscription ready")
 		}
 	})
@@ -158,14 +154,9 @@ func TestAsyncSubscriptionUpgradePropagatesPartition(t *testing.T) {
 			t.Error("failed upgrade retained subscription")
 		}
 
-		select {
-		case <-state.ready:
-		default:
-			t.Error("failed upgrade left waiters blocked")
-		}
-
-		if !state.incomplete.Load() {
-			t.Error("failed upgrade marked ready without recording failure")
+		// A caller may have loaded the old state just before its removal.
+		if err := e.awaitSubscription(logicalAddress("fresh"), state, subscriptionBlocking); !errors.Is(err, ErrBootstrapIncomplete) {
+			t.Errorf("retained subscription error=%v, want incomplete bootstrap", err)
 		}
 	})
 }
