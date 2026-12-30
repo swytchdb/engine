@@ -63,7 +63,12 @@ func TestOfflineLossPublication(t *testing.T) {
 
 			requireCutTips(t, e.index.ContainsInternal(key).Tips(), []Tip{verdict})
 
-			if b := e.fixtureVertex(bind); b == nil || b.Root() {
+			loaded := make(vertices)
+			if _, err := e.acquireForWalk(key, bind, loaded, true); err != nil {
+				t.Fatal(err)
+			}
+
+			if b := loaded[bind]; b == nil || b.Root() {
 				t.Fatal("defeated bind missing or marked as a reclamation cut")
 			}
 

@@ -257,8 +257,9 @@ func TestGraphstoreBeforeCloud(t *testing.T) {
 	}
 	defer closeTestEngine(t, e)
 
-	if !e.HasProjection(keytrie.LogicalAddress("books"), id) || id == (effects.Tip{}) {
-		t.Fatal("missing recovered effect")
+	state, _, _, err := e.GetSnapshot("books")
+	if err != nil || string(state.GetScalar().GetRaw()) != "local" || id == (effects.Tip{}) {
+		t.Fatalf("recovered state %v, error %v", state, err)
 	}
 
 	requests := 0

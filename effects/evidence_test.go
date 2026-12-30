@@ -328,7 +328,12 @@ func TestSnapshotEvidenceDurabilityKeepsProofOutOfFrontiers(t *testing.T) {
 		t.Fatal("proof became foreign value frontier after restart")
 	}
 
-	if v := e.fixtureVertex(owner); v == nil || v.proof[member] == nil {
+	loaded := make(vertices)
+	if _, err := e.getEffectForWalk(logicalAddress("k"), owner, loaded); err != nil {
+		t.Fatal(err)
+	}
+
+	if v := loaded[owner]; v == nil || v.proof[member] == nil {
 		t.Fatal("proof ownership not restored")
 	}
 

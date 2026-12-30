@@ -162,7 +162,7 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 }
 
 func (e *Engine) publishSubdag(ls *leafState, d *dag, tips []Tip) {
-	if len(d.nodes) < len(d.topoOrder) {
+	if e.evictionTest.immediate() || len(d.nodes) < len(d.topoOrder) {
 		return
 	}
 
@@ -1440,8 +1440,8 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 	return result, len(d.topoOrder), nil
 }
 
-// Ingestion owns hydration. Readers may retry missing records, but certification
-// uses this same resident selection without fetching any additional history.
+// Select the evidence above the common snapshot from the current walk.
+// Callers that need missing records acquire them through walkEvidence.
 func (d *dag) bindEvidence(tips []Tip) (evidenceGraph, error) {
 	d.nodes = make(map[Tip]*vertex)
 	d.topoOrder = nil
@@ -1484,6 +1484,13 @@ func (e *Engine) walkBindEvidenceAt(key string, tips []Tip, visit func(Tip, *pb.
 func (e *Engine) walkEvidence(key string, tips []Tip, staged vertices, visit func(Tip, *pb.Effect)) (evidenceGraph, error) {
 	d := newDag(e, key, "")
 	d.private = staged
+
+	return d.walkEvidence(tips, false, visit)
+}
+
+// Certification and reconstruction use the same boundary. Certification can
+// recover cold records locally without opening another peer exchange.
+func (d *dag) walkEvidence(tips []Tip, localOnly bool, visit func(Tip, *pb.Effect)) (evidenceGraph, error) {
 	failed := make(map[Tip]error)
 
 	var nodes evidenceGraph
@@ -1497,7 +1504,11 @@ func (e *Engine) walkEvidence(key string, tips []Tip, staged vertices, visit fun
 			return nil
 		}
 
-		eff, err := e.getEffectForWalk(key, t, staged)
+		if d.private == nil {
+			d.private = make(vertices)
+		}
+
+		eff, err := d.engine.acquireForWalk(d.key, t, d.private, localOnly)
 		if err != nil {
 			failed[t] = err
 		}
@@ -1538,7 +1549,7 @@ func (e *Engine) walkEvidence(key string, tips []Tip, staged vertices, visit fun
 				// Keep the bind we actually walked for sibling projections
 				// and conflict reporting, even if its key is later evicted.
 				if eff.GetTxnBind() != nil && d.nodes[t] != nil {
-					staged[t] = d.nodes[t]
+					d.private[t] = d.nodes[t]
 				}
 
 				visit(t, eff)
@@ -2292,7 +2303,11 @@ func (e *Engine) getEffect(key string, offset Tip) (*pb.Effect, error) {
 }
 
 func (e *Engine) getEffectForWalk(key string, offset Tip, staged vertices) (*pb.Effect, error) {
-	batch := Hooks.ApplyGetEffects(e, key, false, offset)
+	return e.acquireForWalk(key, offset, staged, false)
+}
+
+func (e *Engine) acquireForWalk(key string, offset Tip, staged vertices, localOnly bool) (*pb.Effect, error) {
+	batch := Hooks.ApplyGetEffects(e, key, localOnly, offset)
 	if batch[offset] == nil {
 		return nil, fmt.Errorf("effect %v: %w", offset, ErrEffectNotFound)
 	}

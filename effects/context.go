@@ -876,8 +876,10 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 			// Never adopt newer data, binds, or snapshots from the live index.
 			var subscriptions []Tip
 
-			for _, tip := range c.engine.index.ContainsInternal(key).Tips() {
-				if c.engine.lookupVertex(&ck.leaf.dag, tip).Effect().GetSubscription() != nil {
+			frontier := c.engine.index.ContainsInternal(key).Tips()
+			records := Hooks.ApplyGetEffects(c.engine, key, true, frontier...)
+			for _, tip := range frontier {
+				if records[tip].GetSubscription() != nil {
 					subscriptions = append(subscriptions, tip)
 				}
 			}

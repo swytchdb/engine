@@ -374,7 +374,10 @@ func TestDurablePublicationAcquiresRequiredHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !second.Engine.HasProjection(string(value.GetIKey()), prior) {
+	// The predecessor must be available here even if the source disappears
+	// and the receiver has already evicted its resident DAG.
+	local := effects.Hooks.ApplyGetEffects(second.Engine, string(value.GetIKey()), true, prior)
+	if string(local[prior].GetData().GetRaw()) != "persisted" {
 		t.Fatal("published without the required predecessor")
 	}
 

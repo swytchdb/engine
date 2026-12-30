@@ -132,10 +132,10 @@ func (e *Engine) newWriteObservation(key string, observed []Tip, txnID string) *
 func (e *Engine) newAdmissionCheck(key string, observed []Tip, txnID string, newTip Tip) *observationCheck {
 	w := e.newWriteObservation(key, observed, txnID)
 	w.newTip = newTip
-	// Admission may decline a stale observation, but it must never hydrate
-	// history or wait on peers to establish that a candidate is safe.
+	// Use all locally available evidence, without soliciting peers during
+	// admission. A missing required ancestor still precludes admission.
 	w.load = func(t Tip) (*pb.Effect, error) {
-		if eff := e.vertex(key, t).Effect(); eff != nil {
+		if eff := Hooks.ApplyGetEffects(e, key, true, t)[t]; eff != nil {
 			return eff, nil
 		}
 
@@ -596,7 +596,7 @@ func (e *Engine) nackOrder(txn *pendingTxn, key string, details ...*pb.NackTipDe
 	}
 
 	d := newDag(e, key, "")
-	nodes, err := d.bindEvidence(tips)
+	nodes, err := d.walkEvidence(tips, true, nil)
 	ancestry := nodes.ancestry(key)
 	ancestry.losses = d.lost
 

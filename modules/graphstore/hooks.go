@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/puzpuzpuz/xsync/v4"
@@ -138,8 +139,12 @@ func Register() {
 		var data map[ID][]byte
 		if key == p.replayKey {
 			data = p.replay
+		} else if !slices.ContainsFunc(tips, func(t ID) bool { return current[t] == nil }) {
+			return current
 		}
 
+		address := p.address(key)
+		pending := p.store.pendingRecords(address)
 		for _, t := range tips {
 			// Replay reads the local package once even for shared tips
 			// already supplied by the DAG, so they are not appended twice.
@@ -147,15 +152,16 @@ func Register() {
 				continue
 			}
 
-			if data == nil {
-				records, _, err := p.store.Read(p.address(key))
+			raw := pending[t]
+			if raw == nil && data == nil {
+				records, _, err := p.store.Read(address)
+				data = make(map[ID][]byte, len(records))
 				if err != nil {
 					slog.Error("graphstore read", "key", key, "error", err)
 
-					return current
+					continue
 				}
 
-				data = make(map[ID][]byte, len(records))
 				for _, r := range records {
 					data[r.ID] = r.Data
 				}
@@ -165,8 +171,10 @@ func Register() {
 				}
 			}
 
-			raw, ok := data[t]
-			if !ok || current[t] != nil {
+			if raw == nil {
+				raw = data[t]
+			}
+			if raw == nil || current[t] != nil {
 				continue
 			}
 

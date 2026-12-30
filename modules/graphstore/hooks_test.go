@@ -35,6 +35,17 @@ func TestStorageHooksWithoutFrontier(t *testing.T) {
 		t.Fatalf("batch lookup returned %v", got)
 	}
 
+	// A batch may cross the boundary between the recovered package and
+	// this process's asynchronous appends, in either request order.
+	c := ID{9, 4}
+	effects.Hooks.RunStoreEffects(reopened, key, record(c))
+	for _, batch := range [][]ID{{a, missing, c}, {c, missing, a}} {
+		got = effects.Hooks.ApplyGetEffects(reopened, key, true, batch...)
+		if got[a].GetNodeId() != a[0] || got[c].GetNodeId() != c[0] || got[missing] != nil {
+			t.Fatalf("mixed batch %v returned %v", batch, got)
+		}
+	}
+
 	other := keytrie.LogicalAddress("other")
 	if effects.Hooks.ApplyGetEffects(reopened, other, true, a)[a] != nil {
 		t.Fatal("lookup crossed physical projections")

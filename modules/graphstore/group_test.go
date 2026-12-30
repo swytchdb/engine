@@ -184,6 +184,20 @@ func TestPendingWriteFollowsQueuedBatch(t *testing.T) {
 		t.Fatal("pending write did not advance to the queued batch")
 	}
 
+	// Both batches must supply effects while the writer is still paused.
+	if _, err := s.Append(key, []Record{{ID: ID{1, 2}, Data: []byte("queued")}}); err != nil {
+		t.Fatal(err)
+	}
+
+	pending := s.pendingRecords(key)
+	if string(pending[ID{1, 1}]) != "value" || string(pending[ID{1, 2}]) != "queued" {
+		t.Fatal("lost an in-flight or queued effect")
+	}
+
+	if s.pendingRecords("other") != nil || pending[ID{1, 3}] != nil {
+		t.Fatal("pending lookup crossed keys or returned an unrelated effect")
+	}
+
 	unblock()
 
 	if err := second.Wait(); err != nil {
@@ -192,6 +206,13 @@ func TestPendingWriteFollowsQueuedBatch(t *testing.T) {
 
 	if !first.Ready() || s.PendingWrite(key) != nil {
 		t.Fatal("queued batch did not drain in admission order")
+	}
+
+	if len(s.pendingRecords(key)) != 0 {
+		t.Fatal("completed records retained as pending")
+	}
+	if string(pending[ID{1, 1}]) != "value" || string(pending[ID{1, 2}]) != "queued" {
+		t.Fatal("completing a write invalidated the active read")
 	}
 }
 

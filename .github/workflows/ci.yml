@@ -28,5 +28,8 @@ jobs:
       - name: go test
         run: go test $(go list ./... | grep -v /sql)
 
+      - name: go test (immediate eviction)
+        run: go test -tags immediate_eviction ./...
+
       - name: go test (race)
         run: go test -race $(go list ./... | grep -v /sql)

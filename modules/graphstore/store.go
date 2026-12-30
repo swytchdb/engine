@@ -64,6 +64,7 @@ type keyWork struct {
 	window        *dispatchWindow
 	extentReaders sync.RWMutex
 	queue         []request
+	writing       []request
 	completion    *Completion
 	requests      int
 	charged       int64
@@ -279,6 +280,34 @@ func (s *Store) PendingWrite(key string) *Completion {
 	}
 
 	return nil
+}
+
+// Capture the pending bytes before reading the manifest. Otherwise a write
+// completing between two tips could be absent from both views of the batch.
+// The provider only appends during service. It publishes or deletes at drain.
+func (s *Store) pendingRecords(key string) map[ID][]byte {
+	l := s.lane(key)
+	l.Lock()
+	defer l.Unlock()
+
+	w := l.work[key]
+	if w == nil || !w.running {
+		return nil
+	}
+
+	var data map[ID][]byte
+	for _, batch := range [2][]request{w.writing, w.queue} {
+		for _, req := range batch {
+			if data == nil && len(req.records) != 0 {
+				data = make(map[ID][]byte, len(req.records))
+			}
+			for _, r := range req.records {
+				data[r.ID] = r.Data
+			}
+		}
+	}
+
+	return data
 }
 
 func (s *Store) QueuedBytes() int64 { return s.queued.Load() }
@@ -514,6 +543,7 @@ func (s *Store) run(l *lane, key string, w *keyWork) {
 	size, count := w.charged, w.requests
 	w.charged = 0
 	w.requests = 0
+	w.writing = batch
 	w.queue = nil
 	l.Unlock()
 
@@ -534,6 +564,7 @@ func (s *Store) run(l *lane, key string, w *keyWork) {
 
 	s.queued.Add(-size)
 	l.Lock()
+	w.writing = nil
 	l.count -= count
 	l.bytes -= size
 

@@ -47,6 +47,20 @@ identifier. Effects are immutable and append-only. Each node mints addresses in 
 `(NodeID, Sequence)`, so nothing collides without coordination. The dependency DAG *is* the ordering — none of it is
 metadata wrapping the real data; it is the data.
 
+#### Storage and residency
+
+**Cache capacity should be a performance parameter, not a consistency parameter.**
+
+A subscription records responsibility for serving a key. Its frontier identifies the tips the engine must
+consider. The resident DAG holds effect references that can save work on the next access. A subscriber can
+keep its frontier while the DAG is cold. When it needs an effect, the engine asks the registered providers
+using the canonical key and tip. A missing required effect is an error. A storage hit alone grants no membership.
+
+Run `go test -tags immediate_eviction ./...` to exercise this distinction. In this configuration, engines with
+a data directory drop resident vertices as the last publisher releases an eligible, unpinned key and skip
+prepared DAG caching. The tests keep the frontier and subscriptions and can read while provider writes are
+still pending. Run `go test ./...` for the ordinary configuration.
+
 You drive it through an `Engine` and the `Context` objects it hands out:
 
 ```go

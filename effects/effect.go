@@ -103,6 +103,8 @@ func (e *Engine) notifyKeyDeleted(key string) {
 // The index and DAG synchronize their own state. Engine locks protect
 // lifecycle transitions and shared bookkeeping; Context owns command-local state.
 type Engine struct {
+	evictionTest evictionTestMode
+
 	// Each leaf owns the published DAG, its frontier and its prepared read cache.
 	index       *keytrie.Critbit[leafState]
 	broadcaster Broadcaster // nil for standalone
@@ -319,6 +321,7 @@ func (e *Engine) announceFrontier(key string, frontier *keytrie.TipSet) {
 }
 
 func (e *Engine) configure(cfg EngineConfig) {
+	e.evictionTest.configure(cfg)
 	e.broadcaster = cfg.Broadcaster
 	e.capabilities = slices.Clone(cfg.Capabilities)
 	e.location = slices.Clone(cfg.Location)

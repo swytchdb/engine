@@ -228,8 +228,12 @@ func (e *Engine) endPublication(key string, ls *leafState) {
 
 	d := &ls.dag
 	d.mu.Lock()
-	if d.writers.Add(-1) == 0 && d.node == nil && len(d.more) == 0 {
-		e.index.DiscardDataInternal(key, ls)
+	if d.writers.Add(-1) == 0 {
+		if d.node == nil && len(d.more) == 0 {
+			e.index.DiscardDataInternal(key, ls)
+		} else {
+			e.evictForTest(key, ls)
+		}
 	}
 	d.mu.Unlock()
 }
@@ -252,6 +256,10 @@ func (e *Engine) unchargeDAG(d *keyDAG) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	e.unchargeDAGLocked(d)
+}
+
+func (e *Engine) unchargeDAGLocked(d *keyDAG) {
 	e.vertexBytes.Add(-d.bytes)
 
 	n := len(d.more)

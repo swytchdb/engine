@@ -419,8 +419,8 @@ func TestReplayAfterRestart(t *testing.T) {
 			durableSet(t, e, "k", "first")
 			first := e.index.Contains("k").Tips()[0]
 
-			eff, ok := e.residentEffect(first)
-			if !ok {
+			eff := e.GetEffect(logicalAddress("k"), first)
+			if eff == nil {
 				t.Fatal("first write unavailable")
 			}
 
