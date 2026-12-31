@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,96 +64,6 @@ func waitSafetyTest(t *testing.T, e *effects.Engine, want map[string]policy.Safe
 	}
 }
 
-func TestSafetyWatcherLoadsAndTracksOrdinaryEffects(t *testing.T) {
-	e := effects.NewEngine(effects.EngineConfig{})
-
-	t.Cleanup(func() {
-		if err := e.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "unsafe", false)
-	emitSafetyTest(t, e, policy.KeySafetyKey, "sessions::*", "safe", false)
-
-	w := newSafetyWatcher(e)
-	if err := w.start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	defer w.stop()
-
-	waitSafetyTest(t, e, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.SafeMode})
-	emitSafetyTest(t, e, policy.KeySafetyKey, "sessions::a", "unsafe", false)
-	waitSafetyTest(t, e, map[string]policy.SafetyMode{"sessions::a": policy.UnsafeMode, "sessions::b": policy.SafeMode})
-	emitSafetyTest(t, e, policy.KeySafetyKey, "sessions::a", "", true)
-	waitSafetyTest(t, e, map[string]policy.SafetyMode{"sessions::a": policy.SafeMode})
-	emitSafetyTest(t, e, policy.KeySafetyKey, "", "", true)
-	waitSafetyTest(t, e, map[string]policy.SafetyMode{"sessions::a": policy.UnsafeMode})
-	emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "", true)
-	waitSafetyTest(t, e, map[string]policy.SafetyMode{"other": policy.SafeMode, "sessions::a": policy.SafeMode})
-}
-
-func TestSafetyWatcherInvalidConfigurationUsesDefaults(t *testing.T) {
-	for _, tc := range []struct {
-		name, key, field, value string
-	}{
-		{"cluster mode", policy.ClusterSafetyKey, "", "typo"},
-		{"cluster type", policy.ClusterSafetyKey, "mode", "unsafe"},
-		{"override mode", policy.KeySafetyKey, "bad:*", "typo"},
-		{"override type", policy.KeySafetyKey, "", "unsafe"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := effects.NewEngine(effects.EngineConfig{})
-
-			t.Cleanup(func() {
-				if err := e.Close(); err != nil {
-					t.Error(err)
-				}
-			})
-
-			w := newSafetyWatcher(e)
-			emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "unsafe", false)
-			emitSafetyTest(t, e, policy.KeySafetyKey, "sessions::*", "unsafe", false)
-
-			if err := w.refresh(); err != nil {
-				t.Fatal(err)
-			}
-
-			emitSafetyTest(t, e, tc.key, "", "", true)
-			emitSafetyTest(t, e, tc.key, tc.field, tc.value, false)
-
-			if err := w.refresh(); err != nil {
-				t.Fatalf("invalid stored policy should fall back, not fail: %v", err)
-			}
-
-			// Neither a previous policy nor the valid sibling key may leave
-			// application keys unsafe. Internal keys retain their exception.
-			want := map[string]policy.SafetyMode{
-				"other": policy.SafeMode, "sessions::a": policy.SafeMode,
-				"bad:a": policy.SafeMode, policy.ClusterSafetyKey: policy.UnsafeMode,
-				policy.KeySafetyKey: policy.UnsafeMode,
-			}
-			for key, mode := range want {
-				if got := policy.SafetyModeForKey(e, key); got != mode {
-					t.Fatalf("fallback policy for %s = %s, want %s", key, got, mode)
-				}
-			}
-
-			if err := w.start(t.Context()); err != nil {
-				t.Fatalf("invalid stored policy prevented watcher startup: %v", err)
-			}
-			defer w.stop()
-
-			// Repair both keys after startup. The subscription worker must
-			// still be alive and apply the repaired policy.
-			emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "", true)
-			emitSafetyTest(t, e, policy.KeySafetyKey, "", "", true)
-			emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "unsafe", false)
-			emitSafetyTest(t, e, policy.KeySafetyKey, "sessions::*", "safe", false)
-			waitSafetyTest(t, e, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.SafeMode})
-		})
-	}
-}
-
 func TestStandaloneRuntimeWatchesSafetyKeys(t *testing.T) {
 	rt, err := NewRuntime(t.Context(), RuntimeConfig{})
 	if err != nil {
@@ -176,39 +85,6 @@ func TestStandaloneRuntimeWatchesSafetyKeys(t *testing.T) {
 	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.SafeMode, "sessions::a": policy.SafeMode})
 	emitSafetyTest(t, rt.Engine, policy.KeySafetyKey, "sessions::*", "safe", false)
 	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.SafeMode})
-}
-
-func TestSafetyWatcherRefreshDoesNotEmitCompaction(t *testing.T) {
-	e := effects.NewEngine(effects.EngineConfig{})
-
-	t.Cleanup(func() {
-		if err := e.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-
-	for range 20 {
-		emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "unsafe", false)
-	}
-
-	w := newSafetyWatcher(e)
-	if err := w.refresh(); err != nil {
-		t.Fatal(err)
-	}
-
-	var minted atomic.Int32
-
-	e.SetOnLocalEffect(func(_ effects.Tip, _ *pb.Effect) { minted.Add(1) })
-
-	for range 20 {
-		if err := w.refresh(); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	if minted.Load() != 0 {
-		t.Fatalf("observation emitted %d effects", minted.Load())
-	}
 }
 
 func TestRuntimeSafetySubscriptionsAndLateJoin(t *testing.T) {

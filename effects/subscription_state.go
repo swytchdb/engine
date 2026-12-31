@@ -17,6 +17,11 @@ type Subscription struct {
 	Retry        bool
 }
 
+// HasSubscriptionInternal reports local interest without loading a graph.
+func (e *Engine) HasSubscriptionInternal(key string) bool {
+	return e.index.ContainsInternal(key) != nil
+}
+
 // Only published leaves are subscriptions. A startup stub may have no
 // synchronization or peer state until the first operation on the key.
 func (e *Engine) subscription(key string) (*subscriptionState, bool) {

@@ -48,6 +48,15 @@ type EngineEffectHandler struct {
 	engine  *effects.Engine
 }
 
+// Filter only the candidates for this operation. The engine's subscriber
+// set and the transport's membership snapshot retain their original contents.
+func filterSubscribers(handler EffectHandler, key string, peers []NodeId) []NodeId {
+	if h, ok := handler.(*EngineEffectHandler); ok && h.engine != nil {
+		return effects.Hooks.ApplyFilterSubscribers(h.engine, key, peers)
+	}
+	return peers
+}
+
 // NewEngineEffectHandler wraps the given engine so it satisfies the
 // EffectHandler interface.
 func NewEngineEffectHandler(engine *effects.Engine) *EngineEffectHandler {

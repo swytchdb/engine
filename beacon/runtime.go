@@ -31,12 +31,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/swytchdb/engine/beacon/events"
 	"github.com/swytchdb/engine/cluster"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/modules/cloud"
 	_ "github.com/swytchdb/engine/modules/cloxcache"
 	_ "github.com/swytchdb/engine/modules/graphstore"
+	_ "github.com/swytchdb/engine/modules/policy"
 )
 
 // RuntimeConfig describes what a swytch process needs to join a
@@ -100,22 +102,8 @@ type RuntimeConfig struct {
 	// replication region. Nil defaults to ["earth"].
 	Location []string
 
-	// AsyncJoin makes NewRuntime return as soon as the local engine and
-	// peer manager (QUIC listener) are up, running the beacon's blocking
-	// join — DNS discovery, symmetric-peer wait, membership convergence —
-	// in a background goroutine instead of before returning. The node
-	// serves immediately in solo mode and converges with peers as they
-	// become reachable.
-	//
-	// This trades the default's join-before-serve guarantee for
-	// availability: a caller that accepts writes before the background
-	// join completes may commit solo and replicate late. Enable it only
-	// where that is acceptable — e.g. the Caddy TLS-storage module, whose
-	// writes are LWW cert state, and whose Provision must return promptly
-	// so it does not stall the whole server's startup (and time out under
-	// systemd) when a peer is unreachable. Transports that must not serve
-	// against a synthetic topology (SQL/redis serializable paths) leave it
-	// false.
+	// AsyncJoin returns once the listener is up. Application replication
+	// remains gated during membership bootstrap and policy acquisition.
 	AsyncJoin bool
 
 	// Embedder durability seams, installed before the beacon starts so no emit
@@ -145,13 +133,9 @@ type Runtime struct {
 	Beacon      *Beacon
 	CloudSync   *cluster.CloudSync
 
-	// joinCancel/joinWG track an in-flight AsyncJoin goroutine so Stop can
-	// cancel it and wait for it to return before tearing down the peer
-	// manager and engine it touches. Both are zero-valued (nil / empty)
-	// when AsyncJoin is false, making Stop's drain a no-op.
+	// Stop cancels startup and drains a background join before closing the engine.
 	joinCancel context.CancelFunc
 	joinWG     sync.WaitGroup
-	safety     *safetyWatcher // standalone runtime has no membership beacon
 }
 
 // NewRuntime builds and starts the engine. If cfg.ClusterPassphrase
@@ -206,6 +190,15 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		return nil, err
 	}
 
+	joinCtx, abort := context.WithCancelCause(ctx)
+	cancel := func() { abort(nil) }
+	defer func() {
+		if err != nil {
+			cancel()
+		}
+	}()
+	startup := &events.Startup{Context: joinCtx, Abort: abort}
+	engineCfg.Modules = append(engineCfg.Modules, startup)
 	engine, err := effects.OpenEngine(ctx, engineCfg)
 	engineCfg.Modules = nil
 
@@ -218,7 +211,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 	}
 
 	if member != nil {
-		if err := member.join(engine); err != nil {
+		if err := member.join(engine, startup); err != nil {
 			return nil, errors.Join(err, engine.Close(), member.lock.Close())
 		}
 	}
@@ -226,8 +219,8 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 	log.Info("effects engine initialized", "node_id", engine.NodeID())
 
 	// Startup transfers each resource to rt as it is acquired. Failed startup
-	// uses the same teardown order as normal shutdown, including safety watchers.
-	rt := &Runtime{Engine: engine, CloudSync: cloud.ForEngine(engine), participant: member}
+	// uses the same teardown order as normal shutdown, including module drain.
+	rt := &Runtime{Engine: engine, CloudSync: cloud.ForEngine(engine), participant: member, joinCancel: cancel}
 
 	defer func() {
 		if err != nil {
@@ -251,8 +244,11 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 
 	// Single-node mode: done.
 	if passphrase == "" {
-		rt.safety = newSafetyWatcher(engine)
-		if err := rt.safety.start(ctx); err != nil {
+		Hooks.ProvideFullTopology.Run(func(f func(*effects.Engine, []Participant)) {
+			f(engine, []Participant{{NodeID: engine.NodeID(), Location: engine.Location(), Connected: true}})
+		})
+		completeBootstrap(engine)
+		if err := context.Cause(joinCtx); err != nil {
 			return nil, err
 		}
 
@@ -334,41 +330,23 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 	b.participant = member
 	rt.Beacon = b
 
+	start := func() error {
+		if err := b.Start(joinCtx); err != nil {
+			return fmt.Errorf("failed to start beacon: %w", err)
+		}
+		log.Info("cluster runtime ready", "node_id", engine.NodeID(), "cluster_port", cfg.ClusterPort, "advertise", advertise, "join", cfg.JoinAddr)
+		return nil
+	}
 	if cfg.AsyncJoin {
-		// Local engine + QUIC listener are already up; run the blocking
-		// join in the background so callers (e.g. Caddy's Provision) return
-		// promptly and serve solo until peers converge. joinCtx lets Stop
-		// abort an in-flight join; joinWG lets it wait for the goroutine to
-		// return before closing the peer manager / engine the join uses.
-		joinCtx, joinCancel := context.WithCancel(ctx)
-		rt.joinCancel = joinCancel
 		rt.joinWG.Go(func() {
-			if err := b.Start(joinCtx); err != nil {
-				log.Warn("cluster join did not complete; serving solo, will converge in background", "error", err)
-
-				return
-			}
-
-			if err := b.startSafety(joinCtx); err != nil {
-				log.Warn("post-bootstrap safety configuration failed", "error", err)
+			if err := start(); err != nil {
+				abort(err)
+				log.Warn("cluster join did not complete", "error", err)
 			}
 		})
-	} else {
-		if err := b.Start(ctx); err != nil {
-			return nil, fmt.Errorf("failed to start beacon: %w", err)
-		}
-
-		if err := b.startSafety(ctx); err != nil {
-			return nil, err
-		}
+	} else if err := start(); err != nil {
+		return nil, err
 	}
-
-	log.Info("cluster runtime ready",
-		"node_id", engine.NodeID(),
-		"cluster_port", cfg.ClusterPort,
-		"advertise", advertise,
-		"join", cfg.JoinAddr,
-	)
 
 	return rt, nil
 }
@@ -386,17 +364,12 @@ func (r *Runtime) stop(leave bool) error {
 
 	var departure error
 	// Drain an in-flight AsyncJoin first: b.Start touches the peer manager
-	// and engine, so it must fully return before we tear those down. No-op
-	// when AsyncJoin was false (joinCancel nil, joinWG empty).
+	// and engine, so it must fully return before we tear those down.
 	if r.joinCancel != nil {
 		r.joinCancel()
 	}
 
 	r.joinWG.Wait()
-
-	if r.safety != nil {
-		r.safety.stop()
-	}
 
 	if r.Beacon != nil {
 		departure = r.Beacon.stop(leave)

@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/swytchdb/engine/beacon/events"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
 	"github.com/swytchdb/engine/storage"
 	"google.golang.org/protobuf/proto"
 )
@@ -28,6 +30,7 @@ type participant struct {
 	dir     string
 	lock    *os.File
 	retired bool
+	startup *events.Startup
 }
 
 type subscriptionRecord struct {
@@ -106,7 +109,7 @@ func openParticipant(dir string, force bool) (_ *participant, err error) {
 	return p, nil
 }
 
-func (p *participant) join(e *effects.Engine) error {
+func (p *participant) join(e *effects.Engine, startup *events.Startup) error {
 	if p.ID == 0 {
 		p.ID = e.NodeID()
 		if err := p.write(p.dir); err != nil {
@@ -125,11 +128,19 @@ func (p *participant) join(e *effects.Engine) error {
 			}
 		}
 
+		if !keytrie.IsSystemAddress(s.Key) {
+			if len(effects.Hooks.ApplyGetFrontier(e, s.Key, true)) == 0 {
+				return fmt.Errorf("%w: member %d missing graph for %q", errIncompleteParticipant, p.ID, r.Key)
+			}
+			startup.Pending = append(startup.Pending, s)
+			continue
+		}
 		if !e.InstallSubscription(s) {
 			return fmt.Errorf("%w: member %d missing graph for %q", errIncompleteParticipant, p.ID, r.Key)
 		}
 	}
 
+	p.startup = startup
 	p.Keys = nil
 
 	return storage.WriteFile(filepath.Dir(p.dir), "participant.running", nil)
@@ -147,7 +158,18 @@ func (p *participant) retire() error {
 
 func (p *participant) checkpoint(e *effects.Engine) error {
 	if !p.retired {
-		for s := range e.Subscriptions() {
+		// Preserve the checkpoint even if bootstrap is canceled before recovery.
+		subscriptions := func(yield func(effects.Subscription) bool) {
+			if p.startup != nil {
+				for _, s := range p.startup.Pending {
+					if !e.HasSubscriptionInternal(s.Key) && !yield(s) {
+						return
+					}
+				}
+			}
+			e.Subscriptions()(yield)
+		}
+		for s := range subscriptions {
 			if !s.Retry && s.Announcement == nil && len(s.Peers) == 0 {
 				continue // the frontier inventory already establishes local interest
 			}

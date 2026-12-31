@@ -49,6 +49,7 @@ type (
 	TransactionFilter  func(*Engine, iter.Seq[string], error) error
 	SubscriptionFilter func(engine *Engine, key string, stage SubscriptionStage, current error) error
 	KeyDecisionFilter  func(engine *Engine, key string, current bool) bool
+	SubscriberFilter   func(*Engine, string, []pb.NodeID) []pb.NodeID
 )
 
 // EngineHooks are shared by all engines. Register handlers before starting
@@ -61,6 +62,11 @@ type EngineHooks struct {
 	StartupOffset hooks.Filter[OffsetFilter]
 	ModStart      hooks.Filter[func(*Engine) error]
 	Drain         hooks.Filter[func(*Engine)]
+
+	// FilterSubscribers narrows an operation's candidate peers. The stored
+	// subscription set is unchanged. Recruit requests an ordinary subscription.
+	FilterSubscribers hooks.Filter[SubscriberFilter]
+	Recruit           hooks.Filter[func(*Engine, string, pb.NodeID)]
 
 	MayTransactionContinue hooks.Filter[TransactionFilter]
 	CanTrustNegativeLookup hooks.Filter[KeyDecisionFilter]
@@ -136,6 +142,16 @@ func (h *EngineHooks) RunStoreEffects(e *Engine, key string, records ...EffectRe
 
 func (h *EngineHooks) RunReclaimEffects(e *Engine, key string, tips ...Tip) {
 	h.ReclaimEffects.Run(func(reclaim ReclaimAction) { reclaim(e, key, tips...) })
+}
+
+func (h *EngineHooks) ApplyFilterSubscribers(e *Engine, key string, peers []pb.NodeID) []pb.NodeID {
+	return h.FilterSubscribers.Apply(peers, func(f SubscriberFilter, current []pb.NodeID) []pb.NodeID {
+		return f(e, key, current)
+	})
+}
+
+func (h *EngineHooks) RunRecruit(e *Engine, key string, peer pb.NodeID) {
+	h.Recruit.Run(func(f func(*Engine, string, pb.NodeID)) { f(e, key, peer) })
 }
 
 func (h *EngineHooks) ApplyMayTransactionContinue(e *Engine, keys iter.Seq[string]) error {

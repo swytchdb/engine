@@ -8,11 +8,28 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+// RefreshSubscription performs discovery even for an already restored
+// subscription. A local frontier alone cannot establish what changed offline.
+func (e *Engine) RefreshSubscription(key string, peers []pb.NodeID) error {
+	if err := e.Subscribe(key); err != nil {
+		return err
+	}
+	if len(peers) == 0 {
+		return nil
+	}
+	address := logicalAddress(key)
+	allowed := Hooks.ApplyFilterSubscribers(e, address, slices.Clone(peers))
+	if e.broadcaster == nil || len(allowed) == 0 {
+		return ErrBootstrapIncomplete
+	}
+	return e.probeAndFetchKey(address, e.nextOffset(), allowed)
+}
+
 // Each returning subscriber may have spent the interruption in a different
 // partition. A positive filter can also identify a newly interested peer.
 // A negative filter never overrides a known subscriber.
 func (e *Engine) returningHolders(key string, since uint64) []pb.NodeID {
-	peers := e.rttProvider.RecoveredSince(since)
+	peers := Hooks.ApplyFilterSubscribers(e, key, e.rttProvider.RecoveredSince(since))
 	subscribers := e.PeerSubscribersInternal(key)
 	filters := e.peerFilters.Load()
 	wire := wireKey(key)

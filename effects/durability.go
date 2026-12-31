@@ -47,6 +47,10 @@ func OpenEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		return nil, err
 	}
 
+	if cfg.Location != nil && len(cfg.Location) == 0 {
+		return nil, errors.New("location must be nonempty")
+	}
+
 	e := newEngineBase()
 
 	var err error

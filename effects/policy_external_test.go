@@ -9,9 +9,6 @@ import (
 func init() {
 	effects.RegisterTestGraphstore = graphstore.Register
 
-	policy.Hooks.InMajorityPartition.Add(100, (*effects.Engine).MajorityFact)
-	policy.Hooks.ClusterMaybeHasKey.Add(100, (*effects.Engine).KeyHolderFact)
-
 	effects.RegisterTestPolicy = policy.Register
 	effects.TestPermissiveModules = func() []any { return []any{policy.Config{DefaultMode: policy.UnsafeMode}} }
 	effects.SetTestPolicy = func(e *effects.Engine, safe bool) {

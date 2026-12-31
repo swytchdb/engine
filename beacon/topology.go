@@ -168,7 +168,7 @@ func (b *Beacon) syncMembership(members map[uint64]MemberInfo) {
 	b.mu.Lock()
 	if maps.EqualFunc(b.members, members, func(a, b MemberInfo) bool { return a.Key == b.Key }) {
 		b.mu.Unlock()
-
+		b.publishReachability()
 		return
 	}
 
@@ -194,6 +194,7 @@ func (b *Beacon) syncMembership(members map[uint64]MemberInfo) {
 	}
 
 	b.updateTopology(nodes)
+	b.publishTopology(members)
 
 	slog.Info("beacon: topology updated", "members", len(members))
 }

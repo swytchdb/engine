@@ -471,8 +471,21 @@ func (s *Store) Keys(ctx context.Context, visit func(string) error) error {
 }
 
 func (s *Store) Inventory(ctx context.Context, visit func(string, []ID) error) error {
+	return s.inventory(ctx, false, visit)
+}
+
+func (s *Store) inventory(ctx context.Context, bootstrap bool, visit func(string, []ID) error) error {
+	query := "SELECT key,frontier FROM graphs"
+	var args []any
+	if bootstrap {
+		// Skip application key ranges. Internal addresses have a length-prefixed
+		// owner, so the visitor still checks their logical key.
+		query += " WHERE (key>=? AND key<?) OR (key>=? AND key<?)"
+		args = []any{[]byte("\x00__swytch:"), []byte("\x00__swytch;"), []byte{1}, []byte{2}}
+	}
+
 	for i := range s.shards {
-		rows, err := s.shards[i].readers.QueryContext(ctx, "SELECT key,frontier FROM graphs")
+		rows, err := s.shards[i].readers.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}

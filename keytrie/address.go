@@ -158,6 +158,11 @@ func internalLogicalKey(address []byte) []byte {
 	return address[start : start+int(length)]
 }
 
+// IsSystemAddress includes internal addresses owned by system keys.
+func IsSystemAddress(address string) bool {
+	return strings.HasPrefix(LogicalKeyString(address), "__swytch:")
+}
+
 // LogicalKeyString is the string view of LogicalKey, retaining the original allocation.
 func LogicalKeyString(address string) string {
 	if len(address) > 0 && address[0] == LogicalKeyPrefix[0] {

@@ -34,7 +34,7 @@ import (
 )
 
 // handleStream dispatches an incoming QUIC bidirectional stream based on its type prefix.
-func handleStream(stream *quic.Stream, logReader LogReader, handler EffectHandler) {
+func handleStream(peer NodeId, stream *quic.Stream, logReader LogReader, handler EffectHandler) {
 	defer func() {
 		if err := stream.Close(); err != nil {
 			slog.Debug("failed to close QUIC stream", "error", err)
@@ -51,9 +51,9 @@ func handleStream(stream *quic.Stream, logReader LogReader, handler EffectHandle
 
 	switch typeBuf[0] {
 	case streamTypeFetch:
-		handleFetchStream(stream, logReader)
+		handleFetchStream(peer, stream, logReader, handler)
 	case streamTypeAncestry:
-		handleAncestryStream(stream, logReader, handler)
+		handleAncestryStream(peer, stream, logReader, handler)
 	default:
 		slog.Warn("unknown stream type", "type", typeBuf[0])
 	}
@@ -61,7 +61,7 @@ func handleStream(stream *quic.Stream, logReader LogReader, handler EffectHandle
 
 // handleFetchStream reads a FetchRequest, serves the effect data, and writes
 // the FetchResponse back on the same stream.
-func handleFetchStream(stream *quic.Stream, logReader LogReader) {
+func handleFetchStream(peer NodeId, stream *quic.Stream, logReader LogReader, handler EffectHandler) {
 	req := &pb.FetchRequest{}
 	if err := readMessage(stream, req); err != nil {
 		slog.Debug("failed to read fetch request", "error", err)
@@ -69,7 +69,7 @@ func handleFetchStream(stream *quic.Stream, logReader LogReader) {
 		return
 	}
 
-	if logReader == nil {
+	if logReader == nil || len(filterSubscribers(handler, string(req.GetKey()), []NodeId{peer})) == 0 {
 		resp := &pb.FetchResponse{}
 		if err := writeMessage(stream, resp); err != nil {
 			slog.Debug("failed to write empty fetch response", "error", err)
@@ -117,14 +117,25 @@ func handleFetchStream(stream *quic.Stream, logReader LogReader) {
 }
 
 // acceptStreams accepts incoming QUIC bidirectional streams on a connection and dispatches them.
-func acceptStreams(conn *quic.Conn, logReader LogReader, handler EffectHandler) {
+func (pm *PeerManager) acceptStreams(conn *quic.Conn, peer NodeId) {
 	for {
 		stream, err := conn.AcceptStream(conn.Context())
 		if err != nil {
 			return // connection closed
 		}
 
-		go handleStream(stream, logReader, handler)
+		// For accepted connections the first heartbeat identifies the peer.
+		if peer == 0 {
+			pm.inboundMu.RLock()
+			for id, inbound := range pm.inboundConns {
+				if inbound == conn {
+					peer = id
+					break
+				}
+			}
+			pm.inboundMu.RUnlock()
+		}
+		go handleStream(peer, stream, pm.logReader, pm.handler)
 	}
 }
 

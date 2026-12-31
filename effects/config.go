@@ -25,6 +25,13 @@ package effects
 
 import pb "github.com/swytchdb/engine/cluster/proto"
 
+// StoredLocation is a persistence provider's startup observation when the
+// configured location changed. Visit supplies retained trie addresses.
+type StoredLocation struct {
+	Location []string
+	Visit    func(func(string) error) error
+}
+
 // EngineConfig holds configuration for creating an Engine.
 type EngineConfig struct {
 	// Modules holds module-specific configuration values for ModInit.

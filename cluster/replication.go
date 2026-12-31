@@ -36,6 +36,8 @@ import (
 
 	"github.com/puzpuzpuz/xsync/v4"
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
 	"github.com/swytchdb/engine/tracing"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -197,6 +199,16 @@ func (r *Replicator) InMajorityPartition() bool {
 	return r.healthTable.InMajorityPartition(r.localRegion, r.regionsSnapshot())
 }
 
+// Notification keys are wire keys. Internal graph addresses retain their
+// namespace, while ordinary keys need their logical trie prefix.
+func notificationKey(notify *pb.OffsetNotify) string {
+	key := string(notify.GetKey())
+	if _, _, internal := keytrie.SplitInternalKey(key); internal {
+		return key
+	}
+	return keytrie.LogicalAddress(key)
+}
+
 // Replicate sends a notification to all peers with first-ACK semantics for same-region.
 // Returns a future that resolves when the first same-region ACK arrives, or rejects
 // with ErrNoPeers if there are no alive+symmetric same-region peers.
@@ -214,20 +226,25 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify) *ReplicationFuture {
 
 	regions := r.regionsSnapshot()
 
-	// Find alive+symmetric same-region peers for tracked replication
-	targets := r.healthTable.AliveSymmetricPeers(r.localRegion, regions)
-
-	crossRegion := false
-
-	for _, region := range regions {
+	// Filter the whole candidate list once, then retain the existing
+	// same-region ACK and cross-region fire-and-forget behavior.
+	peers := r.healthTable.AliveSymmetricPeers(r.localRegion, regions)
+	for id, region := range regions {
 		if region != r.localRegion {
-			crossRegion = true
-
-			break
+			peers = append(peers, id)
 		}
 	}
-
-	if len(targets) == 0 && !crossRegion {
+	peers = filterSubscribers(r.handler, notificationKey(notify), peers)
+	targets := peers[:0]
+	var crossRegion []NodeId
+	for _, id := range peers {
+		if regions[id] == r.localRegion {
+			targets = append(targets, id)
+		} else {
+			crossRegion = append(crossRegion, id)
+		}
+	}
+	if len(peers) == 0 {
 		return rejectedFuture(ErrNoPeers)
 	}
 
@@ -242,8 +259,8 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify) *ReplicationFuture {
 
 	// Share the serialized body across both regions. Avoid starting a
 	// goroutine at all when there are no cross-region recipients.
-	if crossRegion {
-		go r.sendCrossRegion(body, regions)
+	if len(crossRegion) > 0 {
+		go r.sendCrossRegion(body, crossRegion)
 	}
 
 	if len(targets) == 0 {
@@ -307,16 +324,12 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify) *ReplicationFuture {
 
 // sendCrossRegion sends the notification to all cross-region peers.
 // Fire-and-forget — callers don't block on cross-region ACKs.
-func (r *Replicator) sendCrossRegion(body []byte, regions map[NodeId]string) {
+func (r *Replicator) sendCrossRegion(body []byte, peers []NodeId) {
 	deadlineNano := time.Now().Add(r.replicationTimeout).UnixNano()
 	nullFuture := &ReplicationFuture{done: make(chan struct{})}
 	nullFuture.resolve()
 
-	for peerID, region := range regions {
-		if region == r.localRegion {
-			continue
-		}
-
+	for _, peerID := range peers {
 		tr := &trackedRequest{
 			future:    nullFuture,
 			reconcile: true,
@@ -367,6 +380,13 @@ func (r *Replicator) HandleNotify(peerID NodeId, requestID uint64, notify *pb.Of
 	var nacks []*pb.NackNotify
 
 	if r.handler != nil && notify != nil {
+		key := notificationKey(notify)
+		if len(filterSubscribers(r.handler, key, []NodeId{peerID})) == 0 {
+			r.respondToNotify(peerID, requestID, []*pb.NackNotify{{
+				Key: []byte(key), Conflicting: notify.GetOrigin(), NotSubscribed: true,
+			}}, done)
+			return
+		}
 		var err error
 
 		nacks, err = r.handler.HandleOffsetNotify(notify)
@@ -573,6 +593,9 @@ func (r *Replicator) startWorker(work func()) bool {
 
 // ReplicateTo sends a notification to a specific peer and waits for ACK or NACK.
 func (r *Replicator) ReplicateTo(notify *pb.OffsetNotify, targetPeerID NodeId) ([]*pb.NackNotify, error) {
+	if len(filterSubscribers(r.handler, notificationKey(notify), []NodeId{targetPeerID})) == 0 {
+		return nil, effects.ErrAuthorityDropped
+	}
 	packet, err := MarshalNotifyPacket(0, notify)
 	if err != nil {
 		return nil, fmt.Errorf("marshal notify packet: %w", err)

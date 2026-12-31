@@ -100,6 +100,9 @@ type subscriptionReply struct {
 // peer's address over its inbound connection using checked history.
 func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 	key = logicalAddress(key)
+	if len(Hooks.ApplyFilterSubscribers(e, key, []pb.NodeID{peer})) == 0 {
+		return ErrAuthorityDropped
+	}
 	frontier, err := e.frontier(key, false)
 	if err != nil {
 		return err
@@ -449,7 +452,7 @@ func (c *Context) collectSubscribers() []pb.NodeID {
 			}
 		}
 
-		for _, id := range ids {
+		for _, id := range Hooks.ApplyFilterSubscribers(c.engine, key, ids) {
 			if c.engine.broadcaster != nil && !slices.Contains(members, id) {
 				continue
 			}

@@ -20,6 +20,7 @@ func closeTestEngine(t *testing.T, e *effects.Engine) {
 }
 
 func TestDecisionsWithoutEngine(t *testing.T) {
+	Hooks.Reset()
 	t.Cleanup(Hooks.Reset)
 
 	majority, holder := false, false
@@ -76,6 +77,7 @@ func TestDecisionsWithoutEngine(t *testing.T) {
 }
 
 func TestGlobalPolicyIndependentConfigurations(t *testing.T) {
+	Hooks.Reset()
 	t.Cleanup(Hooks.Reset)
 	Hooks.InMajorityPartition.Add(1, func(*effects.Engine, bool) bool { return false })
 
@@ -137,6 +139,7 @@ type unexpectedTransport struct{ effects.Broadcaster }
 func (unexpectedTransport) InMajorityPartition() bool { panic("policy bypassed its fact providers") }
 
 func TestFactDefaults(t *testing.T) {
+	Hooks.Reset()
 	t.Cleanup(Hooks.Reset)
 
 	e := effects.NewEngine(effects.EngineConfig{})
@@ -155,6 +158,7 @@ func TestFactDefaults(t *testing.T) {
 }
 
 func TestFactFiltersComposeByPriority(t *testing.T) {
+	Hooks.Reset()
 	t.Cleanup(Hooks.Reset)
 
 	key := keytrie.LogicalAddress("app")

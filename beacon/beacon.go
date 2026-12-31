@@ -70,6 +70,7 @@ type Beacon struct {
 	engine      *effects.Engine
 	pm          membershipPeers
 
+	projection    []Participant         // last facts published by the topology observer
 	members       map[uint64]MemberInfo // last complete routing table
 	expectedPeers int                   // DNS-discovered non-self candidate count, set during bootstrap
 	mu            sync.RWMutex
@@ -95,7 +96,6 @@ type Beacon struct {
 	selfRegistered bool
 	stopOnce       sync.Once
 	stopErr        error
-	safety         *safetyWatcher
 }
 
 // New creates a beacon. Call Start to begin discovery and membership.
@@ -118,13 +118,10 @@ func New(cfg Config, engine *effects.Engine, pm membershipPeers) *Beacon {
 		pm:           pm,
 		topoRefresh:  make(chan struct{}, 1),
 		removeSignal: make(chan struct{}, 1),
-		safety:       newSafetyWatcher(engine),
 	}
-	// Both projections observe index changes, including snapshots and backfill.
+	// Observe index changes, including snapshots and backfill.
 	// Callbacks only signal: reconstruction here would reenter the engine.
 	engine.SetOnKeyChanged(func(key string) {
-		b.safety.notify(key)
-
 		if key == MembershipKey {
 			b.NotifyMembershipChanged()
 		}
@@ -237,6 +234,17 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 		b.participant.Registered = true
 	}
 
+	// Replacing temporary peer IDs during join can reconnect the transport.
+	if b.expectedPeers > 0 {
+		waitCtx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
+		err := b.pm.WaitForAnyPeer(waitCtx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("wait for post-bootstrap peer: %w", err)
+		}
+		b.publishReachability()
+	}
+
 	// Phase 4: Maintain the connection table from ordinary membership reads.
 	// An absent local entry must never cause automatic re-registration.
 	b.wg.Go(b.topologyLoop)
@@ -246,6 +254,11 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 	// is missed meanwhile: New wires the handler, and removeQ holds the burst.
 	if b.cfg.Cloud != nil {
 		b.wg.Go(b.memberRemoveLoop)
+	}
+
+	completeBootstrap(b.engine)
+	if err := context.Cause(b.ctx); err != nil {
+		return err
 	}
 
 	slog.Info("beacon started",
@@ -267,8 +280,6 @@ func (b *Beacon) Stop() {
 
 func (b *Beacon) stop(leave bool) error {
 	b.stopOnce.Do(func() {
-		b.safety.stop()
-
 		if leave || b.participant == nil || !b.participant.Registered {
 			b.stopErr = b.unregisterSelf(leave && b.participant == nil)
 			if leave && b.stopErr == nil && b.participant != nil {

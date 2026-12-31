@@ -31,6 +31,7 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -573,12 +574,12 @@ func (pm *PeerManager) FetchFromAnyForKey(key string, offset *pb.EffectRef) ([]b
 	ctx, cancel := context.WithTimeout(pm.ctx, 10*time.Second)
 	defer cancel()
 
-	return pm.fetchFromConns(ctx, &pb.FetchRequest{Ref: offset, Key: []byte(key)}, pm.fetchConns())
+	return pm.fetchFromConns(ctx, &pb.FetchRequest{Ref: offset, Key: []byte(key)}, pm.fetchConnsFor(key))
 }
 
 // Fetch once per peer. A peer can have both an inbound and an outbound
 // connection. Streaming the same history down both duplicates the whole DAG.
-func (pm *PeerManager) fetchConns() []*quic.Conn {
+func (pm *PeerManager) fetchConnsFor(key string) []*quic.Conn {
 	token := pm.mu.RLock()
 
 	connected := make(map[NodeId]*quic.Conn, len(pm.peers))
@@ -601,8 +602,8 @@ func (pm *PeerManager) fetchConns() []*quic.Conn {
 	pm.inboundMu.RUnlock()
 
 	conns := make([]*quic.Conn, 0, len(connected))
-	for _, c := range connected {
-		conns = append(conns, c)
+	for _, id := range filterSubscribers(pm.handler, key, slices.Collect(maps.Keys(connected))) {
+		conns = append(conns, connected[id])
 	}
 
 	return conns
@@ -925,7 +926,7 @@ func (pm *PeerManager) acceptLoop() {
 			continue
 		}
 
-		pm.dispatchConnStreams(conn)
+		pm.dispatchConnStreams(conn, 0)
 		// Clean up the inbound-connection map when this conn closes so a
 		// later reconnect from the same peer isn't shadowed by a stale
 		// entry pointing at a defunct *quic.Conn.
@@ -946,8 +947,8 @@ func (pm *PeerManager) acceptLoop() {
 // addressed to A's real NodeID routed onto B's inbound-from-A conn,
 // which is A's outbound-to-B from A's POV — and nobody on A was
 // calling AcceptUniStream on it).
-func (pm *PeerManager) dispatchConnStreams(conn *quic.Conn) {
-	go acceptStreams(conn, pm.logReader, pm.handler)
+func (pm *PeerManager) dispatchConnStreams(conn *quic.Conn, peer NodeId) {
+	go pm.acceptStreams(conn, peer)
 
 	if pm.quicTransport != nil {
 		go pm.quicTransport.AcceptUniStreams(conn)
@@ -958,7 +959,7 @@ func (pm *PeerManager) dispatchConnStreams(conn *quic.Conn) {
 // and topology updates. Callbacks run after dialing, outside pm.mu.
 func (pm *PeerManager) newPeerConnection(peer NodeConfig) *PeerConn {
 	return newPeerConn(peer.ID, peer.Address, pm.replicator, pm.clientTLS, func(conn *quic.Conn) {
-		pm.dispatchConnStreams(conn)
+		pm.dispatchConnStreams(conn, peer.ID)
 
 		if pm.heartbeat != nil {
 			pm.heartbeat.SendTickTo(peer.ID)

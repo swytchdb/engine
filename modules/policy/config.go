@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/swytchdb/engine/beacon/events"
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
@@ -46,8 +47,9 @@ type KeyRangeRule struct {
 }
 
 const (
-	ClusterSafetyKey = "__swytch::dc"
-	KeySafetyKey     = "__swytch::kc"
+	ClusterSafetyKey = events.ClusterSafetyKey
+	KeySafetyKey     = events.KeySafetyKey
+	PlacementKey     = events.PlacementKey
 )
 
 func ParseSafetyMode(value string) (SafetyMode, error) {

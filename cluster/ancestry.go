@@ -116,7 +116,7 @@ func serveAncestry(req *pb.AncestryRequest, reader LogReader, handler EffectHand
 	return reader.ReadFrontier(key, roots, nil, send)
 }
 
-func handleAncestryStream(stream *quic.Stream, reader LogReader, handler EffectHandler) {
+func handleAncestryStream(peer NodeId, stream *quic.Stream, reader LogReader, handler EffectHandler) {
 	defer stream.CancelRead(0)
 	// Bound a stalled reader without holding any node/publication locks.
 	if err := stream.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
@@ -128,6 +128,10 @@ func handleAncestryStream(stream *quic.Stream, reader LogReader, handler EffectH
 		return
 	}
 
+	if len(filterSubscribers(handler, string(req.GetKey()), []NodeId{peer})) == 0 {
+		stream.CancelWrite(0)
+		return
+	}
 	err := serveAncestry(req, reader, handler, func(resp *pb.AncestryResponse) error {
 		if err := stream.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 			return err
@@ -154,7 +158,7 @@ func (pm *PeerManager) FetchAncestryForKey(key string, ref *pb.EffectRef, acquir
 		req.Acquired = append(req.Acquired, &pb.EffectRef{NodeId: tip[0], Offset: tip[1]})
 	}
 
-	return firstPeerReply(pm.ctx, pm.fetchConns(), func(ctx context.Context, c *quic.Conn) (map[effects.Tip][]byte, error) {
+	return firstPeerReply(pm.ctx, pm.fetchConnsFor(key), func(ctx context.Context, c *quic.Conn) (map[effects.Tip][]byte, error) {
 		records := make(map[effects.Tip][]byte)
 
 		_, err := exchangeAncestry(ctx, c, req, func(t effects.Tip) bool { return records[t] != nil }, func(t effects.Tip, data []byte, _ bool) error {

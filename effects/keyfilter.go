@@ -51,8 +51,7 @@ import (
 // absent" — the inverse default fabricates authoritative misses for keys the
 // peer actually holds. counted marks peers the connection layer has announced
 // via NotePeerConnected; peerFilterSet.unfiltered counts those still lacking a
-// bulk filter, so clusterMaybeHasKey can answer the conservative default
-// without iterating peers on the read hot path.
+// bulk filter. Only peers remaining after filtering can force discovery.
 //
 // Lookups take no lock. Entries are reached through an immutable
 // peerFilterSet; bulk is replaced atomically, realtime is a BloomChain, and
@@ -278,9 +277,9 @@ func (e *Engine) inMajorityPartition() bool {
 
 // clusterMaybeHasKey reports whether any peer may hold data for key. For a
 // node in the majority partition a false return is authoritative: every
-// connected peer has delivered its filter and none admits the key, so it has
-// no committed, causally-prior value, and a read may return a miss without
-// subscribing. A connected peer whose filter hasn't arrived yet forces true —
+// eligible connected peer has delivered its filter and none admits the key.
+// A read may return a miss without subscribing. An eligible connected peer
+// whose filter hasn't arrived yet forces true —
 // the peer holds everything until it tells us otherwise. False-positives are
 // safe — they fall through to a real subscribe + reconstruct.
 func (e *Engine) clusterMaybeHasKey(key string) bool {
@@ -289,20 +288,14 @@ func (e *Engine) clusterMaybeHasKey(key string) bool {
 		return false
 	}
 
-	if set.unfiltered > 0 {
-		return true
-	}
-
-	key = wireKey(key)
-	h := hashKey(key)
-
+	h := hashKey(wireKey(key))
+	var candidates []pb.NodeID
 	for _, pf := range set.peers {
-		if pf.maybeContains(h) {
-			return true
+		if (set.unfiltered > 0 && pf.counted.Load() && !pf.hasBulk()) || pf.maybeContains(h) {
+			candidates = append(candidates, pf.nodeID)
 		}
 	}
-
-	return false
+	return len(Hooks.ApplyFilterSubscribers(e, key, candidates)) > 0
 }
 
 // MajorityFact supplies the executing transport's reachability view.

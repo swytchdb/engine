@@ -13,6 +13,11 @@ import (
 )
 
 func TestStandaloneStartupDeclaration(t *testing.T) {
+	if rt, err := NewRuntime(t.Context(), RuntimeConfig{Location: []string{}}); err == nil {
+		_ = rt.Stop()
+		t.Fatal("accepted empty location")
+	}
+
 	for _, tt := range []struct {
 		name     string
 		location []string
@@ -21,7 +26,6 @@ func TestStandaloneStartupDeclaration(t *testing.T) {
 	}{
 		{"default", nil, []string{"earth"}, "earth"},
 		{"ordered", []string{"eu", "fin", "DC2"}, []string{"eu", "fin", "DC2"}, "eu"},
-		{"flat", []string{}, []string{}, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := RuntimeConfig{Capabilities: []string{"fuse", "mine"}, Location: tt.location}

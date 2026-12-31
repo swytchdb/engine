@@ -163,7 +163,6 @@ func TestSubscriptionFailedGraphShutdown(t *testing.T) {
 		t.Fatal("missing graph")
 	}
 	// Exercise Beacon's failure path independently of how a provider fails.
-	r.safety.stop()
 
 	failure := errors.New("participant shutdown failure")
 	err := r.participant.close(e, errors.Join(e.Close(), failure))

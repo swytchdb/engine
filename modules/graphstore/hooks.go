@@ -11,16 +11,25 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/swytchdb/engine/beacon/events"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/keytrie"
 )
 
-func init() { Register() }
+var active = xsync.NewMap[*effects.Engine, *provider]()
+
+func init() {
+	Register()
+	events.Hooks.ClusterBootstrapComplete.Add(100, completeRecovery)
+}
 
 type provider struct {
+	dir       string
+	startup   atomic.Pointer[recovery]
 	store     *Store
 	namespace string
 }
@@ -28,7 +37,7 @@ type provider struct {
 // Existing graph directories can carry a frozen physical namespace.
 // The engine and the other providers always see canonical trie addresses.
 func (p *provider) address(key string) string {
-	if p.namespace != "" && !strings.HasPrefix(keytrie.LogicalKeyString(key), "__swytch:") {
+	if p.namespace != "" && !keytrie.IsSystemAddress(key) {
 		return p.namespace + key
 	}
 
@@ -48,7 +57,7 @@ func openProvider(dir string) (*provider, error) {
 		}
 	}
 
-	p := &provider{}
+	p := &provider{dir: path}
 
 	data, err := os.ReadFile(filepath.Join(path, "namespace"))
 	if err == nil {
@@ -68,8 +77,8 @@ func openProvider(dir string) (*provider, error) {
 	return p, err
 }
 
-func (p *provider) start(e *effects.Engine) error {
-	return p.store.Inventory(context.Background(), func(address string, tips []ID) error {
+func (p *provider) inventory(ctx context.Context, bootstrap bool, visit func(string) error) error {
+	return p.store.inventory(ctx, bootstrap, func(address string, tips []ID) error {
 		if len(tips) == 0 {
 			return nil
 		}
@@ -91,15 +100,13 @@ func (p *provider) start(e *effects.Engine) error {
 			return fmt.Errorf("graphstore: invalid address %q", key)
 		}
 
-		e.InstallStubInternal(key)
-		return nil
+		return visit(key)
 	})
 }
 
 func Register() {
-	active := xsync.NewMap[*effects.Engine, *provider]()
-
 	registerIdentity()
+	registerRecovery()
 	effects.Hooks.ModInit.Add(5, func(e *effects.Engine, cfg effects.EngineConfig) (effects.EngineConfig, error) {
 		if cfg.DataDir == "" {
 			return cfg, nil
@@ -110,9 +117,14 @@ func Register() {
 			return cfg, err
 		}
 
+		for _, module := range cfg.Modules {
+			if startup, ok := module.(*events.Startup); ok {
+				p.startup.Store(&recovery{Startup: startup, done: make(chan struct{})})
+			}
+		}
 		active.Store(e, p)
-
-		return cfg, nil
+		err = p.previousLocation(&cfg)
+		return cfg, err
 	})
 	effects.Hooks.ModStart.Add(5, func(e *effects.Engine) error {
 		p, ok := active.Load(e)
@@ -120,7 +132,10 @@ func Register() {
 			return nil
 		}
 
-		return p.start(e)
+		if r := p.startup.Load(); r != nil {
+			return p.start(r.Context, e, true)
+		}
+		return p.start(context.Background(), e, false)
 	})
 	effects.Hooks.ShouldUnsubscribe.Add(5, func(e *effects.Engine, _ string, current bool) bool {
 		_, enabled := active.Load(e)

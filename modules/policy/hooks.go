@@ -1,7 +1,7 @@
 // Copyright 2026 Swytch Labs BV. Licensed under AGPL-3.0; see NOTICE.md.
 
 // Package policy installs the default partition and replication policy.
-// Import it before opening engines. Beacon supplies live rule updates.
+// Import it before opening engines. Beacon supplies topology and policy key bindings.
 package policy
 
 import (
@@ -11,6 +11,7 @@ import (
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/hooks"
 	"github.com/swytchdb/engine/keytrie"
+	pc "github.com/swytchdb/engine/placement/config"
 )
 
 // Config can be supplied in effects.EngineConfig.Modules. The first matching
@@ -18,6 +19,7 @@ import (
 type Config struct {
 	DefaultMode   SafetyMode
 	KeyRangeRules []KeyRangeRule
+	Placement     *pc.Configuration
 }
 
 // Each provider receives the result of the preceding provider.
@@ -89,20 +91,16 @@ func SafetyModeForKey(e *effects.Engine, key string) SafetyMode {
 	return configFor(e).modeForKey(keytrie.LogicalAddress(key))
 }
 
-func init() { Register() }
+func init() {
+	Hooks.InMajorityPartition.Add(100, (*effects.Engine).MajorityFact)
+	Hooks.ClusterMaybeHasKey.Add(100, (*effects.Engine).KeyHolderFact)
+	registerBeacon()
+	Register()
+}
 
 // Register restores global filters after effects.Hooks.Reset.
 func Register() {
-	effects.Hooks.ModInit.Add(10, func(e *effects.Engine, cfg effects.EngineConfig) (effects.EngineConfig, error) {
-		for _, opt := range cfg.Modules {
-			if c, ok := opt.(Config); ok {
-				UpdateSafetyRules(e, c.DefaultMode, c.KeyRangeRules)
-			}
-		}
-
-		return cfg, nil
-	})
-	effects.Hooks.Drain.Add(10, func(e *effects.Engine) { rulesByEngine.Delete(e) })
+	registerRuntime()
 	effects.Hooks.MayTransactionContinue.Add(10, transaction)
 	effects.Hooks.CanTrustNegativeLookup.Add(10, trustMiss)
 	effects.Hooks.MaySubscribe.Add(10, subscribe)

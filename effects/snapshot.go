@@ -864,7 +864,7 @@ func (e *Engine) startBootstrap(key string, leaf *leafState, state *subscription
 // bootstrapSubscription owns the entire round, including responses arriving
 // after the first usable history. It returns only the tips still needing repair.
 func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *bootstrapCollector) ([]Tip, error) {
-	peers := e.broadcaster.PeerIDs()
+	peers := Hooks.ApplyFilterSubscribers(e, key, e.broadcaster.PeerIDs())
 	if len(peers) == 0 {
 		return nil, nil
 	}

@@ -16,7 +16,7 @@ func TestFetchExhaustionPreservesUnreachableHolder(t *testing.T) {
 		[]LogReader{newStaticLogReader(), newStaticLogReader(), newStaticLogReader()},
 	)
 
-	conns := pms[0].fetchConns()
+	conns := pms[0].fetchConnsFor("\x00fetch")
 	if len(conns) < 2 {
 		t.Fatal("test requires multiple peer connections")
 	}
