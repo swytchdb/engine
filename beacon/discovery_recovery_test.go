@@ -45,6 +45,7 @@ func TestDiscoveryRecoversMissedPolicyWrite(t *testing.T) {
 			reader, readerPeers := startDiscoveryPeer(t, ctx, effects.NewEngine(effects.EngineConfig{}))
 
 			health := readerPeers.HealthTable()
+
 			if path != "first contact" {
 				// Replace the reader's dial address while retaining the same node ID
 				// and health record. The source has no outbound path yet.
@@ -58,31 +59,39 @@ func TestDiscoveryRecoversMissedPolicyWrite(t *testing.T) {
 					})
 				}
 				dial(sourcePeers.ListenAddr())
+
 				if !readerPeers.WaitForPeer(ctx, source.NodeID()) {
 					t.Fatal("initial dial did not complete")
 				}
+
 				for health.Get(source.NodeID()) == nil || !health.Get(source.NodeID()).IsReplicationTarget() {
 					if ctx.Err() != nil {
 						t.Fatal("initial path did not receive a heartbeat")
 					}
+
 					time.Sleep(time.Millisecond)
 				}
+
 				if value, _, _, err := reader.GetSnapshot(policy.ClusterSafetyKey); value != nil || err != nil {
 					t.Fatalf("read before disconnect: value=%v, err=%v", value, err)
 				}
+
 				dial("127.0.0.1:0")
 			}
+
 			if path == "after expiry" {
 				for !health.DeclaredDead(source.NodeID()) {
 					if ctx.Err() != nil {
 						t.Fatal("reader did not observe the interruption")
 					}
+
 					time.Sleep(time.Millisecond)
 					health.CheckLiveness()
 				}
 			}
 
 			before := health.RecoveryVersion()
+
 			emitSafetyTest(t, source, policy.ClusterSafetyKey, "", "unsafe")
 
 			value, _, _, err := reader.GetSnapshot(policy.ClusterSafetyKey)
@@ -95,6 +104,7 @@ func TestDiscoveryRecoversMissedPolicyWrite(t *testing.T) {
 			if path == "before expiry" && !health.Get(source.NodeID()).IsReplicationTarget() {
 				t.Fatal("lost heartbeat before reconnection")
 			}
+
 			for health.DeclaredDead(source.NodeID()) {
 				if ctx.Err() != nil {
 					t.Fatal("source did not return")

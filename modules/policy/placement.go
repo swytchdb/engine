@@ -82,6 +82,7 @@ func (s *runtimeState) resolve(e *effects.Engine, key string, subscribers []pb.N
 	snap := s.static
 	if s.startup != nil {
 		var err error
+
 		snap, _, err = e.NewReadOnlyContext().GetSnapshot(s.placement)
 		if err != nil {
 			return nil, err

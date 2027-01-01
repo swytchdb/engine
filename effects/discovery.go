@@ -98,6 +98,7 @@ func (e *Engine) acquireInterrupted(key string, state *subscriptionState, throug
 		state.bootstrapMu.Unlock()
 
 		var allReplied bool
+
 		switch current, ok := e.subscription(key); {
 		case e.closed.Load():
 			b.err = ErrClosed
@@ -148,6 +149,7 @@ func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) (bo
 	for _, peer := range peers {
 		go func() {
 			nacks, err := e.broadcaster.ReplicateTo(notify, peer)
+
 			reply := subscriptionReply{err: err}
 			if len(nacks) == 1 {
 				reply.nack = nacks[0]
@@ -158,6 +160,7 @@ func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) (bo
 	}
 
 	allReplied := true
+
 	var candidates []Tip
 
 	for range peers {

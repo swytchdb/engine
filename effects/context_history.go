@@ -97,9 +97,11 @@ func (c *Context) RestoreSavepoint(sp *ContextSavepoint) {
 		// bind. Never flush its saved records as ordinary effects or issue
 		// a second bind under that identity.
 		c.RestoreSavepoint(&ContextSavepoint{})
+
 		if !c.restoreFailed {
 			c.restoreTransaction(state)
 		}
+
 		runtime.KeepAlive(sp)
 
 		return

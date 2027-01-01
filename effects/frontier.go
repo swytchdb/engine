@@ -54,6 +54,7 @@ func (e *Engine) publishLocal(key string, tip Tip) {
 	if e.vertex(key, tip).Effect().GetTxnBind() != nil {
 		op.binds = map[Tip]bool{tip: true}
 	}
+
 	op.projectionKey = key
 	if _, _, err := op.run(key, []Tip{tip}, true, false); err != nil {
 		slog.Debug("local frontier closure incomplete", "key", key, "error", err)
@@ -936,8 +937,10 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 			// required dependencies, whose errors must survive.
 			if !op.readOnly && errors.Is(w.failures[i], errProvidersExhausted) {
 				delete(w.failures, i)
+
 				continue
 			}
+
 			tips = append(tips, tip)
 		}
 
@@ -1125,6 +1128,16 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 				op.observe(tip, nil)
 			}
 
+			if len(deps) > 1 {
+				// Dependency order in an effect is incidental. Queue siblings
+				// in the same fork-choice order used for frontier candidates,
+				// without changing the stored effect.
+				deps = slices.Clone(deps)
+				slices.SortFunc(deps, func(a, b *pb.EffectRef) int {
+					return compare(r(a), r(b))
+				})
+			}
+
 			for _, ref := range deps {
 				dep := r(ref)
 				if dep == (Tip{}) || dep == tip {
@@ -1234,14 +1247,17 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 		// by a provider joins the same walk as resident dependencies.
 		if len(roots) > 1 {
 			var candidates []Tip
+
 			for _, i := range roots {
 				if w.visits[i].flags&closureLive != 0 {
 					candidates = append(candidates, w.visits[i].tip)
 				}
 			}
+
 			if len(candidates) > 1 {
 				slices.SortFunc(candidates, compare)
 				op.acquire(key, candidates...)
+
 				continue
 			}
 		}
@@ -1270,6 +1286,7 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 
 		tip := w.visits[best].tip
 		op.acquire(key, tip)
+
 		if attempted[projection{key, tip}] == nil {
 			w.queue = append(w.queue, best)
 		}

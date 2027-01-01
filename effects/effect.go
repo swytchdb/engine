@@ -623,9 +623,11 @@ func (e *Engine) frontier(key string, noReentry bool) (*keytrie.TipSet, error) {
 		if err != nil || stub == nil {
 			return tips, err
 		}
+
 		if !e.index.PinInternal(key) {
 			continue
 		}
+
 		op := newClosureOperation(e)
 		op.noReentry = noReentry
 		op.expectedStub = stub
@@ -634,9 +636,11 @@ func (e *Engine) frontier(key string, noReentry bool) (*keytrie.TipSet, error) {
 
 		current := e.index.ContainsInternal(key)
 		e.index.UnpinInternal(key)
+
 		if !current.IsStub() {
 			return current, nil
 		}
+
 		if err != nil && current == stub {
 			return nil, err
 		}
@@ -651,6 +655,7 @@ func (op *closureOperation) installFrontier(key string, tips []Tip) error {
 				return nil
 			}
 		}
+
 		return ErrEffectNotFound
 	}
 	e := op.engine

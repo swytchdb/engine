@@ -405,6 +405,7 @@ func TestDurablePublicationAcquiresRequiredHistory(t *testing.T) {
 
 func TestDurableLeaveAfterCancelledJoin(t *testing.T) {
 	cfg := durableRuntimeConfig(t)
+
 	r := startDurableRuntime(t, t.Context(), cfg)
 	if err := r.Stop(); err != nil {
 		t.Fatal(err)
@@ -416,6 +417,7 @@ func TestDurableLeaveAfterCancelledJoin(t *testing.T) {
 	cfg.AsyncJoin = true
 	cfg.JoinAddr = durableRuntimeConfig(t).AdvertiseAddr
 	r = startDurableRuntime(t, ctx, cfg)
+
 	cancel()
 	r.joinWG.Wait()
 
@@ -426,8 +428,10 @@ func TestDurableLeaveAfterCancelledJoin(t *testing.T) {
 	reopened, err := openParticipant(cfg.DataDir, false)
 	if err == nil {
 		_ = reopened.lock.Close()
+
 		t.Fatal("retired data directory reopened after interrupted join")
 	}
+
 	if err.Error() != "durable member explicitly removed" {
 		t.Fatalf("unexpected reopen failure: %v", err)
 	}

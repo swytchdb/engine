@@ -55,8 +55,10 @@ type safetyView struct {
 	overrides *pb.ReducedEffect
 }
 
-var rulesByEngine sync.Map // *effects.Engine -> *safetyView
-var defaults = &safetyView{mode: SafeMode}
+var (
+	rulesByEngine sync.Map // *effects.Engine -> *safetyView
+	defaults      = &safetyView{mode: SafeMode}
+)
 
 // UpdateSafetyRules replaces the complete projection for one running engine.
 // The caller retains ownership of the input slice.
@@ -67,6 +69,7 @@ func UpdateSafetyRules(e *effects.Engine, mode SafetyMode, rules []KeyRangeRule)
 func configFor(e *effects.Engine) *safetyView {
 	if s := runtimeFor(e); s != nil && s.startup != nil && s.ready.Load() {
 		cfg, _ := s.safety(e.NewReadOnlyContext())
+
 		return cfg
 	}
 
@@ -81,10 +84,12 @@ func (cfg *safetyView) modeForKey(address string) SafetyMode {
 	if keytrie.IsSystemAddress(address) {
 		return UnsafeMode
 	}
+
 	key, logical := strings.CutPrefix(address, keytrie.LogicalKeyPrefix)
 	if !logical {
 		return cfg.mode
 	}
+
 	for _, rule := range cfg.rules {
 		if keytrie.MatchGlob(key, rule.Pattern) {
 			return rule.Mode
@@ -94,8 +99,11 @@ func (cfg *safetyView) modeForKey(address string) SafetyMode {
 	// Select the first matching pattern under SafetyRules' total order.
 	// Iteration order of the replicated hash cannot affect the result.
 	mode := cfg.mode
+
 	var best string
+
 	found := false
+
 	err := visitSafetyModes(cfg.overrides, func(pattern string, candidate SafetyMode) {
 		if keytrie.MatchGlob(key, pattern) && (!found || compareSafetyPatterns(pattern, best) < 0) {
 			best, mode, found = pattern, candidate, true
@@ -104,6 +112,7 @@ func (cfg *safetyView) modeForKey(address string) SafetyMode {
 	if err != nil {
 		return SafeMode
 	}
+
 	return mode
 }
 
@@ -117,6 +126,7 @@ func modeForAddress(e *effects.Engine, key string) SafetyMode {
 	if keytrie.IsSystemAddress(key) {
 		return UnsafeMode
 	}
+
 	return configFor(e).modeForKey(key)
 }
 
@@ -142,13 +152,16 @@ func transaction(e *effects.Engine, keys iter.Seq[string], current error) error 
 	}
 
 	var cfg *safetyView
+
 	for key := range keys {
 		if keytrie.IsSystemAddress(key) {
 			continue
 		}
+
 		if cfg == nil {
 			cfg = configFor(e)
 		}
+
 		if cfg.modeForKey(key) == SafeMode {
 			if !majority(e) {
 				return effects.ErrRegionPartitioned

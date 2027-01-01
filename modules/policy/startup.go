@@ -39,12 +39,16 @@ func (s *runtimeState) start(e *effects.Engine) error {
 		err := s.acquire(e)
 		if err == nil {
 			s.ready.Store(true)
+
 			return nil
 		}
+
 		if errors.Is(err, ErrIneligible) {
 			return err
 		}
+
 		slog.Warn("policy: waiting for cluster configuration", "error", err)
+
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
@@ -62,14 +66,17 @@ func (s *runtimeState) acquire(e *effects.Engine) error {
 	}
 
 	var peers []pb.NodeID
+
 	for id, participant := range *view {
 		if id != s.id && participant.Connected {
 			peers = append(peers, id)
 		}
 	}
+
 	if len(*view) > 1 && len(peers) == 0 {
 		return effects.ErrBootstrapIncomplete
 	}
+
 	for _, key := range []string{s.cluster, s.keys, s.placement} {
 		if err := e.RefreshSubscription(key, peers); err != nil {
 			return err
@@ -80,10 +87,12 @@ func (s *runtimeState) acquire(e *effects.Engine) error {
 	if _, err := s.safety(ctx); err != nil {
 		return err
 	}
+
 	deployment, _, err := ctx.GetSnapshot(s.placement)
 	if err != nil {
 		return err
 	}
+
 	return s.checkLocation(deployment)
 }
 
@@ -92,6 +101,7 @@ func (s *runtimeState) safety(ctx *effects.Context) (*safetyView, error) {
 	if err != nil {
 		return defaults, err
 	}
+
 	keys, _, err := ctx.GetSnapshot(s.keys)
 	if err != nil {
 		return defaults, err

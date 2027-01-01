@@ -93,9 +93,11 @@ func ClusterSafetyMode(state *pb.ReducedEffect) (SafetyMode, error) {
 // rule list. Ordering is derived by SafetyRules, identically on every node.
 func KeySafetyModes(state *pb.ReducedEffect) (map[string]SafetyMode, error) {
 	modes := make(map[string]SafetyMode)
+
 	if err := visitSafetyModes(state, func(pattern string, mode SafetyMode) { modes[pattern] = mode }); err != nil {
 		return nil, err
 	}
+
 	return modes, nil
 }
 

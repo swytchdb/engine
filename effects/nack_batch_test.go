@@ -210,6 +210,7 @@ func TestDiscoveryNackCannotCrossKeys(t *testing.T) {
 
 type discoverySources struct {
 	selectiveBroadcaster
+
 	unavailable pb.NodeID
 }
 
@@ -225,6 +226,7 @@ func (s *discoverySources) ReplicateTo(n *pb.OffsetNotify, peer pb.NodeID) ([]*p
 
 func TestDiscoveryClosesAvailableHistory(t *testing.T) {
 	const key = "leaf-a"
+
 	tip, data := makeReachableEffect(t, key, 12)
 	missing := Tip{7, 11}
 
@@ -241,12 +243,14 @@ func TestDiscoveryClosesAvailableHistory(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			e, peers := newDiscoveryReader(t, nil)
 			peers.peerIDs = tt.peers
+
 			body := data
 			if tt.dependency {
 				eff, err := parseWireEffect(data)
 				if err != nil {
 					t.Fatal(err)
 				}
+
 				eff.Deps = toPbRefs([]Tip{missing})
 				body = wireEffect(eff)
 			}
@@ -257,6 +261,7 @@ func TestDiscoveryClosesAvailableHistory(t *testing.T) {
 			e.SetBroadcaster(sources)
 
 			value, _, _, err := e.GetSnapshot(key)
+
 			frontier := e.index.Contains(key)
 			if tt.dependency {
 				if !errors.Is(err, ErrEffectNotFound) || frontier.Contains(tip) {
@@ -275,6 +280,7 @@ func TestDiscoveryClosesAvailableHistory(t *testing.T) {
 
 func TestDiscoveryLostReplyPreservesHistoryAndAllowsRetry(t *testing.T) {
 	const key = "leaf-a"
+
 	e, peers := newDiscoveryReader(t, nil)
 	tip, data := makeReachableEffect(t, key, 12)
 	sources := &discoverySources{}
@@ -284,6 +290,7 @@ func TestDiscoveryLostReplyPreservesHistoryAndAllowsRetry(t *testing.T) {
 
 	read := func() {
 		t.Helper()
+
 		value, _, _, err := e.GetSnapshot(key)
 		if err != nil || string(value.GetScalar().GetRaw()) != "v" {
 			t.Fatalf("value=%v err=%v", value, err)
@@ -292,7 +299,9 @@ func TestDiscoveryLostReplyPreservesHistoryAndAllowsRetry(t *testing.T) {
 	read()
 
 	peers.version.Add(1)
+
 	sources.unavailable = 7
+
 	read()
 
 	if err := e.RefreshSubscription(key, peers.peerIDs); !errors.Is(err, ErrBootstrapIncomplete) {
@@ -304,6 +313,7 @@ func TestDiscoveryLostReplyPreservesHistoryAndAllowsRetry(t *testing.T) {
 	sources.unavailable = 0
 	next, body := makeReachableEffect(t, key, 13)
 	sources.nackTips = toPbRefs([]Tip{next})
+
 	sources.fetchable[next] = body
 	if _, _, _, err := e.GetSnapshot(key); err != nil || !e.index.Contains(key).Contains(next) {
 		t.Fatalf("retry: frontier=%v err=%v", e.index.Contains(key).Tips(), err)

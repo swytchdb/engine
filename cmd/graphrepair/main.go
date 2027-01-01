@@ -209,6 +209,7 @@ func run(ctx context.Context, cfg beacon.RuntimeConfig, key string, v *pb.Effect
 	e := rt.Engine
 	out.Node = uint64(e.NodeID())
 	out.Address = hex.EncodeToString([]byte(key))
+
 	out.Action = "dump"
 	if v != nil {
 		out.Action = "inject"

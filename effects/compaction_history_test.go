@@ -853,6 +853,56 @@ func TestCompactionRetainsAncestryForDelayedNotification(t *testing.T) {
 	}
 }
 
+// A snapshot can release older history only if it covers every surviving
+// branch that still depends on that history.
+func TestCompactionDoesNotMarkBranchOnlySnapshotAsRoot(t *testing.T) {
+	for _, rightThroughRoot := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rightThroughRoot=%t", rightThroughRoot), func(t *testing.T) {
+			e := newTestEngine(nil)
+			defer func() { _ = e.Close() }()
+
+			base, old, middle, snapshot := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}, Tip{7, 4}
+			left, right, merged := Tip{7, 5}, Tip{8, 4}, Tip{7, 7}
+			state := func(tip Tip, deps ...Tip) *pb.Effect {
+				eff := cutEffect(tip, deps...)
+				eff.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
+					State: &pb.ReducedEffect{
+						Collection: pb.CollectionKind_SCALAR,
+						Scalar:     scalarInsertRaw([]byte("value")),
+					},
+				}}
+
+				return eff
+			}
+
+			rightDep := middle
+			if rightThroughRoot {
+				rightDep = snapshot
+			}
+
+			putCutEffects(t, e, map[Tip]*pb.Effect{
+				base: cutEffect(base), old: cutEffect(old, base),
+				middle: cutEffect(middle, old), snapshot: state(snapshot, middle),
+				left: cutEffect(left, snapshot), right: cutEffect(right, rightDep),
+				merged: state(merged, left, right),
+			})
+			e.index.Insert("k", nil, keytrie.NewTipSet(merged))
+
+			if err := e.reclaimHistory(logicalAddress("k")); err != nil {
+				t.Fatal(err)
+			}
+
+			marked := e.fixtureVertex(snapshot).Root()
+
+			_, retained := e.residentEffect(base)
+			if marked != rightThroughRoot || retained == rightThroughRoot {
+				t.Fatalf("snapshot root=%t base retained=%t, right branch through root=%t",
+					marked, retained, rightThroughRoot)
+			}
+		})
+	}
+}
+
 func TestCompactionRetainsCommonSnapshotsDuringRejoin(t *testing.T) {
 	for _, reverse := range []bool{false, true} {
 		for _, newerWitness := range []bool{false, true} {

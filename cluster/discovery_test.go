@@ -16,9 +16,11 @@ func TestRecoveryTracksPeerAcrossOverlappingConnections(t *testing.T) {
 	hm := NewHeartbeatManager(1, health, ClockConfig{})
 	dialed, inbound := make(chan struct{}), make(chan struct{})
 	hm.connected(2, peerPaths{inbound: inbound})
+
 	if health.RecoveryVersion() != 1 || !slices.Equal(health.RecoveredSince(0), []NodeId{2}) {
 		t.Fatal("first inbound connection missed recovery")
 	}
+
 	if health.Get(2).IsReplicationTarget() {
 		t.Fatal("connection established heartbeat liveness")
 	}
@@ -26,16 +28,19 @@ func TestRecoveryTracksPeerAcrossOverlappingConnections(t *testing.T) {
 	hm.ProcessInboundTick(2, &ClockTick{NodeID: 2, Seq: 1, WallClock: time.Now().UnixNano()})
 	hm.connected(2, peerPaths{dialed: dialed})
 	close(inbound)
+
 	if health.RecoveryVersion() != 1 || !slices.Equal(health.RecoveredSince(0), []NodeId{2}) {
 		t.Fatal("a second path interrupted continuous replication")
 	}
 
 	close(dialed)
+
 	if len(health.RecoveredSince(0)) != 0 || !health.Get(2).IsReplicationTarget() {
 		t.Fatal("losing the final path should affect discovery immediately and leave liveness intact")
 	}
 
 	hm.connected(2, peerPaths{dialed: make(chan struct{})})
+
 	if health.RecoveryVersion() != 2 || !slices.Equal(health.RecoveredSince(1), []NodeId{2}) {
 		t.Fatal("reconnection before heartbeat expiry missed recovery")
 	}
@@ -192,9 +197,12 @@ func TestHeartbeatSupersedesPendingExpiry(t *testing.T) {
 		tick(2)
 
 		ph := health.Get(2)
+
 		time.Sleep(4 * time.Second)
+
 		now := time.Now()
 		elapsed, _ := ph.clock.sinceLastArrival(now)
+
 		tick(3)
 
 		if ph.expire(now, elapsed) || health.DeclaredDead(2) || !slices.Equal(health.RecoveredSince(0), []NodeId{2}) {

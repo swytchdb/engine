@@ -214,7 +214,9 @@ func TestEnsureSubscribed_InstallsOnlyWalkableTips(t *testing.T) {
 
 	e := newTestEngine(bc)
 	retainTestRecords(t, e)
+
 	address := logicalAddress(key)
+
 	Hooks.ShouldUnsubscribe.Add(1, func(*Engine, string, bool) bool { return false })
 	Hooks.GetFrontier.Add(1, func(*Engine, string, bool, []Tip) []Tip {
 		return []Tip{realTip, ghostTip}
@@ -236,9 +238,11 @@ func TestEnsureSubscribed_InstallsOnlyWalkableTips(t *testing.T) {
 			if err != nil || string(value.GetScalar().GetRaw()) != "v" {
 				t.Fatalf("snapshot = %v, err = %v", value, err)
 			}
+
 			if tips := e.index.Contains(key); !tips.Contains(realTip) || tips.Contains(ghostTip) {
 				t.Fatalf("unexpected frontier %v", tips.Tips())
 			}
+
 			if state, ok := e.subscription(address); !ok || state.pending.Load() {
 				t.Fatal("subscription not ready")
 			}

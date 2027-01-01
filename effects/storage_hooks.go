@@ -11,16 +11,20 @@ var errProvidersExhausted = fmt.Errorf("%w after querying all providers", ErrEff
 
 func (op *closureOperation) acquire(key string, tips ...Tip) {
 	batch := Hooks.ApplyGetEffects(op.engine, key, op.noReentry, tips...)
+
 	err := op.engine.retainBatch(key, batch, op.staged)
 	for _, tip := range tips {
 		result := err
+
 		if batch[tip] == nil {
 			miss := errProvidersExhausted
 			if op.noReentry {
 				miss = ErrEffectNotFound
 			}
+
 			result = fmt.Errorf("effect %v: %w", tip, miss)
 		}
+
 		op.attempted[projection{key, tip}] = result
 	}
 }

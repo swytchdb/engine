@@ -215,6 +215,7 @@ func (hm *HeartbeatManager) connected(id NodeId, path peerPaths) {
 	defer hm.mu.Unlock()
 
 	ph := hm.healthTable.GetOrCreate(id)
+
 	previous := ph.paths.Load()
 	if previous != nil {
 		if path.dialed == nil {
@@ -223,7 +224,9 @@ func (hm *HeartbeatManager) connected(id NodeId, path peerPaths) {
 			path.inbound = previous.inbound
 		}
 	}
+
 	ph.paths.Store(&path)
+
 	if previous == nil || !previous.available() || ph.returned.Load() == 0 {
 		hm.recordReturn(ph)
 	}

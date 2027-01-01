@@ -167,6 +167,7 @@ func TestRepair(t *testing.T) {
 
 func TestRepairReportsNoPeers(t *testing.T) {
 	key := keytrie.LogicalAddress("missing")
+
 	for _, tc := range []struct {
 		action string
 		value  *pb.Effect

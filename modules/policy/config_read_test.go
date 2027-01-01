@@ -58,6 +58,7 @@ func emitSafetyTest(t *testing.T, e *effects.Engine, key, field, value string, r
 
 func requireSafety(t *testing.T, e *effects.Engine, want map[string]SafetyMode) {
 	t.Helper()
+
 	for key, mode := range want {
 		if got := SafetyModeForKey(e, key); got != mode {
 			t.Fatalf("policy for %q = %s, want %s", key, got, mode)
@@ -70,11 +71,13 @@ func bindTestPolicy(t *testing.T, e *effects.Engine) {
 	events.Hooks.ProvideFullTopology.Run(func(f func(*effects.Engine, []events.Participant)) {
 		f(e, []events.Participant{{NodeID: e.NodeID(), Connected: true}})
 	})
+
 	for kind, key := range map[string]string{
 		events.ClusterSafety: ClusterSafetyKey, events.KeySafety: KeySafetyKey, events.Placement: PlacementKey,
 	} {
 		events.Hooks.PolicyKeyAvailable.Run(func(f func(*effects.Engine, string, string)) { f(e, kind, key) })
 	}
+
 	events.Hooks.ClusterBootstrapComplete.Run(func(f func(*effects.Engine)) { f(e) })
 }
 
@@ -133,7 +136,9 @@ func TestSafetyReadsDoNotEmitCompaction(t *testing.T) {
 func TestClusterSafetyPatternPrecedence(t *testing.T) {
 	e := effects.NewEngine(effects.EngineConfig{Modules: []any{&events.Startup{Context: t.Context()}}})
 	defer closeTestEngine(t, e)
+
 	bindTestPolicy(t, e)
+
 	for pattern, mode := range map[string]string{
 		"*": "unsafe", "orders:*": "safe", "orders:public*": "unsafe",
 		"orders:public-admin": "safe", "items:[ab]": "safe", "items:?": "unsafe",
@@ -141,6 +146,7 @@ func TestClusterSafetyPatternPrecedence(t *testing.T) {
 	} {
 		emitSafetyTest(t, e, KeySafetyKey, pattern, mode, false)
 	}
+
 	requireSafety(t, e, map[string]SafetyMode{
 		"orders:1": SafeMode, "orders:public1": UnsafeMode, "orders:public-admin": SafeMode,
 		"items:a": UnsafeMode, "literal*": SafeMode, "other": UnsafeMode,

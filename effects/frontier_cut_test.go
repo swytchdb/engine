@@ -145,6 +145,60 @@ func TestFrontierCutDominanceStillResolvesBoundary(t *testing.T) {
 	}
 }
 
+func TestFrontierCutDependencyOrderUsesForkChoice(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reverse=%t", reverse), func(t *testing.T) {
+			e := newSnapshotEngine(nil)
+			defer func() { _ = e.Close() }()
+
+			missing, old, middle, root := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}, Tip{7, 4}
+			left, right, merged := Tip{7, 5}, Tip{8, 4}, Tip{7, 7}
+			snapshot := cutEffect(root, middle)
+			snapshot.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
+				State: &pb.ReducedEffect{Scalar: scalarInsertRaw([]byte("base"))},
+			}}
+			other := cutEffect(right, middle)
+			other.ForkChoiceHash = []byte{0}
+
+			deps := []Tip{left, right}
+			if reverse {
+				slices.Reverse(deps)
+			}
+
+			putCutEffects(t, e, map[Tip]*pb.Effect{
+				old: cutEffect(old, missing), middle: cutEffect(middle, old),
+				root: snapshot, left: cutEffect(left, root), right: other,
+				merged: cutEffect(merged, deps...),
+			})
+			// The right branch bypasses this marked snapshot. Its older
+			// predecessor remains available so the test checks order only.
+			e.vertex(logicalAddress("k"), root).MarkRoot()
+
+			var fetched []Tip
+
+			e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
+				fetched = append(fetched, tip)
+				if tip != missing {
+					t.Fatalf("unexpected fetch %v", tip)
+				}
+
+				return wireEffect(cutEffect(missing)), nil
+			}}
+
+			got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{merged})
+			if err != nil || !complete {
+				t.Fatalf("closure incomplete: frontier=%v error=%v", got, err)
+			}
+
+			requireCutTips(t, got, []Tip{merged})
+
+			if !slices.Equal(fetched, []Tip{missing}) {
+				t.Fatalf("dependency traversal ignored fork choice: fetched=%v", fetched)
+			}
+		})
+	}
+}
+
 func TestFrontierCutSingleTipLoadsRequiredHistory(t *testing.T) {
 	for _, remote := range []bool{false, true} {
 		t.Run(fmt.Sprintf("remote=%t", remote), func(t *testing.T) {

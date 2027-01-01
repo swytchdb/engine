@@ -629,6 +629,7 @@ func TestCASRetry(t *testing.T) {
 	if err := e.putFixture(Tip{0, 999}, residentCutEffect(Tip{0, 999})); err != nil {
 		t.Fatal(err)
 	}
+
 	e.index.Insert("k", e.index.Contains("k"), keytrie.NewTipSet(Tip{0, 999}))
 
 	if err := ctx.Flush(); err != nil {

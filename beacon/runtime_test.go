@@ -49,12 +49,15 @@ func TestRuntimeKeepsTransportThroughDrain(t *testing.T) {
 			c := seed.Engine.NewContext()
 			tips, err := c.Observe(key)
 			c.Abort()
+
 			if err != nil || len(tips) != 1 {
 				t.Fatalf("seed tips=%v err=%v", tips, err)
 			}
+
 			ref := &pb.EffectRef{NodeId: tips[0][0], Offset: tips[0][1]}
 
 			cfg := durableRuntimeConfig(t)
+
 			cfg.JoinAddr = seedCfg.AdvertiseAddr
 			if name == "ephemeral" {
 				cfg.DataDir = ""
@@ -62,32 +65,41 @@ func TestRuntimeKeepsTransportThroughDrain(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
+
 			rt := startDurableRuntime(t, ctx, cfg)
 			id := rt.Engine.NodeID()
+
 			awaitRouting(t, ctx, func() bool { return slices.Contains(seed.PeerManager.PeerIDs(), id) })
 
 			pm := rt.PeerManager
 			fetch := func() ([]byte, error) {
 				return pm.FetchFromAnyForKey(keytrie.LogicalAddress(key), ref)
 			}
+
 			want, err := fetch()
 			if err != nil || len(want) == 0 {
 				t.Fatalf("fetch before shutdown: %v", err)
 			}
 
-			var got []byte
-			var fetchErr error
+			var (
+				got      []byte
+				fetchErr error
+			)
+
 			effects.Hooks.Drain.Add(1, func(e *effects.Engine) {
 				if e.NodeID() == id && fetch != nil {
 					got, fetchErr = fetch()
 				}
 			})
+
 			defer func() { fetch = nil }()
 
 			cancel()
+
 			if err := rt.Stop(); err != nil {
 				t.Fatal(err)
 			}
+
 			if fetchErr != nil || !bytes.Equal(got, want) {
 				t.Fatalf("fetch during drain returned %d bytes, want %d, err=%v", len(got), len(want), fetchErr)
 			}

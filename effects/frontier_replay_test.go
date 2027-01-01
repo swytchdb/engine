@@ -20,10 +20,12 @@ import (
 func (e *Engine) updateIndex(key string, consumed *keytrie.TipSet, tip Tip) {
 	for {
 		current := e.index.ContainsInternal(key)
+
 		tips := slices.DeleteFunc(slices.Clone(current.Tips()), consumed.Contains)
 		if _, ok := e.index.InsertInternal(key, current, keytrie.NewTipSet(append(tips, tip)...)); ok {
 			e.announceFrontier(key, e.index.ContainsInternal(key))
 			e.notifyKeyChanged(key)
+
 			return
 		}
 	}
