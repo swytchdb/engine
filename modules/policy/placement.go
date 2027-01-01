@@ -17,7 +17,7 @@ var ErrIneligible = errors.New("outside replication domain")
 
 // Validate retained data against the policy acquired at startup, before
 // graphstore publishes application subscriptions or records the new location.
-func (s *runtimeState) publish(snapshot *pb.ReducedEffect) error {
+func (s *runtimeState) checkLocation(snapshot *pb.ReducedEffect) error {
 	if s.moved != nil && snapshot != nil {
 		cfg, err := pc.ConfigurationFromSnap(snapshot)
 		if err != nil {
@@ -51,7 +51,6 @@ func (s *runtimeState) publish(snapshot *pb.ReducedEffect) error {
 	}
 
 	s.moved = nil
-	s.deployment.Store(snapshot)
 
 	return nil
 }
@@ -78,11 +77,17 @@ func establishedSubscribers(e *effects.Engine, key string, supplied []pb.NodeID)
 	return e.PeerSubscribersInternal(key)
 }
 
-// Graph bindings are lazy. Each calculation gets its own bindings over the
-// immutable published snapshot. Only eligible subscribers establish an
-// existing key in this replication domain.
-func (s *runtimeState) resolve(key string, subscribers []pb.NodeID, view *topology) (*pc.Policy, error) {
-	snap := s.deployment.Load()
+// Enrollment and routing resolve the same configuration key.
+func (s *runtimeState) resolve(e *effects.Engine, key string, subscribers []pb.NodeID, view *topology) (*pc.Policy, error) {
+	snap := s.static
+	if s.startup != nil {
+		var err error
+		snap, _, err = e.NewReadOnlyContext().GetSnapshot(s.placement)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if snap == nil {
 		return nil, nil
 	}
@@ -128,14 +133,10 @@ func filterSubscribers(e *effects.Engine, key string, peers []pb.NodeID) []pb.No
 		return nil
 	}
 
-	if s.deployment.Load() == nil {
-		return peers
-	}
-
 	holders := establishedSubscribers(e, key, peers)
 	view := s.topology.Load()
 
-	p, err := s.resolve(key, holders, view)
+	p, err := s.resolve(e, key, holders, view)
 	if err != nil {
 		return nil
 	}

@@ -51,7 +51,7 @@ func (p *Engine) ServeFrontierInternal(key string, roots, acquired []Tip, visit 
 	p.visitFrontier(key, roots, acquired, visit, true)
 }
 
-func (p *Engine) visitFrontier(key string, stack, acquired []Tip, visit func(Tip, *pb.Effect, bool) bool, isLocalOnly bool) {
+func (p *Engine) visitFrontier(key string, stack, acquired []Tip, visit func(Tip, *pb.Effect, bool) bool, noReentry bool) {
 	// Either the leaf or just its resident vertices can be evicted between
 	// frames. Keep the stream's original references through the last frame.
 	d := p.dagFor(key)
@@ -104,7 +104,7 @@ func (p *Engine) visitFrontier(key string, stack, acquired []Tip, visit func(Tip
 		if !optional || v != nil {
 			current := make(Effects, 1)
 			current.seed(p, tip, local)
-			eff = Hooks.getEffects(p, key, isLocalOnly, current, tip)[tip]
+			eff = Hooks.getEffects(p, key, noReentry, current, tip)[tip]
 		}
 
 		root := v != nil && v.Effect() == eff && v.Root()

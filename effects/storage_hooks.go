@@ -1,7 +1,29 @@
 // Copyright 2026 Swytch Labs BV. Licensed under AGPL-3.0; see NOTICE.md.
 package effects
 
+import "fmt"
+
 func init() { RegisterPeerAcquisition() }
+
+// Only an unrestricted lookup can exhaust the provider chain. Either
+// kind of miss still reports ErrEffectNotFound to callers.
+var errProvidersExhausted = fmt.Errorf("%w after querying all providers", ErrEffectNotFound)
+
+func (op *closureOperation) acquire(key string, tips ...Tip) {
+	batch := Hooks.ApplyGetEffects(op.engine, key, op.noReentry, tips...)
+	err := op.engine.retainBatch(key, batch, op.staged)
+	for _, tip := range tips {
+		result := err
+		if batch[tip] == nil {
+			miss := errProvidersExhausted
+			if op.noReentry {
+				miss = ErrEffectNotFound
+			}
+			result = fmt.Errorf("effect %v: %w", tip, miss)
+		}
+		op.attempted[projection{key, tip}] = result
+	}
+}
 
 const peerPriority = 10
 
@@ -35,8 +57,8 @@ func (d *keyDAG) acquiredTips() []Tip {
 // Inbound requests still run the entire filter chain. Only the peer
 // provider declines to forward the request back to the cluster.
 func RegisterPeerAcquisition() {
-	Hooks.GetEffects.Add(peerPriority, func(e *Engine, key string, isLocalOnly bool, current Effects, tips ...Tip) Effects {
-		if isLocalOnly || e == nil || e.broadcaster == nil {
+	Hooks.GetEffects.Add(peerPriority, func(e *Engine, key string, noReentry bool, current Effects, tips ...Tip) Effects {
+		if noReentry || e == nil || e.broadcaster == nil {
 			return current
 		}
 

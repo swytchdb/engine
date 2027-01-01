@@ -625,7 +625,10 @@ func TestCASRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate concurrent writer: inject a new tip before Flush
+	// Simulate a concurrent publication with a reachable effect.
+	if err := e.putFixture(Tip{0, 999}, residentCutEffect(Tip{0, 999})); err != nil {
+		t.Fatal(err)
+	}
 	e.index.Insert("k", e.index.Contains("k"), keytrie.NewTipSet(Tip{0, 999}))
 
 	if err := ctx.Flush(); err != nil {

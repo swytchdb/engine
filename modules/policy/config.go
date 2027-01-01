@@ -93,32 +93,39 @@ func ClusterSafetyMode(state *pb.ReducedEffect) (SafetyMode, error) {
 // rule list. Ordering is derived by SafetyRules, identically on every node.
 func KeySafetyModes(state *pb.ReducedEffect) (map[string]SafetyMode, error) {
 	modes := make(map[string]SafetyMode)
+	if err := visitSafetyModes(state, func(pattern string, mode SafetyMode) { modes[pattern] = mode }); err != nil {
+		return nil, err
+	}
+	return modes, nil
+}
+
+func visitSafetyModes(state *pb.ReducedEffect, visit func(string, SafetyMode)) error {
 	if state == nil || state.GetOp() == pb.EffectOp_REMOVE_OP {
-		return modes, nil
+		return nil
 	}
 
 	if tag := state.GetTypeTag(); tag != pb.ValueType_TYPE_UNSPECIFIED && tag != pb.ValueType_TYPE_HASH {
-		return nil, fmt.Errorf("%s must be a hash", KeySafetyKey)
+		return fmt.Errorf("%s must be a hash", KeySafetyKey)
 	}
 
 	if state.GetCollection() != pb.CollectionKind_KEYED && state.GetTypeTag() != pb.ValueType_TYPE_HASH {
 		if state.GetScalar() == nil && state.GetTypeTag() == pb.ValueType_TYPE_UNSPECIFIED {
-			return modes, nil
+			return nil
 		}
 
-		return nil, fmt.Errorf("%s must be a hash", KeySafetyKey)
+		return fmt.Errorf("%s must be a hash", KeySafetyKey)
 	}
 
 	for pattern, element := range state.GetNetAdds() {
 		mode, err := ParseSafetyMode(string(element.GetData().GetRaw()))
 		if err != nil {
-			return nil, fmt.Errorf("%s field %q: %w", KeySafetyKey, pattern, err)
+			return fmt.Errorf("%s field %q: %w", KeySafetyKey, pattern, err)
 		}
 
-		modes[pattern] = mode
+		visit(pattern, mode)
 	}
 
-	return modes, nil
+	return nil
 }
 
 // SafetyRules orders exact patterns before globs, then longer literal prefixes
@@ -130,25 +137,29 @@ func SafetyRules(modes map[string]SafetyMode) []KeyRangeRule {
 	}
 
 	slices.SortFunc(rules, func(a, b KeyRangeRule) int {
-		ap, ae := safetyPatternPrefix(a.Pattern)
-
-		bp, be := safetyPatternPrefix(b.Pattern)
-		if ae != be {
-			if ae {
-				return -1
-			}
-
-			return 1
-		}
-
-		if ap != bp {
-			return cmp.Compare(bp, ap)
-		}
-
-		return cmp.Compare(a.Pattern, b.Pattern)
+		return compareSafetyPatterns(a.Pattern, b.Pattern)
 	})
 
 	return rules
+}
+
+func compareSafetyPatterns(a, b string) int {
+	ap, ae := safetyPatternPrefix(a)
+
+	bp, be := safetyPatternPrefix(b)
+	if ae != be {
+		if ae {
+			return -1
+		}
+
+		return 1
+	}
+
+	if ap != bp {
+		return cmp.Compare(bp, ap)
+	}
+
+	return cmp.Compare(a, b)
 }
 
 func safetyPatternPrefix(pattern string) (int, bool) {

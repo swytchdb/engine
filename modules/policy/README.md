@@ -2,8 +2,8 @@
 
 Beacon publishes membership and connectivity through `ProvideFullTopology`
 and `UpsertTopology`. It advertises safety and placement bindings through
-`PolicyKeyAvailable`. Policy owns the subscriptions, interpretation, updates
-and shutdown of the configuration watcher.
+`PolicyKeyAvailable`. Policy subscribes to those keys at startup and reads their
+current values through the engine when making decisions.
 
 On `ClusterBootstrapComplete`, policy subscribes to `__swytch::dc`,
 `__swytch::kc` and `__swytch::placement` and refreshes their frontiers from

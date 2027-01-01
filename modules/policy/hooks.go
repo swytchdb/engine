@@ -6,8 +6,11 @@ package policy
 
 import (
 	"iter"
+	"slices"
+	"strings"
 	"sync"
 
+	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/hooks"
 	"github.com/swytchdb/engine/keytrie"
@@ -44,51 +47,77 @@ func mayHaveHolder(e *effects.Engine, key string) bool {
 	})
 }
 
-// Each replacement publishes the default and all overrides together.
-var rulesByEngine sync.Map // *effects.Engine -> *Config
-
-func compile(mode SafetyMode, rules []KeyRangeRule) *Config {
-	// Protocol metadata must remain writable while joining a partition.
-	out := make([]KeyRangeRule, 0, len(rules)+1)
-
-	out = append(out, KeyRangeRule{Pattern: keytrie.LogicalAddress("__swytch:*"), Mode: UnsafeMode})
-	for _, rule := range rules {
-		rule.Pattern = keytrie.LogicalAddress(rule.Pattern)
-		out = append(out, rule)
-	}
-
-	return &Config{DefaultMode: mode, KeyRangeRules: out}
+// Static rules are already ordered. A cluster read borrows the hash for
+// one decision, including all keys of a transaction.
+type safetyView struct {
+	mode      SafetyMode
+	rules     []KeyRangeRule
+	overrides *pb.ReducedEffect
 }
 
-var defaults = compile(SafeMode, nil)
+var rulesByEngine sync.Map // *effects.Engine -> *safetyView
+var defaults = &safetyView{mode: SafeMode}
 
 // UpdateSafetyRules replaces the complete projection for one running engine.
 // The caller retains ownership of the input slice.
 func UpdateSafetyRules(e *effects.Engine, mode SafetyMode, rules []KeyRangeRule) {
-	rulesByEngine.Store(e, compile(mode, rules))
+	rulesByEngine.Store(e, &safetyView{mode: mode, rules: slices.Clone(rules)})
 }
 
-func configFor(e *effects.Engine) *Config {
+func configFor(e *effects.Engine) *safetyView {
+	if s := runtimeFor(e); s != nil && s.startup != nil && s.ready.Load() {
+		cfg, _ := s.safety(e.NewReadOnlyContext())
+		return cfg
+	}
+
 	if v, ok := rulesByEngine.Load(e); ok {
-		return v.(*Config)
+		return v.(*safetyView)
 	}
 
 	return defaults
 }
 
-func (cfg *Config) modeForKey(key string) SafetyMode {
-	for _, rule := range cfg.KeyRangeRules {
+func (cfg *safetyView) modeForKey(address string) SafetyMode {
+	if keytrie.IsSystemAddress(address) {
+		return UnsafeMode
+	}
+	key, logical := strings.CutPrefix(address, keytrie.LogicalKeyPrefix)
+	if !logical {
+		return cfg.mode
+	}
+	for _, rule := range cfg.rules {
 		if keytrie.MatchGlob(key, rule.Pattern) {
 			return rule.Mode
 		}
 	}
 
-	return cfg.DefaultMode
+	// Select the first matching pattern under SafetyRules' total order.
+	// Iteration order of the replicated hash cannot affect the result.
+	mode := cfg.mode
+	var best string
+	found := false
+	err := visitSafetyModes(cfg.overrides, func(pattern string, candidate SafetyMode) {
+		if keytrie.MatchGlob(key, pattern) && (!found || compareSafetyPatterns(pattern, best) < 0) {
+			best, mode, found = pattern, candidate, true
+		}
+	})
+	if err != nil {
+		return SafeMode
+	}
+	return mode
 }
 
 // SafetyModeForKey reports the active mode for a logical application key.
 func SafetyModeForKey(e *effects.Engine, key string) SafetyMode {
-	return configFor(e).modeForKey(keytrie.LogicalAddress(key))
+	return modeForAddress(e, keytrie.LogicalAddress(key))
+}
+
+// Reading configuration can itself enter the acquisition filters.
+func modeForAddress(e *effects.Engine, key string) SafetyMode {
+	if keytrie.IsSystemAddress(key) {
+		return UnsafeMode
+	}
+	return configFor(e).modeForKey(key)
 }
 
 func init() {
@@ -112,8 +141,14 @@ func transaction(e *effects.Engine, keys iter.Seq[string], current error) error 
 		return current
 	}
 
-	cfg := configFor(e)
+	var cfg *safetyView
 	for key := range keys {
+		if keytrie.IsSystemAddress(key) {
+			continue
+		}
+		if cfg == nil {
+			cfg = configFor(e)
+		}
 		if cfg.modeForKey(key) == SafeMode {
 			if !majority(e) {
 				return effects.ErrRegionPartitioned
@@ -127,11 +162,11 @@ func transaction(e *effects.Engine, keys iter.Seq[string], current error) error 
 }
 
 func trustMiss(e *effects.Engine, key string, current bool) bool {
-	return current && (majority(e) || configFor(e).modeForKey(key) == UnsafeMode)
+	return current && (majority(e) || modeForAddress(e, key) == UnsafeMode)
 }
 
 func subscribe(e *effects.Engine, key string, stage effects.SubscriptionStage, current error) error {
-	if current != nil || stage == effects.SubscriptionEnrollment || configFor(e).modeForKey(key) == UnsafeMode {
+	if current != nil || stage == effects.SubscriptionEnrollment || modeForAddress(e, key) == UnsafeMode {
 		return current
 	}
 
@@ -148,5 +183,5 @@ func subscribe(e *effects.Engine, key string, stage effects.SubscriptionStage, c
 
 func awaitAck(e *effects.Engine, key string, current bool) bool {
 	// Only an authoritative negative rules out every acknowledgment target.
-	return current || (configFor(e).modeForKey(key) == SafeMode && (!majority(e) || mayHaveHolder(e, key)))
+	return current || (modeForAddress(e, key) == SafeMode && (!majority(e) || mayHaveHolder(e, key)))
 }

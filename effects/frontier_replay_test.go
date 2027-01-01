@@ -15,6 +15,20 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 )
 
+// Fixtures can seed an arbitrary frontier, including unavailable records
+// that normal publication would exclude.
+func (e *Engine) updateIndex(key string, consumed *keytrie.TipSet, tip Tip) {
+	for {
+		current := e.index.ContainsInternal(key)
+		tips := slices.DeleteFunc(slices.Clone(current.Tips()), consumed.Contains)
+		if _, ok := e.index.InsertInternal(key, current, keytrie.NewTipSet(append(tips, tip)...)); ok {
+			e.announceFrontier(key, e.index.ContainsInternal(key))
+			e.notifyKeyChanged(key)
+			return
+		}
+	}
+}
+
 func (e *Engine) installIngestedTips(key string, arrivals ...Tip) {
 	if _, _, err := e.installArrivals(key, false, nil, arrivals...); err != nil {
 		slog.Warn("frontier closure incomplete; retaining unresolved tips", "key", key, "error", err)

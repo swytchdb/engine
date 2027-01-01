@@ -41,6 +41,25 @@ import (
 
 var frontierClosureWalk = pprof.Labels("engine_walk", "frontier_closure")
 
+// The local publisher already owns the new vertices. Close their projection
+// under the existing publication lifetime without making outbound requests.
+func (e *Engine) publishLocal(key string, tip Tip) {
+	op := newClosureOperation(e)
+	defer op.release()
+
+	op.noReentry = true
+	op.attached = tip
+	// flushTx already enumerates the projections. The bind itself must
+	// expand on each key, even if a sibling marked the shared vertex explored.
+	if e.vertex(key, tip).Effect().GetTxnBind() != nil {
+		op.binds = map[Tip]bool{tip: true}
+	}
+	op.projectionKey = key
+	if _, _, err := op.run(key, []Tip{tip}, true, false); err != nil {
+		slog.Debug("local frontier closure incomplete", "key", key, "error", err)
+	}
+}
+
 // Closure treats snapshots like other vertices when tracing dependencies.
 // Ordinary receipt can publish unresolved evidence. The returned frontier is
 // the one validated at publication, even when the arrival was a duplicate.
@@ -142,7 +161,7 @@ func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, fai
 		if len(keys) > 1 {
 			// Check every advertised projection before publishing any of them.
 			// Reuse the per-key work when reconciling against the current index.
-			current, err := op.engine.frontier(key, true)
+			current, err := op.engine.frontier(key, op.noReentry)
 			if err != nil {
 				return err
 			}
@@ -173,8 +192,8 @@ func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, fai
 }
 
 // closureOperation owns discovery through publication. Cloud and notification
-// ingestion share the publisher; recovery uses the same discovery without
-// publishing. Optional observation and an explicit CAS let regressions count
+// ingestion, local writes and cold reads share the same walker and publisher.
+// Optional observation and an explicit CAS let regressions count
 // actual graph work and force contention without timing-dependent goroutines.
 type closureOperation struct {
 	published        []string          // changed frontiers to reconsider once the batch is installed
@@ -186,6 +205,9 @@ type closureOperation struct {
 	admitted         ingestedFrontiers // explicit candidates in this publication batch
 	evictionEpoch    uint64
 	engine           *Engine
+	expectedStub     *keytrie.TipSet // CAS expectation from identity discovery
+	attached         Tip             // newly attached by this publisher, never a replay
+	noReentry        bool            // passed through to acquisition providers
 	bootstrap        *subscriptionHistory
 	validateArrival  func() error         // bootstrap requires a reconstructible arrival before publication
 	readOnly         bool                 // do not reserve vertices for frontier publication
@@ -513,8 +535,12 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		}
 
 		current := e.index.ContainsInternal(key)
-		if publish && current.IsStub() {
-			resolved, err := e.frontier(key, true)
+		if op.expectedStub != nil {
+			if current != op.expectedStub {
+				return nil, false, nil
+			}
+		} else if publish && current.IsStub() {
+			resolved, err := e.frontier(key, op.noReentry)
 			if err != nil {
 				return nil, false, err
 			}
@@ -554,13 +580,14 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 					op.evidence.attempted = op.attempted
 					op.evidence.staged = op.staged
 					op.evidence.readOnly = true
+					op.evidence.noReentry = op.noReentry
 					op.evidence.observe = op.observe
 				}
 
 				op.evidence.batchEvidence = op.batchEvidence
 				op.evidence.binds = op.binds
 
-				indexed, err := e.frontier(other, true)
+				indexed, _, err := e.lookupFrontier(other, op.noReentry)
 				if err != nil {
 					return nil, false, err
 				}
@@ -582,6 +609,17 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			}
 
 			return live, complete, err
+		}
+
+		// An incomplete lookup preserves existing tips. A new candidate
+		// needs its effect before it can enter the frontier.
+		if !complete {
+			w := op.work[key]
+			for i := range w.failures {
+				if v := w.visits[i]; v.flags&closureLive != 0 && !current.Contains(v.tip) {
+					return nil, false, err
+				}
+			}
 		}
 
 		if op.validateArrival != nil {
@@ -607,7 +645,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		// when a competing publication adopted one of our staged records.
 		if current.Len() != 0 {
 			live = slices.DeleteFunc(live, func(tip Tip) bool {
-				if current.Contains(tip) {
+				if current.Contains(tip) || tip == op.attached {
 					return false
 				}
 
@@ -626,7 +664,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 
 		op.records = nil
 
-		changed := current.Len() != next.Len() || !current.ContainsAll(live)
+		changed := current.IsStub() || current.Len() != next.Len() || !current.ContainsAll(live)
 		if changed {
 			if _, ok := op.cas(key, leaf, current, next); !ok {
 				e.endPublication(key, leaf)
@@ -660,7 +698,8 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			op.work[key].rememberExploration()
 		}
 
-		if complete {
+		// A repaired frontier does not certify the missing branch.
+		if complete && len(op.work[key].pending) == 0 {
 			op.noteProgress(key, live, failOnError)
 		}
 
@@ -887,9 +926,19 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 		var tips []Tip
 
 		for _, tip := range seeds {
-			if w.visits[w.intern(tip)].flags&closureLive != 0 {
-				tips = append(tips, tip)
+			i := w.intern(tip)
+			if w.visits[i].flags&closureLive == 0 {
+				continue
 			}
+
+			// Only a miss across the full provider chain rules out a
+			// candidate. A downward edge already cleared closureLive for
+			// required dependencies, whose errors must survive.
+			if !op.readOnly && errors.Is(w.failures[i], errProvidersExhausted) {
+				delete(w.failures, i)
+				continue
+			}
+			tips = append(tips, tip)
 		}
 
 		slices.SortFunc(tips, compare)
@@ -1181,6 +1230,22 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 			return result(seeds)
 		}
 
+		// Request independent frontier candidates together. Ancestry supplied
+		// by a provider joins the same walk as resident dependencies.
+		if len(roots) > 1 {
+			var candidates []Tip
+			for _, i := range roots {
+				if w.visits[i].flags&closureLive != 0 {
+					candidates = append(candidates, w.visits[i].tip)
+				}
+			}
+			if len(candidates) > 1 {
+				slices.SortFunc(candidates, compare)
+				op.acquire(key, candidates...)
+				continue
+			}
+		}
+
 		// Counter ranges prioritize cuts; they never establish dominance.
 		// Pairwise range preferences need not be transitive, so use a stable
 		// scan rather than passing them to a sorting comparator.
@@ -1204,10 +1269,8 @@ func (op *closureOperation) walk(key string, supplied []Tip, projections []closu
 		}
 
 		tip := w.visits[best].tip
-		_, err := e.getEffectForWalk(key, tip, op.staged)
-
-		attempted[projection{key, tip}] = err
-		if err == nil {
+		op.acquire(key, tip)
+		if attempted[projection{key, tip}] == nil {
 			w.queue = append(w.queue, best)
 		}
 	}

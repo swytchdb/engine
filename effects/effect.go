@@ -595,14 +595,14 @@ func (e *Engine) InstallStubInternal(key string) {
 // lookupFrontier discovers the published identities without acquiring effects.
 // For a cold key, stub identifies the exact publication we looked up. A
 // concurrent change invalidates the answer, including a provider miss.
-func (e *Engine) lookupFrontier(key string, localOnly bool) (ids, stub *keytrie.TipSet, err error) {
+func (e *Engine) lookupFrontier(key string, noReentry bool) (ids, stub *keytrie.TipSet, err error) {
 	for {
 		current := e.index.ContainsInternal(key)
 		if !current.IsStub() {
 			return current, nil, nil
 		}
 
-		tips := Hooks.ApplyGetFrontier(e, key, localOnly)
+		tips := Hooks.ApplyGetFrontier(e, key, noReentry)
 		if e.index.ContainsInternal(key) != current {
 			continue
 		}
@@ -615,103 +615,44 @@ func (e *Engine) lookupFrontier(key string, localOnly bool) (ids, stub *keytrie.
 	}
 }
 
-// frontier materializes the published tips for operations that need a DAG.
-// Failed acquisition leaves the subscription intact for retry.
-func (e *Engine) frontier(key string, localOnly bool) (*keytrie.TipSet, error) {
+// Materialization closes the published identities under the same CAS as
+// arrivals. A restricted provider miss must leave the stub available to retry.
+func (e *Engine) frontier(key string, noReentry bool) (*keytrie.TipSet, error) {
 	for {
-		next, stub, err := e.lookupFrontier(key, localOnly)
+		tips, stub, err := e.lookupFrontier(key, noReentry)
 		if err != nil || stub == nil {
-			return next, err
+			return tips, err
 		}
-
-		projection, err := e.acquireFrontier(key, localOnly, next.Tips())
-		if err != nil {
-			if e.index.ContainsInternal(key) != stub {
-				continue
-			}
-
-			return nil, err
-		}
-
-		ls := e.index.DataInternal(key)
-		if ls == nil {
-			ls, _ = e.index.LoadOrStoreDataInternal(key, &leafState{})
-		}
-
-		if ls == nil {
+		if !e.index.PinInternal(key) {
 			continue
 		}
+		op := newClosureOperation(e)
+		op.noReentry = noReentry
+		op.expectedStub = stub
+		_, _, err = op.run(key, tips.Tips(), true, false)
+		op.release()
 
-		d := &ls.dag
-		d.mu.Lock()
-
-		_, ok := e.index.InsertInternal(key, stub, next)
-		if ok {
-			for tip, v := range projection {
-				d.attachLocked(e, tip, v)
-			}
+		current := e.index.ContainsInternal(key)
+		e.index.UnpinInternal(key)
+		if !current.IsStub() {
+			return current, nil
 		}
-		d.mu.Unlock()
-
-		if ok {
-			return next, nil
-		}
-
-		if e.index.Closed() {
-			return nil, ErrClosed
-		}
-	}
-}
-
-// A provider may return ancestry alongside the requested tips. Retain the
-// reachable part of that response in one pass. Ordinary closure still owns
-// discovery of any further dependencies.
-func (e *Engine) acquireFrontier(key string, localOnly bool, tips []Tip) (vertices, error) {
-	records := Hooks.ApplyGetEffects(e, key, localOnly, tips...)
-	for _, tip := range tips {
-		if records[tip] == nil {
-			return nil, fmt.Errorf("frontier %q %v: %w", key, tip, ErrEffectNotFound)
-		}
-	}
-
-	projection := make(vertices, len(tips))
-
-	tips = tips[:len(tips):len(tips)] // keep the published tip set immutable
-	for len(tips) > 0 {
-		tip := tips[0]
-		tips = tips[1:]
-
-		if projection[tip] != nil {
-			continue
-		}
-
-		eff := records[tip]
-		if !effectHasAddress(eff, key) {
-			return nil, fmt.Errorf("frontier %q: invalid projection %v", key, tip)
-		}
-
-		v, err := e.makeVertex(tip, eff)
-		if err != nil {
+		if err != nil && current == stub {
 			return nil, err
 		}
-
-		projection[tip] = v
-		if len(projection) == len(records) {
-			break
-		}
-
-		for ref := range keyDeps(key, eff) {
-			if dep := r(ref); records[dep] != nil && projection[dep] == nil {
-				tips = append(tips, dep)
-			}
-		}
 	}
-
-	return projection, nil
 }
 
 func (op *closureOperation) installFrontier(key string, tips []Tip) error {
 	op.projectionKey = key
+	op.validateArrival = func() error {
+		for _, tip := range tips {
+			if op.vertex(key, tip) != nil {
+				return nil
+			}
+		}
+		return ErrEffectNotFound
+	}
 	e := op.engine
 	// Order the actual index change with local publication. A stale
 	// closure loses the CAS and retries discovery without holding nodeMu.
@@ -770,7 +711,7 @@ func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Eff
 	}
 
 	e.attach(leaf, offset, v)
-	e.updateIndex(key, currentSet, offset)
+	e.publishLocal(key, offset)
 	Hooks.RunStoreEffects(e, key, append(support, EffectRecord{offset, eff})...)
 	e.observeInGraph(offset, v, false, nil, &leaf.dag)
 	e.fireLocalEffect(offset, eff)
@@ -938,7 +879,7 @@ func (e *Engine) publishVerdict(key string, verdicts map[string]pb.Verdict, outs
 	var frontier snapshotFrontier
 	if view != nil {
 		frontier = view.frontiers[key]
-	} else if set, err := e.frontier(key, false); err != nil {
+	} else if set, err := e.frontier(key, true); err != nil {
 		return err
 	} else if set != nil {
 		frontier = snapshotFrontier{index: set, resolved: set.Tips()}
@@ -1214,7 +1155,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 		return nil, fmt.Errorf("fork_choice_hash missing or mismatch for offset %v", notify.GetOrigin())
 	}
 
-	// Membership announcements publish directly, without a closure walk.
+	// Retain the local projection until the membership reply has sampled it.
 	membership := emptySubscription(eff)
 
 	var leaf *leafState
@@ -1282,9 +1223,11 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 	} else if canonicalIndexable && membership {
 		// Subscribe and unsubscribe consume no data tips. Publish exactly as
 		// for a local subscription, without trying to join unrelated history.
-		e.attach(leaf, r(notify.GetOrigin()), staged[r(notify.GetOrigin())])
-		e.updateIndex(key, nil, r(notify.GetOrigin()))
-		Hooks.RunStoreEffects(e, key, EffectRecord{r(notify.GetOrigin()), eff})
+		tip := r(notify.GetOrigin())
+		if e.attach(leaf, tip, staged[tip]) {
+			e.publishLocal(key, tip)
+			Hooks.RunStoreEffects(e, key, EffectRecord{tip, eff})
+		}
 	} else if canonicalIndexable {
 		incoming := r(notify.GetOrigin())
 

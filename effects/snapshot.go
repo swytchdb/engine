@@ -765,7 +765,7 @@ func (e *Engine) enroll(key string, mode subscriptionMode) error {
 		Hooks.ApplyCanTrustNegativeLookup(e, key) && !e.clusterMaybeHasKey(key)
 
 	state.pending.Store(notify != nil)
-	e.updateIndex(key, nil, offset)
+	e.publishLocal(key, offset)
 	Hooks.RunStoreEffects(e, key, EffectRecord{offset, eff})
 	e.observeInGraph(offset, node, false, nil, &leaf.dag)
 	e.fireLocalEffect(offset, eff)
@@ -1495,7 +1495,7 @@ func (e *Engine) walkEvidence(key string, tips []Tip, staged vertices, visit fun
 
 // Certification and reconstruction use the same boundary. Certification can
 // recover cold records locally without opening another peer exchange.
-func (d *dag) walkEvidence(tips []Tip, localOnly bool, visit func(Tip, *pb.Effect)) (evidenceGraph, error) {
+func (d *dag) walkEvidence(tips []Tip, noReentry bool, visit func(Tip, *pb.Effect)) (evidenceGraph, error) {
 	failed := make(map[Tip]error)
 
 	var nodes evidenceGraph
@@ -1513,7 +1513,7 @@ func (d *dag) walkEvidence(tips []Tip, localOnly bool, visit func(Tip, *pb.Effec
 			d.private = make(vertices)
 		}
 
-		eff, err := d.engine.acquireForWalk(d.key, t, d.private, localOnly)
+		eff, err := d.engine.acquireForWalk(d.key, t, d.private, noReentry)
 		if err != nil {
 			failed[t] = err
 		}
@@ -2330,8 +2330,8 @@ func (e *Engine) getEffectForWalk(key string, offset Tip, staged vertices) (*pb.
 	return e.acquireForWalk(key, offset, staged, false)
 }
 
-func (e *Engine) acquireForWalk(key string, offset Tip, staged vertices, localOnly bool) (*pb.Effect, error) {
-	batch := Hooks.ApplyGetEffects(e, key, localOnly, offset)
+func (e *Engine) acquireForWalk(key string, offset Tip, staged vertices, noReentry bool) (*pb.Effect, error) {
+	batch := Hooks.ApplyGetEffects(e, key, noReentry, offset)
 	if batch[offset] == nil {
 		return nil, fmt.Errorf("effect %v: %w", offset, ErrEffectNotFound)
 	}

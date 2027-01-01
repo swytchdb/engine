@@ -1080,7 +1080,7 @@ func ownPredicateBytes(p *pb.Predicate) {
 }
 
 // applySubOps applies a key's deferred peer-subscriber mutations after its leaf
-// has been created by updateIndex.
+// has been published.
 func (c *Context) applySubOps(key string, ck *contextKey) {
 	for _, op := range ck.subOps {
 		c.engine.applyPeerChange(key, op)
@@ -1216,7 +1216,7 @@ func (c *Context) flushNonTx(leaving bool) error {
 		}
 
 		head, records := c.publishPending(ck)
-		c.engine.updateIndex(key, ck.initialTips, ck.lastOffset)
+		c.engine.publishLocal(key, ck.lastOffset)
 
 		if len(records) != 0 {
 			Hooks.RunStoreEffects(c.engine, key, records...)
@@ -1526,7 +1526,7 @@ func (c *Context) flushTx() error {
 	for _, kb := range bind.GetKeys() {
 		key := bindKeyString(kb)
 		ck := c.keys[key]
-		c.engine.updateIndex(key, ck.consumed, bindOffset)
+		c.engine.publishLocal(key, bindOffset)
 
 		c.applySubOps(key, ck)
 	}
@@ -1807,52 +1807,6 @@ func (c *Context) reset() {
 	c.compact = nil
 	c.readErr = nil
 	c.restoreFailed = false
-}
-
-// updateIndex performs a CAS loop to merge the new offset into the
-// index, preserving any tips added by concurrent writers.
-func (e *Engine) updateIndex(key string, initialTips *keytrie.TipSet, lastOffset Tip) {
-	for attempt := 0; ; attempt++ {
-		if attempt > 0 {
-			slog.Debug("updateIndex: CAS retry", "key", key, "attempt", attempt)
-		}
-
-		current := e.index.ContainsInternal(key)
-
-		var offsets []Tip
-
-		if current != nil {
-			for _, tp := range current.Tips() {
-				if initialTips == nil || !initialTips.Contains(tp) {
-					offsets = append(offsets, tp) // keep tips we didn't consume
-				}
-			}
-		}
-
-		offsets = append(offsets, lastOffset)
-
-		newTips := keytrie.NewTipSet(offsets...)
-		if _, ok := e.index.InsertInternal(key, current, newTips); ok {
-			e.announceFrontier(key, newTips)
-
-			if current.Len() != newTips.Len() || !current.ContainsAll(newTips.Tips()) {
-				if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
-					slog.Debug("frontier: local update published", "key", key, "consumed", initialTips.Tips(),
-						"arrival", lastOffset, "before", current.Tips(), "after", newTips.Tips())
-				}
-
-				e.notifyKeyChanged(key)
-			}
-
-			return
-		}
-
-		if e.index.Closed() {
-			// Not a CAS race: Insert fails unconditionally on a closed trie,
-			// so retrying would spin forever during shutdown.
-			return
-		}
-	}
 }
 
 // BuildOffsetNotify constructs a single-effect notification.

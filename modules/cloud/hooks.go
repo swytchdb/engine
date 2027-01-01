@@ -77,8 +77,8 @@ func Register() {
 
 		cs.handleLocalEffect(tip, eff)
 	})
-	effects.Hooks.GetEffects.Add(20, func(e *effects.Engine, _ string, isLocalOnly bool, current effects.Effects, tips ...effects.Tip) effects.Effects {
-		if isLocalOnly {
+	effects.Hooks.GetEffects.Add(20, func(e *effects.Engine, _ string, noReentry bool, current effects.Effects, tips ...effects.Tip) effects.Effects {
+		if noReentry {
 			return current
 		}
 

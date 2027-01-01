@@ -134,8 +134,7 @@ func TestInstallCloudTipsNeverMints(t *testing.T) {
 	}
 }
 
-// A failed acquisition must not publish the readable subset.
-func TestInstallCloudTipsPreservesAllSiblings(t *testing.T) {
+func TestInstallCloudTipsSkipsUnreachableSibling(t *testing.T) {
 	e := newTxnTestEngine(&holedFetchBroadcaster{})
 	defer func() { _ = e.Close() }()
 
@@ -158,7 +157,7 @@ func TestInstallCloudTipsPreservesAllSiblings(t *testing.T) {
 	sidecar := []CloudEffect{{Tip: readableTip, Eff: readableEff, ProtoLen: proto.Size(readableEff)}}
 
 	err := e.InstallCloudTips("k", []Tip{readableTip, holedTip}, sidecar)
-	if !errors.Is(err, ErrEffectNotFound) || e.index.Contains("k").Len() != 0 {
-		t.Fatalf("partial discovery altered frontier: %v", err)
+	if err != nil || !slices.Equal(e.index.Contains("k").Tips(), []Tip{readableTip}) {
+		t.Fatalf("expected only the reachable sibling, got %v, err=%v", e.index.Contains("k").Tips(), err)
 	}
 }

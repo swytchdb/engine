@@ -228,7 +228,7 @@ func (d *keyDAG) attachLocked(e *Engine, t Tip, v *vertex) bool {
 }
 
 // Emit records dependencies before Flush samples the current frontier.
-// Without this hold eviction between the two lets updateIndex CAS against
+// Without this hold eviction between the two lets publication CAS against
 // nil and install a successor whose selected predecessor has disappeared.
 // The publisher retains the payload until endPublication.
 func (e *Engine) beginPublication(key string) *leafState {

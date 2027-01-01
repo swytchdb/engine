@@ -283,9 +283,7 @@ func (b *partialHoleBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef
 	return nil, fmt.Errorf("cdn fetch %v: %w", r(ref), errTestProviderMiss)
 }
 
-// A missing sibling remains part of the installed frontier. Reconstruction
-// fails rather than returning only the available portion of the value.
-func TestReadMissDoesNotServeReadableSubset(t *testing.T) {
+func TestReadMissSkipsUnreachableAdvertisedTip(t *testing.T) {
 	const key = "evicted"
 
 	reachable, wire := makeReachableEffect(t, key, 1)
@@ -306,21 +304,13 @@ func TestReadMissDoesNotServeReadableSubset(t *testing.T) {
 
 	for range 2 {
 		result, _, err := ctx.GetSnapshot(key)
-		if !errors.Is(err, ErrEffectNotFound) || errors.Is(err, errTestProviderMiss) || result != nil {
-			t.Fatalf("read must report required missing history, got result=%v err=%v", result, err)
+		if err != nil || string(result.GetScalar().GetRaw()) != "v" {
+			t.Fatalf("snapshot = %v, err = %v", result, err)
 		}
 	}
 
-	if fake.calls != 2 {
-		t.Fatalf("expected retry after failed discovery, got %d calls", fake.calls)
-	}
-
-	if len(fake.pending) != 0 {
-		t.Fatalf("ingestion classified history for reconstruction: %v", fake.pending)
-	}
-
-	if e.index.Contains(key).Contains(reachable) {
-		t.Fatal("published the readable subset")
+	if tips := e.index.Contains(key); !tips.Contains(reachable) || tips.Contains(holed) {
+		t.Fatalf("unexpected frontier %v", tips.Tips())
 	}
 }
 

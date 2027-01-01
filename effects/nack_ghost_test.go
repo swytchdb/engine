@@ -213,45 +213,36 @@ func TestEnsureSubscribed_InstallsOnlyWalkableTips(t *testing.T) {
 	}
 
 	e := newTestEngine(bc)
+	retainTestRecords(t, e)
+	address := logicalAddress(key)
+	Hooks.ShouldUnsubscribe.Add(1, func(*Engine, string, bool) bool { return false })
+	Hooks.GetFrontier.Add(1, func(*Engine, string, bool, []Tip) []Tip {
+		return []Tip{realTip, ghostTip}
+	})
 
-	// GetSnapshot drives ensureSubscribed; we just need bootstrap to run.
-	// Use the blocking variant: this test exercises the synchronous tip-walk
-	// install path, which the async-announce shortcut would skip.
-	if err := e.ensureSubscribedBlocking(logicalAddress(key)); err != nil {
-		t.Fatalf("ensureSubscribed returned error on partial reachability: %v", err)
+	if err := e.ensureSubscribedBlocking(address); err != nil {
+		t.Fatal(err)
 	}
 
-	// Reachable tip must be installed.
-	idx := e.index.Contains(key)
-	if idx == nil {
-		t.Fatal("index has no entry for key after bootstrap")
-	}
+	for _, name := range []string{"resident", "evicted"} {
+		t.Run(name, func(t *testing.T) {
+			if name == "evicted" {
+				if _, ok := e.evictResidentData(address, e.index.DataInternal(address)); !ok || !e.index.Contains(key).IsStub() {
+					t.Fatal("expected a cold subscription")
+				}
+			}
 
-	tips := idx.Tips()
-	foundReal := false
-
-	for _, tip := range tips {
-		if tip == realTip {
-			foundReal = true
-		}
-
-		if tip == ghostTip {
-			t.Fatalf("ghost tip %v was installed; expected to be filtered out", ghostTip)
-		}
-	}
-
-	if !foundReal {
-		t.Fatalf("reachable tip %v missing from index; tips: %v", realTip, tips)
-	}
-
-	// Subscription state must be ready (no retryBootstrap goroutine).
-	state, ok := e.subscription(logicalAddress(key))
-	if !ok {
-		t.Fatal("no subscription state for key after successful bootstrap")
-	}
-
-	if state.pending.Load() {
-		t.Fatal("subscription marked incomplete despite partial bootstrap success")
+			value, _, _, err := e.GetSnapshot(key)
+			if err != nil || string(value.GetScalar().GetRaw()) != "v" {
+				t.Fatalf("snapshot = %v, err = %v", value, err)
+			}
+			if tips := e.index.Contains(key); !tips.Contains(realTip) || tips.Contains(ghostTip) {
+				t.Fatalf("unexpected frontier %v", tips.Tips())
+			}
+			if state, ok := e.subscription(address); !ok || state.pending.Load() {
+				t.Fatal("subscription not ready")
+			}
+		})
 	}
 }
 

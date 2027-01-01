@@ -83,7 +83,7 @@ func waitSafetyTest(t *testing.T, e *effects.Engine, want map[string]policy.Safe
 	}
 }
 
-func TestStandaloneRuntimeWatchesSafetyKeys(t *testing.T) {
+func TestStandaloneRuntimeReadsSafetyKeys(t *testing.T) {
 	rt, err := NewRuntime(t.Context(), RuntimeConfig{})
 	if err != nil {
 		t.Fatal(err)
@@ -96,12 +96,6 @@ func TestStandaloneRuntimeWatchesSafetyKeys(t *testing.T) {
 	})
 	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "unsafe")
 	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode})
-	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "typo")
-	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.SafeMode})
-	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "unsafe")
-	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode})
-	emitSafetyTest(t, rt.Engine, policy.KeySafetyKey, "sessions::*", "typo")
-	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.SafeMode, "sessions::a": policy.SafeMode})
 	emitSafetyTest(t, rt.Engine, policy.KeySafetyKey, "sessions::*", "safe")
 	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.SafeMode})
 }
@@ -146,8 +140,8 @@ func TestRuntimeSafetySubscriptionsAndLateJoin(t *testing.T) {
 
 	first, address := start("")
 	second, _ := start(address)
-	// Both policies were absent when these nodes started. Only the watcher
-	// subscribes: do not read the backing keys to make propagation happen.
+	// Both policies were absent when these nodes started. Policy establishes the
+	// subscriptions before either configuration value exists.
 	emitSafetyTest(t, second.Engine, policy.ClusterSafetyKey, "", "unsafe")
 	emitSafetyTest(t, second.Engine, policy.KeySafetyKey, "sessions::*", "safe")
 

@@ -33,14 +33,15 @@ import (
 // Effects maps requested identities to immutable records. Missing entries are misses.
 type Effects map[Tip]*pb.Effect
 
-// All providers see the canonical key and the preceding result. Remote
-// providers leave local-only requests unchanged.
-type EffectFilter func(engine *Engine, key string, isLocalOnly bool, current Effects, tips ...Tip) Effects
+// All providers see the canonical key and the preceding result. When
+// noReentry is set, providers that need to reenter the engine or forward
+// the request must pass the preceding result through unchanged.
+type EffectFilter func(engine *Engine, key string, noReentry bool, current Effects, tips ...Tip) Effects
 
 // A frontier is a complete set of published tips for one canonical key.
 // A provider with no answer passes the preceding result through unchanged.
 type (
-	FrontierFilter func(engine *Engine, key string, isLocalOnly bool, current []Tip) []Tip
+	FrontierFilter func(engine *Engine, key string, noReentry bool, current []Tip) []Tip
 	FrontierAction func(engine *Engine, key string, deleted bool, tips ...Tip)
 )
 
@@ -124,23 +125,23 @@ func (h *EngineHooks) Reset() {
 	*h = EngineHooks{}
 }
 
-func (h *EngineHooks) ApplyGetFrontier(e *Engine, key string, isLocalOnly bool) []Tip {
+func (h *EngineHooks) ApplyGetFrontier(e *Engine, key string, noReentry bool) []Tip {
 	return h.GetFrontier.Apply([]Tip(nil), func(f FrontierFilter, prior []Tip) []Tip {
-		return f(e, key, isLocalOnly, prior)
+		return f(e, key, noReentry, prior)
 	})
 }
 
-func (h *EngineHooks) ApplyGetEffects(e *Engine, key string, isLocalOnly bool, tips ...Tip) Effects {
-	return h.applyGetEffects(e, key, isLocalOnly, make(Effects, len(tips)), tips...)
+func (h *EngineHooks) ApplyGetEffects(e *Engine, key string, noReentry bool, tips ...Tip) Effects {
+	return h.applyGetEffects(e, key, noReentry, make(Effects, len(tips)), tips...)
 }
 
-func (h *EngineHooks) applyGetEffects(e *Engine, key string, isLocalOnly bool, current Effects, tips ...Tip) Effects {
+func (h *EngineHooks) applyGetEffects(e *Engine, key string, noReentry bool, current Effects, tips ...Tip) Effects {
 	d := e.dagFor(key)
 	for _, t := range tips {
 		current.seed(e, t, d.seed(t))
 	}
 
-	return h.getEffects(e, key, isLocalOnly, current, tips...)
+	return h.getEffects(e, key, noReentry, current, tips...)
 }
 
 func (current Effects) seed(e *Engine, t Tip, eff *pb.Effect) {
@@ -155,9 +156,9 @@ func (current Effects) seed(e *Engine, t Tip, eff *pb.Effect) {
 	}
 }
 
-func (h *EngineHooks) getEffects(e *Engine, key string, isLocalOnly bool, current Effects, tips ...Tip) Effects {
+func (h *EngineHooks) getEffects(e *Engine, key string, noReentry bool, current Effects, tips ...Tip) Effects {
 	return h.GetEffects.Apply(current, func(f EffectFilter, prior Effects) Effects {
-		return f(e, key, isLocalOnly, prior, tips...)
+		return f(e, key, noReentry, prior, tips...)
 	})
 }
 

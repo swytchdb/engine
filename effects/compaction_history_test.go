@@ -715,9 +715,12 @@ func TestHistoryProgressRetriesIncompleteIngestion(t *testing.T) {
 		t.Fatal("incomplete ingestion advertised processed history")
 	}
 
-	if err := e.putFixture(missing, &pb.Effect{IKey: []byte(logicalAddress("k")), Key: []byte("k"), Deps: toPbRefs([]Tip{snapshot}), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("new"))}}); err != nil {
-		t.Fatal(err)
-	}
+	// The provider can now supply the advertised tip. Only closure may
+	// attach it to the key.
+	supplyRecords(t, e, Effects{missing: {
+		IKey: []byte(logicalAddress("k")), Key: []byte("k"), Deps: toPbRefs([]Tip{snapshot}),
+		Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("new"))},
+	}})
 	// Retrying the same arrivals repairs ancestry and advances evidence.
 	e.installIngestedTips(logicalAddress("k"), snapshot, missing)
 
