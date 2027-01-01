@@ -1346,6 +1346,12 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 	err = d.iterate(func(tip Tip, eff *pb.Effect) error {
 		count++
 
+		// Follow the same visibility rule as effectiveReadTips for every
+		// version, including nontransactional writes after a hidden bind.
+		if _, blocked := dependsOnInvisible[tip]; blocked {
+			return nil
+		}
+
 		if snap := eff.GetSnapshot(); snap != nil && snap.GetState() != nil {
 			fold.items = nil
 			result = snap.GetState()
@@ -1361,10 +1367,6 @@ func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snap
 		}
 
 		if bind := eff.GetTxnBind(); bind != nil {
-			if _, blocked := dependsOnInvisible[tip]; blocked {
-				return nil
-			}
-
 			if _, lost := atomicallyLost[eff.GetTxnId()]; lost {
 				if entry, fromSnap := snapshotVerdicts[eff.GetTxnId()]; fromSnap && entry.verdict == pb.Verdict_LOST {
 					slog.Debug("reconstruct: skip bind (snapshot verdict LOST)",

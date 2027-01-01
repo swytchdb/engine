@@ -235,7 +235,7 @@ func (t *Tree) descriptor(c *effects.Context) (*operation, *pb.ReducedEffect, er
 
 	read := c.GetSnapshotInternal
 	if t.v2 {
-		read = c.ReadCausalInternal
+		read = c.ReadForPredicate
 	}
 
 	state, tips, err := read(t.key)

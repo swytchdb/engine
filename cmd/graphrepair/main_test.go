@@ -141,3 +141,23 @@ func TestRepair(t *testing.T) {
 
 	t.Logf("injected %s", after.Records[0].ID)
 }
+
+func TestRepairReportsNoPeers(t *testing.T) {
+	key := keytrie.LogicalAddress("missing")
+	for _, tc := range []struct {
+		action string
+		value  *pb.Effect
+	}{{"dump", nil}, {"inject", &pb.Effect{}}} {
+		t.Run(tc.action, func(t *testing.T) {
+			out, err := run(t.Context(), localConfig(t), key, tc.value)
+			if err == nil || err.Error() != "no cluster peer found" {
+				t.Fatalf("expected no peers, got %v", err)
+			}
+
+			if out.Action != tc.action || out.Node == 0 || out.Address != fmt.Sprintf("%x", key) ||
+				out.Completed || out.Unsubscribed || !out.Left {
+				t.Fatalf("unexpected report: %+v", out)
+			}
+		})
+	}
+}

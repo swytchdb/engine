@@ -65,7 +65,7 @@ func (c *Context) TakeSavepoint() *ContextSavepoint {
 // Discarded, unpublished effects become eligible for reclamation
 // when neither the context nor a retained savepoint needs them.
 func (c *Context) RestoreSavepoint(sp *ContextSavepoint) {
-	if sp == nil {
+	if sp == nil || c.restoreFailed {
 		return
 	}
 
@@ -74,7 +74,9 @@ func (c *Context) RestoreSavepoint(sp *ContextSavepoint) {
 		// bind. Never flush its saved records as ordinary effects or issue
 		// a second bind under that identity.
 		c.RestoreSavepoint(&ContextSavepoint{})
-		c.restoreTransaction(state)
+		if !c.restoreFailed {
+			c.restoreTransaction(state)
+		}
 		runtime.KeepAlive(sp)
 
 		return
@@ -148,6 +150,7 @@ func (c *Context) RestoreSavepoint(sp *ContextSavepoint) {
 	for _, obs := range slices.Backward(predicates) {
 		if err := c.Emit(&pb.Effect{IKey: obs.GetIKey(), Key: obs.GetKey(), Kind: obs.GetKind()}); err != nil {
 			c.readErr = err
+			c.restoreFailed = true
 
 			break
 		}
@@ -182,6 +185,17 @@ func (c *Context) restoreTransaction(state *savedContextState) {
 			continue
 		}
 
+		// Appending to a pending key would replace the saved transaction's
+		// original read version with the active transaction's version.
+		if change.before == nil {
+			if active := c.keys[change.key]; active != nil && !tipsEqual(active.consumed.Tips(), change.after.consumed.Tips()) {
+				c.readErr = ErrTxnAborted
+				c.restoreFailed = true
+
+				return
+			}
+		}
+
 		eff := change.node.Effect()
 
 		deps := eff.GetDeps()
@@ -192,6 +206,7 @@ func (c *Context) restoreTransaction(state *savedContextState) {
 		err := c.emit(proto.Clone(eff).(*pb.Effect), change.after.watched, appendRefs([]Tip{}, deps))
 		if err != nil {
 			c.readErr = err
+			c.restoreFailed = true
 
 			return
 		}

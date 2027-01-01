@@ -183,6 +183,14 @@ func run(ctx context.Context, cfg beacon.RuntimeConfig, key string, v *pb.Effect
 		return out, err
 	}
 
+	e := rt.Engine
+	out.Node = uint64(e.NodeID())
+	out.Address = hex.EncodeToString([]byte(key))
+	out.Action = "dump"
+	if v != nil {
+		out.Action = "inject"
+	}
+
 	defer func() {
 		if leaveErr := rt.Leave(); leaveErr != nil {
 			err = errors.Join(err, fmt.Errorf("leave unconfirmed: %w", leaveErr))
@@ -207,10 +215,6 @@ func run(ctx context.Context, cfg beacon.RuntimeConfig, key string, v *pb.Effect
 		}
 	}
 
-	e := rt.Engine
-	out.Node = uint64(e.NodeID())
-
-	out.Address = hex.EncodeToString([]byte(key))
 	defer func() {
 		if unsubErr := e.UnsubscribeBeforeLeave(key); unsubErr != nil {
 			err = errors.Join(err, fmt.Errorf("unsubscribe unconfirmed: %w", unsubErr))
@@ -218,8 +222,13 @@ func run(ctx context.Context, cfg beacon.RuntimeConfig, key string, v *pb.Effect
 			out.Unsubscribed = true
 		}
 	}()
-	// ObserveInternal performs blocking subscription and captures the raw tips
-	// without requiring a successful value reconstruction.
+
+	// A causal read can return after the first replica responds. Wait for
+	// subscription discovery before choosing the repair's dependencies.
+	if err := e.SubscribeInternal(key); err != nil {
+		return out, err
+	}
+
 	tips, err := e.NewContext().ObserveInternal(key)
 	if err != nil {
 		return out, err
@@ -234,10 +243,8 @@ func run(ctx context.Context, cfg beacon.RuntimeConfig, key string, v *pb.Effect
 	}
 
 	if v == nil {
-		out.Action = "dump"
 		err = out.dump(ctx, e, key, tips)
 	} else {
-		out.Action = "inject"
 		err = out.inject(rt, key, tips, v)
 	}
 

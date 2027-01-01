@@ -378,6 +378,12 @@ func (r *Runtime) stop(leave bool) error {
 
 	if r.Beacon != nil {
 		departure = r.Beacon.stop(leave)
+		// A failed join may already have run Beacon's one-time cleanup.
+		// The runtime still owns permanent departure of a durable member.
+		if leave && departure == nil && r.participant != nil && r.participant.Registered {
+			departure = r.Beacon.unregisterSelf(false)
+		}
+
 		r.Beacon = nil
 	}
 
@@ -400,6 +406,10 @@ func (r *Runtime) stop(leave bool) error {
 	var err error
 
 	if durable {
+		if leave && departure == nil {
+			departure = r.participant.retire()
+		}
+
 		if r.ingress != nil {
 			r.ingress.Quiesce()
 		}

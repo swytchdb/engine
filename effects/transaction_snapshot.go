@@ -50,6 +50,7 @@ type transactionSnapshot struct {
 	views          map[string]*snapshotReadView
 	writeFrontiers map[string][]Tip
 	decided        map[Tip]bool
+	invisible      map[string]bool
 	ambiguous      int
 }
 
@@ -184,6 +185,21 @@ func (s *transactionSnapshot) prepare(ctx context.Context, requested []string) e
 	view := newSnapshotReadView(s.engine, ctx)
 	view.subscription = subscriptionBlocking
 
+	if s.invisible == nil {
+		s.invisible = make(map[string]bool)
+		if h := s.engine.horizon; h != nil && !h.Empty() {
+			h.mu.Lock()
+			for _, group := range h.groups {
+				for _, entry := range group.entries {
+					s.invisible[entry.txnID] = true
+				}
+			}
+			h.mu.Unlock()
+		}
+	}
+
+	view.invisible = s.invisible
+
 	var frozen map[string]snapshotFrontier
 
 	err := view.discover(keys, func(key string) ([]Tip, error) {
@@ -251,9 +267,21 @@ func (s *transactionSnapshot) prepare(ctx context.Context, requested []string) e
 			f.resolved = written
 			view.frontiers[key] = f
 		}
+		// An unresolved bind from another projection can supply the value
+		// only if selected by this view. Keep the live competition result.
+		if len(anchors) != 0 {
+			selected, err := s.selectFrontier(ctx, key, slices.Concat(f.resolved, anchors))
+			if err != nil {
+				return err
+			}
+
+			f.resolved = selected
+			view.frontiers[key] = f
+			view.anchors[key] = nil
+		}
 		// Admission consumes the raw index tips. Reduction uses their
 		// effective dependencies, frozen at discovery.
-		s.engine.retainReadTips(s.history, key, f.index.Tips(), f.resolved, anchors)
+		s.engine.retainReadTips(s.history, key, f.index.Tips(), f.resolved)
 		s.views[key] = view
 	}
 

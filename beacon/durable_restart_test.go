@@ -402,3 +402,33 @@ func TestDurablePublicationAcquiresRequiredHistory(t *testing.T) {
 		t.Fatalf("restored %v, %v", got, err)
 	}
 }
+
+func TestDurableLeaveAfterCancelledJoin(t *testing.T) {
+	cfg := durableRuntimeConfig(t)
+	r := startDurableRuntime(t, t.Context(), cfg)
+	if err := r.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	cfg.AsyncJoin = true
+	cfg.JoinAddr = durableRuntimeConfig(t).AdvertiseAddr
+	r = startDurableRuntime(t, ctx, cfg)
+	cancel()
+	r.joinWG.Wait()
+
+	if err := r.Leave(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := openParticipant(cfg.DataDir, false)
+	if err == nil {
+		_ = reopened.lock.Close()
+		t.Fatal("retired data directory reopened after interrupted join")
+	}
+	if err.Error() != "durable member explicitly removed" {
+		t.Fatalf("unexpected reopen failure: %v", err)
+	}
+}

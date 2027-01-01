@@ -147,3 +147,28 @@ func TestAcquisitionAfterIndependentReturns(t *testing.T) {
 		t.Fatalf("repeated discovery after successful acquisition: %v", got)
 	}
 }
+
+func TestHeartbeatSupersedesPendingExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		health := NewPeerHealthTable(ClockConfig{})
+		hm := NewHeartbeatManager(1, health, ClockConfig{})
+		tick := func(seq uint64) {
+			hm.ProcessInboundTick(2, &ClockTick{NodeID: 2, Seq: seq, WallClock: time.Now().UnixNano()})
+		}
+
+		tick(1)
+		time.Sleep(4 * time.Second)
+		health.CheckLiveness()
+		tick(2)
+
+		ph := health.Get(2)
+		time.Sleep(4 * time.Second)
+		now := time.Now()
+		elapsed, _ := ph.clock.sinceLastArrival(now)
+		tick(3)
+
+		if ph.expire(now, elapsed) || health.DeclaredDead(2) || !slices.Equal(health.RecoveredSince(0), []NodeId{2}) {
+			t.Fatal("stale timeout discarded a live replica or its recovery record")
+		}
+	})
+}

@@ -122,8 +122,9 @@ type Context struct {
 	// commands. Such a context may answer a read-miss from the cluster key
 	// filters without subscribing (free misses), and skips chain compaction.
 	// Recording an observation or emitting an effect makes it writable.
-	readOnly bool
-	txnOpts  ContextOptions
+	readOnly      bool
+	restoreFailed bool // a failed replay leaves validation incomplete until transaction end
+	txnOpts       ContextOptions
 }
 
 type pendingSnapshot struct {
@@ -1805,6 +1806,7 @@ func (c *Context) reset() {
 	c.txSnapshot = nil
 	c.compact = nil
 	c.readErr = nil
+	c.restoreFailed = false
 }
 
 // updateIndex performs a CAS loop to merge the new offset into the

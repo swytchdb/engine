@@ -296,12 +296,26 @@ func (t *PeerHealthTable) CheckLiveness() {
 
 		RecordPeerLivenessTimeout(nodeID, int64(timeout))
 
-		if elapsed > timeout {
-			ph.returned.Store(0)
-			ph.alive.Store(false)
+		if elapsed > timeout && ph.expire(now, elapsed) {
 			RecordPeerAlive(nodeID, false)
 		}
 
 		return true
 	})
+}
+
+// A heartbeat can arrive while CheckLiveness computes the timeout. Expire
+// only the sampled arrival, under the same lock used to record a new one.
+func (ph *PeerHealth) expire(now time.Time, elapsed time.Duration) bool {
+	ph.clock.mu.Lock()
+	defer ph.clock.mu.Unlock()
+
+	if now.Sub(ph.clock.lastArrival) != elapsed || !ph.alive.Load() {
+		return false
+	}
+
+	ph.returned.Store(0)
+	ph.alive.Store(false)
+
+	return true
 }

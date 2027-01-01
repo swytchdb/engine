@@ -23,11 +23,22 @@ while IFS= read -r f; do
   if grep -q 'NOTICE\.md' "$f"; then
     continue # already has the pointer
   fi
-  tmp="$(mktemp)"
+  tmp="$(mktemp "$f.XXXXXX")"
   POINTER="$POINTER" awk '
-    !done && /^ \*\/$/ { print ENVIRON["POINTER"]; done = 1 }
+    /^\/\*/ { block = 1 }
+    block && /GNU Affero General Public License/ { license = 1 }
+    block && /\*\// {
+      if (license && !done && /^ \*\/$/) { print ENVIRON["POINTER"]; done = 1 }
+      block = license = 0
+    }
     { print }
   ' "$f" >"$tmp"
+  if ! grep -q 'NOTICE\.md' "$tmp"; then
+    rm -f "$tmp"
+    echo "skip (unsupported header): $f" >&2
+    continue
+  fi
+  chmod --reference="$f" "$tmp"
   mv "$tmp" "$f"
   updated=$((updated + 1))
   echo "updated: $f"

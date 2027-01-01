@@ -284,11 +284,8 @@ func (b *Beacon) Stop() {
 
 func (b *Beacon) stop(leave bool) error {
 	b.stopOnce.Do(func() {
-		if leave || b.participant == nil || !b.participant.Registered {
+		if b.participant == nil || !b.participant.Registered {
 			b.stopErr = b.unregisterSelf(leave && b.participant == nil)
-			if leave && b.stopErr == nil && b.participant != nil {
-				b.stopErr = b.participant.retire()
-			}
 		}
 
 		if b.cancel != nil {
@@ -351,11 +348,9 @@ func (b *Beacon) registerSelf() error {
 	return nil
 }
 
-// unregisterSelf removes this node's membership entry after a successful
-// registration. Stop's sync.Once makes this shared normal-shutdown and
-// failed-start rollback path one-shot.
+// An explicit departure can precede completion of a returning member's join.
 func (b *Beacon) unregisterSelf(wait bool) error {
-	if !b.selfRegistered {
+	if !b.selfRegistered && (b.participant == nil || !b.participant.Registered) {
 		return nil
 	}
 

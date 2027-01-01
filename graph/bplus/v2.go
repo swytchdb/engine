@@ -82,7 +82,7 @@ func (t *Tree) descriptorV2(c *effects.Context, state *pb.ReducedEffect, tips []
 }
 
 func (o *operation) loadV2(n *node) error {
-	builder, err := o.graph.GetNodeCausal(n.address, o.ctx, pagev2.PageType)
+	builder, err := o.graph.GetNodeForPredicate(n.address, o.ctx, pagev2.PageType)
 	if err != nil {
 		return err
 	}
