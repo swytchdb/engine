@@ -62,9 +62,12 @@ func TestNackPriorityEvidenceAcrossKeys(t *testing.T) {
 	}
 	bt := log.putEffect(b)
 	early := e.buildEnrichedNack(logicalAddress("ab"), toPbRef(a.bindOffset), []Tip{bt})
+
 	t.Run("unavailable predecessor frontier", func(t *testing.T) {
 		Hooks.Reset()
+
 		defer restoreStorageHooks()
+
 		responder := newSnapshotEngine(nil)
 		defer closeTestEngine(t, responder)
 		// Flush releases publication holds before waking responders. Both
@@ -74,23 +77,31 @@ func TestNackPriorityEvidenceAcrossKeys(t *testing.T) {
 		responder.InstallStubInternal(bc)
 		prior := &pendingTxn{keys: []pendingTxnKey{{key: ab}, {key: bc}}, resolved: make(chan struct{})}
 		close(prior.resolved)
+
 		var requested []string
+
 		Hooks.GetFrontier.Add(1, func(engine *Engine, k string, local bool, _ []Tip) []Tip {
 			if engine != responder || !local {
 				t.Fatalf("unexpected lookup %q local=%v", k, local)
 			}
+
 			requested = append(requested, k)
+
 			return nil
 		})
+
 		nacks := responder.finishPriorityResponse(toPbRef(a.bindOffset), []*pb.NackNotify{early}, []*pendingTxn{prior})
 		if !slices.Equal(requested, []string{ab, bc}) || !slices.Contains(nacks, early) {
 			t.Fatalf("lookups %q, nacks %v", requested, nacks)
 		}
+
 		groups := groupNacks(nacks)
+
 		known, err := e.receiveFrontiers(advertisedFrontiers(groups))
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		if _, err := e.evaluateNacksWithVerdicts(a, groups, known); !errors.Is(err, ErrTxnAmbiguous) {
 			t.Fatalf("unresolved priority returned %v", err)
 		}
@@ -250,6 +261,7 @@ func (b *priorityTestBroadcaster) FetchAncestryForKey(key string, ref *pb.Effect
 		if id == b.node {
 			continue
 		}
+
 		if eff := Hooks.ApplyGetEffects(e, key, true, r(ref))[r(ref)]; eff != nil {
 			data, err := e.MarshalEffect(eff)
 			if err != nil {

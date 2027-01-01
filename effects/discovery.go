@@ -14,14 +14,18 @@ func (e *Engine) RefreshSubscription(key string, peers []pb.NodeID) error {
 	if err := e.Subscribe(key); err != nil {
 		return err
 	}
+
 	if len(peers) == 0 {
 		return nil
 	}
+
 	address := logicalAddress(key)
+
 	allowed := Hooks.ApplyFilterSubscribers(e, address, slices.Clone(peers))
 	if e.broadcaster == nil || len(allowed) == 0 {
 		return ErrBootstrapIncomplete
 	}
+
 	return e.probeAndFetchKey(address, e.nextOffset(), allowed)
 }
 
@@ -168,6 +172,7 @@ func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) err
 		if lookupErr != nil {
 			return lookupErr
 		}
+
 		for _, ref := range nack.GetTips() {
 			if tip := r(ref); !local.Contains(tip) {
 				missing = append(missing, tip)

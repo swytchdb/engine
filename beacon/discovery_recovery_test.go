@@ -33,7 +33,7 @@ func TestDiscoveryRecoversMissedPolicyWrite(t *testing.T) {
 		health.CheckLiveness()
 	}
 
-	emitSafetyTest(t, source, policy.ClusterSafetyKey, "", "unsafe", false)
+	emitSafetyTest(t, source, policy.ClusterSafetyKey, "", "unsafe")
 
 	value, _, _, err := reader.GetSnapshot(policy.ClusterSafetyKey)
 	if err != nil || value != nil {

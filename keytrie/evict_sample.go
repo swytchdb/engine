@@ -70,6 +70,7 @@ func (s *evictionSample[T]) consider(leaf *critNode[T]) {
 		s.candidates[s.coldEnd], s.candidates[s.liveEnd] = candidate, s.candidates[s.coldEnd]
 		s.coldEnd++
 	}
+
 	s.liveEnd++
 }
 

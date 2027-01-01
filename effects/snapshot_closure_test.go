@@ -89,7 +89,7 @@ func TestBindKeyClosure_CrossKeyCandidate(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			losers, _, choiceErr := e.losersOnKey(logicalAddress("winner"), anchors[logicalAddress("winner")], verdicts)
+			losers, choiceErr := e.losersOnKey(logicalAddress("winner"), anchors[logicalAddress("winner")], verdicts)
 			if choiceErr != nil {
 				t.Fatal(choiceErr)
 			}

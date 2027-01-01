@@ -121,7 +121,7 @@ func testMembershipSnapshotUpdatesTopology(t *testing.T, path string) {
 	}
 
 	// Membership and policy observers share the index-change hook.
-	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "unsafe", false)
+	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "unsafe")
 	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"ordinary": policy.UnsafeMode})
 }
 

@@ -144,6 +144,7 @@ func TestHistoricalBindAcrossCompactedGapStaysOffFrontier(t *testing.T) {
 			child.Key = []byte("b")
 			child.Hlc = sTs(42)
 			child.ForkChoiceHash = ComputeForkChoiceHash(pb.NodeID(child.GetNodeId()), child.GetHlc())
+
 			putCutEffects(t, e, map[Tip]*pb.Effect{cut: snapshot})
 			receiveCutEffects(t, e, map[Tip]*pb.Effect{arrival: child})
 			e.vertex(logicalAddress("a"), cut).MarkRoot()

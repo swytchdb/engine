@@ -14,14 +14,18 @@ func (c *Critbit[T]) EvictFrontierInternal(key string, data *T) *TipSet {
 	if n == nil || n.data.Load() != data || n.pinned || n.pins.Load() != 0 {
 		return nil
 	}
+
 	old := n.tips.Load()
 	if old.Len() == 0 {
 		return old
 	}
+
 	stub := NewStub()
 	if !n.tips.CompareAndSwap(old, stub) {
 		return nil
 	}
+
 	c.extraBytes.Add(tipSetBytes(stub) - tipSetBytes(old))
+
 	return old
 }

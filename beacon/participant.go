@@ -132,9 +132,12 @@ func (p *participant) join(e *effects.Engine, startup *events.Startup) error {
 			if len(effects.Hooks.ApplyGetFrontier(e, s.Key, true)) == 0 {
 				return fmt.Errorf("%w: member %d missing graph for %q", errIncompleteParticipant, p.ID, r.Key)
 			}
+
 			startup.Pending = append(startup.Pending, s)
+
 			continue
 		}
+
 		if !e.InstallSubscription(s) {
 			return fmt.Errorf("%w: member %d missing graph for %q", errIncompleteParticipant, p.ID, r.Key)
 		}
@@ -167,12 +170,14 @@ func (p *participant) checkpoint(e *effects.Engine) error {
 					}
 				}
 			}
+
 			e.Subscriptions()(yield)
 		}
 		for s := range subscriptions {
 			if !s.Retry && s.Announcement == nil && len(s.Peers) == 0 {
 				continue // the frontier inventory already establishes local interest
 			}
+
 			r := subscriptionRecord{Key: s.Key, Local: s.Local, Peers: s.Peers, Retry: s.Retry}
 			if s.Announcement != nil {
 				data, err := proto.Marshal(s.Announcement)

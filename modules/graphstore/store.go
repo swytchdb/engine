@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -296,11 +297,13 @@ func (s *Store) pendingRecords(key string) map[ID][]byte {
 	}
 
 	var data map[ID][]byte
+
 	for _, batch := range [2][]request{w.writing, w.queue} {
 		for _, req := range batch {
 			if data == nil && len(req.records) != 0 {
 				data = make(map[ID][]byte, len(req.records))
 			}
+
 			for _, r := range req.records {
 				data[r.ID] = r.Data
 			}
@@ -447,10 +450,10 @@ func (s *Store) Frontier(key string) ([]ID, error) {
 	l.Lock()
 	if w := l.work[key]; w != nil {
 		for _, batch := range [2][]request{w.queue, w.writing} {
-			for i := len(batch) - 1; i >= 0; i-- {
-				r := batch[i]
+			for _, r := range slices.Backward(batch) {
 				if r.kind == 'd' || r.kind == 'p' || r.published {
 					l.Unlock()
+
 					return r.tips, nil
 				}
 			}
@@ -476,7 +479,9 @@ func (s *Store) Inventory(ctx context.Context, visit func(string, []ID) error) e
 
 func (s *Store) inventory(ctx context.Context, bootstrap bool, visit func(string, []ID) error) error {
 	query := "SELECT key,frontier FROM graphs"
+
 	var args []any
+
 	if bootstrap {
 		// Skip application key ranges. Internal addresses have a length-prefixed
 		// owner, so the visitor still checks their logical key.

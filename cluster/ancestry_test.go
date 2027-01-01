@@ -16,12 +16,9 @@ import (
 
 // Exercise the wire protocol directly, including requests from older peers.
 func ancestryOverConn(ctx context.Context, conn *quic.Conn, key string, root effects.Tip,
-	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error, acquired ...effects.Tip,
+	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error,
 ) error {
 	req := &pb.AncestryRequest{Key: []byte(key), Root: &pb.EffectRef{NodeId: root[0], Offset: root[1]}}
-	for _, tip := range acquired[:min(maxAcquiredTips, len(acquired))] {
-		req.Acquired = append(req.Acquired, &pb.EffectRef{NodeId: tip[0], Offset: tip[1]})
-	}
 
 	_, err := exchangeAncestry(ctx, conn, req, have, receive)
 
@@ -45,7 +42,11 @@ func ancestryTestEngine(t *testing.T) *effects.Engine {
 
 	e := effects.NewEngine(effects.EngineConfig{})
 
-	t.Cleanup(func() { _ = e.Close() })
+	t.Cleanup(func() {
+		if err := e.Close(); err != nil {
+			t.Errorf("close engine: %v", err)
+		}
+	})
 
 	return e
 }

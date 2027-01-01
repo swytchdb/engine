@@ -161,8 +161,8 @@ func TestMVCCReconstructsCompactedHistoricalFrontiers(t *testing.T) {
 			t.Cleanup(func() { _ = e.Close() })
 
 			s := &transactionSnapshot{engine: e, at: stn.Sample{Domain: 1, Tick: 500}, expiryAt: time.Now(), clocks: e.clockEvidence()}
-			for _, key := range []string{"a", "b"} {
 
+			for _, key := range []string{"a", "b"} {
 				makeSnapshot := func(stamp int64, value string, deps ...Tip) Tip {
 					return log.putEffect(&pb.Effect{
 						Key: []byte(key), NodeId: 1, Hlc: sTs(stamp), Deps: toPbRefs(deps),

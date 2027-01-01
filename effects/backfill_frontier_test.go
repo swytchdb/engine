@@ -47,9 +47,7 @@ func (e *Engine) handleBackfill(notify *pb.OffsetNotify) error {
 		return err
 	}
 
-	op.publishBatch(ingestedFrontiers{string(eff.GetIKey()): {tip: {}}}, nil)
-
-	return nil
+	return op.publishBatch(ingestedFrontiers{string(eff.GetIKey()): {tip: {}}}, nil)
 }
 
 func TestBackfillFrontierMissingLink(t *testing.T) {
@@ -187,14 +185,17 @@ func TestBackfillFrontierBindKeys(t *testing.T) {
 // Inspect the published tips without warming a cold projection.
 func publishedTips(t testing.TB, e *Engine, key string) *keytrie.TipSet {
 	t.Helper()
+
 	current := e.index.Contains(key)
 	if !current.IsStub() {
 		return current
 	}
+
 	tips := Hooks.ApplyGetFrontier(e, logicalAddress(key), true)
 	if len(tips) == 0 {
 		t.Fatalf("no frontier for cold key %q", key)
 	}
+
 	return keytrie.NewTipSet(tips...)
 }
 

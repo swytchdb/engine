@@ -609,6 +609,7 @@ func (c *Context) ObserveInternal(key string) ([]Tip, error) {
 		// The cold lookup already copied the provider's tips into a private set.
 		return frontier.Tips(), nil
 	}
+
 	return slices.Clone(frontier.Tips()), err
 }
 
@@ -816,8 +817,10 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 	// The publication hold spans dependency selection through Flush, even
 	// when the caller supplied a historical observation.
 	var live *keytrie.TipSet
+
 	if !exists {
 		var err error
+
 		live, err = c.engine.frontier(key, false)
 		if err != nil {
 			return err
@@ -894,6 +897,7 @@ func (c *Context) emit(eff *pb.Effect, watched bool, snapshotTips ...[]Tip) erro
 			var subscriptions []Tip
 
 			frontier := c.engine.index.ContainsInternal(key).Tips()
+
 			records := Hooks.ApplyGetEffects(c.engine, key, true, frontier...)
 			for _, tip := range frontier {
 				if records[tip].GetSubscription() != nil {

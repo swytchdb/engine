@@ -15,7 +15,9 @@ func TestClosureParentLinksBoundIncrementalDiscovery(t *testing.T) {
 
 			before, _, _ := e.DAGStats()
 			total := 0
+
 			preSubscribe(e, "k")
+
 			arrivals := make(Effects)
 			supplyRecords(t, e, arrivals)
 

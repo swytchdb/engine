@@ -10,7 +10,9 @@ import (
 
 func TestSubscriberHooks(t *testing.T) {
 	var h EngineHooks
+
 	key := logicalAddress("k")
+
 	h.FilterSubscribers.Add(1, func(_ *Engine, _ string, peers []pb.NodeID) []pb.NodeID {
 		return peers[1:]
 	})
@@ -18,15 +20,20 @@ func TestSubscriberHooks(t *testing.T) {
 		if e != nil || k != key || len(peers) != 1 || peers[0] != 2 {
 			t.Fatalf("unexpected filter input %q %v", k, peers)
 		}
+
 		h.RunRecruit(e, k, 3)
+
 		return peers
 	})
+
 	var recruited pb.NodeID
+
 	h.Recruit.Add(1, func(e *Engine, k string, id pb.NodeID) {
 		if e == nil && k == key {
 			recruited = id
 		}
 	})
+
 	got := h.ApplyFilterSubscribers(nil, key, []pb.NodeID{1, 2})
 	if len(got) != 1 || got[0] != 2 || recruited != 3 {
 		t.Fatalf("subscribers %v, recruited %v", got, recruited)

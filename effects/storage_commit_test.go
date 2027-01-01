@@ -56,7 +56,7 @@ func TestFrontierObserverCanReadNewDAGWithoutStorage(t *testing.T) {
 	})
 
 	e := NewEngine(EngineConfig{})
-	defer e.Close()
+	defer closeTestEngine(t, e)
 
 	first, second := Tip{7, 1}, Tip{7, 2}
 	for _, id := range []Tip{first, second} {
@@ -213,28 +213,41 @@ func TestFrontierWithoutStorageAfterOverlappingPublication(t *testing.T) {
 
 func TestOverlappingPublicationAndColdEviction(t *testing.T) {
 	Hooks.Reset()
+
 	defer restoreStorageHooks()
+
 	e := NewEngine(EngineConfig{DataDir: t.TempDir()})
 	defer closeTestEngine(t, e)
+
 	key := logicalAddress("k")
+
 	preSubscribe(e, "k")
 	Hooks.ShouldUnsubscribe.Add(1, func(*Engine, string, bool) bool { return false })
-	var received []Tip
-	var latest Tip
+
+	var (
+		received []Tip
+		latest   Tip
+	)
+
 	first := true
+
 	Hooks.PublishFrontier.Add(1, func(_ *Engine, k string, _ bool, _ ...Tip) {
 		if !first {
 			return
 		}
+
 		first = false
 		// B reaches the provider before A. Try to make the leaf cold
 		// after B has finished and before A's callback can continue.
 		durableSet(t, e, "k", "B")
+
 		current := e.index.ContainsInternal(k)
 		if current.Len() != 1 {
 			t.Fatalf("expected B's frontier, got %v", current)
 		}
+
 		latest = current.Tips()[0]
+
 		if _, released := e.evictResidentData(k, e.index.DataInternal(k)); released || e.index.ContainsInternal(k).IsStub() {
 			t.Fatal("eviction overtook A's announcement")
 		}
@@ -246,17 +259,22 @@ func TestOverlappingPublicationAndColdEviction(t *testing.T) {
 		return received[len(received)-1:]
 	})
 	durableSet(t, e, "k", "A")
+
 	if len(received) != 3 || received[0] != latest || received[1] == latest || received[2] != latest {
 		t.Fatalf("expected B, A, B announcements, got %v", received)
 	}
+
 	if !e.evictionTest.immediate() {
 		e.evictResidentData(key, e.index.DataInternal(key))
 	}
+
 	if !e.index.ContainsInternal(key).IsStub() {
 		t.Fatal("could not evict after both publications finished")
 	}
+
 	c := e.NewContext()
 	defer c.Abort()
+
 	if got, err := c.Observe("k"); err != nil || !slices.Equal(got, []Tip{latest}) {
 		t.Fatalf("recovered %v, want B %v: %v", got, latest, err)
 	}

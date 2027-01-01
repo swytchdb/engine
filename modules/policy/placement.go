@@ -23,29 +23,36 @@ func (s *runtimeState) publish(snapshot *pb.ReducedEffect) error {
 		if err != nil {
 			return err
 		}
+
 		rules := cfg.Current()
 		if cfg.State() == pc.Active {
 			rules = cfg.Proposed()
 		}
+
 		err = s.moved.Visit(func(key string) error {
 			if keytrie.IsSystemAddress(key) {
 				return nil
 			}
+
 			p, err := rules.ResolvePolicy(key)
 			if err != nil {
 				return err
 			}
+
 			if !placement.Eligibility(p, s.moved.Location)(s.location) {
 				return fmt.Errorf("%w: retained key %q cannot move from %v to %v", ErrIneligible, key, s.moved.Location, s.location)
 			}
+
 			return nil
 		})
 		if err != nil {
 			return err
 		}
 	}
+
 	s.moved = nil
 	s.deployment.Store(snapshot)
+
 	return nil
 }
 
@@ -53,6 +60,7 @@ func location(view *topology, id pb.NodeID) placement.Path {
 	if view == nil {
 		return nil
 	}
+
 	return (*view)[id].Location
 }
 
@@ -66,6 +74,7 @@ func establishedSubscribers(e *effects.Engine, key string, supplied []pb.NodeID)
 	if e == nil {
 		return supplied
 	}
+
 	return e.PeerSubscribersInternal(key)
 }
 
@@ -77,10 +86,12 @@ func (s *runtimeState) resolve(key string, subscribers []pb.NodeID, view *topolo
 	if snap == nil {
 		return nil, nil
 	}
+
 	cfg, err := pc.ConfigurationFromSnap(snap)
 	if err != nil {
 		return nil, err
 	}
+
 	switch cfg.State() {
 	case pc.Active:
 		return cfg.Proposed().ResolvePolicy(key)
@@ -89,12 +100,14 @@ func (s *runtimeState) resolve(key string, subscribers []pb.NodeID, view *topolo
 		if err != nil {
 			return nil, err
 		}
+
 		eligible := placement.Eligibility(current, s.location)
 		if len(subscribers) > 0 && (!restricted(current) || eligible(s.location) && slices.ContainsFunc(subscribers, func(id pb.NodeID) bool {
 			return eligible(location(view, id))
 		})) {
 			return current, nil
 		}
+
 		return cfg.Proposed().ResolvePolicy(key)
 	default:
 		return cfg.Current().ResolvePolicy(key)
@@ -105,23 +118,28 @@ func filterSubscribers(e *effects.Engine, key string, peers []pb.NodeID) []pb.No
 	if keytrie.IsSystemAddress(key) {
 		return peers
 	}
+
 	s := runtimeFor(e)
 	if s == nil {
 		return peers
 	}
+
 	if !s.ready.Load() {
 		return nil
 	}
+
 	if s.deployment.Load() == nil {
 		return peers
 	}
 
 	holders := establishedSubscribers(e, key, peers)
 	view := s.topology.Load()
+
 	p, err := s.resolve(key, holders, view)
 	if err != nil {
 		return nil
 	}
+
 	if p == nil {
 		return peers
 	}
@@ -131,6 +149,7 @@ func filterSubscribers(e *effects.Engine, key string, peers []pb.NodeID) []pb.No
 		if !eligible(s.location) {
 			return nil
 		}
+
 		peers = slices.DeleteFunc(peers, func(id pb.NodeID) bool { return !eligible(location(view, id)) })
 	}
 
@@ -139,11 +158,14 @@ func filterSubscribers(e *effects.Engine, key string, peers []pb.NodeID) []pb.No
 		for id, peer := range *view {
 			members[uint64(id)] = placement.Member{Location: peer.Location, Available: peer.Connected, Holder: slices.Contains(holders, id)}
 		}
+
 		members[uint64(s.id)] = placement.Member{Location: s.location, Available: true, Holder: true}
+
 		report := placement.EvaluatePlacement(p, s.location, members)
 		for _, id := range report.Candidates {
 			effects.Hooks.RunRecruit(e, key, pb.NodeID(id))
 		}
 	}
+
 	return peers
 }

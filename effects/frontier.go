@@ -84,6 +84,7 @@ func (e *Engine) installBindFrontiers(frontiers ingestedFrontiers, staged vertic
 
 func (op *closureOperation) publishBatch(frontiers ingestedFrontiers, verdicts verdictMap) error {
 	op.verdicts = verdicts
+
 	return op.publishBatchChecked(frontiers, false)
 }
 
@@ -122,6 +123,7 @@ func (op *closureOperation) publishBatchChecked(frontiers ingestedFrontiers, fai
 			if err != nil {
 				return err
 			}
+
 			tips := slices.Concat(current.Tips(), arrivalsByKey[i])
 			if _, _, err := op.run(key, tips, false, true); failOnError && err != nil {
 				return err
@@ -493,8 +495,10 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 			if err != nil {
 				return nil, false, err
 			}
+
 			current = resolved
 		}
+
 		if op.batchEvidence != nil {
 			op.batchEvidence.recordIndex(key, current)
 		}
@@ -537,6 +541,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 				if err != nil {
 					return nil, false, err
 				}
+
 				if op.batchEvidence != nil {
 					op.batchEvidence.recordIndex(other, indexed)
 				}
@@ -635,6 +640,7 @@ func (op *closureOperation) run(key string, supplied []Tip, publish, failOnError
 		if complete {
 			op.noteProgress(key, live, failOnError)
 		}
+
 		e.endPublication(key, leaf)
 
 		if changed {

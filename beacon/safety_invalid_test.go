@@ -27,15 +27,15 @@ func TestRuntimeRestartsWithInvalidSafetyConfiguration(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "unsafe", false)
-			emitSafetyTest(t, e, policy.KeySafetyKey, "sessions::*", "unsafe", false)
+			emitSafetyTest(t, e, policy.ClusterSafetyKey, "", "unsafe")
+			emitSafetyTest(t, e, policy.KeySafetyKey, "sessions::*", "unsafe")
 
 			field := ""
 			if key == policy.KeySafetyKey {
 				field = "sessions::*"
 			}
 
-			emitSafetyTest(t, e, key, field, "typo", false)
+			emitSafetyTest(t, e, key, field, "typo")
 
 			if err := first.Stop(); err != nil {
 				t.Fatal(err)
@@ -59,7 +59,7 @@ func TestRuntimeRestartsWithInvalidSafetyConfiguration(t *testing.T) {
 			}
 
 			// A correction to the restored key must resume normal policy updates.
-			emitSafetyTest(t, rt.Engine, key, field, "unsafe", false)
+			emitSafetyTest(t, rt.Engine, key, field, "unsafe")
 			waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.UnsafeMode})
 		})
 	}
@@ -73,8 +73,8 @@ func TestRuntimeJoinsWithInvalidSafetyConfiguration(t *testing.T) {
 				defer cancel()
 
 				first, address := startInvalidSafetyRuntimeTest(t, ctx, "", false)
-				emitSafetyTest(t, first.Engine, policy.ClusterSafetyKey, "", "unsafe", false)
-				emitSafetyTest(t, first.Engine, policy.KeySafetyKey, "sessions::*", "unsafe", false)
+				emitSafetyTest(t, first.Engine, policy.ClusterSafetyKey, "", "unsafe")
+				emitSafetyTest(t, first.Engine, policy.KeySafetyKey, "sessions::*", "unsafe")
 				waitSafetyTest(t, first.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.UnsafeMode})
 
 				field := ""
@@ -82,7 +82,7 @@ func TestRuntimeJoinsWithInvalidSafetyConfiguration(t *testing.T) {
 					field = "sessions::*"
 				}
 
-				emitSafetyTest(t, first.Engine, key, field, "typo", false)
+				emitSafetyTest(t, first.Engine, key, field, "typo")
 				second, _ := startInvalidSafetyRuntimeTest(t, ctx, address, async)
 				joined := make(chan struct{})
 
@@ -103,7 +103,7 @@ func TestRuntimeJoinsWithInvalidSafetyConfiguration(t *testing.T) {
 
 				// Defaults alone cannot prove that an async join kept its watcher.
 				// Repair on the peer and require both subscriptions to apply it.
-				emitSafetyTest(t, first.Engine, key, field, "unsafe", false)
+				emitSafetyTest(t, first.Engine, key, field, "unsafe")
 
 				for _, rt := range []*Runtime{first, second} {
 					waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.UnsafeMode})

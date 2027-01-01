@@ -16,8 +16,10 @@ import (
 )
 
 // An example module. Its only source of participants is Beacon's actions.
-var observedTopology sync.Map
-var observedStartup sync.Map
+var (
+	observedTopology sync.Map
+	observedStartup  sync.Map
+)
 
 func init() {
 	Hooks.ProvideFullTopology.Add(50, func(e *effects.Engine, all []Participant) {
@@ -28,12 +30,14 @@ func init() {
 		if !ok {
 			return
 		}
+
 		view := slices.Clone(old.([]Participant))
 		for i, q := range view {
 			if q.NodeID == p.NodeID {
 				view[i] = p
 			}
 		}
+
 		observedTopology.Store(e, view)
 	})
 	record := func(e *effects.Engine, args ...string) {
@@ -54,10 +58,12 @@ func init() {
 		if !strings.HasPrefix(key, keytrie.LogicalAddress("isolated-")) {
 			return ids
 		}
+
 		view, ok := observedTopology.Load(e)
 		if !ok {
 			return ids
 		}
+
 		return slices.DeleteFunc(ids, func(id pb.NodeID) bool {
 			return slices.ContainsFunc(view.([]Participant), func(p Participant) bool { return p.NodeID == id })
 		})
@@ -66,6 +72,7 @@ func init() {
 
 func awaitRouting(t *testing.T, ctx context.Context, condition func() bool) {
 	t.Helper()
+
 	for !condition() {
 		select {
 		case <-ctx.Done():
@@ -77,15 +84,18 @@ func awaitRouting(t *testing.T, ctx context.Context, condition func() bool) {
 
 func readRoutingValue(t *testing.T, e *effects.Engine, key string) string {
 	t.Helper()
+
 	s, _, err := e.NewReadOnlyContext().GetSnapshot(key)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	return string(s.GetScalar().GetRaw())
 }
 
 func checkStartup(t *testing.T, e *effects.Engine) {
 	t.Helper()
+
 	want := []string{
 		events.ClusterSafety, "__swytch::dc",
 		events.KeySafety, "__swytch::kc",
@@ -105,30 +115,37 @@ func TestStandaloneBootstrapHooks(t *testing.T) {
 func TestThreeNodeTopologyIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	t.Cleanup(cancel)
-	var nodes []*effects.Engine
+
+	nodes := make([]*effects.Engine, 0, 3)
 	seed := ""
+
 	for i := range 3 {
 		cfg := durableRuntimeConfig(t)
 		cfg.DataDir = ""
+
 		cfg.Location = []string{"earth", fmt.Sprint(i)}
 		if seed == "" {
 			seed = cfg.AdvertiseAddr
 		}
+
 		cfg.JoinAddr = seed
 		rt := startDurableRuntime(t, ctx, cfg)
 		checkStartup(t, rt.Engine)
 		nodes = append(nodes, rt.Engine)
 	}
+
 	for _, e := range nodes {
 		awaitRouting(t, ctx, func() bool {
 			v, ok := observedTopology.Load(e)
 			if !ok {
 				return false
 			}
+
 			view := v.([]Participant)
 			if len(view) != len(nodes) {
 				return false
 			}
+
 			for _, other := range nodes {
 				if !slices.ContainsFunc(view, func(p Participant) bool {
 					return p.NodeID == other.NodeID() && slices.Equal(p.Location, other.Location()) && p.Connected
@@ -136,30 +153,40 @@ func TestThreeNodeTopologyIsolation(t *testing.T) {
 					return false
 				}
 			}
+
 			return true
 		})
+
 		if err := e.Subscribe("control"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	emitSafetyTest(t, nodes[0], "control", "", "shared", false)
+
+	emitSafetyTest(t, nodes[0], "control", "", "shared")
+
 	for _, e := range nodes {
 		awaitRouting(t, ctx, func() bool { return readRoutingValue(t, e, "control") == "shared" })
 	}
+
 	for i, e := range nodes {
 		if err := e.Subscribe("isolated-common"); err != nil {
 			t.Fatal(err)
 		}
-		emitSafetyTest(t, e, "isolated-common", "", fmt.Sprint(i), false)
+
+		emitSafetyTest(t, e, "isolated-common", "", fmt.Sprint(i))
 	}
-	emitSafetyTest(t, nodes[0], "isolated-unique", "", "private", false)
+
+	emitSafetyTest(t, nodes[0], "isolated-unique", "", "private")
+
 	for i, e := range nodes {
 		if got := readRoutingValue(t, e, "isolated-common"); got != fmt.Sprint(i) {
 			t.Fatalf("node %d reads %q", i, got)
 		}
+
 		if peers := e.PeerSubscribers("isolated-common"); len(peers) > 0 {
 			t.Fatalf("node %d enrolled %v", i, peers)
 		}
+
 		if i != 0 && readRoutingValue(t, e, "isolated-unique") != "" {
 			t.Fatal("acquired filtered history")
 		}

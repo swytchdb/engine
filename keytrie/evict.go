@@ -273,10 +273,12 @@ func (c *Critbit[T]) EvictBatchInternal(want int, release func(key string, data 
 		if !ok {
 			return false
 		}
+
 		victims = append(victims, victim)
 
 		if protected {
 			c.unlinkLeaf(leaf)
+
 			return true
 		}
 
@@ -297,9 +299,11 @@ func (c *Critbit[T]) EvictBatchInternal(want int, release func(key string, data 
 	}
 
 	n := 0
+
 	for _, cd := range cold {
 		if evict(cd.leaf, false) {
 			c.advanceDecay()
+
 			n++
 			if n == want {
 				break
@@ -311,6 +315,7 @@ func (c *Critbit[T]) EvictBatchInternal(want int, release func(key string, data 
 	if n == 0 && len(ghosts) > 0 && c.mutationMu.TryLock() {
 		if c.reclaimOldestGhost(&sample) {
 			n++
+
 			c.advanceDecay()
 		}
 		c.mutationMu.Unlock()
@@ -321,11 +326,14 @@ func (c *Critbit[T]) EvictBatchInternal(want int, release func(key string, data 
 	} else {
 		protected := candidates[sample.coldEnd:sample.liveEnd]
 		slices.SortFunc(protected, oldestCandidateFirst[T])
+
 		for _, cd := range protected {
 			if evict(cd.leaf, true) {
 				n++
+
 				c.evictedProt.Add(1)
 				c.advanceDecay()
+
 				break
 			}
 		}

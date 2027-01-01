@@ -192,11 +192,13 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 
 	joinCtx, abort := context.WithCancelCause(ctx)
 	cancel := func() { abort(nil) }
+
 	defer func() {
 		if err != nil {
 			cancel()
 		}
 	}()
+
 	startup := &events.Startup{Context: joinCtx, Abort: abort}
 	engineCfg.Modules = append(engineCfg.Modules, startup)
 	engine, err := effects.OpenEngine(ctx, engineCfg)
@@ -248,6 +250,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 			f(engine, []Participant{{NodeID: engine.NodeID(), Location: engine.Location(), Connected: true}})
 		})
 		completeBootstrap(engine)
+
 		if err := context.Cause(joinCtx); err != nil {
 			return nil, err
 		}
@@ -334,7 +337,9 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		if err := b.Start(joinCtx); err != nil {
 			return fmt.Errorf("failed to start beacon: %w", err)
 		}
+
 		log.Info("cluster runtime ready", "node_id", engine.NodeID(), "cluster_port", cfg.ClusterPort, "advertise", advertise, "join", cfg.JoinAddr)
+
 		return nil
 	}
 	if cfg.AsyncJoin {

@@ -9,11 +9,19 @@ import (
 	"github.com/swytchdb/engine/modules/cloxcache"
 )
 
+func closeTestEngine(t *testing.T, e *effects.Engine) {
+	t.Helper()
+
+	if err := e.Close(); err != nil {
+		t.Errorf("close engine: %v", err)
+	}
+}
+
 func TestStorageHooks(t *testing.T) {
 	a := effects.NewEngine(effects.EngineConfig{})
 
 	b := effects.NewEngine(effects.EngineConfig{})
-	defer b.Close()
+	defer closeTestEngine(t, b)
 
 	key := keytrie.LogicalAddress("x")
 	other := keytrie.LogicalAddress("y")
@@ -62,7 +70,7 @@ func TestUnregistered(t *testing.T) {
 	}()
 
 	e := effects.NewEngine(effects.EngineConfig{})
-	defer e.Close()
+	defer closeTestEngine(t, e)
 
 	tip := effects.Tip{1, 7}
 	key := keytrie.LogicalAddress("x")

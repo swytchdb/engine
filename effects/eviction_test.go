@@ -170,6 +170,7 @@ func TestHistory_SubscriptionLifecycleEvictAll(t *testing.T) {
 		t.Fatalf("pool not empty after evicting all subscribed keys: %d vertices / %d bytes",
 			cnt, e.vertexBytes.Load())
 	}
+
 	if sz := e.index.SizeInternal(); sz != 0 {
 		t.Fatalf("%d subscriptions remained after eviction", sz)
 	}

@@ -16,8 +16,10 @@ type EffectFilter func(engine *Engine, key string, isLocalOnly bool, current Eff
 
 // A frontier is a complete set of published tips for one canonical key.
 // A provider with no answer passes the preceding result through unchanged.
-type FrontierFilter func(engine *Engine, key string, isLocalOnly bool, current []Tip) []Tip
-type FrontierAction func(engine *Engine, key string, deleted bool, tips ...Tip)
+type (
+	FrontierFilter func(engine *Engine, key string, isLocalOnly bool, current []Tip) []Tip
+	FrontierAction func(engine *Engine, key string, deleted bool, tips ...Tip)
+)
 
 type EffectRecord struct {
 	Tip    Tip

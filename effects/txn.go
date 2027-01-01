@@ -150,10 +150,13 @@ func (w *observationCheck) changed() bool {
 	w.abort = nil
 
 	e, key, txnID := w.engine, w.key, w.txnID
+
 	var err error
+
 	w.frontier, err = e.frontier(key, w.newTip != (Tip{}))
 	if err != nil {
 		w.abort = &TxnAbortError{Reason: "ancestry_unavailable"}
+
 		return true
 	}
 

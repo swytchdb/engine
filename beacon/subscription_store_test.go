@@ -124,25 +124,30 @@ func TestSubscriptionPendingRestart(t *testing.T) {
 
 func TestSubscriptionInventoryComesFromPublishedLeaves(t *testing.T) {
 	dir := t.TempDir()
+
 	r := participantRuntime(t, dir)
 	if err := r.Engine.Subscribe("cold"); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := r.Stop(); err != nil {
 		t.Fatal(err)
 	}
+
 	key := keytrie.LogicalAddress("cold")
 	for _, s := range participantOnDisk(t, dir).Keys {
 		if s.Key == key {
 			t.Fatal("checkpoint duplicated a plain local subscription")
 		}
 	}
+
 	recovered := participantRuntime(t, dir)
 	for s := range recovered.Engine.Subscriptions() {
 		if s.Key == key && s.Local && s.Announcement == nil && len(s.Peers) == 0 {
 			return
 		}
 	}
+
 	t.Fatal("missing local interest after restart")
 }
 

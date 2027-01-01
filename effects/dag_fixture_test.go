@@ -67,7 +67,7 @@ func (e *Engine) dropFixtureDAG(key string, ls *leafState) {
 			e.index.DiscardDataInternal(key, ls)
 		}
 
-		e.releaseLeafState(key, ls)
+		e.releaseLeafState(ls)
 	}
 }
 
@@ -98,11 +98,15 @@ func (e *Engine) residentEffect(t Tip) (*pb.Effect, bool) {
 	return v.Effect(), v != nil
 }
 
-func (e *Engine) installIngestedFrontiers(f ingestedFrontiers, verdicts verdictMap) {
+func (e *Engine) installIngestedFrontiers(t testing.TB, f ingestedFrontiers) {
+	t.Helper()
+
 	op := newClosureOperation(e)
 	defer op.release()
 
-	op.publishBatch(f, verdicts)
+	if err := op.publishBatch(f, nil); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func supplyRecords(t testing.TB, e *Engine, records Effects) {

@@ -242,11 +242,13 @@ func (e *Engine) evictResidentData(key string, ls *leafState) (keep, released bo
 	if ls.dag.writers.Load() != 0 {
 		return true, false
 	}
+
 	if !e.releaseResidencyLocked(key, ls) {
 		return true, false
 	}
 
 	e.coldEvictions.Add(1)
+
 	return true, true
 }
 
@@ -272,6 +274,7 @@ func (e *Engine) releaseResidencyLocked(key string, ls *leafState) bool {
 	e.unchargeDAGLocked(d)
 	d.dagMembers = dagMembers{}
 	d.bytes, d.capacity, d.snapshots = 0, 0, 0
+
 	e.evictionEpoch.Add(1)
 
 	return true

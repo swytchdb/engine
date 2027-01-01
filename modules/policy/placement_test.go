@@ -17,12 +17,14 @@ import (
 // hooks. No engine, Beacon or transport is running.
 func mockPlacement(t *testing.T, modules ...any) {
 	t.Helper()
+
 	cfg := effects.EngineConfig{NodeID: 1, Location: []string{"eu", "a"}, Modules: modules}
 	effects.Hooks.ModInit.Apply(cfg, func(init func(*effects.Engine, effects.EngineConfig) (effects.EngineConfig, error), cfg effects.EngineConfig) effects.EngineConfig {
 		next, err := init(nil, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		return next
 	})
 	t.Cleanup(func() { effects.Hooks.Drain.Run(func(f func(*effects.Engine)) { f(nil) }) })
@@ -46,11 +48,14 @@ func TestPlacementRoutingAndRecruitment(t *testing.T) {
 	key := keytrie.LogicalAddress("regional/k")
 	c.Current().Prefixes().Assign(keytrie.LogicalAddress("regional/")).SetRelative(true).SetRelativeLevel(0).SetD(1).SetLevel(1)
 	mockPlacement(t, Config{Placement: c})
+
 	var requests []pb.NodeID
+
 	effects.Hooks.Recruit.Add(10, func(e *effects.Engine, k string, id pb.NodeID) {
 		if e != nil || k != key {
 			t.Fatalf("unexpected recruitment: %v %q", e, k)
 		}
+
 		requests = append(requests, id)
 	})
 	t.Cleanup(effects.Hooks.Recruit.Reset)
@@ -59,15 +64,20 @@ func TestPlacementRoutingAndRecruitment(t *testing.T) {
 	if !slices.Equal(got, []pb.NodeID{2, 5}) || !slices.Equal(requests, []pb.NodeID{3}) {
 		t.Fatalf("filtered %v, recruited %v", got, requests)
 	}
+
 	requests = nil
+
 	events.Hooks.UpsertTopology.Run(func(f func(*effects.Engine, events.Participant)) {
 		f(nil, events.Participant{NodeID: 5, Location: []string{"eu", "e"}, Connected: true})
 	})
+
 	got = effects.Hooks.ApplyFilterSubscribers(nil, key, []pb.NodeID{2, 4, 5})
 	if len(requests) != 0 || !slices.Equal(got, []pb.NodeID{2, 5}) {
 		t.Fatalf("satisfied target: filtered %v, recruited %v", got, requests)
 	}
+
 	events.Hooks.ProvideFullTopology.Run(func(f func(*effects.Engine, []events.Participant)) { f(nil, nil) })
+
 	if len(effects.Hooks.ApplyFilterSubscribers(nil, key, []pb.NodeID{2, 5})) != 0 {
 		t.Fatal("retained departed members")
 	}
@@ -88,10 +98,13 @@ func TestDeploymentUsesEligibleSubscribers(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := pc.NewConfiguration().SetState(tt.state)
 			c.Current().Fallback().SetRelative(true)
+
 			key := keytrie.LogicalAddress("k")
+
 			c.Proposed().Fallback().SetRelative(true)
 			c.Proposed().Exact().Assign(key).SetRelative(false)
 			mockPlacement(t, Config{Placement: c})
+
 			got := effects.Hooks.ApplyFilterSubscribers(nil, key, tt.peers)
 			if !slices.Equal(got, tt.want) {
 				t.Fatalf("peers %v, want %v", got, tt.want)
@@ -122,23 +135,30 @@ func TestEnrollmentAndRoutingUseSameDeployment(t *testing.T) {
 				{"empty", nil, tt.fresh},
 			}
 			cfg := effects.EngineConfig{DataDir: t.TempDir(), NodeID: 1, Location: []string{"eu", "a"}}
+
 			seed := effects.NewEngine(cfg)
 			for _, k := range keys {
 				if err := seed.Subscribe(k.name); err != nil {
 					t.Fatal(err)
 				}
 			}
+
 			closeTestEngine(t, seed)
 
 			c := pc.NewConfiguration().SetState(tt.state)
 			c.Current().Fallback().SetRelative(true).SetRelativeLevel(0)
+
 			if err := c.Proposed().Fallback().Deny().SetPath("Europe", placement.Path{"eu"}); err != nil {
 				t.Fatal(err)
 			}
+
 			cfg.Modules = []any{Config{Placement: c}}
+
 			e := effects.NewEngine(cfg)
 			defer closeTestEngine(t, e)
+
 			provideTestTopology(e)
+
 			for _, k := range keys {
 				t.Run(k.name, func(t *testing.T) {
 					// A restored key can have peer subscribers while local enrollment is outstanding.
@@ -146,11 +166,14 @@ func TestEnrollmentAndRoutingUseSameDeployment(t *testing.T) {
 					if !e.InstallSubscription(effects.Subscription{Key: key, Local: true, Peers: k.peers, Retry: true}) {
 						t.Fatal("missing restored key")
 					}
+
 					routed := effects.Hooks.ApplyFilterSubscribers(e, key, []pb.NodeID{2})
+
 					err := e.SubscribeInternal(key)
 					if err != nil && !errors.Is(err, ErrIneligible) {
 						t.Fatal(err)
 					}
+
 					if (len(routed) > 0) != k.allow || (err == nil) != k.allow {
 						t.Fatalf("routed %v, enrollment %v, want both allowed=%v", routed, err, k.allow)
 					}
@@ -162,10 +185,12 @@ func TestEnrollmentAndRoutingUseSameDeployment(t *testing.T) {
 
 func TestStartupWithoutGraphstore(t *testing.T) {
 	mockPlacement(t, &events.Startup{Context: t.Context()})
+
 	key := keytrie.LogicalAddress("app")
 	if len(effects.Hooks.ApplyFilterSubscribers(nil, key, []pb.NodeID{2})) != 0 || effects.Hooks.ApplyCanTrustNegativeLookup(nil, key) {
 		t.Fatal("application enabled before policy")
 	}
+
 	for _, key := range []string{keytrie.LogicalAddress(PlacementKey), keytrie.InternalKey("__swytch::conflicts::1", "item")} {
 		if len(effects.Hooks.ApplyFilterSubscribers(nil, key, []pb.NodeID{4})) != 1 {
 			t.Fatal("blocked system key")

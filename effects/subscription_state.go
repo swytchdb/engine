@@ -30,11 +30,13 @@ func (e *Engine) subscription(key string) (*subscriptionState, bool) {
 		if e.index.ContainsInternal(key) == nil {
 			return nil, false
 		}
+
 		ls, _ = e.index.LoadOrStoreDataInternal(key, &leafState{})
 		if ls == nil {
 			return nil, false
 		}
 	}
+
 	return &ls.subscriptionState, true
 }
 
@@ -49,6 +51,7 @@ func (e *Engine) Subscriptions() iter.Seq[Subscription] {
 				r.Retry = ls.retry || ls.pending.Load() && ls.announcement == nil
 				ls.bootstrapMu.Unlock()
 			}
+
 			return yield(r)
 		})
 	}
@@ -69,6 +72,7 @@ func (e *Engine) InstallSubscription(r Subscription) bool {
 		if !ok {
 			return false
 		}
+
 		state.announcement, state.retry = r.Announcement, r.Retry
 		state.pending.Store(true)
 	}

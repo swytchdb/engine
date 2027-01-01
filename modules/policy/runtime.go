@@ -14,15 +14,18 @@ import (
 	"github.com/swytchdb/engine/placement"
 )
 
-type topology map[pb.NodeID]events.Participant
-type bindings struct{ cluster, keys, placement string }
+type (
+	topology map[pb.NodeID]events.Participant
+	bindings struct{ cluster, keys, placement string }
+)
 
 type runtimeState struct {
-	id       pb.NodeID
-	location placement.Path
-	moved    *effects.StoredLocation
-	startup  *events.Startup
 	bindings
+
+	id         pb.NodeID
+	location   placement.Path
+	moved      *effects.StoredLocation
+	startup    *events.Startup
 	watcher    atomic.Pointer[configurationWatcher]
 	topology   atomic.Pointer[topology]
 	deployment atomic.Pointer[pb.ReducedEffect]
@@ -34,6 +37,7 @@ var runtimes sync.Map // *effects.Engine -> *runtimeState
 func runtimeFor(e *effects.Engine) *runtimeState {
 	v, _ := runtimes.Load(e)
 	s, _ := v.(*runtimeState)
+
 	return s
 }
 
@@ -43,11 +47,14 @@ func registerRuntime() {
 		if s.location == nil {
 			s.location = placement.Path{"earth"}
 		}
+
 		var static *pb.ReducedEffect
+
 		for _, module := range cfg.Modules {
 			switch c := module.(type) {
 			case Config:
 				UpdateSafetyRules(e, c.DefaultMode, c.KeyRangeRules)
+
 				if c.Placement != nil {
 					static = c.Placement.Snapshot()
 				}
@@ -57,16 +64,21 @@ func registerRuntime() {
 				s.moved = &c
 			}
 		}
+
 		if s.startup == nil {
 			if static == nil {
 				return cfg, nil
 			}
+
 			if err := s.publish(static); err != nil {
 				return cfg, err
 			}
+
 			s.ready.Store(true)
 		}
+
 		runtimes.Store(e, s)
+
 		return cfg, nil
 	})
 	effects.Hooks.ModStart.Add(10, func(e *effects.Engine) error {
@@ -75,6 +87,7 @@ func registerRuntime() {
 			s.id = e.NodeID()
 			s.location = e.Location()
 		}
+
 		return nil
 	})
 	effects.Hooks.OnKeyChanged.Add(10, func(e *effects.Engine, key string) {
@@ -89,34 +102,43 @@ func registerRuntime() {
 			if w := s.watcher.Load(); w != nil {
 				w.stop()
 			}
+
 			runtimes.Delete(e)
 		}
+
 		rulesByEngine.Delete(e)
 	})
 	effects.Hooks.FilterSubscribers.Add(10, filterSubscribers)
 	effects.Hooks.CanTrustNegativeLookup.Add(9, func(e *effects.Engine, key string, current bool) bool {
 		s := runtimeFor(e)
+
 		return current && (s == nil || s.ready.Load() || keytrie.IsSystemAddress(key))
 	})
 	effects.Hooks.MaySubscribe.Add(9, func(e *effects.Engine, key string, stage effects.SubscriptionStage, current error) error {
 		if current != nil || stage != effects.SubscriptionEnrollment || keytrie.IsSystemAddress(key) {
 			return current
 		}
+
 		s := runtimeFor(e)
 		if s == nil {
 			return nil
 		}
+
 		if !s.ready.Load() {
 			return effects.ErrBootstrapIncomplete
 		}
+
 		holders := establishedSubscribers(e, key, nil)
+
 		p, err := s.resolve(key, holders, s.topology.Load())
 		if err != nil {
 			return err
 		}
+
 		if p != nil && !placement.Eligibility(p, s.location)(s.location) {
 			return ErrIneligible
 		}
+
 		return nil
 	})
 }
@@ -131,6 +153,7 @@ func registerBeacon() {
 				p.Location = slices.Clone(p.Location)
 				view[p.NodeID] = p
 			}
+
 			s.topology.Store(&view)
 		}
 	})
@@ -140,6 +163,7 @@ func registerBeacon() {
 			if old := s.topology.Load(); old != nil {
 				view = maps.Clone(*old)
 			}
+
 			p.Location = slices.Clone(p.Location)
 			view[p.NodeID] = p
 			s.topology.Store(&view)
@@ -150,6 +174,7 @@ func registerBeacon() {
 		if s == nil || s.startup == nil {
 			return
 		}
+
 		switch kind {
 		case events.ClusterSafety:
 			s.cluster = key
@@ -164,8 +189,10 @@ func registerBeacon() {
 		if s == nil || s.startup == nil {
 			return
 		}
+
 		w := &configurationWatcher{engine: e, state: s, bindings: s.bindings, changed: make(chan struct{}, 1)}
 		s.watcher.Store(w)
+
 		if err := w.start(s.startup.Context); err != nil {
 			s.startup.Abort(err)
 		}

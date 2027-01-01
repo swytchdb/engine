@@ -122,8 +122,10 @@ func Register() {
 				p.startup.Store(&recovery{Startup: startup, done: make(chan struct{})})
 			}
 		}
+
 		active.Store(e, p)
 		err = p.previousLocation(&cfg)
+
 		return cfg, err
 	})
 	effects.Hooks.ModStart.Add(5, func(e *effects.Engine) error {
@@ -135,6 +137,7 @@ func Register() {
 		if r := p.startup.Load(); r != nil {
 			return p.start(r.Context, e, true)
 		}
+
 		return p.start(context.Background(), e, false)
 	})
 	effects.Hooks.ShouldUnsubscribe.Add(5, func(e *effects.Engine, _ string, current bool) bool {
@@ -147,14 +150,18 @@ func Register() {
 		if !ok || current != nil {
 			return current
 		}
+
 		tips, err := p.store.Frontier(p.address(key))
 		if err != nil {
 			slog.Error("graphstore frontier read", "key", key, "error", err)
+
 			return current
 		}
+
 		if len(tips) == 0 {
 			return current
 		}
+
 		return tips
 	})
 	effects.Hooks.GetEffects.Add(5, func(e *effects.Engine, key string, _ bool, current effects.Effects, tips ...ID) effects.Effects {
@@ -164,12 +171,14 @@ func Register() {
 		}
 
 		var data map[ID][]byte
+
 		if !slices.ContainsFunc(tips, func(t ID) bool { return current[t] == nil }) {
 			return current
 		}
 
 		address := p.address(key)
 		pending := p.store.pendingRecords(address)
+
 		for _, t := range tips {
 			if current[t] != nil {
 				continue
@@ -179,6 +188,7 @@ func Register() {
 			if raw == nil && data == nil {
 				records, _, err := p.store.Read(address)
 				data = make(map[ID][]byte, len(records))
+
 				if err != nil {
 					slog.Error("graphstore read", "key", key, "error", err)
 
@@ -188,12 +198,12 @@ func Register() {
 				for _, r := range records {
 					data[r.ID] = r.Data
 				}
-
 			}
 
 			if raw == nil {
 				raw = data[t]
 			}
+
 			if raw == nil || current[t] != nil {
 				continue
 			}
@@ -243,12 +253,14 @@ func Register() {
 		if !ok {
 			return
 		}
+
 		var err error
 		if deleted {
 			_, err = p.store.Delete(p.address(key))
 		} else {
 			_, err = p.store.Publish(p.address(key), tips)
 		}
+
 		if err != nil {
 			slog.Error("graphstore frontier", "key", key, "error", err)
 		}

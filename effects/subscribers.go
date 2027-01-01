@@ -103,10 +103,12 @@ func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
 	if len(Hooks.ApplyFilterSubscribers(e, key, []pb.NodeID{peer})) == 0 {
 		return ErrAuthorityDropped
 	}
+
 	frontier, err := e.frontier(key, false)
 	if err != nil {
 		return err
 	}
+
 	if frontier == nil {
 		return ErrAuthorityDropped
 	}
@@ -541,7 +543,9 @@ func (e *Engine) outstandingAfterLoss(prior *pb.SubscriberSet) *pb.SubscriberSet
 // Predecessor snapshots already record their unanswered participants; carry
 // those forward to the new verdict.
 func (e *Engine) verdictOutstanding(bind *pb.TransactionalBindEffect, defeated map[string]EffectRecord, sources map[Tip]*pb.SubscriberSet, responded map[uint64]bool) *pb.SubscriberSet {
-	binds := []*pb.TransactionalBindEffect{bind}
+	binds := make([]*pb.TransactionalBindEffect, 1, 1+len(defeated))
+	binds[0] = bind
+
 	for _, record := range defeated {
 		binds = append(binds, record.Effect.GetTxnBind())
 	}

@@ -61,15 +61,18 @@ func TestCrossKeyVerdictDelivery(t *testing.T) {
 // after reclamation, so no peer, NACK or storage lookup can supply it early.
 func TestCompactionWithoutPrivateVerdict(t *testing.T) {
 	log := newSnapshotLog()
+
 	e := newSnapshotEngine(log)
 	defer closeTestEngine(t, e)
 
 	const private = "payout:bob"
+
 	shared := logicalAddress("winner")
 	base := log.putEffect(scalarSet(private, "base"))
 	alice := closureBind(log, "alice", 1, []string{"winner"}, nil)
 	log.nodeID = 2
 	bob := closureBind(log, "bob", 2, []string{"winner", private}, map[string]Tip{private: base})
+
 	e.updateIndex(shared, nil, alice)
 	e.updateIndex(shared, nil, bob)
 	e.updateIndex(logicalAddress(private), nil, bob)
@@ -78,19 +81,24 @@ func TestCompactionWithoutPrivateVerdict(t *testing.T) {
 	if err := e.publishVerdict(shared, outcomes, &pb.SubscriberSet{}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
+
 	checkAbortedWrite(t, e, private, "before compaction")
 
 	c := e.NewContext()
 	defer c.Abort()
+
 	compact := func(want string) {
 		t.Helper()
+
 		state, tips, _, err := e.GetSnapshot("winner")
 		if err != nil || string(state.GetScalar().GetRaw()) != want {
 			t.Fatalf("shared value %v, want %q: %v", state, want, err)
 		}
+
 		if err := c.emitStateSnapshot(shared, state, tips); err != nil {
 			t.Fatal(err)
 		}
+
 		if err := c.Flush(); err != nil {
 			t.Fatal(err)
 		}
@@ -100,19 +108,23 @@ func TestCompactionWithoutPrivateVerdict(t *testing.T) {
 	compact("alice")
 	durableSet(t, e, "winner", "new")
 	compact("new")
+
 	if err := e.reclaimHistory(shared); err != nil {
 		t.Fatal(err)
 	}
+
 	checkAbortedWrite(t, e, private, "after reclamation")
 
 	if err := e.publishVerdict(logicalAddress(private), outcomes, &pb.SubscriberSet{}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
+
 	checkAbortedWrite(t, e, private, "after private verdict")
 }
 
 func checkAbortedWrite(t *testing.T, e *Engine, key, stage string) {
 	t.Helper()
+
 	v, _, _, err := e.GetSnapshot(key)
 	if got := string(v.GetScalar().GetRaw()); err != nil || got != "base" {
 		t.Errorf("%s: expected base, got %q err=%v", stage, got, err)

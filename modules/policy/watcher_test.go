@@ -187,8 +187,9 @@ func TestSafetyWatcherRefreshDoesNotEmitCompaction(t *testing.T) {
 func testWatcher(e *effects.Engine) *configurationWatcher {
 	s := &runtimeState{}
 	s.ready.Store(true)
-	w := &configurationWatcher{engine: e, state: s, bindings: bindings{cluster: ClusterSafetyKey, keys: KeySafetyKey, placement: PlacementKey}, changed: make(chan struct{}, 1)}
+	w := &configurationWatcher{engine: e, state: s, cluster: ClusterSafetyKey, keys: KeySafetyKey, placement: PlacementKey, changed: make(chan struct{}, 1)}
 	s.watcher.Store(w)
 	runtimes.Store(e, s)
+
 	return w
 }

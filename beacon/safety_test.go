@@ -12,7 +12,7 @@ import (
 	"github.com/swytchdb/engine/modules/policy"
 )
 
-func emitSafetyTest(t *testing.T, e *effects.Engine, key, field, value string, remove bool) {
+func emitSafetyTest(t *testing.T, e *effects.Engine, key, field, value string) {
 	t.Helper()
 
 	ctx := e.NewContext()
@@ -21,10 +21,6 @@ func emitSafetyTest(t *testing.T, e *effects.Engine, key, field, value string, r
 	if field != "" {
 		data.Collection = pb.CollectionKind_KEYED
 		data.Id = []byte(field)
-	}
-
-	if remove {
-		data.Op = pb.EffectOp_REMOVE_OP
 	}
 
 	if err := ctx.Emit(&pb.Effect{Key: []byte(key), Kind: &pb.Effect_Data{Data: data}}); err != nil {
@@ -75,15 +71,15 @@ func TestStandaloneRuntimeWatchesSafetyKeys(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "unsafe", false)
+	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "unsafe")
 	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode})
-	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "typo", false)
+	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "typo")
 	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.SafeMode})
-	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "unsafe", false)
+	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "unsafe")
 	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode})
-	emitSafetyTest(t, rt.Engine, policy.KeySafetyKey, "sessions::*", "typo", false)
+	emitSafetyTest(t, rt.Engine, policy.KeySafetyKey, "sessions::*", "typo")
 	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.SafeMode, "sessions::a": policy.SafeMode})
-	emitSafetyTest(t, rt.Engine, policy.KeySafetyKey, "sessions::*", "safe", false)
+	emitSafetyTest(t, rt.Engine, policy.KeySafetyKey, "sessions::*", "safe")
 	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.SafeMode})
 }
 
@@ -129,8 +125,8 @@ func TestRuntimeSafetySubscriptionsAndLateJoin(t *testing.T) {
 	second, _ := start(address)
 	// Both policies were absent when these nodes started. Only the watcher
 	// subscribes: do not read the backing keys to make propagation happen.
-	emitSafetyTest(t, second.Engine, policy.ClusterSafetyKey, "", "unsafe", false)
-	emitSafetyTest(t, second.Engine, policy.KeySafetyKey, "sessions::*", "safe", false)
+	emitSafetyTest(t, second.Engine, policy.ClusterSafetyKey, "", "unsafe")
+	emitSafetyTest(t, second.Engine, policy.KeySafetyKey, "sessions::*", "safe")
 
 	want := map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.SafeMode}
 	waitSafetyTest(t, first.Engine, want)
@@ -143,8 +139,8 @@ func TestRuntimeSafetySubscriptionsAndLateJoin(t *testing.T) {
 		}
 	}
 
-	emitSafetyTest(t, first.Engine, policy.ClusterSafetyKey, "", "safe", false)
-	emitSafetyTest(t, first.Engine, policy.KeySafetyKey, "sessions::*", "unsafe", false)
+	emitSafetyTest(t, first.Engine, policy.ClusterSafetyKey, "", "safe")
+	emitSafetyTest(t, first.Engine, policy.KeySafetyKey, "sessions::*", "unsafe")
 
 	for _, rt := range []*Runtime{first, second, third} {
 		waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.SafeMode, "sessions::a": policy.UnsafeMode})

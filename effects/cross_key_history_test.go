@@ -147,7 +147,7 @@ func TestCompactionPreservesOtherKeyBindOwnership(t *testing.T) {
 		t.Fatal("el-0 no longer reaches its bind and data")
 	}
 
-	losers, _, choiceErr := f.engine.losersOnKey(logicalAddress("el-0"), nil, nil)
+	losers, choiceErr := f.engine.losersOnKey(logicalAddress("el-0"), nil, nil)
 	if choiceErr != nil {
 		t.Fatal(choiceErr)
 	}

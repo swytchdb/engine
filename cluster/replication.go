@@ -206,6 +206,7 @@ func notificationKey(notify *pb.OffsetNotify) string {
 	if _, _, internal := keytrie.SplitInternalKey(key); internal {
 		return key
 	}
+
 	return keytrie.LogicalAddress(key)
 }
 
@@ -234,9 +235,12 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify) *ReplicationFuture {
 			peers = append(peers, id)
 		}
 	}
+
 	peers = filterSubscribers(r.handler, notificationKey(notify), peers)
 	targets := peers[:0]
+
 	var crossRegion []NodeId
+
 	for _, id := range peers {
 		if regions[id] == r.localRegion {
 			targets = append(targets, id)
@@ -244,6 +248,7 @@ func (r *Replicator) Replicate(notify *pb.OffsetNotify) *ReplicationFuture {
 			crossRegion = append(crossRegion, id)
 		}
 	}
+
 	if len(peers) == 0 {
 		return rejectedFuture(ErrNoPeers)
 	}
@@ -385,8 +390,10 @@ func (r *Replicator) HandleNotify(peerID NodeId, requestID uint64, notify *pb.Of
 			r.respondToNotify(peerID, requestID, []*pb.NackNotify{{
 				Key: []byte(key), Conflicting: notify.GetOrigin(), NotSubscribed: true,
 			}}, done)
+
 			return
 		}
+
 		var err error
 
 		nacks, err = r.handler.HandleOffsetNotify(notify)
@@ -596,6 +603,7 @@ func (r *Replicator) ReplicateTo(notify *pb.OffsetNotify, targetPeerID NodeId) (
 	if len(filterSubscribers(r.handler, notificationKey(notify), []NodeId{targetPeerID})) == 0 {
 		return nil, effects.ErrAuthorityDropped
 	}
+
 	packet, err := MarshalNotifyPacket(0, notify)
 	if err != nil {
 		return nil, fmt.Errorf("marshal notify packet: %w", err)

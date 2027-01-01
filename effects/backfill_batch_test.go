@@ -39,7 +39,10 @@ func TestBackfillBatchDefersAllKeysAndSharesClosure(t *testing.T) {
 
 		return op.commit(key, leaf, old, next)
 	}
-	op.publishBatch(frontiers, nil)
+
+	if err := op.publishBatch(frontiers, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, key := range keys {
 		requireCutTips(t, e.index.Contains(key).Tips(), []Tip{latest})
@@ -161,7 +164,11 @@ func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
 
 		return op.commit(key, leaf, old, next)
 	}
-	op.publishBatch(frontiers, nil)
+
+	if err := op.publishBatch(frontiers, nil); err != nil {
+		t.Fatal(err)
+	}
+
 	requireCutTips(t, e.index.Contains("a").Tips(), []Tip{latest})
 	requireCutTips(t, e.index.Contains("b").Tips(), []Tip{latest, concurrent})
 
@@ -204,7 +211,7 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 	frontiers.add(logicalAddress("b"), bind)
 
 	for batch := 1; batch <= 2; batch++ {
-		e.installIngestedFrontiers(frontiers, nil)
+		e.installIngestedFrontiers(t, frontiers)
 
 		if loads != batch { // One filter traversal per batch.
 			t.Fatalf("missing history fetched %d times after %d batches", loads, batch)
@@ -220,7 +227,7 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.installIngestedFrontiers(frontiers, nil)
+	e.installIngestedFrontiers(t, frontiers)
 	requireCutTips(t, e.index.Contains("b").Tips(), []Tip{bind})
 }
 
@@ -308,7 +315,7 @@ func TestBatchHistoryProgressWithPartialClosure(t *testing.T) {
 				return
 			}
 
-			e.installIngestedFrontiers(f, nil)
+			e.installIngestedFrontiers(t, f)
 			requireCutTips(t, e.index.Contains("a").Tips(), []Tip{a})
 
 			if tc.advertised {

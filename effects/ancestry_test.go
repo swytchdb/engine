@@ -65,9 +65,11 @@ func TestPeerAcquisitionStagesStreamedParents(t *testing.T) {
 		if e == dest && k == key && !local {
 			return []Tip{child}
 		}
+
 		return current
 	})
 	dest.InstallStubInternal(key)
+
 	if _, err := dest.frontier(key, false); err != nil {
 		t.Fatal(err)
 	}
@@ -118,6 +120,7 @@ func streamAcrossEviction(t *testing.T, unsubscribe bool) {
 		seen = append(seen, id)
 		if id == child {
 			e.evictToTarget(e.residentMemory().ResidentBytes - 1)
+
 			if e.ColdEvictions() != 1 || (e.index.ContainsInternal(key) == nil) != unsubscribe {
 				t.Fatal("stream prevented the expected eviction")
 			}

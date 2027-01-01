@@ -32,7 +32,9 @@ func (p *Engine) visitFrontier(key string, stack, acquired []Tip, visit func(Tip
 	// Either the leaf or just its resident vertices can be evicted between
 	// frames. Keep the stream's original references through the last frame.
 	d := p.dagFor(key)
+
 	var members dagMembers
+
 	if d != nil {
 		d.mu.Lock()
 		members = d.dagMembers
@@ -64,14 +66,18 @@ func (p *Engine) visitFrontier(key string, stack, acquired []Tip, visit func(Tip
 
 		seen[tip] = struct{}{}
 
-		var v *vertex
-		var eff, local *pb.Effect
+		var (
+			v          *vertex
+			eff, local *pb.Effect
+		)
+
 		if d != nil {
 			d.mu.Lock()
 			v = members.vertexLocked(tip)
 			local = members.seedLocked(tip)
 			d.mu.Unlock()
 		}
+
 		if !optional || v != nil {
 			current := make(Effects, 1)
 			current.seed(p, tip, local)

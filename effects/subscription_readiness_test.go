@@ -126,31 +126,39 @@ func TestAsyncSubscriptionRequiresDiscoveryBeforeCommit(t *testing.T) {
 func TestVerdictProjectionStillNeedsEnrollment(t *testing.T) {
 	b := &gatedBootstrapBroadcaster{peerIDs: []pb.NodeID{2}, allRegionPeersReachable: true, gate: make(chan struct{})}
 	close(b.gate)
+
 	e := newTestEngine(b)
 	defer closeTestEngine(t, e)
+
 	key := logicalAddress("k")
 	bind := Tip{2, 4}
+
 	loser := historyTestBind("lost", "k", Tip{2, 2}, "other", Tip{2, 3})
 	if err := prepareEffectAddress(loser); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := e.publishVerdict(key, map[string]pb.Verdict{"lost": pb.Verdict_LOST}, nil, nil, []EffectRecord{{bind, loser}}); err != nil {
 		t.Fatal(err)
 	}
+
 	before := e.index.ContainsInternal(key)
 	if !e.isServed([]byte(key)) || before.Len() != 1 || b.rounds.Load() != 0 {
 		t.Fatal("verdict did not establish local interest independently of enrollment")
 	}
+
 	for s := range e.Subscriptions() {
 		if s.Key == key && (!s.Retry || s.Announcement != nil) {
 			t.Fatal("unannounced projection lost its coverage obligation")
 		}
 	}
+
 	for range 2 {
 		if err := e.Subscribe("k"); err != nil {
 			t.Fatal(err)
 		}
 	}
+
 	after := e.index.ContainsInternal(key)
 	if b.rounds.Load() != 1 || after.Len() != 2 || !after.ContainsAll(before.Tips()) {
 		t.Fatalf("enrollment rounds %d, frontier %v", b.rounds.Load(), after.Tips())
@@ -190,11 +198,13 @@ func TestAsyncSubscriptionUpgradePropagatesPartition(t *testing.T) {
 
 		update := scalarSet("fresh", "received")
 		update.NodeId, update.Hlc = 2, sTs(42)
-		update.ForkChoiceHash = ComputeForkChoiceHash(2, update.Hlc)
+		update.ForkChoiceHash = ComputeForkChoiceHash(2, update.GetHlc())
+
 		data, err := MarshalEffect(update)
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		tip := Tip{2, 42}
 		if _, err := e.HandleRemote(BuildOffsetNotify(2, tip, update, data, nil)); err != nil ||
 			!e.HasProjection(logicalAddress("fresh"), tip) || !state.pending.Load() {
@@ -202,6 +212,7 @@ func TestAsyncSubscriptionUpgradePropagatesPartition(t *testing.T) {
 		}
 
 		b.allRegionPeersReachable = true
+
 		before := e.nextOff.Load()
 		if err := e.ensureSubscribedBlocking(logicalAddress("fresh")); err != nil || state.pending.Load() || e.nextOff.Load() != before {
 			t.Errorf("retry failed or minted another subscription: %v", err)

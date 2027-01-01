@@ -54,6 +54,7 @@ func filterSubscribers(handler EffectHandler, key string, peers []NodeId) []Node
 	if h, ok := handler.(*EngineEffectHandler); ok && h.engine != nil {
 		return effects.Hooks.ApplyFilterSubscribers(h.engine, key, peers)
 	}
+
 	return peers
 }
 

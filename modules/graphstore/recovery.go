@@ -21,6 +21,7 @@ import (
 
 type recovery struct {
 	*events.Startup
+
 	done chan struct{}
 }
 
@@ -29,22 +30,27 @@ func (p *provider) previousLocation(cfg *effects.EngineConfig) error {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
+
 	if err != nil {
 		return err
 	}
+
 	var old []string
 	if err := json.Unmarshal(data, &old); err != nil || len(old) == 0 {
 		return errors.New("graphstore: invalid stored location")
 	}
+
 	location := cfg.Location
 	if location == nil {
 		location = []string{"earth"}
 	}
+
 	if !slices.Equal(old, location) {
 		cfg.Modules = append(cfg.Modules, effects.StoredLocation{Location: old, Visit: func(visit func(string) error) error {
 			return p.inventory(context.Background(), false, visit)
 		}})
 	}
+
 	return nil
 }
 
@@ -53,6 +59,7 @@ func (p *provider) saveLocation(e *effects.Engine) error {
 	if err != nil {
 		return err
 	}
+
 	return storage.WriteFile(p.dir, "location", data)
 }
 
@@ -61,6 +68,7 @@ func (p *provider) start(ctx context.Context, e *effects.Engine, bootstrap bool)
 		if p.startup.Load() == nil || keytrie.IsSystemAddress(key) == bootstrap {
 			e.InstallStubInternal(key)
 		}
+
 		return nil
 	})
 }
@@ -69,11 +77,13 @@ func (p *provider) restore(e *effects.Engine, r *recovery) error {
 	if err := p.start(r.Context, e, false); err != nil {
 		return err
 	}
+
 	for _, s := range r.Pending {
 		if !e.InstallSubscription(s) {
 			return fmt.Errorf("graphstore: missing graph for %q", s.Key)
 		}
 	}
+
 	return p.saveLocation(e)
 }
 
@@ -82,19 +92,24 @@ func completeRecovery(e *effects.Engine) {
 	if !ok {
 		return
 	}
+
 	r := p.startup.Load()
 	if r == nil {
 		return
 	}
+
 	for r.Context.Err() == nil {
 		if err := p.restore(e, r); err == nil {
 			r.Pending = nil
+
 			p.startup.Store(nil)
 			close(r.done)
+
 			return
 		} else {
 			slog.Error("graphstore: application recovery failed, retrying", "error", err)
 		}
+
 		select {
 		case <-r.Context.Done():
 			return
@@ -111,10 +126,12 @@ func waitForRecovery(e *effects.Engine, key string) bool {
 	if !ok {
 		return true
 	}
+
 	r := p.startup.Load()
 	if r == nil || keytrie.IsSystemAddress(key) {
 		return true
 	}
+
 	select {
 	case <-r.done:
 		return true
@@ -128,22 +145,26 @@ func registerRecovery() {
 		if p, ok := active.Load(e); ok && p.startup.Load() == nil {
 			return p.saveLocation(e)
 		}
+
 		return nil
 	})
 	effects.Hooks.FilterSubscribers.Add(1, func(e *effects.Engine, key string, peers []pb.NodeID) []pb.NodeID {
 		if !waitForRecovery(e, key) {
 			return nil
 		}
+
 		return peers
 	})
 	effects.Hooks.MaySubscribe.Add(1, func(e *effects.Engine, key string, stage effects.SubscriptionStage, current error) error {
 		if current == nil && stage == effects.SubscriptionEnrollment && !waitForRecovery(e, key) {
 			return effects.ErrClosed
 		}
+
 		return current
 	})
 	effects.Hooks.CanTrustNegativeLookup.Add(1, func(e *effects.Engine, key string, current bool) bool {
 		p, ok := active.Load(e)
+
 		return current && (!ok || p.startup.Load() == nil || keytrie.IsSystemAddress(key))
 	})
 }

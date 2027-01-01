@@ -238,10 +238,13 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 	if b.expectedPeers > 0 {
 		waitCtx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
 		err := b.pm.WaitForAnyPeer(waitCtx)
+
 		cancel()
+
 		if err != nil {
 			return fmt.Errorf("wait for post-bootstrap peer: %w", err)
 		}
+
 		b.publishReachability()
 	}
 
@@ -257,6 +260,7 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 	}
 
 	completeBootstrap(b.engine)
+
 	if err := context.Cause(b.ctx); err != nil {
 		return err
 	}

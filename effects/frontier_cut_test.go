@@ -607,8 +607,10 @@ func TestFrontierCutIngestionMatchesReachability(t *testing.T) {
 					if err := e.putIngested(tip, eff, arrival); err != nil {
 						t.Fatal(err)
 					}
+
 					continue
 				}
+
 				putCutEffects(t, e, map[Tip]*pb.Effect{tip: eff})
 			}
 

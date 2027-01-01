@@ -130,8 +130,10 @@ func handleAncestryStream(peer NodeId, stream *quic.Stream, reader LogReader, ha
 
 	if len(filterSubscribers(handler, string(req.GetKey()), []NodeId{peer})) == 0 {
 		stream.CancelWrite(0)
+
 		return
 	}
+
 	err := serveAncestry(req, reader, handler, func(resp *pb.AncestryResponse) error {
 		if err := stream.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 			return err

@@ -124,6 +124,7 @@ func (e *Engine) unresolvedConflictTip(key string, bind Tip, tips []Tip, nodes e
 		if err != nil {
 			return false, err
 		}
+
 		frontier := current.Tips()
 		if len(frontier) == 0 {
 			continue

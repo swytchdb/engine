@@ -2577,7 +2577,7 @@ func TestLosersOnKey_TwoConcurrentBindsLowerHashWins(t *testing.T) {
 
 	e.index.Insert("el-2", nil, keytrie.NewTipSet(bindHi, bindLo))
 
-	losers, _, choiceErr := e.losersOnKey(logicalAddress("el-2"), nil, nil)
+	losers, choiceErr := e.losersOnKey(logicalAddress("el-2"), nil, nil)
 	if choiceErr != nil {
 		t.Fatal(choiceErr)
 	}
@@ -2739,7 +2739,7 @@ func TestLosersOnKey_XDependsOnYsAncestorsButNotNewTip(t *testing.T) {
 	// consume it because X.ConsumedTips on el-2 didn't include it), nodeA:28=xBind}.
 	e.index.Insert("el-2", nil, keytrie.NewTipSet(Tip{nodeB, 10}, yBind, x26, xBind))
 
-	losers, _, choiceErr := e.losersOnKey(logicalAddress("el-2"), nil, nil)
+	losers, choiceErr := e.losersOnKey(logicalAddress("el-2"), nil, nil)
 	if choiceErr != nil {
 		t.Fatal(choiceErr)
 	}
@@ -2876,7 +2876,7 @@ func TestLosersOnKey_SharedAncestorConcurrentBinds(t *testing.T) {
 
 	e.index.Insert("el-1", nil, keytrie.NewTipSet(xBind, yBind))
 
-	losers, _, choiceErr := e.losersOnKey(logicalAddress("el-1"), nil, nil)
+	losers, choiceErr := e.losersOnKey(logicalAddress("el-1"), nil, nil)
 	if choiceErr != nil {
 		t.Fatal(choiceErr)
 	}
@@ -3019,7 +3019,7 @@ func TestLosersOnKey_SideChannelMakesSequential(t *testing.T) {
 
 	e.index.Insert("el-1", nil, keytrie.NewTipSet(xBind, yBind))
 
-	losers, _, choiceErr := e.losersOnKey(logicalAddress("el-1"), nil, nil)
+	losers, choiceErr := e.losersOnKey(logicalAddress("el-1"), nil, nil)
 	if choiceErr != nil {
 		t.Fatal(choiceErr)
 	}

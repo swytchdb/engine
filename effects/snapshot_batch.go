@@ -80,6 +80,7 @@ func (v *snapshotReadView) capture(key string) ([]Tip, error) {
 		if err != nil {
 			return nil, err
 		}
+
 		frontier = snapshotFrontier{index: tips, resolved: tips.Tips()}
 		v.frontiers[key] = frontier
 	}

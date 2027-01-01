@@ -601,13 +601,16 @@ func (e *Engine) lookupFrontier(key string, localOnly bool) (ids, stub *keytrie.
 		if !current.IsStub() {
 			return current, nil, nil
 		}
+
 		tips := Hooks.ApplyGetFrontier(e, key, localOnly)
 		if e.index.ContainsInternal(key) != current {
 			continue
 		}
+
 		if len(tips) == 0 {
 			return nil, nil, fmt.Errorf("frontier %q: %w", key, ErrEffectNotFound)
 		}
+
 		return keytrie.NewTipSet(tips...), current, nil
 	}
 }
@@ -620,22 +623,28 @@ func (e *Engine) frontier(key string, localOnly bool) (*keytrie.TipSet, error) {
 		if err != nil || stub == nil {
 			return next, err
 		}
+
 		projection, err := e.acquireFrontier(key, localOnly, next.Tips())
 		if err != nil {
 			if e.index.ContainsInternal(key) != stub {
 				continue
 			}
+
 			return nil, err
 		}
+
 		ls := e.index.DataInternal(key)
 		if ls == nil {
 			ls, _ = e.index.LoadOrStoreDataInternal(key, &leafState{})
 		}
+
 		if ls == nil {
 			continue
 		}
+
 		d := &ls.dag
 		d.mu.Lock()
+
 		_, ok := e.index.InsertInternal(key, stub, next)
 		if ok {
 			for tip, v := range projection {
@@ -643,9 +652,11 @@ func (e *Engine) frontier(key string, localOnly bool) (*keytrie.TipSet, error) {
 			}
 		}
 		d.mu.Unlock()
+
 		if ok {
 			return next, nil
 		}
+
 		if e.index.Closed() {
 			return nil, ErrClosed
 		}
@@ -664,31 +675,38 @@ func (e *Engine) acquireFrontier(key string, localOnly bool, tips []Tip) (vertic
 	}
 
 	projection := make(vertices, len(tips))
+
 	tips = tips[:len(tips):len(tips)] // keep the published tip set immutable
 	for len(tips) > 0 {
 		tip := tips[0]
 		tips = tips[1:]
+
 		if projection[tip] != nil {
 			continue
 		}
+
 		eff := records[tip]
 		if !effectHasAddress(eff, key) {
 			return nil, fmt.Errorf("frontier %q: invalid projection %v", key, tip)
 		}
+
 		v, err := e.makeVertex(tip, eff)
 		if err != nil {
 			return nil, err
 		}
+
 		projection[tip] = v
 		if len(projection) == len(records) {
 			break
 		}
+
 		for ref := range keyDeps(key, eff) {
 			if dep := r(ref); records[dep] != nil && projection[dep] == nil {
 				tips = append(tips, dep)
 			}
 		}
 	}
+
 	return projection, nil
 }
 
@@ -713,6 +731,7 @@ func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Eff
 	leaf := e.beginPublication(key)
 	if _, err := e.frontier(key, false); err != nil {
 		e.endPublication(key, leaf)
+
 		return Tip{}, err
 	}
 
@@ -1068,10 +1087,12 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 	// itself so each holder's response is attributable even for an empty key.
 	if sub := eff.GetSubscription(); sub != nil && sub.GetDiscovery() {
 		key := immutableKeyString(eff.GetIKey())
+
 		frontier, err := e.frontier(key, true)
 		if err != nil {
 			return nil, err
 		}
+
 		tips := frontier.Tips()
 
 		nack := e.buildSubscriptionNack(key, notify.GetOrigin(), tips)
@@ -1200,6 +1221,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 	if membership {
 		leaf = e.beginPublication(key)
 		defer e.endPublication(key, leaf)
+
 		if _, err := e.frontier(key, true); err != nil {
 			return nil, err
 		}
@@ -1308,12 +1330,16 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 			kbTips := e.index.ContainsInternal(kbKey)
 			if kbTips.IsStub() {
 				lock.release()
+
 				if _, err := e.frontier(kbKey, true); err != nil {
 					return nil, err
 				}
+
 				nacks = nil
+
 				goto recheck
 			}
+
 			if kbTips == nil {
 				continue
 			}
@@ -1377,6 +1403,7 @@ func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged
 		if err != nil {
 			return nil, err
 		}
+
 		subscriptionTips := frontier.Tips()
 
 		nack := e.buildSubscriptionNack(key, notify.GetOrigin(), subscriptionTips)
@@ -1680,7 +1707,7 @@ func (e *Engine) detachEvictedKey(key string, ls *leafState) bool {
 }
 
 func (e *Engine) onLeafEvicted(key string, _ []Tip, ls *leafState) {
-	e.releaseLeafState(key, ls)
+	e.releaseLeafState(ls)
 	e.coldEvictions.Add(1)
 
 	if e.closed.Load() {
@@ -1691,7 +1718,7 @@ func (e *Engine) onLeafEvicted(key string, _ []Tip, ls *leafState) {
 	go e.broadcastUnsubscribe(key)
 }
 
-func (e *Engine) releaseLeafState(key string, ls *leafState) {
+func (e *Engine) releaseLeafState(ls *leafState) {
 	// Prevent a concurrent read from republishing on a detached leaf.
 	if ls != nil {
 		e.unchargeDAG(&ls.dag)
@@ -1722,8 +1749,9 @@ func (e *Engine) UnsubscribeBeforeLeave(key string) error {
 	for tips := e.index.ContainsInternal(key); tips != nil; tips = e.index.ContainsInternal(key) {
 		ls := e.index.DataInternal(key)
 		if e.index.DetachInternal(key, tips) {
-			e.releaseLeafState(key, ls)
+			e.releaseLeafState(ls)
 			e.evictionEpoch.Add(1)
+
 			break
 		}
 	}

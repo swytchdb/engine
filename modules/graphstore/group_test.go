@@ -152,23 +152,29 @@ func TestOutstandingIncludesInflight(t *testing.T) {
 func TestFrontierBeforeFirstAppend(t *testing.T) {
 	s := openTest(t, t.TempDir())
 	key, tip := "new", ID{2, 1}
+
 	first, err := s.Publish(key, []ID{tip})
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if err := first.Wait(); err != nil {
 		t.Fatal(err)
 	}
+
 	if got, err := s.Frontier(key); err != nil || len(got) != 1 || got[0] != tip {
 		t.Fatalf("frontier before append %v: %v", got, err)
 	}
+
 	write, err := s.Append(key, []Record{{ID: tip, Data: []byte("value")}})
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if err := write.Wait(); err != nil {
 		t.Fatal(err)
 	}
+
 	records, got, err := s.Read(key)
 	if err != nil || len(got) != 1 || got[0] != tip || len(records) != 1 || records[0].ID != tip {
 		t.Fatalf("after append %v %v: %v", got, records, err)
@@ -209,6 +215,7 @@ func TestPendingWriteFollowsQueuedBatch(t *testing.T) {
 	if second == first || s.PendingWrite(key) != second || second.Ready() {
 		t.Fatal("pending write did not advance to the queued batch")
 	}
+
 	if got, err := s.Frontier(key); err != nil || len(got) != 1 || got[0] != (ID{1, 1}) {
 		t.Fatalf("queued frontier %v: %v", got, err)
 	}
@@ -226,9 +233,11 @@ func TestPendingWriteFollowsQueuedBatch(t *testing.T) {
 	if s.pendingRecords("other") != nil || pending[ID{1, 3}] != nil {
 		t.Fatal("pending lookup crossed keys or returned an unrelated effect")
 	}
+
 	if _, err := s.Publish(key, []ID{{1, 2}}); err != nil {
 		t.Fatal(err)
 	}
+
 	if got, err := s.Frontier(key); err != nil || len(got) != 1 || got[0] != (ID{1, 2}) {
 		t.Fatalf("folded publication %v: %v", got, err)
 	}
@@ -242,6 +251,7 @@ func TestPendingWriteFollowsQueuedBatch(t *testing.T) {
 	if !first.Ready() || s.PendingWrite(key) != nil {
 		t.Fatal("queued batch did not drain in admission order")
 	}
+
 	if got, err := s.Frontier(key); err != nil || len(got) != 1 || got[0] != (ID{1, 2}) {
 		t.Fatalf("committed frontier %v: %v", got, err)
 	}
@@ -249,6 +259,7 @@ func TestPendingWriteFollowsQueuedBatch(t *testing.T) {
 	if len(s.pendingRecords(key)) != 0 {
 		t.Fatal("completed records retained as pending")
 	}
+
 	if string(pending[ID{1, 1}]) != "value" || string(pending[ID{1, 2}]) != "queued" {
 		t.Fatal("completing a write invalidated the active read")
 	}

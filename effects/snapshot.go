@@ -48,6 +48,7 @@ import (
 // progress of synchronization, peer routing and any resident materialization.
 type leafState struct {
 	subscriptionState
+
 	dag    keyDAG
 	subdag atomic.Pointer[cachedDag]
 	// cloudConsulted marks that the Cloud read-miss backstop has received one
@@ -517,6 +518,7 @@ func (e *Engine) awaitSubscription(key string, state *subscriptionState, mode su
 		// An existing projection can carry evidence without ever having
 		// announced our interest. Use the same enrollment as a new key.
 		state.bootstrapMu.Unlock()
+
 		return e.enroll(key, mode)
 	case state.announcement != nil && (mode != subscriptionOrdinary || state.retry):
 		// Upgrade the original announcement once, owning the caller's
@@ -525,6 +527,7 @@ func (e *Engine) awaitSubscription(key string, state *subscriptionState, mode su
 		if leaf == nil || &leaf.subscriptionState != state {
 			state.bootstrapMu.Unlock()
 			e.endPublication(key, leaf)
+
 			return ErrAuthorityDropped
 		}
 
@@ -591,6 +594,7 @@ func (e *Engine) reconstructLocal(key string) (*pb.ReducedEffect, []Tip, int, er
 	if err != nil {
 		return nil, nil, 0, err
 	}
+
 	snapshotTips := indexTips.Tips()
 
 	// Check index for tips
@@ -702,9 +706,11 @@ func (e *Engine) enroll(key string, mode subscriptionMode) error {
 
 	state := &leaf.subscriptionState
 	state.bootstrapMu.Lock()
+
 	current := e.index.ContainsInternal(key)
 	if current != nil && (!state.pending.Load() || state.announcement != nil || state.discovery.Load() != nil) {
 		state.bootstrapMu.Unlock()
+
 		return e.awaitSubscription(key, state, mode)
 	}
 
@@ -749,6 +755,7 @@ func (e *Engine) enroll(key string, mode subscriptionMode) error {
 
 	// Providers and late replies may outlive the caller's command buffer.
 	key = immutableKeyString(eff.GetIKey())
+
 	var notify *pb.OffsetNotify
 	if e.broadcaster != nil {
 		notify = BuildOffsetNotify(e.nodeID, offset, eff, data, nil)
@@ -1589,6 +1596,7 @@ func (e *Engine) bindKeyClosure(startKey string, startTips []Tip, walks map[stri
 		}
 
 		set, err := e.frontier(key, false)
+
 		return set.Tips(), err
 	}, walks, nil, isInvisible, acquired)
 }
@@ -1764,14 +1772,13 @@ func (e *Engine) bindKeyClosureWithVerdicts(startKeys []string, tipsFor func(str
 	return bindsByKey, verdicts, nil
 }
 
-// losersOnKey returns the txnIDs of binds on `key` that lost fork choice,
-// plus the count of effects walked. Binds with a LOST verdict in any
-// reachable snapshot (or in snapshotVerdicts from the caller) bypass the
-// pairwise hash comparison. WON only records a decision against the competitors
-// known to that snapshot, so those binds still run pairwise hash + predicate
-// refinement against concurrent binds. extraTips augments the starting set with bind envelopes
-// the caller harvested on other closure keys.
-func (e *Engine) losersOnKey(key string, extraTips []Tip, snapshotVerdicts verdictMap) (map[string]struct{}, int, error) {
+// losersOnKey returns the txnIDs of binds on `key` that lost fork choice.
+// Binds with a LOST verdict in any reachable snapshot or in snapshotVerdicts
+// bypass the pairwise hash comparison. WON only records a decision against the
+// competitors known to that snapshot, so those binds still run pairwise hash
+// and predicate refinement against concurrent binds. extraTips augments the
+// starting set with bind envelopes the caller harvested on other closure keys.
+func (e *Engine) losersOnKey(key string, extraTips []Tip, snapshotVerdicts verdictMap) (map[string]struct{}, error) {
 	var isInvisible func(string) bool
 	if e.horizon != nil && !e.horizon.Empty() {
 		isInvisible = e.horizon.IsInvisible
@@ -1779,9 +1786,12 @@ func (e *Engine) losersOnKey(key string, extraTips []Tip, snapshotVerdicts verdi
 
 	current, err := e.frontier(key, false)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	return e.losersOnKeyAt(key, current.Tips(), extraTips, snapshotVerdicts, isInvisible, true)
+
+	losers, _, err := e.losersOnKeyAt(key, current.Tips(), extraTips, snapshotVerdicts, isInvisible, true)
+
+	return losers, err
 }
 
 func (e *Engine) losersOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdicts verdictMap, isInvisible func(string) bool, reportConflicts bool) (map[string]struct{}, int, error) {
@@ -2015,13 +2025,16 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 			if verdicts[b.txnID].verdict != pb.Verdict_WON {
 				continue
 			}
+
 			unresolved, err := e.unresolvedConflictTip(key, b.bindOffset, startTips, nodes, ancestry, walks, acquired)
 			if err != nil {
 				// Only reporting needs the latest sibling heads. Adjudicate
 				// the captured view and leave the report open for a later read.
 				slog.Warn("conflict report check failed", "key", key, "txn", b.txnID, "error", err)
+
 				continue
 			}
+
 			reportable[b.bindOffset] = unresolved
 		}
 	}

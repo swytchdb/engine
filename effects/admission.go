@@ -12,9 +12,10 @@ import (
 // A key's published DAG holds its vertices directly. The common single
 // vertex case needs no map. A bind may occur in several independent DAGs.
 type keyDAG struct {
-	mu      sync.Mutex
-	writers atomic.Int32
 	dagMembers
+
+	mu        sync.Mutex
+	writers   atomic.Int32
 	snapshots int
 	capacity  int
 	bytes     int64

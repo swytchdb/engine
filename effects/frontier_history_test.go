@@ -134,6 +134,7 @@ func TestClosureBranchMerge(t *testing.T) {
 	defer func() { _ = e.Close() }()
 
 	base, left, right, merge := Tip{7, 1}, Tip{7, 2}, Tip{8, 1}, Tip{8, 2}
+
 	preSubscribe(e, "k")
 	receiveCutEffects(t, e, map[Tip]*pb.Effect{base: cutEffect(base), left: cutEffect(left, base), right: cutEffect(right, base), merge: cutEffect(merge, left, right)})
 
@@ -352,7 +353,10 @@ func TestClosureRetryPreservesRecoveryVerdict(t *testing.T) {
 			}
 			frontiers := make(ingestedFrontiers)
 			frontiers.add(logicalAddress("k"), bind)
-			op.publishBatch(frontiers, verdicts)
+
+			if err := op.publishBatch(frontiers, verdicts); err != nil {
+				t.Fatal(err)
+			}
 
 			if attempts != 2 {
 				t.Fatalf("publication attempts=%d, want 2", attempts)
@@ -392,9 +396,12 @@ func TestClosureMatchesGraphLeaves(t *testing.T) {
 			defer func() { _ = e.Close() }()
 
 			leaves := make(map[Tip]bool)
+
 			preSubscribe(e, "k")
+
 			arrivals := make(Effects)
 			supplyRecords(t, e, arrivals)
+
 			random := rand.New(rand.NewPCG(seed, seed+1))
 
 			for n := range 128 {

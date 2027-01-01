@@ -435,6 +435,7 @@ func TestReplayAfterRestart(t *testing.T) {
 			last := publishedTips(t, e, "k").Tips()[0]
 
 			closeTestEngine(t, e)
+
 			e = durableTestEngine(t, dir)
 			if !e.index.Contains("k").IsStub() || e.VertexCount() != 0 {
 				t.Fatal("restart materialized the stored DAG")

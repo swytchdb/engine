@@ -69,6 +69,7 @@ func TestLatchHistories(t *testing.T) {
 
 					for range 2 {
 						eng := newSnapshotEngine(log)
+
 						slices.Reverse(frontier)
 						eng.index.Insert("value", nil, keytrie.NewTipSet(frontier...))
 

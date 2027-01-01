@@ -140,7 +140,7 @@ func TestBatchAcquisitionMissIsScopedToKey(t *testing.T) {
 	frontiers := make(ingestedFrontiers)
 	frontiers.add(a, left)
 	frontiers.add(b, right)
-	e.installIngestedFrontiers(frontiers, nil)
+	e.installIngestedFrontiers(t, frontiers)
 
 	if !slices.Equal(lookups, []string{a, b}) || !e.HasProjection(b, shared) {
 		t.Fatalf("shared bind looked up under %q", lookups)
@@ -193,35 +193,47 @@ func TestReadOnlyDiscoveryRetainsOverlappingAcquisition(t *testing.T) {
 
 func TestColdSubscriptionRequiresPublishedFrontier(t *testing.T) {
 	Hooks.Reset()
+
 	defer restoreStorageHooks()
+
 	e := NewEngine(EngineConfig{})
 	defer closeTestEngine(t, e)
+
 	key := logicalAddress("k")
 	a, b, unrelated := Tip{7, 1}, Tip{8, 2}, Tip{9, 3}
 	calls := 0
+
 	var available []Tip
+
 	Hooks.GetFrontier.Add(1, func(engine *Engine, k string, local bool, prior []Tip) []Tip {
 		if engine != e || k != key || prior != nil {
 			t.Fatalf("unexpected frontier request %q %v", k, prior)
 		}
+
 		calls++
+
 		if local {
 			return prior
 		}
+
 		return available
 	})
 	Hooks.GetFrontier.Add(2, func(_ *Engine, k string, local bool, prior []Tip) []Tip {
 		if k != key || local && prior != nil || !local && !slices.Equal(prior, available) {
 			t.Fatalf("lost frontier or acquisition context %q %v", k, prior)
 		}
+
 		calls++
+
 		return prior
 	})
 	Hooks.GetEffects.Add(1, func(engine *Engine, k string, local bool, got Effects, tips ...Tip) Effects {
 		if engine != e || k != key || local || !slices.Equal(tips, []Tip{a, b}) {
 			t.Fatalf("unexpected projection %q %v", k, tips)
 		}
+
 		got[a], got[b], got[unrelated] = residentCutEffect(a), residentCutEffect(b), residentCutEffect(unrelated)
+
 		return got
 	})
 	Hooks.PublishFrontier.Add(1, func(*Engine, string, bool, ...Tip) { t.Fatal("rehydration republished") })
@@ -230,25 +242,35 @@ func TestColdSubscriptionRequiresPublishedFrontier(t *testing.T) {
 	if got, err := e.frontier(key, false); err != nil || got != nil || calls != 0 {
 		t.Fatal("an absent leaf triggered acquisition")
 	}
+
 	e.InstallStubInternal(key)
+
 	var keys []string
+
 	e.ScanKeys("", "*", func(k string) bool {
 		keys = append(keys, k)
+
 		return true
 	})
+
 	if e.KeyCount() != 1 || !slices.Equal(keys, []string{"k"}) || !slices.Equal(e.MatchKeys("k*"), keys) {
 		t.Fatalf("cold inventory %q", keys)
 	}
+
 	if got := slices.Collect(e.Subscriptions()); len(got) != 1 || got[0].Key != key || calls != 0 || e.index.DataInternal(key) != nil {
 		t.Fatal("enumeration did not preserve the bare stub")
 	}
+
 	if _, _, _, err := e.GetSnapshot("k"); !errors.Is(err, ErrEffectNotFound) || !e.isServed([]byte(key)) {
 		t.Fatalf("missing frontier lost responsibility or fabricated absence: %v", err)
 	}
+
 	available = []Tip{a, b}
+
 	if _, err := e.frontier(key, true); !errors.Is(err, ErrEffectNotFound) || !e.index.ContainsInternal(key).IsStub() {
 		t.Fatalf("local-only lookup bypassed a miss: %v", err)
 	}
+
 	got, err := e.frontier(key, false)
 	if err != nil || !slices.Equal(got.Tips(), available) || calls != 6 || e.VertexCount() != 2 || e.HasProjection(key, unrelated) {
 		t.Fatalf("unexpected recovery %v, calls %d, vertices %d: %v", got, calls, e.VertexCount(), err)
@@ -257,34 +279,46 @@ func TestColdSubscriptionRequiresPublishedFrontier(t *testing.T) {
 
 func TestObserveColdFrontierWithoutEffects(t *testing.T) {
 	Hooks.Reset()
+
 	defer restoreStorageHooks()
+
 	e := NewEngine(EngineConfig{})
 	defer closeTestEngine(t, e)
+
 	key := logicalAddress("k")
 	e.InstallStubInternal(key)
+
 	var published []Tip
+
 	Hooks.GetFrontier.Add(1, func(_ *Engine, k string, local bool, _ []Tip) []Tip {
 		if k != key || local {
 			t.Fatalf("unexpected observation %q local=%v", k, local)
 		}
+
 		return published
 	})
 	Hooks.GetEffects.Add(1, func(*Engine, string, bool, Effects, ...Tip) Effects {
 		t.Fatal("observation fetched effect bodies")
+
 		return nil
 	})
 
 	c := e.NewContext()
 	defer c.Abort()
+
 	if _, err := c.ObserveInternal(key); !errors.Is(err, ErrEffectNotFound) {
 		t.Fatalf("missing frontier treated as empty: %v", err)
 	}
+
 	published = []Tip{{7, 1}, {8, 2}}
+
 	got, err := c.ObserveInternal(key)
 	if err != nil || !slices.Equal(got, published) || !e.index.ContainsInternal(key).IsStub() {
 		t.Fatalf("cold observation %v: %v", got, err)
 	}
+
 	got[0] = Tip{}
+
 	if published[0] != (Tip{7, 1}) {
 		t.Fatal("observation borrowed the provider's slice")
 	}
@@ -292,13 +326,17 @@ func TestObserveColdFrontierWithoutEffects(t *testing.T) {
 
 func TestColdLookupOvertakenByWriteAndEviction(t *testing.T) {
 	Hooks.Reset()
+
 	defer restoreStorageHooks()
+
 	e := NewEngine(EngineConfig{})
 	defer closeTestEngine(t, e)
+
 	key := logicalAddress("k")
 	old := Tip{7, 1}
 	records := Effects{old: residentScalarSet("k", "old")}
 	published := []Tip{old}
+
 	Hooks.ShouldUnsubscribe.Add(1, func(*Engine, string, bool) bool { return false })
 	Hooks.PublishFrontier.Add(1, func(_ *Engine, _ string, _ bool, tips ...Tip) { published = tips })
 	Hooks.StoreEffects.Add(1, func(_ *Engine, _ string, batch ...EffectRecord) {
@@ -310,23 +348,31 @@ func TestColdLookupOvertakenByWriteAndEviction(t *testing.T) {
 		for _, tip := range tips {
 			got[tip] = records[tip]
 		}
+
 		return got
 	})
+
 	first := true
+
 	Hooks.GetFrontier.Add(1, func(_ *Engine, _ string, _ bool, _ []Tip) []Tip {
 		sampled := published
+
 		if first {
 			// A second operation rehydrates, publishes and evicts before
 			// the first lookup can return its old answer.
 			first = false
+
 			durableSet(t, e, "k", "new")
+
 			if _, released := e.evictResidentData(key, e.index.DataInternal(key)); !released || !e.index.ContainsInternal(key).IsStub() {
 				t.Fatal("second operation did not evict")
 			}
 		}
+
 		return sampled
 	})
 	e.InstallStubInternal(key)
+
 	got, err := e.frontier(key, false)
 	if err != nil || got.Contains(old) || !slices.Equal(got.Tips(), published) || e.HasProjection(key, old) {
 		t.Fatalf("stale frontier installed %v, published %v: %v", got, published, err)
@@ -357,8 +403,11 @@ func TestRecoveryRequiresPublishedTips(t *testing.T) {
 	defer closeTestEngine(t, e)
 
 	e.InstallStubInternal(key)
+
 	tips := []Tip{tip, parent}
+
 	Hooks.GetFrontier.Add(1, func(_ *Engine, _ string, _ bool, _ []Tip) []Tip { return tips })
+
 	_, err := e.frontier(key, false)
 	if !errors.Is(err, ErrEffectNotFound) || !e.index.ContainsInternal(key).IsStub() || e.VertexCount() != 0 {
 		t.Fatalf("incomplete recovery %v", err)
@@ -367,6 +416,7 @@ func TestRecoveryRequiresPublishedTips(t *testing.T) {
 	// Previously published tips can be known without establishing coverage.
 	// A reader still needs the missing parent to reconstruct this value.
 	tips = []Tip{tip}
+
 	if _, err := e.frontier(key, false); err != nil {
 		t.Fatal(err)
 	}

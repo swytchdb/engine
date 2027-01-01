@@ -15,6 +15,7 @@ import (
 func TestStandaloneStartupDeclaration(t *testing.T) {
 	if rt, err := NewRuntime(t.Context(), RuntimeConfig{Location: []string{}}); err == nil {
 		_ = rt.Stop()
+
 		t.Fatal("accepted empty location")
 	}
 

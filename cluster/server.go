@@ -127,12 +127,15 @@ func (pm *PeerManager) acceptStreams(conn *quic.Conn, peer NodeId) {
 		// For accepted connections the first heartbeat identifies the peer.
 		if peer == 0 {
 			pm.inboundMu.RLock()
+
 			for id, inbound := range pm.inboundConns {
 				if inbound == conn {
 					peer = id
+
 					break
 				}
 			}
+
 			pm.inboundMu.RUnlock()
 		}
 		go handleStream(peer, stream, pm.logReader, pm.handler)

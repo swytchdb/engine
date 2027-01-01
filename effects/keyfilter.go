@@ -289,12 +289,15 @@ func (e *Engine) clusterMaybeHasKey(key string) bool {
 	}
 
 	h := hashKey(wireKey(key))
+
 	var candidates []pb.NodeID
+
 	for _, pf := range set.peers {
 		if (set.unfiltered > 0 && pf.counted.Load() && !pf.hasBulk()) || pf.maybeContains(h) {
 			candidates = append(candidates, pf.nodeID)
 		}
 	}
+
 	return len(Hooks.ApplyFilterSubscribers(e, key, candidates)) > 0
 }
 

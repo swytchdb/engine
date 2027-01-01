@@ -9,12 +9,22 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 )
 
+func closeTestEngine(t *testing.T, e *effects.Engine) {
+	t.Helper()
+
+	if err := e.Close(); err != nil {
+		t.Errorf("close engine: %v", err)
+	}
+}
+
 func TestRetainSubscriptionsOnlyOnActiveEngines(t *testing.T) {
 	key := keytrie.LogicalAddress("k")
+
 	database := effects.NewEngine(effects.EngineConfig{DataDir: t.TempDir()})
-	defer database.Close()
+	defer closeTestEngine(t, database)
+
 	cache := effects.NewEngine(effects.EngineConfig{})
-	defer cache.Close()
+	defer closeTestEngine(t, cache)
 
 	if effects.Hooks.ApplyShouldUnsubscribe(database, key) || !effects.Hooks.ApplyShouldUnsubscribe(cache, key) {
 		t.Fatal("Graphstore must only retain interest on the engine it serves")
@@ -36,7 +46,7 @@ func TestStorageHooksWithoutFrontier(t *testing.T) {
 	}
 
 	reopened := effects.NewEngine(cfg)
-	defer reopened.Close()
+	defer closeTestEngine(t, reopened)
 
 	if reopened.VertexCount() != 0 {
 		t.Fatal("replay promoted stored records without a published frontier")
@@ -51,6 +61,7 @@ func TestStorageHooksWithoutFrontier(t *testing.T) {
 	// this process's asynchronous appends, in either request order.
 	c := ID{9, 4}
 	effects.Hooks.RunStoreEffects(reopened, key, record(c))
+
 	for _, batch := range [][]ID{{a, missing, c}, {c, missing, a}} {
 		got = effects.Hooks.ApplyGetEffects(reopened, key, true, batch...)
 		if got[a].GetNodeId() != a[0] || got[c].GetNodeId() != c[0] || got[missing] != nil {

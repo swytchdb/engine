@@ -169,6 +169,7 @@ func (b *Beacon) syncMembership(members map[uint64]MemberInfo) {
 	if maps.EqualFunc(b.members, members, func(a, b MemberInfo) bool { return a.Key == b.Key }) {
 		b.mu.Unlock()
 		b.publishReachability()
+
 		return
 	}
 

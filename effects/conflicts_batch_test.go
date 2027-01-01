@@ -35,14 +35,18 @@ import (
 
 func TestConflictReportUnavailableSibling(t *testing.T) {
 	Hooks.Reset()
+
 	defer restoreStorageHooks()
+
 	e, log, binds := conflictLottery(t, "alice", "bob")
 	defer closeTestEngine(t, e)
+
 	key, sibling := logicalAddress("winner"), logicalAddress("payout:alice")
 	tips := e.index.ContainsInternal(key).Tips()
 	saved := e.index.ContainsInternal(sibling).Tips()
 	walks := make(map[string]*bindWalk)
 	acquired := make(vertices)
+
 	anchors, verdicts, err := e.bindKeyClosure(key, tips, walks, nil, acquired)
 	if err != nil {
 		t.Fatal(err)
@@ -51,29 +55,39 @@ func TestConflictReportUnavailableSibling(t *testing.T) {
 	// Discovery succeeded. Evict one participant before checking whether
 	// newer dependencies have resolved the conflict report.
 	Hooks.ShouldUnsubscribe.Add(1, func(*Engine, string, bool) bool { return false })
+
 	if _, released := e.evictResidentData(sibling, e.index.DataInternal(sibling)); !released {
 		t.Fatal("could not evict the sibling")
 	}
+
 	var available []Tip
+
 	lookups := 0
+
 	Hooks.GetFrontier.Add(1, func(_ *Engine, k string, _ bool, _ []Tip) []Tip {
 		if k != sibling {
 			t.Fatal(k)
 		}
+
 		lookups++
+
 		return available
 	})
+
 	nodes := walks[key].nodes
 	if _, err := e.unresolvedConflictTip(key, binds["alice"], tips, nodes, nodes.ancestry(key), walks, acquired); !errors.Is(err, ErrEffectNotFound) {
 		t.Fatalf("unavailable sibling classified as resolved: %v", err)
 	}
+
 	lookups = 0
+
 	lost, _, err := e.losersOnKeysAt(anchors, func(k string) []Tip {
 		return walks[k].frontier
 	}, verdicts, nil, true, walks, acquired, nil)
 	if _, ok := lost["bob"]; err != nil || len(lost) != 1 || !ok || lookups == 0 {
 		t.Fatalf("lost=%v lookups=%d err=%v", lost, lookups, err)
 	}
+
 	if e.index.Contains(conflictDocumentPrefix+"alice") != nil || e.index.Contains(conflictDocumentPrefix+"bob") != nil {
 		t.Fatal("reported without checking the sibling")
 	}
@@ -81,16 +95,21 @@ func TestConflictReportUnavailableSibling(t *testing.T) {
 	if _, _, _, err := e.GetSnapshot("winner"); !errors.Is(err, ErrEffectNotFound) {
 		t.Fatalf("missing required frontier: %v", err)
 	}
+
 	available = saved
+
 	provideTestEffects(1, func(_ *Engine, k string, tip Tip, current *pb.Effect) *pb.Effect {
 		if k == sibling && current == nil && log.entries[tip] != nil {
 			return decodeFixture(t, log.entries[tip])
 		}
+
 		return current
 	})
+
 	if _, _, _, err := e.GetSnapshot("winner"); err != nil {
 		t.Fatal(err)
 	}
+
 	conflictDocument(t, e, "alice")
 	conflictDocument(t, e, "bob")
 }

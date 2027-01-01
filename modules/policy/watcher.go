@@ -14,9 +14,10 @@ import (
 // configurationWatcher projects ordinary subscribed keys into the policy module's immutable
 // configuration. Callbacks only enqueue; reconstruction runs off-path.
 type configurationWatcher struct {
-	engine *effects.Engine
-	state  *runtimeState
 	bindings
+
+	engine  *effects.Engine
+	state   *runtimeState
 	changed chan struct{}
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
@@ -33,16 +34,19 @@ func (w *configurationWatcher) notify(key string) {
 
 func (w *configurationWatcher) refresh() error {
 	var peers []pb.NodeID
+
 	if !w.state.ready.Load() {
 		view := w.state.topology.Load()
 		if view == nil {
 			return effects.ErrBootstrapIncomplete
 		}
+
 		for id, participant := range *view {
 			if id != w.state.id && participant.Connected {
 				peers = append(peers, id)
 			}
 		}
+
 		if len(*view) > 1 && len(peers) == 0 {
 			return effects.ErrBootstrapIncomplete
 		}
@@ -74,6 +78,7 @@ func (w *configurationWatcher) refresh() error {
 	if err != nil {
 		return err
 	}
+
 	if err := w.state.publish(deployment); err != nil {
 		return err
 	}
@@ -104,17 +109,22 @@ func (w *configurationWatcher) start(parent context.Context) error {
 		if err == nil {
 			break
 		}
+
 		if errors.Is(err, ErrIneligible) {
 			cancel()
+
 			return err
 		}
+
 		slog.Warn("policy: waiting for cluster configuration", "error", err)
+
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
+
 	w.state.ready.Store(true)
 
 	w.wg.Go(func() {

@@ -22,6 +22,7 @@ func completeBootstrap(e *effects.Engine) {
 			f(e, binding.kind, binding.key)
 		})
 	}
+
 	Hooks.ClusterBootstrapComplete.Run(func(f func(*effects.Engine)) { f(e) })
 }
 
@@ -29,6 +30,7 @@ func (b *Beacon) connected(id pb.NodeID) bool {
 	if id == b.cfg.NodeID {
 		return true
 	}
+
 	if b.pm != nil {
 		if health := b.pm.HealthTable(); health != nil {
 			if p := health.Get(id); p != nil {
@@ -36,6 +38,7 @@ func (b *Beacon) connected(id pb.NodeID) bool {
 			}
 		}
 	}
+
 	return false
 }
 
@@ -48,8 +51,10 @@ func (b *Beacon) publishTopology(members map[uint64]MemberInfo) {
 		if id == uint64(b.cfg.NodeID) {
 			loc = b.cfg.Location
 		}
+
 		b.projection = append(b.projection, Participant{NodeID: pb.NodeID(id), Location: loc, Connected: b.connected(pb.NodeID(id))})
 	}
+
 	Hooks.ProvideFullTopology.Run(func(f func(*effects.Engine, []Participant)) { f(b.engine, b.projection) })
 }
 
@@ -58,6 +63,7 @@ func (b *Beacon) publishReachability() {
 		if connected := b.connected(p.NodeID); connected != p.Connected {
 			p.Connected = connected
 			b.projection[i] = p
+
 			Hooks.UpsertTopology.Run(func(f func(*effects.Engine, Participant)) { f(b.engine, p) })
 		}
 	}
