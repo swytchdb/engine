@@ -25,101 +25,106 @@ package keytrie
 
 import "strings"
 
-// rangeKeys copies small batches under the structural read lock, then invokes
-// callbacks without a lock. Callbacks may re-enter or mutate the trie. A cursor
-// may retain a detached node between batches, but never reads it after a path
-// revision: it restarts from the current root, skipping keys already delivered.
-// Concurrent mutations have the same weak consistency as the other trie scans.
+// Range callbacks can mutate the trie. A walk can finish on a detached path
+// and has weak consistency with concurrent updates.
 func (c *Critbit[T]) rangeKeys(prefix, after string, hasAfter bool, logical bool, fn func(string) bool) {
-	if fn == nil {
+	c.rangeLeaves(prefix, after, hasAfter, logical, false, fn)
+}
+
+// RangeDataInternal visits addresses with attached payloads, including
+// those whose first frontier is still being prepared.
+func (c *Critbit[T]) RangeDataInternal(fn func(string) bool) {
+	c.rangeLeaves("", "", false, false, true, fn)
+}
+
+func (c *Critbit[T]) rangeLeaves(prefix, after string, hasAfter, logical, data bool, fn func(string) bool) {
+	if fn == nil || c.closed.Load() {
 		return
 	}
 
-	var storage [64]*critNode[T]
-
-	stack := storage[:0]
-
-	var revision uint64
-
-	initialized := false
-
-	for {
-		var (
-			keys   [64]string
-			cursor string
-		)
-
-		n := 0
-
-		c.reapMu.RLock()
-
-		if c.closed.Load() {
-			c.reapMu.RUnlock()
-
-			return
+	root := c.findPrefixSubtree(c.root.Load(), prefix)
+	walkLeaves(root, after, hasAfter, 0, func(leaf *critNode[T]) bool {
+		visible := !leaf.isDeleted()
+		if data {
+			visible = leaf.data.Load() != nil
 		}
 
-		if !initialized || revision != c.readRevision {
-			clear(stack)
-			stack = stack[:0]
-
-			if root := c.root.Load(); root != nil {
-				if subtree := c.findPrefixSubtree(root, prefix); subtree != nil {
-					stack = append(stack, subtree)
-				}
-			}
-
-			revision, initialized = c.readRevision, true
+		if !visible || !strings.HasPrefix(leaf.key, prefix) {
+			return true
 		}
 
-		for len(stack) > 0 && n < len(keys) {
-			last := len(stack) - 1
-			node := stack[last]
-			stack[last] = nil
-			stack = stack[:last]
+		if logical {
+			return fn(c.logicalLeafKey(leaf))
+		}
 
-			if node.isLeaf {
-				if !node.isDeleted() && (!hasAfter || node.key > after) && strings.HasPrefix(node.key, prefix) {
-					cursor = node.key
+		return fn(leaf.key)
+	})
+}
 
-					keys[n] = node.key
-					if logical {
-						keys[n] = c.logicalLeafKey(node)
-					}
+// walkLeaves visits linked leaves, including ghosts and pending keys, in
+// ascending (0) or descending (1) order. A bounded walk starts strictly
+// beyond boundary, even when the boundary key has since been unlinked.
+// It returns false when visit stops the walk.
+func walkLeaves[T any](root *critNode[T], boundary string, bounded bool, direction int, visit func(*critNode[T]) bool) bool {
+	if root == nil {
+		return true
+	}
 
-					n++
+	stack := make([]*critNode[T], 0, 64)
+
+	if bounded {
+		node := root
+		for !node.isLeaf {
+			stack = append(stack, node)
+			node = node.child[getDirection(boundary, node.bytePos, node.otherbits)].Load()
+		}
+
+		// If the boundary is absent, ascend to its insertion point. The
+		// entire subtree there lies on the same side of the boundary.
+		include := false
+
+		if node.key != boundary {
+			pos, bits := findCritBit(boundary, node.key)
+			include = getDirection(node.key, pos, bits) != direction
+
+			for len(stack) > 0 {
+				parent := stack[len(stack)-1]
+				if shouldInsertBefore(parent.bytePos, parent.otherbits, pos, bits) {
+					break
 				}
 
-				continue
-			}
-
-			if right := node.child[1].Load(); right != nil {
-				stack = append(stack, right)
-			}
-
-			if left := node.child[0].Load(); left != nil {
-				stack = append(stack, left)
+				node = parent
+				stack = stack[:len(stack)-1]
 			}
 		}
 
-		done := len(stack) == 0
+		// Keep only the unvisited siblings on the way back up.
+		path := stack
+		stack = stack[:0]
 
-		c.reapMu.RUnlock()
-
-		for i := range n {
-			if !fn(keys[i]) {
-				return
+		for _, parent := range path {
+			if getDirection(boundary, parent.bytePos, parent.otherbits) == direction {
+				stack = append(stack, parent.child[1-direction].Load())
 			}
-
-			keys[i] = ""
 		}
 
-		if n > 0 {
-			after, hasAfter = cursor, true
+		if include {
+			stack = append(stack, node)
 		}
+	} else {
+		stack = append(stack, root)
+	}
 
-		if done {
-			return
+	for len(stack) > 0 {
+		node := stack[len(stack)-1]
+
+		stack = stack[:len(stack)-1]
+		if !node.isLeaf {
+			stack = append(stack, node.child[1-direction].Load(), node.child[direction].Load())
+		} else if !visit(node) {
+			return false
 		}
 	}
+
+	return true
 }

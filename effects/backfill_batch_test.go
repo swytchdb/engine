@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -20,7 +43,7 @@ func TestBackfillBatchDefersAllKeysAndSharesClosure(t *testing.T) {
 
 	frontiers := make(ingestedFrontiers)
 	for _, key := range keys {
-		_ = e.ingestNackKey(keyNacks{key: logicalAddress(key), wireKey: []byte(key), details: []*pb.NackTipDetail{{Ref: toPbRef(latest)}}}, frontiers, nil)
+		frontiers.add(logicalAddress(key), latest)
 	}
 
 	for _, key := range keys {
@@ -29,17 +52,20 @@ func TestBackfillBatchDefersAllKeysAndSharesClosure(t *testing.T) {
 		}
 	}
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	vertices, edges := countClosureWork(op)
 	publications := make(map[string]int)
-	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+	op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		publications[key]++
 
-		return e.index.InsertInternal(key, old, next)
+		return op.commit(key, leaf, old, next)
 	}
-	op.publishBatch(frontiers, nil)
+
+	if err := op.publishBatch(frontiers, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, key := range keys {
 		requireCutTips(t, e.index.Contains(key).Tips(), []Tip{latest})
@@ -71,7 +97,7 @@ func TestNackBatchPublishesOnlyAdvertisedKeysAfterAllGroups(t *testing.T) {
 	e, binds, _ := backfillHistory(4, []string{"a", "b", "unserved"})
 	defer func() { _ = e.Close() }()
 
-	e.subscriptions.Delete(logicalAddress("unserved"))
+	e.index.Delete("unserved", e.index.Contains("unserved"))
 	preSubscribe(e, "last")
 
 	latest := binds[len(binds)-1]
@@ -92,10 +118,10 @@ func TestNackBatchPublishesOnlyAdvertisedKeysAfterAllGroups(t *testing.T) {
 
 		return nil, ErrEffectNotFound
 	}}
-	_, _ = e.ingestNackBatch([]*pb.NackNotify{
-		{Key: []byte("a"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(latest)}}},
-		{Key: []byte("last"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(missing)}}},
-	})
+	_, _ = e.receiveFrontiers(advertisedFrontiers(groupNacks([]*pb.NackNotify{
+		{Key: []byte(logicalAddress("a")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(latest)}}},
+		{Key: []byte(logicalAddress("last")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(missing)}}},
+	})))
 
 	if !fetched {
 		t.Fatal("last group was not ingested")
@@ -113,25 +139,41 @@ func TestNackBatchPublishesOnlyAdvertisedKeysAfterAllGroups(t *testing.T) {
 }
 
 func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
-	e, binds, _ := backfillHistory(4, []string{"a", "b"})
-	defer func() { _ = e.Close() }()
+	source, binds, records := backfillHistory(4, []string{"a", "b"})
+	defer closeTestEngine(t, source)
+
+	e := newSnapshotEngine(nil)
+	defer closeTestEngine(t, e)
+
+	preSubscribe(e, "a", "b")
+
+	// The donor owns both projections. Receipt on this engine pins the
+	// same records until each key actually publishes its projection.
+	pins := make(vertices)
+	for tip, eff := range records {
+		if err := e.putIngested(tip, eff, pins); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	latest, concurrent := binds[len(binds)-1], Tip{9, 1}
-	if err := e.effectCache.Put(concurrent, residentScalarSet("b", "concurrent")); err != nil {
+	if err := e.putFixture(concurrent, residentScalarSet("b", "concurrent")); err != nil {
 		t.Fatal(err)
 	}
 
 	frontiers := make(ingestedFrontiers)
-	_ = e.ingestNackKey(keyNacks{key: logicalAddress("a"), wireKey: []byte("a"), details: []*pb.NackTipDetail{{Ref: toPbRef(latest)}}}, frontiers, nil)
+	frontiers.add(logicalAddress("a"), latest)
 
 	frontiers.add(logicalAddress("b"), latest) // also advertised on b
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
+
+	op.staged = pins
 	defer op.release()
 
 	vertices, _ := countClosureWork(op)
 	attempts := make(map[string]int)
-	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+	op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		attempts[key]++
 		if key == logicalAddress("a") {
 			// The sibling was already explored during a's closure. Its new
@@ -143,9 +185,13 @@ func TestBackfillBatchIncludesSiblingPublicationAndCASRetry(t *testing.T) {
 			}
 		}
 
-		return e.index.InsertInternal(key, old, next)
+		return op.commit(key, leaf, old, next)
 	}
-	op.publishBatch(frontiers, nil)
+
+	if err := op.publishBatch(frontiers, nil); err != nil {
+		t.Fatal(err)
+	}
+
 	requireCutTips(t, e.index.Contains("a").Tips(), []Tip{latest})
 	requireCutTips(t, e.index.Contains("b").Tips(), []Tip{latest, concurrent})
 
@@ -161,8 +207,9 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 	preSubscribe(e, "a", "b")
 
 	bind, data, missing, old := Tip{7, 1}, Tip{7, 2}, Tip{8, 1}, Tip{9, 1}
-	putCutEffects(t, e, map[Tip]*pb.Effect{
-		data: scalarSet("a", "value"), old: scalarSet("b", "old"),
+	putCutEffects(t, e, map[Tip]*pb.Effect{old: scalarSet("b", "old")})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{
+		data: scalarSet("a", "value"),
 		bind: {Key: []byte("a"), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
 			Keys: []*pb.TransactionalBindEffect_KeyBind{
 				{Key: []byte("a"), NewTip: toPbRef(data)},
@@ -187,9 +234,9 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 	frontiers.add(logicalAddress("b"), bind)
 
 	for batch := 1; batch <= 2; batch++ {
-		e.installIngestedFrontiers(frontiers, nil)
+		e.installIngestedFrontiers(t, frontiers)
 
-		if loads != batch {
+		if loads != batch { // One filter traversal per batch.
 			t.Fatalf("missing history fetched %d times after %d batches", loads, batch)
 		}
 
@@ -199,17 +246,17 @@ func TestBackfillBatchRetriesMissingSiblingHistoryNextBatch(t *testing.T) {
 	bridge := residentScalarSet("b", "bridge")
 
 	bridge.Deps = toPbRefs([]Tip{old})
-	if err := e.effectCache.Put(missing, bridge); err != nil {
+	if err := e.putFixture(missing, bridge); err != nil {
 		t.Fatal(err)
 	}
 
-	e.installIngestedFrontiers(frontiers, nil)
+	e.installIngestedFrontiers(t, frontiers)
 	requireCutTips(t, e.index.Contains("b").Tips(), []Tip{bind})
 }
 
 type timeoutHistoryBroadcaster struct{ historyBroadcaster }
 
-func (*timeoutHistoryBroadcaster) FetchFromAny(*pb.EffectRef, FetchHint) ([]byte, error) {
+func (*timeoutHistoryBroadcaster) FetchAncestryForKey(string, *pb.EffectRef, ...Tip) (map[Tip][]byte, error) {
 	return nil, context.DeadlineExceeded
 }
 
@@ -268,7 +315,7 @@ func TestBatchHistoryProgressWithPartialClosure(t *testing.T) {
 			putCutEffects(t, e, records)
 
 			if tc.indexedFailure {
-				e.index.Insert("b", nil, keytrie.NewTipSet(b))
+				e.index.Insert("b", e.index.Contains("b"), keytrie.NewTipSet(b))
 			}
 
 			f := make(ingestedFrontiers)
@@ -280,7 +327,7 @@ func TestBatchHistoryProgressWithPartialClosure(t *testing.T) {
 			}
 
 			if tc.strict {
-				if err := e.installBindFrontiers(f); !errors.Is(err, context.DeadlineExceeded) {
+				if err := e.installBindFrontiers(f, nil); !errors.Is(err, ErrEffectNotFound) {
 					t.Fatalf("strict result: %v", err)
 				}
 
@@ -291,7 +338,7 @@ func TestBatchHistoryProgressWithPartialClosure(t *testing.T) {
 				return
 			}
 
-			e.installIngestedFrontiers(f, nil)
+			e.installIngestedFrontiers(t, f)
 			requireCutTips(t, e.index.Contains("a").Tips(), []Tip{a})
 
 			if tc.advertised {

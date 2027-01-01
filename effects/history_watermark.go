@@ -1,23 +1,52 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
 	"slices"
-	"sync/atomic"
 	"time"
-	"unsafe"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/memsize"
 	"github.com/swytchdb/engine/stn"
 )
+
+// HistoryTick identifies a tick in its origin's clock ring. Wall is an
+// identity check across restarts, never compared with another node's clock.
+type HistoryTick struct {
+	Seq  uint64
+	Wall int64
+}
 
 // HistoryProgress describes a peer's own publications and one local effect
 // whose ancestry it processed. Processed is an exact witness, not a contiguous
 // acknowledgement prefix: delivery on independent keys can finish out of order.
 type HistoryProgress struct {
 	Node, Minted, Processed uint64
-	Heartbeat               time.Time // local monotonic send time of the last acknowledged tick
-	Received                uint64    // our processed witness for this origin
+	Heartbeat               time.Time   // local send time acknowledged safe for historical reads
+	Observed                HistoryTick // latest tick received from this member before pinning
+	temporalOnly            bool        // non-subscribers need no per-key graph witness
+	Received                uint64      // our processed witness for this origin
 }
 
 type historyProgressProvider interface {
@@ -30,7 +59,6 @@ type historyProgressProvider interface {
 // production. The intrusive list has one entry per active transaction, no effect
 // references, and is protected by Engine.historyMu.
 type historyOverlay struct {
-	released   *atomic.Bool // allocated only when sampled by a reclamation attempt
 	started    time.Time
 	reads      map[string]map[Tip]struct{}
 	progress   []HistoryProgress
@@ -83,10 +111,6 @@ func (e *Engine) unpinHistory(overlay *historyOverlay) {
 		overlay.next.prev = overlay.prev
 	}
 
-	if overlay.released != nil {
-		overlay.released.Store(true)
-	}
-
 	*overlay = historyOverlay{}
 }
 
@@ -121,12 +145,15 @@ func (e *Engine) retainReadTips(o *historyOverlay, key string, groups ...[]Tip) 
 
 // ConstrainHistoryProgress applies active transaction overlays to outgoing
 // evidence too: peers must not reclaim history our own transactions still need.
-func (e *Engine) ConstrainHistoryProgress(peer pb.NodeID, my, your uint64) (uint64, uint64) {
+func (e *Engine) ConstrainHistoryProgress(peer pb.NodeID, my, your uint64, echo HistoryTick) (uint64, uint64, HistoryTick) {
 	e.historyMu.Lock()
 	defer e.historyMu.Unlock()
 
 	for overlay := e.historyOverlays; overlay != nil; overlay = overlay.next {
 		var received uint64
+		// Overlays are newest first. The oldest view supplies the last
+		// tick known before it began, or zero for a then-unknown peer.
+		echo = HistoryTick{}
 
 		for _, p := range overlay.progress {
 			if p.Node == uint64(e.nodeID) {
@@ -135,13 +162,14 @@ func (e *Engine) ConstrainHistoryProgress(peer pb.NodeID, my, your uint64) (uint
 
 			if p.Node == uint64(peer) {
 				received = p.Received
+				echo = p.Observed
 			}
 		}
 
 		your = min(your, received)
 	}
 
-	return my, your
+	return my, your, echo
 }
 
 func (e *Engine) recordHistorySent(tip Tip, eff *pb.Effect) {
@@ -150,17 +178,14 @@ func (e *Engine) recordHistorySent(tip Tip, eff *pb.Effect) {
 		return
 	}
 
-	keys := [][]byte{eff.GetIKey()}
-	for _, kb := range eff.GetTxnBind().GetKeys() {
-		keys = append(keys, kb.GetKey())
+	// flushTx records the bind against its frozen participants. Looking
+	// up the canonical key here could miss subscribers of other keys.
+	if eff.GetTxnId() != "" || eff.GetTxnBind() != nil {
+		return
 	}
 
-	for _, key := range keys {
-		// Subscribers remain obligations during partitions. The provider drops
-		// departed membership entries, not temporarily unreachable peers.
-		for _, peer := range e.PeerSubscribersInternal(string(key)) {
-			provider.RecordHistorySent(peer, tip[1])
-		}
+	for _, peer := range e.PeerSubscribersInternal(string(eff.GetIKey())) {
+		provider.RecordHistorySent(peer, tip[1])
 	}
 }
 
@@ -168,7 +193,7 @@ func (d *dag) recordHistoryProcessed() {
 	if d.lcaTip != (Tip{}) {
 		// The common snapshot covers every branch of this read. An arbitrary
 		// visited effect could be on just one branch of an unresolved fork.
-		d.engine.recordHistoryProcessed(d.lcaTip, d.nodes[d.lcaTip])
+		d.engine.recordHistoryProcessed(d.lcaTip, d.nodes[d.lcaTip].Effect())
 	}
 }
 
@@ -184,124 +209,16 @@ func (e *Engine) recordHistoryProcessed(tip Tip, eff *pb.Effect) {
 	}
 }
 
-// historyBoundary is scratch state for the existing LCA trimming traversal.
+// historyBoundary holds the temporal constraints for one reclamation proof.
 // Snapshot the transaction obligations before sampling the index. Commit may
 // publish between the two observations, in which case both protect the branch.
 type historyBoundary struct {
-	protections      []historyProtection
-	oldestOwner      *atomic.Bool
-	heartbeatPeer    HistoryProgress
 	peers            []HistoryProgress
 	oldest           time.Time
 	heartbeat        time.Time
 	overlays         bool
 	limits           map[uint64]HistoryProgress
-	missingHeartbeat *HistoryProgress
-}
-
-// Progress is immutable after pinHistory; the read roots themselves are
-// copied under historyMu into consecutive ranges in the proof's root list.
-type historyProtection struct {
-	released *atomic.Bool
-	progress []HistoryProgress
-	rootsEnd int
-}
-
-func (h *historyBoundary) limitOwner(node, limit uint64, processed bool) *atomic.Bool {
-	for _, owner := range h.protections {
-		var value uint64
-
-		for _, p := range owner.progress {
-			if p.Node == node {
-				value = p.Minted
-				if processed {
-					value = p.Processed
-				}
-
-				break
-			}
-		}
-
-		if value == limit {
-			return owner.released
-		}
-	}
-
-	return nil
-}
-
-// Remember the constraint that last narrowed the cut. This can only
-// postpone a proof; it never authorizes releasing a vertex.
-type reclamationAttempt struct {
-	snapshot       Tip
-	peer           HistoryProgress
-	peerConstraint peerConstraint
-	releases       [2]*atomic.Bool
-}
-
-type peerConstraint uint8
-
-const (
-	noPeerConstraint peerConstraint = iota
-	peerHeartbeat
-	peerWitnessProgress
-)
-
-func (a *reclamationAttempt) bytes() int64 {
-	if a == nil {
-		return 0
-	}
-
-	n := memsize.Alloc(int64(unsafe.Sizeof(*a)))
-	for _, release := range a.releases {
-		if release != nil {
-			n += memsize.Alloc(int64(unsafe.Sizeof(atomic.Bool{})))
-		}
-	}
-
-	return n
-}
-
-func (a *reclamationAttempt) unchanged(d *dag, peers []HistoryProgress) bool {
-	if a == nil || (a.snapshot != (Tip{}) && a.snapshot != d.lcaTip) {
-		return false
-	}
-
-	for _, released := range a.releases {
-		if released != nil && released.Load() {
-			return false
-		}
-	}
-
-	if a.peerConstraint != noPeerConstraint {
-		for _, p := range peers {
-			if p.Node != a.peer.Node {
-				continue
-			}
-
-			if a.peerConstraint == peerHeartbeat {
-				return p.Heartbeat.Equal(a.peer.Heartbeat)
-			}
-
-			if p.Minted != a.peer.Minted {
-				// Minted covers a prefix; any intervening effect can be ours.
-				return false
-			}
-
-			if p.Processed == a.peer.Processed {
-				return true
-			}
-			// Processed names one vertex. Defer the proof when that
-			// vertex is known to belong to another key.
-			eff, known := d.engine.effectCache.Get(Tip{uint64(d.engine.nodeID), p.Processed})
-
-			return known && !effectHasAddress(eff, d.key)
-		}
-
-		return false // the constraining subscriber left
-	}
-
-	return true
+	missingHeartbeat bool
 }
 
 func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *historyBoundary, roots *[]Tip) {
@@ -309,20 +226,13 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 
 	h.overlays = e.historyOverlays != nil
 	for o := e.historyOverlays; o != nil; o = o.next {
-		if o.released == nil {
-			o.released = new(atomic.Bool)
-		}
-
 		if h.oldest.IsZero() || o.started.Before(h.oldest) {
 			h.oldest = o.started
-			h.oldestOwner = o.released
 		}
 
 		for t := range o.reads[key] {
 			*roots = append(*roots, t)
 		}
-
-		h.protections = append(h.protections, historyProtection{o.released, o.progress, len(*roots)})
 
 		if o == e.historyOverlays {
 			for _, p := range o.progress {
@@ -351,7 +261,7 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 
 	for _, p := range peers {
 		if p.Heartbeat.IsZero() {
-			h.missingHeartbeat = &p
+			h.missingHeartbeat = true
 
 			return
 		}
@@ -359,7 +269,10 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 		at := e.clock.Now().Add(-time.Since(p.Heartbeat))
 		if h.heartbeat.IsZero() || at.Before(h.heartbeat) {
 			h.heartbeat = at
-			h.heartbeatPeer = p
+		}
+
+		if p.temporalOnly {
+			continue
 		}
 
 		if h.overlays {
@@ -373,25 +286,18 @@ func (e *Engine) historyBoundary(key string, peers []HistoryProgress, h *history
 }
 
 func (e *Engine) reclamationPeers(key string) []HistoryProgress {
-	subscribers := e.PeerSubscribersInternal(key)
-	if len(subscribers) == 0 {
+	// A member can first subscribe after its transaction has already begun.
+	// Keep every member's temporal constraint, even while disconnected.
+	if e.broadcaster == nil {
 		return nil
 	}
 
-	var members []pb.NodeID
-	if e.broadcaster != nil {
-		members = e.broadcaster.PeerIDs()
-	}
-
+	members := e.broadcaster.PeerIDs()
+	subscribers := e.PeerSubscribersInternal(key)
 	progress := e.historyProgress()
 
-	var peers []HistoryProgress
-
-	for _, peer := range subscribers {
-		if !slices.Contains(members, peer) {
-			continue
-		}
-
+	peers := make([]HistoryProgress, 0, len(members))
+	for _, peer := range members {
 		p := HistoryProgress{Node: uint64(peer)}
 		for _, known := range progress {
 			if known.Node == p.Node {
@@ -401,7 +307,7 @@ func (e *Engine) reclamationPeers(key string) []HistoryProgress {
 			}
 		}
 
-		p.Received = 0 // outgoing evidence is irrelevant to local reclamation
+		p.temporalOnly = !slices.Contains(subscribers, peer)
 		peers = append(peers, p)
 	}
 
@@ -416,7 +322,7 @@ func (c *compactionCoverage) project(e *Engine, key string, tips []Tip, when tim
 		return true
 	}
 
-	at := stn.Sample{Domain: uint64(e.nodeID), Tick: when.UnixNano()}
+	at := stn.Sample{Domain: uint64(e.nodeID), Epoch: e.clockEpoch(), Tick: when.UnixNano()}
 
 	clear(c.seen)
 
@@ -434,8 +340,8 @@ func (c *compactionCoverage) project(e *Engine, key string, tips []Tip, when tim
 
 		c.seen[t] = struct{}{}
 
-		eff, ok := e.effectCache.Get(t)
-		if !ok {
+		eff := e.vertex(key, t).Effect()
+		if eff == nil {
 			return false
 		}
 
@@ -443,19 +349,19 @@ func (c *compactionCoverage) project(e *Engine, key string, tips []Tip, when tim
 			continue
 		}
 
-		lower, upper, err := clocks.Difference(at, effectSample(eff))
+		lower, upper, err := clocks.Difference(at, effectSample(t, eff))
 		if err != nil {
 			return false
 		}
 
 		if lower <= 0 {
 			c.roots = append(c.roots, t)
-			if _, pending := e.pendingTxTips.Load(t); pending {
-				c.roots = append(c.roots, e.resolveTipDeps([]Tip{t})...)
-			}
 		}
 
-		if upper <= 0 {
+		// Historical selection steps from a bind to its consumed base.
+		// Legacy standalone records may still be encountered on an older
+		// path. Keep their predecessors as well as the observation.
+		if upper <= 0 && !transactionRecord(eff) {
 			continue
 		}
 

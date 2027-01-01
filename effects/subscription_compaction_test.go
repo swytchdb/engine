@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -55,34 +78,28 @@ func TestCompactionReclaimsCoveredSubscriptions(t *testing.T) {
 						defer e.unpinHistory(&overlay)
 					}
 
-					d := newDag(e, logicalAddress("k"), "")
-
-					d.compact = true
-					if err := d.prepare([]Tip{latest}); err != nil {
+					if err := e.reclaimHistory(logicalAddress("k")); err != nil {
 						t.Fatal(err)
 					}
 
-					e.reclaimUnreferenced()
-
 					for _, tip := range []Tip{sub, old} {
-						if _, present := e.effectCache.Get(tip); present != (protection != "none") {
+						if _, present := e.residentEffect(tip); present != (protection != "none") {
 							t.Fatalf("covered ancestor %v resident=%t, protection=%s", tip, present, protection)
 						}
 					}
 
 					for _, tip := range []Tip{cut, concurrent, latest} {
-						if _, present := e.effectCache.Get(tip); !present {
+						if _, present := e.residentEffect(tip); !present {
 							t.Fatalf("reclaimed retained snapshot or concurrent subscription %v", tip)
 						}
 					}
 
 					ls := e.index.LoadData("k")
-					tips := e.index.DeleteAndSnapshot("k", e.index.Contains("k"))
-					e.releaseChainRefs(logicalAddress("k"), tips.Tips(), ls)
-					e.reclaimUnreferenced()
+					e.index.DeleteAndSnapshot("k", e.index.Contains("k"))
+					e.dropFixtureDAG(logicalAddress("k"), ls)
 
 					for tip := range nodes {
-						if _, present := e.effectCache.Get(tip); present {
+						if _, present := e.residentEffect(tip); present {
 							t.Fatalf("removing key left orphaned effect %v", tip)
 						}
 					}
@@ -170,7 +187,7 @@ func TestSubscriptionSnapshotsBoundChurn(t *testing.T) {
 			t.Fatal("read did not emit a compaction snapshot")
 		}
 
-		eff, ok := e.effectCache.Get(ck.lastOffset)
+		eff, ok := ck.pendingEffect()
 		if !ok || eff.GetSnapshot().GetState() == nil {
 			t.Fatal("missing compaction snapshot")
 		}
@@ -196,15 +213,14 @@ func TestSubscriptionSnapshotsBoundChurn(t *testing.T) {
 	b.peerIDs = nil
 
 	e.DropPeer(2)
+	historicalTestWrite(t, e, map[string]string{"k": "value"}, false)
 
 	if _, _, _, err := e.GetSnapshot("k"); err != nil {
 		t.Fatal(err)
 	}
 
-	e.reclaimUnreferenced()
-
 	for _, tip := range subscriptions[:len(subscriptions)-1] {
-		if _, ok := e.effectCache.Get(tip); ok {
+		if _, ok := e.residentEffect(tip); ok {
 			t.Fatalf("long-lived key retained covered subscription %v", tip)
 		}
 	}
@@ -230,17 +246,13 @@ func TestSubscriptionBootstrapAfterCompaction(t *testing.T) {
 
 	putCutEffects(t, e, nodes)
 	e.index.Insert("k", nil, keytrie.NewTipSet(latest))
-	d := newDag(e, logicalAddress("k"), "")
 
-	d.compact = true
-	if err := d.prepare([]Tip{latest}); err != nil {
+	if err := e.reclaimHistory(logicalAddress("k")); err != nil {
 		t.Fatal(err)
 	}
 
-	e.reclaimUnreferenced()
-
 	for _, tip := range []Tip{sub, unsub} {
-		if _, ok := e.effectCache.Get(tip); ok {
+		if _, ok := e.residentEffect(tip); ok {
 			t.Fatalf("covered membership effect %v remains resident", tip)
 		}
 	}
@@ -248,9 +260,9 @@ func TestSubscriptionBootstrapAfterCompaction(t *testing.T) {
 	joiner := newTestEngine(&mockBroadcaster{peerIDs: []pb.NodeID{2}})
 	defer func() { _ = joiner.Close() }()
 
-	e.effectCache.VisitAncestry(logicalAddress("k"), latest, func(tip Tip, eff *pb.Effect, _ bool) bool {
+	e.VisitAncestry("k", latest, func(tip Tip, eff *pb.Effect, _ bool) bool {
 		if eff != nil {
-			if err := joiner.effectCache.Put(tip, eff); err != nil {
+			if err := joiner.putFixture(tip, eff); err != nil {
 				t.Fatal(err)
 			}
 		}

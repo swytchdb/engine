@@ -33,20 +33,14 @@ import (
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/effects"
 )
 
-// Packet type prefixes for the UDP fast-path protocol.
-// 0x01 (heartbeat) and 0x02 (heartbeat ACK) were the legacy fixed-size
-// liveness packets, replaced by PacketTypeClockTick; reserved to avoid reuse.
+// Packet type prefixes. Retired packet numbers remain unassigned.
 const (
 	PacketTypeNotify      byte = 0x03
 	PacketTypeNotifyACK   byte = 0x04
-	PacketTypeNack        byte = 0x05
 	PacketTypeClockTick   byte = 0x06
-	PacketTypeKeyFilter   byte = 0x07
-	PacketTypeNodeVersion byte = 0x08
-	// PacketTypeBloomFilter carries a node's BloomChain key filter. Nodes
-	// older than the BloomChain drop it as an unknown packet type.
 	PacketTypeBloomFilter byte = 0x09
 )
 
@@ -58,14 +52,12 @@ const (
 	livenessCheckFloor = 10 * time.Millisecond
 	livenessCheckCeil  = 500 * time.Millisecond
 
-	clockTickVersion byte = 2
-
-	legacyTickHeaderSize = 36
+	clockTickVersion byte = 3
 
 	// tickHeaderSize = type(1) + version(1) + nodeID(8) + seq(8) +
-	// wallClock(8) + jumpNs(8) + count(2) + effect counters(16) = 52 bytes.
+	// wallClock(8) + jumpNs(8) + count(2) + effect counters(16) + history echo(16).
 	// (Noise AEAD tag is added externally by the transport layer.)
-	tickHeaderSize = 52
+	tickHeaderSize = 68
 
 	// observedTickSize = node(8) + seq(8) + observedAt(8) = 24 bytes.
 	observedTickSize = 24
@@ -98,10 +90,6 @@ type ObservedTick struct {
 // event. The implicit edge to the node's previous tick is Seq−1; the
 // cross-node edges are the Observed entries. See docs/design/clock.md.
 type ClockTick struct {
-	// Received wire version, used to select a compatible reply format.
-	// Zero denotes a locally constructed tick using the current version.
-	version byte
-
 	NodeID    NodeId
 	Seq       uint64
 	WallClock int64 // sender's wall clock, ns since epoch
@@ -116,6 +104,7 @@ type ClockTick struct {
 	// YourCount names an effect from the recipient whose ancestry we processed;
 	// it is a witness, not a promise of delivery on unrelated keys below it.
 	MyCount, YourCount uint64
+	History            effects.HistoryTick // recipient tick seen before the oldest open transaction
 
 	Observed []ObservedTick
 }
@@ -145,7 +134,7 @@ type HeartbeatManager struct {
 	sendFunc func(peerID NodeId, data []byte) error
 	// Installed before Start. The engine applies transaction overlays without
 	// changing the authoritative counters held by peer health.
-	constrainProgress func(NodeId, uint64, uint64) (uint64, uint64)
+	constrainProgress func(NodeId, uint64, uint64, effects.HistoryTick) (uint64, uint64, effects.HistoryTick)
 
 	cancel chan struct{}
 	wg     sync.WaitGroup
@@ -166,7 +155,7 @@ func NewHeartbeatManager(nodeID NodeId, healthTable *PeerHealthTable, cfg ClockC
 }
 
 // AddPeer registers a peer for clock tick exchange and liveness monitoring.
-func (hm *HeartbeatManager) AddPeer(nodeID NodeId, _ string) {
+func (hm *HeartbeatManager) AddPeer(nodeID NodeId) {
 	hm.mu.Lock()
 	defer hm.mu.Unlock()
 
@@ -209,6 +198,40 @@ func (hm *HeartbeatManager) Start(sendFunc func(peerID NodeId, data []byte) erro
 	go hm.livenessLoop()
 }
 
+// Under hm.mu, publish the peer before the version a reader can cover.
+// Concurrent returns must each have a distinct version.
+func (hm *HeartbeatManager) recordReturn(ph *PeerHealth) {
+	next := hm.healthTable.returns.Load() + 1
+	ph.returned.Store(next)
+	hm.healthTable.returns.Store(next)
+}
+
+func (hm *HeartbeatManager) connected(id NodeId, path peerPaths) {
+	if id == hm.nodeID || !path.available() {
+		return
+	}
+
+	hm.mu.Lock()
+	defer hm.mu.Unlock()
+
+	ph := hm.healthTable.GetOrCreate(id)
+
+	previous := ph.paths.Load()
+	if previous != nil {
+		if path.dialed == nil {
+			path.dialed = previous.dialed
+		} else {
+			path.inbound = previous.inbound
+		}
+	}
+
+	ph.paths.Store(&path)
+
+	if previous == nil || !previous.available() || ph.returned.Load() == 0 {
+		hm.recordReturn(ph)
+	}
+}
+
 // SendTickTo sends a single tick to a specific peer immediately, bypassing
 // the ticker. Used to accelerate symmetry establishment on new connections.
 // Carries no observations; the regular tick fan-out handles those.
@@ -225,17 +248,25 @@ func (hm *HeartbeatManager) SendTickTo(peerID NodeId) {
 	hm.mu.Unlock()
 
 	if ph := hm.healthTable.Get(peerID); ph != nil {
-		tick.MyCount, tick.YourCount = ph.sent.Load(), ph.processed.Load()
-		tick.version = byte(ph.tickVersion.Load())
-	}
-
-	if hm.constrainProgress != nil {
-		tick.MyCount, tick.YourCount = hm.constrainProgress(peerID, tick.MyCount, tick.YourCount)
+		tick.MyCount, tick.YourCount, tick.History = hm.progress(peerID, ph)
 	}
 
 	if err := hm.sendFunc(peerID, MarshalClockTick(tick)); err != nil {
 		slog.Debug("immediate clock tick send failed", "peer", peerID, "error", err)
 	}
+}
+
+func (hm *HeartbeatManager) progress(peer NodeId, ph *PeerHealth) (uint64, uint64, effects.HistoryTick) {
+	my, your := ph.sent.Load(), ph.processed.Load()
+	ph.clock.mu.Lock()
+	echo := ph.clock.observed
+	ph.clock.mu.Unlock()
+
+	if hm.constrainProgress != nil {
+		return hm.constrainProgress(peer, my, your, echo)
+	}
+
+	return my, your, echo
 }
 
 // Stop stops the heartbeat manager.
@@ -260,12 +291,6 @@ func (hm *HeartbeatManager) ProcessInboundTick(peerID NodeId, tick *ClockTick) {
 	now := time.Now()
 
 	ph := hm.healthTable.GetOrCreate(peerID)
-	for old := ph.tickVersion.Load(); uint32(tick.version) > old; old = ph.tickVersion.Load() {
-		if ph.tickVersion.CompareAndSwap(old, uint32(tick.version)) {
-			break
-		}
-	}
-
 	advanceEffectCounter(&ph.peerSent, tick.MyCount)
 	advanceEffectCounter(&ph.peerProcessed, tick.YourCount)
 	RecordClockTickReceived(peerID)
@@ -276,22 +301,21 @@ func (hm *HeartbeatManager) ProcessInboundTick(peerID NodeId, tick *ClockTick) {
 		RecordPeerClockJump(peerID)
 	}
 
-	// Detect dead→alive transition before updating state
-	wasAlive := ph.alive.Load()
-
 	ph.clock.observeTick(tick, now)
-	ph.alive.Store(true)
-	RecordPeerAlive(peerID, true)
+	// An ordinary echo proves liveness only. Delayed or expired history
+	// echoes cannot advance the boundary without a matching local send.
+	if tick.History.Seq != 0 {
+		hm.mu.Lock()
+		sent, ok := hm.ownTicks.get(tick.History.Seq)
+		hm.mu.Unlock()
 
-	// If we receive ticks, the path is working — mark as symmetric.
-	// Hash chain based detection proved unreliable over lossy UDP with Noise.
-	ph.symmetric.Store(true)
-	RecordPeerSymmetric(peerID, true)
-
-	// Fire recovery callback on dead→alive transition
-	if !wasAlive && hm.healthTable.OnPeerRecovered != nil {
-		slog.Info("peer recovered, triggering reconvergence", "peer", peerID)
-		go hm.healthTable.OnPeerRecovered(peerID)
+		if ok && sent.UnixNano() == tick.History.Wall {
+			ph.clock.mu.Lock()
+			if sent.After(ph.clock.historyThrough) {
+				ph.clock.historyThrough = sent
+			}
+			ph.clock.mu.Unlock()
+		}
 	}
 
 	// Match echoes of our own ticks: the peer's observation time minus our
@@ -316,6 +340,19 @@ func (hm *HeartbeatManager) ProcessInboundTick(peerID NodeId, tick *ClockTick) {
 	// at O(peers) without cap/drop bookkeeping.
 	hm.mu.Lock()
 
+	if !ph.alive.Load() {
+		// A heartbeat can resume over the same connection. A replacement
+		// connection may already have reported this interruption.
+		if ph.symmetric.Load() && ph.returned.Load() == 0 {
+			hm.recordReturn(ph)
+		}
+
+		// A tick that found the peer alive must not overwrite an expiry
+		// racing this observation without also recording the interruption.
+		ph.alive.Store(true)
+		ph.symmetric.Store(true)
+	}
+
 	obs := ObservedTick{NodeID: peerID, Seq: tick.Seq, ObservedAt: now.UnixNano()}
 	if i, found := slices.BinarySearchFunc(hm.pendingObs, peerID, compareObservedNode); found {
 		hm.pendingObs[i] = obs
@@ -323,6 +360,9 @@ func (hm *HeartbeatManager) ProcessInboundTick(peerID NodeId, tick *ClockTick) {
 		hm.pendingObs = slices.Insert(hm.pendingObs, i, obs)
 	}
 	hm.mu.Unlock()
+
+	RecordPeerAlive(peerID, true)
+	RecordPeerSymmetric(peerID, true)
 
 	st := ph.clock.snapshot()
 	if st.Primed {
@@ -455,17 +495,8 @@ func (hm *HeartbeatManager) sendTick() {
 		peerPacket := slices.Clone(packet)
 
 		if ph := hm.healthTable.Get(peerID); ph != nil {
-			my, your := ph.sent.Load(), ph.processed.Load()
-			if hm.constrainProgress != nil {
-				my, your = hm.constrainProgress(peerID, my, your)
-			}
-
-			binary.LittleEndian.PutUint64(peerPacket[36:44], my)
-			binary.LittleEndian.PutUint64(peerPacket[44:52], your)
-
-			if ph.tickVersion.Load() == 1 {
-				peerPacket = legacyClockTick(peerPacket)
-			}
+			my, your, echo := hm.progress(peerID, ph)
+			putProgress(peerPacket, my, your, echo)
 		}
 
 		if err := hm.sendFunc(peerID, peerPacket); err != nil {
@@ -575,7 +606,7 @@ func (r *tickRing) get(seq uint64) (time.Time, bool) {
 
 // MarshalClockTick builds a clock tick plaintext body:
 // [1:type][1:version][8:nodeID LE][8:seq LE][8:wallClock LE][8:jumpNs LE]
-// [2:count LE][8:myCount LE][8:yourCount LE] + count × [8:node LE][8:seq LE][8:observedAt LE]
+// [2:count LE][8:myCount LE][8:yourCount LE][8:historySeq LE][8:historyWall LE] + count × [8:node LE][8:seq LE][8:observedAt LE]
 // Encryption (Noise AEAD) is applied by the transport layer.
 func MarshalClockTick(tick *ClockTick) []byte {
 	buf := make([]byte, tickHeaderSize+len(tick.Observed)*observedTickSize)
@@ -586,8 +617,7 @@ func MarshalClockTick(tick *ClockTick) []byte {
 	binary.LittleEndian.PutUint64(buf[18:26], uint64(tick.WallClock))
 	binary.LittleEndian.PutUint64(buf[26:34], uint64(tick.JumpNs))
 	binary.LittleEndian.PutUint16(buf[34:36], uint16(len(tick.Observed)))
-	binary.LittleEndian.PutUint64(buf[36:44], tick.MyCount)
-	binary.LittleEndian.PutUint64(buf[44:52], tick.YourCount)
+	putProgress(buf, tick.MyCount, tick.YourCount, tick.History)
 
 	off := tickHeaderSize
 	for _, obs := range tick.Observed {
@@ -597,61 +627,47 @@ func MarshalClockTick(tick *ClockTick) []byte {
 		off += observedTickSize
 	}
 
-	if tick.version == 1 {
-		return legacyClockTick(buf)
-	}
-
 	return buf
 }
 
-// legacyClockTick removes the v2 counters from an exclusively owned packet.
-// Unknown peers initially receive v2. A legacy peer always emits v1, so its
-// first inbound tick selects v1 for subsequent sends in both directions.
-// Receiving v1 carries no reclamation evidence; zero counters remain zero.
-func legacyClockTick(packet []byte) []byte {
-	packet[1] = 1
-	copy(packet[legacyTickHeaderSize:], packet[tickHeaderSize:])
-
-	return packet[:len(packet)-(tickHeaderSize-legacyTickHeaderSize)]
+func putProgress(buf []byte, my, your uint64, echo effects.HistoryTick) {
+	binary.LittleEndian.PutUint64(buf[36:44], my)
+	binary.LittleEndian.PutUint64(buf[44:52], your)
+	binary.LittleEndian.PutUint64(buf[52:60], echo.Seq)
+	binary.LittleEndian.PutUint64(buf[60:68], uint64(echo.Wall))
 }
 
 // ParseClockTick parses a clock tick plaintext body (already Noise-decrypted).
 func ParseClockTick(body []byte) (*ClockTick, error) {
-	if len(body) < legacyTickHeaderSize {
-		return nil, fmt.Errorf("clock tick too short: %d < %d", len(body), legacyTickHeaderSize)
+	if len(body) < tickHeaderSize {
+		return nil, fmt.Errorf("clock tick too short: %d < %d", len(body), tickHeaderSize)
 	}
 
-	if body[1] != clockTickVersion && body[1] != 1 {
+	if body[1] != clockTickVersion {
 		return nil, fmt.Errorf("unsupported clock tick version: %d", body[1])
 	}
 
-	headerSize := tickHeaderSize
-	if body[1] == 1 {
-		headerSize = legacyTickHeaderSize // Legacy peers supply no reclamation evidence.
-	}
-
 	count := int(binary.LittleEndian.Uint16(body[34:36]))
-	if want := headerSize + count*observedTickSize; len(body) != want {
+	if want := tickHeaderSize + count*observedTickSize; len(body) != want {
 		return nil, fmt.Errorf("clock tick length %d does not match %d observations (want %d)",
 			len(body), count, want)
 	}
 
 	tick := &ClockTick{
-		version:   body[1],
 		NodeID:    NodeId(binary.LittleEndian.Uint64(body[2:10])),
 		Seq:       binary.LittleEndian.Uint64(body[10:18]),
 		WallClock: int64(binary.LittleEndian.Uint64(body[18:26])),
 		JumpNs:    int64(binary.LittleEndian.Uint64(body[26:34])),
 	}
-	if body[1] == clockTickVersion {
-		tick.MyCount = binary.LittleEndian.Uint64(body[36:44])
-		tick.YourCount = binary.LittleEndian.Uint64(body[44:52])
-	}
+	tick.MyCount = binary.LittleEndian.Uint64(body[36:44])
+	tick.YourCount = binary.LittleEndian.Uint64(body[44:52])
+	tick.History.Seq = binary.LittleEndian.Uint64(body[52:60])
+	tick.History.Wall = int64(binary.LittleEndian.Uint64(body[60:68]))
 
 	if count > 0 {
 		tick.Observed = make([]ObservedTick, count)
 
-		off := headerSize
+		off := tickHeaderSize
 		for i := range tick.Observed {
 			tick.Observed[i] = ObservedTick{
 				NodeID:     NodeId(binary.LittleEndian.Uint64(body[off : off+8])),

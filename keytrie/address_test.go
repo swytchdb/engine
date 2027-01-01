@@ -40,13 +40,13 @@ func TestInternalAddressFraming(t *testing.T) {
 	} {
 		address := InternalKey(pair[0], pair[1])
 
-		key, internal, ok := splitInternalKey(address)
+		key, internal, ok := SplitInternalKey(address)
 		if !ok || key != pair[0] || internal != pair[1] {
 			t.Fatalf("address did not round trip: %q => %q, %q, %v", pair, key, internal, ok)
 		}
 
 		for n := range len(address) {
-			if _, _, ok := splitInternalKey(address[:n]); ok {
+			if _, _, ok := SplitInternalKey(address[:n]); ok {
 				t.Fatalf("accepted truncated address at %d", n)
 			}
 		}
@@ -66,7 +66,7 @@ func TestInternalAddressFraming(t *testing.T) {
 		"\x01\xa7\x5c" + strings.Repeat("\xff", 11) + "\xa7\x5c", // Overflow.
 		"\x01\xa7\x5c\x7fshort\xa7\x5c\x00\xa7\x5c",              // Length beyond frame.
 	} {
-		if _, _, ok := splitInternalKey(bad); ok {
+		if _, _, ok := SplitInternalKey(bad); ok {
 			t.Fatalf("accepted malformed frame %q", bad)
 		}
 	}
@@ -127,12 +127,12 @@ func FuzzInternalAddress(f *testing.F) {
 	f.Fuzz(func(t *testing.T, key, internal string) {
 		encoded := InternalKey(key, internal)
 
-		gotKey, gotInternal, ok := splitInternalKey(encoded)
+		gotKey, gotInternal, ok := SplitInternalKey(encoded)
 		if !ok || gotKey != key || gotInternal != internal {
 			t.Fatal("address failed to round trip")
 		}
 		// Arbitrary strings must either be rejected or have one canonical encoding.
-		if k, i, ok := splitInternalKey(key); ok && InternalKey(k, i) != key {
+		if k, i, ok := SplitInternalKey(key); ok && InternalKey(k, i) != key {
 			t.Fatal("accepted a noncanonical frame")
 		}
 	})

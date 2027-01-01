@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package graph
 
 import (
@@ -9,6 +32,7 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -169,6 +193,8 @@ func TestComposedEmissionsReuseSnapshotTips(t *testing.T) {
 							c.BeginTx()
 						}
 
+						lookup := captureReadDependencies(e)
+
 						snap, tips, err := c.GetSnapshot(key)
 						if err != nil {
 							t.Fatal(err)
@@ -193,7 +219,7 @@ func TestComposedEmissionsReuseSnapshotTips(t *testing.T) {
 							observed []observation
 						)
 
-						e.SetOnLocalEffect(func(tip effects.Tip, eff *pb.Effect) {
+						e.SetOnLocalMint(func(tip effects.Tip, eff *pb.Effect) {
 							if eff.GetData() == nil || string(eff.GetKey()) != key {
 								return
 							}
@@ -208,7 +234,7 @@ func TestComposedEmissionsReuseSnapshotTips(t *testing.T) {
 							observed = append(observed, o)
 							mu.Unlock()
 						})
-						defer e.SetOnLocalEffect(nil)
+						defer e.SetOnLocalMint(nil)
 
 						count := 0
 						for _, b := range batches {
@@ -218,7 +244,7 @@ func TestComposedEmissionsReuseSnapshotTips(t *testing.T) {
 							}
 						}
 
-						e.SetOnLocalEffect(nil)
+						e.SetOnLocalMint(nil)
 						mu.Lock()
 						observations := slices.Clone(observed)
 						mu.Unlock()
@@ -228,7 +254,7 @@ func TestComposedEmissionsReuseSnapshotTips(t *testing.T) {
 						}
 
 						for _, tip := range originalTips {
-							if !scalarTestDependsOn(t, e, observations[0].deps, tip) {
+							if !scalarTestDependsOn(t, lookup, keytrie.LogicalAddress(key), observations[0].deps, tip) {
 								t.Fatalf("lost observed tip %v", tip)
 							}
 						}

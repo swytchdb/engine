@@ -24,7 +24,7 @@
 // Package cluster connects engine instances and replicates their effects.
 //
 // PeerManager owns topology and connection lifecycle. PeerConn maintains one
-// outbound connection and shares fetch/forward framing through requestOverConn.
+// outbound connection. Both inbound and outbound connections serve fetches.
 // QUICNotifyTransport carries notifications and dispatches incoming packets;
 // Replicator owns acknowledgement, retry, and completion policy, depending only
 // on NotificationTransport for delivery. replication_request.go owns request
@@ -46,11 +46,4 @@
 // PubSubRouter keeps sorted subscription slices under one lock, releasing peak
 // capacity after churn. Heartbeat observations reuse a sorted slice; encoding
 // finishes under its lock before the independent packet is sent.
-//
-// CloudSync.mu protects outbox membership, queue ordering, and key pin ownership
-// together. Its filter and known-cloud caches have separate locks so reads do
-// not wait on outbox work. An upload keeps its effect and ancestry policy in
-// one entry; draining the outbox releases its map and queue storage.
-// cloud_outbox.go owns that lifecycle, cloud_read.go owns reads and reconciliation,
-// and cloud_discovery.go reconstructs membership without mutating the engine.
 package cluster

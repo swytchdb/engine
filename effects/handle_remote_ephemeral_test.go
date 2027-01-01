@@ -24,11 +24,9 @@
 package effects
 
 import (
-	"sync/atomic"
 	"testing"
 
 	"github.com/puzpuzpuz/xsync/v4"
-	clox "github.com/swytchdb/engine/cache"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/crdt"
 	"github.com/swytchdb/engine/keytrie"
@@ -40,21 +38,16 @@ import (
 func newTestEngineForEphemeral(t *testing.T) *Engine {
 	t.Helper()
 
-	log := newSnapshotLog()
 	e := &Engine{
-		effectCache:       log.effectCache,
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       &mockBroadcaster{},
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
+		index:       keytrie.NewCritbit[leafState](),
+		broadcaster: &mockBroadcaster{},
+		nodeID:      1,
+		clock:       crdt.NewHLC(),
+
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
 	}
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	SetTestPolicy(e, false)
 
 	return e
 }

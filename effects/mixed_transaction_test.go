@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -16,20 +39,25 @@ type mixedWriteBroadcaster struct {
 	responses  []*pb.NackNotify
 }
 
-func (b *mixedWriteBroadcaster) Replicate(n *pb.OffsetNotify, _ []byte) error {
+func (b *mixedWriteBroadcaster) ReplicateAsync(n *pb.OffsetNotify) func() error {
 	_, err := b.peer.HandleRemote(n)
 
-	return err
+	return func() error { return err }
 }
 
-func (b *mixedWriteBroadcaster) ReplicateMarshalled(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *mixedWriteBroadcaster) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
+	n, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	if b.beforeBind != nil {
 		if err := b.beforeBind(n); err != nil {
 			return nil, err
 		}
 	}
 
-	nacks, err := b.peer.HandleRemote(n)
+	nacks, err := b.peer.HandleTransaction(n, batchReceiver(records, nil))
 	b.responses = nacks
 
 	return nacks, err
@@ -53,7 +81,7 @@ func TestNonTransactionalWriteAtBindPublication(t *testing.T) {
 						links[i].allRegionPeersReachable = true
 						engines[i] = newTxnTestEngine(links[i])
 						engines[i].nodeID = pb.NodeID(i + 1)
-						engines[i].UpdateSafetyRules(SafeMode, nil)
+						SetTestPolicy(engines[i], true)
 
 						if withHorizon {
 							engines[i].horizon = newHorizonSet(engines[i])
@@ -61,7 +89,7 @@ func TestNonTransactionalWriteAtBindPublication(t *testing.T) {
 
 						for j, key := range []string{"x", "y"} {
 							base := Tip{99, uint64(j + 1)}
-							if err := engines[i].effectCache.Put(base, residentScalarSet(key, "base")); err != nil {
+							if err := engines[i].putFixture(base, residentScalarSet(key, "base")); err != nil {
 								t.Fatal(err)
 							}
 

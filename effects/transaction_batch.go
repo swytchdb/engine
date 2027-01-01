@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -8,12 +31,12 @@ import (
 )
 
 // HandleTransaction receives a complete set of tentative effects before
-// admitting the bind. Temporary pins protect the transfer from reclamation;
-// an incomplete transfer releases them before bind or ownership publication.
+// admitting the bind. An incomplete transfer discards staged records
+// before publishing the bind.
 // Effects are stored without per-record frontier updates. HandleRemote then
 // performs one shared closure operation for the bind's served projections.
 func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionReceiver) ([]*pb.NackNotify, error) {
-	if notify.GetOrigin() == nil || receive == nil || e.effectCache == nil {
+	if notify.GetOrigin() == nil || receive == nil {
 		return nil, fmt.Errorf("invalid transaction batch")
 	}
 
@@ -30,15 +53,10 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 		return nil, fmt.Errorf("transaction bind hash mismatch")
 	}
 
-	records := make(map[Tip]*pb.Effect)
+	root := r(notify.GetOrigin())
+	records := make(vertices)
 
 	var order []Tip
-
-	defer func() {
-		for tip := range records {
-			e.effectCache.decref(tip)
-		}
-	}()
 
 	if err := receive(func(record *pb.FetchResponse) error {
 		if record.GetRef() == nil || len(record.GetEffectData()) == 0 {
@@ -46,7 +64,7 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 		}
 
 		tip := r(record.GetRef())
-		if _, duplicate := records[tip]; duplicate || tip == r(notify.GetOrigin()) {
+		if _, duplicate := records[tip]; duplicate || tip == root {
 			return fmt.Errorf("duplicate transaction record %v", tip)
 		}
 
@@ -60,11 +78,12 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 			return fmt.Errorf("invalid effect in transaction batch: %v", tip)
 		}
 
-		if err := e.effectCache.putWithPin(tip, eff, false, nil, true); err != nil {
+		v, err := e.makeVertex(tip, eff)
+		if err != nil {
 			return err
 		}
 
-		records[tip] = eff
+		records[tip] = v
 		order = append(order, tip)
 
 		return nil
@@ -75,31 +94,22 @@ func (e *Engine) HandleTransaction(notify *pb.OffsetNotify, receive TransactionR
 	// Every bound tip must have arrived in this transfer. A partial batch
 	// must not fall through to closure's older-history missing boundaries.
 	for _, kb := range bind.GetTxnBind().GetKeys() {
-		eff := records[r(kb.GetNewTip())]
+		eff := records[r(kb.GetNewTip())].Effect()
 		if eff == nil || !effectHasAddress(eff, string(kb.GetKey())) {
 			return nil, fmt.Errorf("transaction batch omitted bound tip %v", kb.GetNewTip())
 		}
 	}
 
 	for _, tip := range order {
-		eff := records[tip]
-		if err := e.putIngested(tip, eff); err != nil {
-			return nil, err
-		}
-
-		if eff.GetNoop() == nil && e.isServed(eff.GetIKey()) {
-			e.pendingTxTips.Store(tip, fromPbRefs(eff.GetDeps()))
-		}
+		v := records[tip]
+		e.observeInGraph(tip, v, true, records, nil)
+		eff := v.Effect()
 
 		if sub := eff.GetSubscription(); sub != nil && eff.GetNodeId() != uint64(e.nodeID) {
 			key := string(eff.GetIKey())
-			if sub.GetUnsubscribe() {
-				e.removePeerSubscriber(key, pb.NodeID(eff.GetNodeId()))
-			} else {
-				e.addPeerSubscriber(key, pb.NodeID(eff.GetNodeId()))
-			}
+			e.applyPeerChange(key, subOp{peer: pb.NodeID(eff.GetNodeId()), unsubscribe: sub.GetUnsubscribe()})
 		}
 	}
 
-	return e.HandleRemote(notify)
+	return e.handleRemote(notify, "", records)
 }

@@ -25,17 +25,18 @@ package cluster
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/quic-go/quic-go"
-	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
-	"google.golang.org/protobuf/proto"
 )
 
 // compressThreshold is the smallest payload worth zstd-compressing. Below this,
@@ -51,7 +52,7 @@ const (
 )
 
 // QUICNotifyTransport sends notifications and replies on separate reusable
-// streams when the peer supports framing. Other packets use one stream each.
+// streams. Other packets use one stream each.
 type QUICNotifyTransport struct {
 	nodeID  NodeId
 	handler PacketHandler
@@ -64,10 +65,9 @@ type QUICNotifyTransport struct {
 
 	// connFunc returns the QUIC connection for a given peer.
 	// Set by PeerManager to look up PeerConn connections.
-	connFunc              func(peerID NodeId) *quic.Conn
-	supportsNotifyStreams func(NodeId) bool
-	streams               *xsync.Map[*quic.Conn, *notifyStreams]
-	maxNotifyHandlers     int // per incoming framed stream
+	connFunc          func(peerID NodeId) *quic.Conn
+	streams           *xsync.Map[*quic.Conn, *notifyStreams]
+	maxNotifyHandlers int // per incoming framed stream
 
 	// onPeerIdentified, when non-nil, is invoked the first time we
 	// receive a uni-stream on an accepted connection — the 8-byte
@@ -144,9 +144,9 @@ func isNotifyFrame(packet []byte) bool {
 	return len(packet) > 0 && (packet[0] == PacketTypeNotify || packet[0] == PacketTypeNotifyACK)
 }
 
-// enqueueNotify takes ownership of an immutable replication packet. The writer
+// EnqueueNotify takes ownership of an immutable replication packet. The writer
 // reports the write attempt exactly once, including shutdown before a flush.
-func (t *QUICNotifyTransport) enqueueNotify(peer NodeId, packet []byte, written func(int, error)) {
+func (t *QUICNotifyTransport) EnqueueNotify(peer NodeId, packet []byte, written func(int, error)) {
 	conn := t.connFunc(peer)
 	if conn == nil {
 		written(0, ErrPeerUnavailable)
@@ -154,8 +154,8 @@ func (t *QUICNotifyTransport) enqueueNotify(peer NodeId, packet []byte, written 
 		return
 	}
 
-	if !t.useNotifyStream(peer, packet) {
-		n, err := t.sendLegacy(conn, packet)
+	if !useNotifyStream(packet) {
+		n, err := t.sendSinglePacket(conn, packet)
 		written(n, err)
 
 		return
@@ -164,8 +164,8 @@ func (t *QUICNotifyTransport) enqueueNotify(peer NodeId, packet []byte, written 
 	t.enqueueFrame(conn, packet, written)
 }
 
-func (t *QUICNotifyTransport) useNotifyStream(peer NodeId, packet []byte) bool {
-	return len(packet) <= maxFrameSize && isNotifyFrame(packet) && t.supportsNotifyStreams != nil && t.supportsNotifyStreams(peer)
+func useNotifyStream(packet []byte) bool {
+	return len(packet) <= maxFrameSize && isNotifyFrame(packet)
 }
 
 func (t *QUICNotifyTransport) enqueueFrame(conn *quic.Conn, packet []byte, written func(int, error)) {
@@ -323,7 +323,7 @@ func (t *QUICNotifyTransport) Send(peerID NodeId, plaintext []byte) (wireSize in
 		return 0, ErrPeerUnavailable
 	}
 
-	if t.useNotifyStream(peerID, plaintext) {
+	if useNotifyStream(plaintext) {
 		result := make(chan notifyWriteResult, 1)
 
 		t.enqueueFrame(conn, plaintext, func(n int, err error) { result <- notifyWriteResult{n, err} })
@@ -333,10 +333,10 @@ func (t *QUICNotifyTransport) Send(peerID NodeId, plaintext []byte) (wireSize in
 		return r.size, r.err
 	}
 
-	return t.sendLegacy(conn, plaintext)
+	return t.sendSinglePacket(conn, plaintext)
 }
 
-func (t *QUICNotifyTransport) sendLegacy(conn *quic.Conn, plaintext []byte) (int, error) {
+func (t *QUICNotifyTransport) sendSinglePacket(conn *quic.Conn, plaintext []byte) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -381,7 +381,7 @@ func (t *QUICNotifyTransport) sendLegacy(conn *quic.Conn, plaintext []byte) (int
 	return len(body) + len(header), nil
 }
 
-// SendDirect sends a control packet (heartbeat, ACK) via a QUIC uni-stream.
+// SendDirect sends a control packet (heartbeat or key filter) via a QUIC uni-stream.
 func (t *QUICNotifyTransport) SendDirect(peerID NodeId, plaintext []byte) error {
 	_, err := t.Send(peerID, plaintext)
 
@@ -440,18 +440,11 @@ func (t *QUICNotifyTransport) handleInboundUniStream(conn *quic.Conn, stream *qu
 		reader := bufio.NewReader(stream)
 		slots := make(chan struct{}, t.maxNotifyHandlers)
 
-		for {
-			packet, err := readReplicationFrame(reader)
-			if err != nil || !isNotifyFrame(packet) {
-				if err != io.EOF && conn.Context().Err() == nil {
-					RecordQUICStreamError()
-				}
-
-				return
-			}
-
-			t.dispatchPacket(conn.Context(), peerID, packet, slots)
+		if err := t.readNotifyStream(conn.Context(), peerID, reader, slots); err != io.EOF && conn.Context().Err() == nil {
+			RecordQUICStreamError()
 		}
+
+		return
 	}
 	// Read body (compressed body limited to maxFrameSize
 	// to prevent abuse; the decoder bounds the decompressed size).
@@ -479,9 +472,43 @@ func (t *QUICNotifyTransport) handleInboundUniStream(conn *quic.Conn, stream *qu
 	t.dispatchPlaintext(peerID, body)
 }
 
+var notifyReadBuffers = sync.Pool{New: func() any { return new(replicationBuffers) }}
+
+// Keep room for a framed 1 MiB value, but don't cache maximum-size frames.
+const maxNotifyBuffer = 2 << 20
+
+func (t *QUICNotifyTransport) readNotifyStream(ctx context.Context, peer NodeId, r io.Reader, slots chan struct{}) error {
+	var header [5]byte
+	for {
+		// Idle streams wait for the next header without holding a buffer.
+		if _, err := io.ReadFull(r, header[:]); err != nil {
+			return err
+		}
+
+		buf := notifyReadBuffers.Get().(*replicationBuffers)
+
+		packet, err := buf.readPayload(r, header)
+		if err != nil {
+			return err
+		}
+
+		if !isNotifyFrame(packet) {
+			return errors.New("invalid packet on notification stream")
+		}
+
+		// Notify protobufs own their decoded fields before dispatch launches
+		// a handler. Only a NACK handler receives the packet itself.
+		t.dispatchPacket(ctx, peer, packet, slots)
+
+		if cap(buf.wire) <= maxNotifyBuffer && cap(buf.decoded) <= maxNotifyBuffer {
+			notifyReadBuffers.Put(buf)
+		}
+	}
+}
+
 // dispatchPlaintext routes decrypted plaintext to the appropriate handler.
 func (t *QUICNotifyTransport) dispatchPlaintext(peerID NodeId, plaintext []byte) {
-	// A legacy packet already has its own stream goroutine.
+	// A single packet already has its own stream goroutine.
 	t.dispatchPacket(t.ctx, peerID, plaintext, nil)
 }
 
@@ -535,19 +562,7 @@ func (t *QUICNotifyTransport) dispatchPacket(ctx context.Context, peerID NodeId,
 					done = func() { t.activeNotifies.Delete(key) }
 				}
 
-				if h, ok := t.handler.(interface {
-					handleNotify(NodeId, uint64, *pb.OffsetNotify, func())
-				}); ok {
-					h.handleNotify(peerID, requestID, notify, done)
-
-					return
-				}
-
-				t.handler.HandleNotify(peerID, requestID, notify)
-
-				if done != nil {
-					done()
-				}
+				t.handler.HandleNotify(peerID, requestID, notify, done)
 			}
 			if slots == nil {
 				handle()
@@ -575,7 +590,7 @@ func (t *QUICNotifyTransport) dispatchPacket(ctx context.Context, peerID NodeId,
 		}
 
 	case PacketTypeNotifyACK:
-		ackPeerID, requestID, status, credits, err := parseNotifyACKPacket(plaintext)
+		ackPeerID, requestID, status, err := parseNotifyACKPacket(plaintext)
 		if err != nil {
 			slog.Debug("invalid notify ACK packet", "peer", peerID, "error", err)
 
@@ -590,46 +605,10 @@ func (t *QUICNotifyTransport) dispatchPacket(ctx context.Context, peerID NodeId,
 
 		if t.handler != nil {
 			if status == 0x01 {
-				t.handler.HandleNotifyACKWithData(peerID, requestID, status, credits, plaintext)
+				t.handler.HandleNotifyACKWithData(peerID, requestID, status, bytes.Clone(plaintext))
 			} else {
-				t.handler.HandleNotifyACK(peerID, requestID, status, credits)
+				t.handler.HandleNotifyACK(peerID, requestID, status)
 			}
-		}
-
-	case PacketTypeNack:
-		nack := &pb.NackNotify{}
-		if err := proto.Unmarshal(plaintext[1:], nack); err != nil {
-			slog.Debug("invalid nack packet", "peer", peerID, "error", err)
-
-			return
-		}
-
-		if t.handler != nil {
-			t.handler.HandleNackNotify(peerID, nack)
-		}
-
-	case PacketTypeNodeVersion:
-		if handler, ok := t.handler.(interface{ HandleNodeVersion(NodeId, string) }); ok {
-			// Version strings are tiny. Invalid or absent values are unknown,
-			// never permission to enable a newer protocol behavior.
-			version := ""
-			if len(plaintext) <= 257 {
-				version = string(plaintext[1:])
-			}
-
-			handler.HandleNodeVersion(peerID, version)
-		}
-
-	case PacketTypeKeyFilter:
-		version, filter, err := parseKeyFilterPacket(plaintext)
-		if err != nil {
-			slog.Debug("invalid key filter packet", "peer", peerID, "error", err)
-
-			return
-		}
-
-		if t.handler != nil {
-			t.handler.HandleKeyFilter(peerID, version, filter)
 		}
 
 	case PacketTypeBloomFilter:
@@ -640,10 +619,8 @@ func (t *QUICNotifyTransport) dispatchPacket(ctx context.Context, peerID NodeId,
 			return
 		}
 
-		if handler, ok := t.handler.(interface {
-			HandleBloomFilter(NodeId, uint64, []byte)
-		}); ok {
-			handler.HandleBloomFilter(peerID, version, filter)
+		if t.handler != nil {
+			t.handler.HandleBloomFilter(peerID, version, filter)
 		}
 
 	default:

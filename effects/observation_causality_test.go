@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -7,7 +30,7 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
-func ingestObservation(t *testing.T, e *Engine, tip Tip, deps []Tip) {
+func pinObservation(t *testing.T, e *Engine, tip Tip, deps []Tip) func() {
 	t.Helper()
 
 	eff := &pb.Effect{
@@ -17,14 +40,22 @@ func ingestObservation(t *testing.T, e *Engine, tip Tip, deps []Tip) {
 		Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
 	}
 
-	data, err := MarshalEffect(eff)
-	if err != nil {
+	return pinTestRecord(t, e, tip, eff)
+}
+
+// Old engines could publish a standalone observation. Model an already
+// installed legacy frontier separately from receipt of a new record.
+func legacyObservation(t *testing.T, e *Engine, tip Tip) {
+	t.Helper()
+
+	base := e.index.Contains("k")
+	defer pinObservation(t, e, tip, base.Tips())()
+
+	if err := e.putFixture(tip, e.GetEffect(logicalAddress("k"), tip)); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := e.HandleRemote(BuildOffsetNotify(pb.NodeID(tip[0]), tip, eff, data, nil)); err != nil {
-		t.Fatal(err)
-	}
+	e.updateIndex(logicalAddress("k"), base, tip)
 }
 
 func TestObservationsRemainCausalDependencies(t *testing.T) {
@@ -37,11 +68,11 @@ func TestObservationsRemainCausalDependencies(t *testing.T) {
 			historicalTestWrite(t, e, map[string]string{"k": "value"}, false)
 
 			observation := Tip{7, 100}
-			ingestObservation(t, e, observation, e.index.Contains("k").Tips())
+			legacyObservation(t, e, observation)
 
 			var emitted *pb.Effect
 
-			e.SetOnLocalEffect(func(_ Tip, eff *pb.Effect) { emitted = eff })
+			e.SetOnLocalMint(func(_ Tip, eff *pb.Effect) { emitted = eff })
 
 			c := e.NewContext()
 			defer c.Abort()
@@ -50,7 +81,8 @@ func TestObservationsRemainCausalDependencies(t *testing.T) {
 
 			switch kind {
 			case "noop":
-				err = c.Emit(&pb.Effect{Key: []byte("k"), TxnId: "next-reader", Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}})
+				c.BeginTx()
+				err = c.Emit(&pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}}})
 			case "snapshot":
 				value, _, _, readErr := e.GetSnapshot("k")
 				if readErr != nil {
@@ -62,7 +94,7 @@ func TestObservationsRemainCausalDependencies(t *testing.T) {
 				c.BeginTx()
 				err = c.Emit(scalarSet("k", "next"))
 			case "verdict":
-				err = e.emitSnapshot(logicalAddress("k"), nil, nil)
+				err = e.publishVerdict(logicalAddress("k"), nil, nil, nil, nil)
 			}
 
 			if err != nil {
@@ -100,7 +132,7 @@ func TestObservationDoesNotInvalidateTransaction(t *testing.T) {
 				}
 			}
 
-			ingestObservation(t, e, Tip{7, 100}, e.index.Contains("k").Tips())
+			defer pinObservation(t, e, Tip{7, 100}, e.index.Contains("k").Tips())()
 
 			if watched {
 				c.BeginTx()
@@ -121,7 +153,7 @@ func TestObservationDoesNotInvalidateTransaction(t *testing.T) {
 	}
 }
 
-func TestCompactionConsumesRemoteObservations(t *testing.T) {
+func TestCompactionConsumesRemoteHistory(t *testing.T) {
 	e := newTxnTestEngine(nil)
 
 	t.Cleanup(func() { _ = e.Close() })
@@ -131,7 +163,14 @@ func TestCompactionConsumesRemoteObservations(t *testing.T) {
 	first := Tip{7, 100}
 
 	for i := range 12 {
-		ingestObservation(t, e, Tip{7, uint64(100 + i)}, e.index.Contains("k").Tips())
+		tip := Tip{7, uint64(100 + i)}
+		eff := frontierEffect(tip[1])
+		eff.Kind = scalarSet("k", "value").GetKind()
+
+		eff.Deps = toPbRefs(e.index.Contains("k").Tips())
+		if _, err := e.HandleRemote(&pb.OffsetNotify{Origin: toPbRef(tip), EffectData: wireEffect(eff)}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	c := e.NewContext()
@@ -142,20 +181,20 @@ func TestCompactionConsumesRemoteObservations(t *testing.T) {
 	}
 
 	if c.keys[logicalAddress("k")] == nil {
-		t.Fatal("remote observation history did not trigger compaction")
+		t.Fatal("remote history did not trigger compaction")
 	}
 
 	snapshot := c.keys[logicalAddress("k")].lastOffset
 	if err := c.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	// Reconciliation must recognize the old observation as consumed, rather
+	// Reconciliation must recognize the old write as consumed, rather
 	// than restoring it as a competing branch beside the snapshot.
 	e.installIngestedTips(logicalAddress("k"), first)
 
 	tips := e.index.Contains("k").Tips()
 	if len(tips) != 1 || tips[0] != snapshot {
-		t.Fatalf("compacted observations returned to the frontier: %v", tips)
+		t.Fatalf("compacted writes returned to the frontier: %v", tips)
 	}
 
 	value, _, walked, err := e.GetSnapshot("k")
@@ -181,7 +220,7 @@ func TestWriteBehindObservationInvalidatesTransaction(t *testing.T) {
 	}
 
 	historicalTestWrite(t, e, map[string]string{"k": "after"}, false)
-	ingestObservation(t, e, Tip{7, 100}, e.index.Contains("k").Tips())
+	legacyObservation(t, e, Tip{7, 100})
 
 	if err := c.Emit(scalarSet("other", "must abort")); err != nil {
 		t.Fatal(err)
@@ -224,15 +263,19 @@ func TestObservingNoopDoesNotOrderBinds(t *testing.T) {
 		t.Errorf("observing reader's NOOP excused its competing bind: %q", check.competingTxn)
 	}
 
-	ptxn := &pendingTxn{txnID: "reader", bindOffset: readerBind, forkChoiceHash: reader.GetForkChoiceHash(), keys: []pendingTxnKey{{key: logicalAddress("k"), newTip: observation, readOnly: true}}}
-	detail := nackTipDetail(writerBind, writer)
+	ptxn := &pendingTxn{txnID: "reader", bindOffset: readerBind, forkChoiceHash: reader.GetForkChoiceHash(), keys: []pendingTxnKey{{key: logicalAddress("k"), newTip: observation}}}
+	detail := nackCandidateDetail(writerBind, writer)
 
 	detail.BindForkChoiceHash = writer.GetForkChoiceHash()
 	if !e.isRealConflict(ptxn, logicalAddress("k"), detail) {
 		t.Error("writer observed our NOOP, not our bind; its winning bind must conflict")
 	}
 
-	losers, _ := e.losersOnKeyAt(logicalAddress("k"), []Tip{readerBind, writerBind}, nil, nil, nil, false)
+	losers, _, choiceErr := e.losersOnKeyAt(logicalAddress("k"), []Tip{readerBind, writerBind}, nil, nil, nil, false)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	if _, lost := losers["reader"]; !lost {
 		t.Errorf("reconstruction treated observation as committed ordering: losers=%v", losers)
 	}

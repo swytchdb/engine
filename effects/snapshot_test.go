@@ -27,13 +27,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
 
 	"github.com/puzpuzpuz/xsync/v4"
-	clox "github.com/swytchdb/engine/cache"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/crdt"
 	"github.com/swytchdb/engine/keytrie"
@@ -48,10 +46,10 @@ func sTs(nanos int64) *timestamppb.Timestamp {
 // --- snapshotLog: test helper for pre-populating the effect DAG ---
 
 type snapshotLog struct {
-	effectCache *VertexPool
-	entries     map[Tip][]byte // raw proto bytes, for tests that inspect wire data
-	nextOff     uint64
-	nodeID      uint64
+	engine  *Engine
+	entries map[Tip][]byte // raw proto bytes, for tests that inspect wire data
+	nextOff uint64
+	nodeID  uint64
 }
 
 func decodeFixture(t testing.TB, data []byte) *pb.Effect {
@@ -67,10 +65,10 @@ func decodeFixture(t testing.TB, data []byte) *pb.Effect {
 
 func newSnapshotLog() *snapshotLog {
 	return &snapshotLog{
-		effectCache: newVertexPool(),
-		entries:     make(map[Tip][]byte),
-		nextOff:     100,
-		nodeID:      1,
+		engine:  &Engine{},
+		entries: make(map[Tip][]byte),
+		nextOff: 100,
+		nodeID:  1,
 	}
 }
 
@@ -92,7 +90,7 @@ func (l *snapshotLog) putEffect(eff *pb.Effect) Tip {
 	data, _ := MarshalEffect(eff)
 
 	l.entries[t] = data
-	if err := l.effectCache.Put(t, proto.Clone(eff).(*pb.Effect)); err != nil {
+	if err := l.engine.putFixture(t, proto.Clone(eff).(*pb.Effect)); err != nil {
 		panic(fmt.Errorf("populate snapshot log: %w", err))
 	}
 
@@ -102,27 +100,23 @@ func (l *snapshotLog) putEffect(eff *pb.Effect) Tip {
 // --- helpers ---
 
 func newSnapshotEngine(log *snapshotLog) *Engine {
-	var ec *VertexPool
+	e := &Engine{}
 	if log != nil {
-		ec = log.effectCache
-	} else {
-		ec = newVertexPool()
+		e = log.engine
 	}
 
-	e := &Engine{
-		index:             keytrie.NewCritbit[leafState](),
-		effectCache:       ec,
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
+	if e.index == nil {
+		e.index = keytrie.NewCritbit[leafState]()
 	}
+
+	e.nodeID = 1
+	e.clock = crdt.NewHLC()
+
+	e.pendingTxns = xsync.NewMap[Tip, *pendingTxn]()
+	e.pendingBootstraps = xsync.NewMap[Tip, *bootstrapCollector]()
+
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	SetTestPolicy(e, false)
 	// Seed the engine's offset counter far above snapshotLog's faked offset space
 	// (base 100, +100/effect). In production every effect — data, subscription,
 	// bind — is minted from this one counter, so Tips are globally unique; the test
@@ -184,7 +178,7 @@ func TestEnsureSubscribed_OwnsBorrowedKey(t *testing.T) {
 
 	copy(buf, "overwritten!!")
 
-	if _, ok := e.subscriptions.Load(logicalAddress("borrowed-key")); !ok {
+	if _, ok := e.subscription(logicalAddress("borrowed-key")); !ok {
 		t.Fatal("subscription retained the caller's borrowed key buffer")
 	}
 
@@ -648,7 +642,7 @@ func TestGetSnapshot_SubscriptionTracked(t *testing.T) {
 
 	// A key nobody holds free-misses: no subscription is recorded.
 	_, _, _, _ = e.GetSnapshot("newkey")
-	if _, ok := e.subscriptions.Load(logicalAddress("newkey")); ok {
+	if _, ok := e.subscription(logicalAddress("newkey")); ok {
 		t.Fatal("a free miss must not record a subscription")
 	}
 
@@ -661,7 +655,7 @@ func TestGetSnapshot_SubscriptionTracked(t *testing.T) {
 	e.index.Insert("held", nil, keytrie.NewTipSet(off))
 
 	_, _, _, _ = e.GetSnapshot("held")
-	if _, ok := e.subscriptions.Load(logicalAddress("held")); !ok {
+	if _, ok := e.subscription(logicalAddress("held")); !ok {
 		t.Fatal("expected subscription to be recorded for a key we hold")
 	}
 }
@@ -671,7 +665,7 @@ func TestGetSnapshot_SubscriptionBroadcast(t *testing.T) {
 	bc := &mockBroadcaster{peerIDs: []pb.NodeID{10, 20}}
 	e := newSnapshotEngine(log)
 	e.broadcaster = bc
-	bc.nackTarget = e // wire up so bootstrap NACKs arrive and don't block
+
 	// A peer claims the key so the subscribe takes the blocking bootstrap
 	// (a nowhere-key would announce async without probing anyone).
 	e.peerFilterAdd(pb.NodeID(10), logicalAddress("newkey"))
@@ -1002,11 +996,9 @@ func TestGetSnapshot_ReturnsTips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// GetSnapshot's ensureSubscribed installs the originator's own
-	// SubscriptionEffect locally, which becomes a third tip alongside off1
-	// and off2 (it has no descendant yet, so it stays at the head).
-	if len(tips) != 3 {
-		t.Fatalf("expected 3 tips (off1 + off2 + subscription), got %d", len(tips))
+	// A published leaf already owns the subscription.
+	if len(tips) != 2 {
+		t.Fatalf("expected exactly the two published tips, got %v", tips)
 	}
 
 	tipSet := make(map[Tip]bool, len(tips))
@@ -1112,7 +1104,6 @@ func TestEmitWithSnapshotTips_PreventsStaleDepRace(t *testing.T) {
 func TestEmitWithoutSnapshotTips_ReadsIndex(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
-	preSubscribe(e, "k")
 
 	off := log.putEffect(&pb.Effect{
 		Key: []byte("k"), Hlc: sTs(10), NodeId: 1,
@@ -1143,7 +1134,7 @@ func TestEmitWithoutSnapshotTips_ReadsIndex(t *testing.T) {
 
 	newOff := tips.Tips()[0]
 
-	cached, ok := e.effectCache.Get(newOff)
+	cached, ok := e.residentEffect(newOff)
 	if !ok {
 		t.Fatal("emitted effect not in effectCache")
 	}
@@ -1164,33 +1155,20 @@ type bootstrapBroadcaster struct {
 	remoteEngine *Engine // the "remote" engine that has data
 }
 
-func (b *bootstrapBroadcaster) ReplicateMarshalled(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	return b.ReplicateTo(notify, notify.GetEffectData(), target)
+func (b *bootstrapBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify, peer pb.NodeID, history bool, have func(Tip) bool, receive func(Tip, []byte, bool) error) (*pb.NackNotify, error) {
+	b.replicateToPeers = append(b.replicateToPeers, peer)
+
+	return subscribeTestPeer(b.remoteEngine, key, n, history, have, receive)
 }
 
-func (b *bootstrapBroadcaster) ReplicateTo(notify *pb.OffsetNotify, wireData []byte, targetNodeID pb.NodeID) ([]*pb.NackNotify, error) {
-	b.replicateToPeers = append(b.replicateToPeers, targetNodeID)
-
-	// Simulate the remote side: process the SubscriptionEffect via HandleRemote.
-	// HandleRemote returns NACKs synchronously — forward them to the caller
-	// so ensureSubscribed can collect bootstrap tips.
-	if b.remoteEngine != nil {
-		nacks, err := b.remoteEngine.HandleRemote(notify)
-
-		return nacks, err
-	}
-
-	return nil, nil
-}
-
-func (b *bootstrapBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *bootstrapBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
 	if b.remoteEngine == nil {
 		return nil, nil
 	}
 
 	offset := r(ref)
 	// Read from remote engine's effect cache
-	cached, ok := b.remoteEngine.effectCache.Get(offset)
+	cached, ok := b.remoteEngine.residentEffect(offset)
 	if !ok {
 		return nil, fmt.Errorf("effect %v not found in remote cache", offset)
 	}
@@ -1206,27 +1184,15 @@ func (b *bootstrapBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]b
 	copy(wire[4:4+len(keyBytes)], keyBytes)
 	copy(wire[4+len(keyBytes):], protoData)
 
-	return wire, nil
+	return map[Tip][]byte{r(ref): wire}, nil
 }
 
 func TestSubscriptionBootstrap_FetchesRemoteState(t *testing.T) {
 	// Set up "remote" engine (node 2) with pre-existing data.
 	// Use a different offset range to avoid collision with local log.
-	remoteLog := newSnapshotLog()
-	remoteLog.nextOff = 10000
-	remoteEngine := &Engine{
-		effectCache:       remoteLog.effectCache,
-		index:             keytrie.NewCritbit[leafState](),
-		nodeID:            2,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
-	}
-	remoteEngine.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	remoteEngine := newSnapshotEngine(nil)
+	remoteEngine.nodeID = 2
+	SetTestPolicy(remoteEngine, false)
 
 	// Write data on remote node
 	remoteCtx := remoteEngine.NewContext()
@@ -1247,33 +1213,14 @@ func TestSubscriptionBootstrap_FetchesRemoteState(t *testing.T) {
 	}
 
 	// Set up "local" engine (node 1) with no data
-	localLog := newSnapshotLog()
-
 	bc := &bootstrapBroadcaster{
 		peerIDs:                 []pb.NodeID{2},
 		allRegionPeersReachable: true,
 	}
-	// The remote engine's broadcaster needs to forward NACKs to the local engine
-	// We'll set this up after creating the local engine
+	localEngine := newSnapshotEngine(nil)
+	localEngine.broadcaster = bc
+	SetTestPolicy(localEngine, false)
 
-	localEngine := &Engine{
-		effectCache:       localLog.effectCache,
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       bc,
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
-	}
-	localEngine.safety.Store(&safetyMap{defaultMode: UnsafeMode})
-
-	// Wire up: remote engine sends NACKs through the local engine's HandleNack
-	nackForwarder := &nackForwardBroadcaster{target: localEngine}
-	remoteEngine.broadcaster = nackForwarder
 	bc.remoteEngine = remoteEngine
 
 	// Peer 2 holds "shared-key"; in a real cluster its SubscriptionEffect would
@@ -1295,18 +1242,6 @@ func TestSubscriptionBootstrap_FetchesRemoteState(t *testing.T) {
 	if string(r.GetScalar().GetRaw()) != "remote-value" {
 		t.Fatalf("expected 'remote-value', got %q", r.GetScalar().GetRaw())
 	}
-}
-
-// nackForwardBroadcaster forwards SendNack calls to a target engine's HandleNack.
-type nackForwardBroadcaster struct {
-	mockBroadcaster
-
-	target *Engine
-}
-
-func (b *nackForwardBroadcaster) SendNack(nack *pb.NackNotify, targetNodeID pb.NodeID) {
-	b.sentNacks = append(b.sentNacks, nack)
-	_ = b.target.HandleNack(nack)
 }
 
 func TestSubscriptionBootstrap_NoPeers_NoBlock(t *testing.T) {
@@ -1331,7 +1266,6 @@ func TestSubscriptionBootstrap_AllPeersEmpty(t *testing.T) {
 	bc := &mockBroadcaster{peerIDs: []pb.NodeID{10, 20}, allRegionPeersReachable: true}
 	e := newSnapshotEngine(log)
 	e.broadcaster = bc
-	bc.nackTarget = e // wired, but the free miss won't drive it
 
 	// Peers exist but none holds this key (clusterMaybeHasKey is false): there
 	// is nothing to bootstrap and no writer to hear from, so the read is a
@@ -1350,7 +1284,7 @@ func TestSubscriptionBootstrap_AllPeersEmpty(t *testing.T) {
 		t.Fatalf("nowhere-key miss must not block on ReplicateTo rounds, got %d", len(bc.replicateToPeers))
 	}
 
-	if _, ok := e.subscriptions.Load(logicalAddress("missing-key")); ok {
+	if _, ok := e.subscription(logicalAddress("missing-key")); ok {
 		t.Fatal("a free miss must not record a subscription")
 	}
 
@@ -1362,20 +1296,9 @@ func TestSubscriptionBootstrap_AllPeersEmpty(t *testing.T) {
 func TestHandleRemote_SubscriptionEffect_SendsNack(t *testing.T) {
 	log := newSnapshotLog()
 	bc := &mockBroadcaster{}
-	e := &Engine{
-		effectCache:       log.effectCache,
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       bc,
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
-	}
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	e := newSnapshotEngine(log)
+	e.broadcaster = bc
+	SetTestPolicy(e, false)
 
 	// Pre-populate: node 1 has data for "k"
 	off := log.putEffect(&pb.Effect{
@@ -1406,12 +1329,12 @@ func TestHandleRemote_SubscriptionEffect_SendsNack(t *testing.T) {
 	}
 
 	nack := nacks[0]
-	if string(nack.GetKey()) != "k" {
+	if string(nack.GetKey()) != logicalAddress("k") {
 		t.Fatalf("expected NACK for key 'k', got %q", nack.GetKey())
 	}
 
-	if len(nack.GetTips()) != 1 || r(nack.GetTips()[0]) != off {
-		t.Fatalf("expected NACK tips [%v], got %v", off, nack.GetTips())
+	if len(nack.GetTips()) != 2 || !refsContain(nack.GetTips(), off) || !refsContain(nack.GetTips(), r(notify.GetOrigin())) {
+		t.Fatalf("expected data and enrollment in NACK, got %v", nack.GetTips())
 	}
 }
 
@@ -1427,20 +1350,9 @@ func TestHandleRemote_SubscriptionEffect_SendsNack(t *testing.T) {
 func TestHandleRemote_SubscriptionEffect_NoAuthority_EmptyAck(t *testing.T) {
 	log := newSnapshotLog()
 	bc := &mockBroadcaster{}
-	e := &Engine{
-		effectCache:       log.effectCache,
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       bc,
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
-	}
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	e := newSnapshotEngine(log)
+	e.broadcaster = bc
+	SetTestPolicy(e, false)
 
 	// No data for "newkey", and the engine has not subscribed to it.
 	subEff := &pb.Effect{
@@ -1480,25 +1392,14 @@ func TestHandleRemote_SubscriptionEffect_NoAuthority_EmptyAck(t *testing.T) {
 func TestHandleRemote_TxnBind_AuthorityViaNonCanonicalKey(t *testing.T) {
 	log := newSnapshotLog()
 	bc := &mockBroadcaster{}
-	e := &Engine{
-		effectCache:       log.effectCache,
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       bc,
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
-	}
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	e := newSnapshotEngine(log)
+	e.broadcaster = bc
+	SetTestPolicy(e, false)
 
 	// Subscribed only to "B" (non-canonical). No subscription, no
 	// index entry for "A" (canonical) — pre-fix this configuration
 	// triggers the gate drop.
-	e.subscriptions.Store(logicalAddress("B"), &subscriptionState{ready: make(chan struct{})})
+	preSubscribe(e, "B")
 
 	bindOffset := Tip{2, 7000}
 	bind := &pb.TransactionalBindEffect{
@@ -1996,7 +1897,7 @@ func TestGetSnapshot_JepsenDAG14(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[off[id]] = data
-		if err := log.effectCache.Put(off[id], decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(off[id], decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 	}
@@ -2513,7 +2414,7 @@ func TestGetSnapshot_AbortedCrossKeyBind_JepsenG1aRepro(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2575,6 +2476,7 @@ func TestGetSnapshot_AbortedCrossKeyBind_JepsenG1aRepro(t *testing.T) {
 	// Bind Y: concurrent with X on el-2 (no DAG dep either direction),
 	// lower hash so wins fork-choice on el-2.
 	txnY := "txn-Y"
+	yBindData := putAt(Tip{nodeCompetitor, 19}, &pb.Effect{Key: []byte("el-2"), NodeId: nodeCompetitor, Hlc: sTs(100), TxnId: txnY, Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("value"))}})
 	yBind := putAt(Tip{nodeCompetitor, 20}, &pb.Effect{
 		Key:            []byte("el-2"),
 		Hlc:            sTs(150),
@@ -2585,7 +2487,7 @@ func TestGetSnapshot_AbortedCrossKeyBind_JepsenG1aRepro(t *testing.T) {
 			TxnHlc:           sTs(150),
 			OriginatorNodeId: nodeCompetitor,
 			Keys: []*pb.TransactionalBindEffect_KeyBind{
-				{Key: []byte("el-2"), NewTip: &pb.EffectRef{NodeId: nodeCompetitor, Offset: 20}},
+				{Key: []byte("el-2"), NewTip: toPbRef(yBindData)},
 			},
 		}},
 	})
@@ -2632,7 +2534,7 @@ func TestLosersOnKey_TwoConcurrentBindsLowerHashWins(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2642,6 +2544,7 @@ func TestLosersOnKey_TwoConcurrentBindsLowerHashWins(t *testing.T) {
 	hashHigh := []byte{0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 	hashLow := []byte{0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
 
+	bindHiData := putAt(Tip{nodeA, 27}, &pb.Effect{Key: []byte("el-2"), NodeId: nodeA, Hlc: sTs(100), TxnId: "txn-hi", Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("value"))}})
 	bindHi := putAt(Tip{nodeA, 28}, &pb.Effect{
 		Key:            []byte("el-2"),
 		Hlc:            sTs(220),
@@ -2652,10 +2555,11 @@ func TestLosersOnKey_TwoConcurrentBindsLowerHashWins(t *testing.T) {
 			TxnHlc:           sTs(220),
 			OriginatorNodeId: nodeA,
 			Keys: []*pb.TransactionalBindEffect_KeyBind{
-				{Key: []byte("el-2"), NewTip: &pb.EffectRef{NodeId: nodeA, Offset: 28}},
+				{Key: []byte("el-2"), NewTip: toPbRef(bindHiData)},
 			},
 		}},
 	})
+	bindLoData := putAt(Tip{nodeB, 19}, &pb.Effect{Key: []byte("el-2"), NodeId: nodeB, Hlc: sTs(100), TxnId: "txn-lo", Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("value"))}})
 	bindLo := putAt(Tip{nodeB, 20}, &pb.Effect{
 		Key:            []byte("el-2"),
 		Hlc:            sTs(150),
@@ -2666,14 +2570,18 @@ func TestLosersOnKey_TwoConcurrentBindsLowerHashWins(t *testing.T) {
 			TxnHlc:           sTs(150),
 			OriginatorNodeId: nodeB,
 			Keys: []*pb.TransactionalBindEffect_KeyBind{
-				{Key: []byte("el-2"), NewTip: &pb.EffectRef{NodeId: nodeB, Offset: 20}},
+				{Key: []byte("el-2"), NewTip: toPbRef(bindLoData)},
 			},
 		}},
 	})
 
 	e.index.Insert("el-2", nil, keytrie.NewTipSet(bindHi, bindLo))
 
-	losers, _ := e.losersOnKey(logicalAddress("el-2"), nil, nil)
+	losers, choiceErr := e.losersOnKey(logicalAddress("el-2"), nil, nil)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	if _, ok := losers["txn-hi"]; !ok {
 		t.Fatalf("expected higher-hash bind 'txn-hi' to be in losers, got %v", losers)
 	}
@@ -2718,7 +2626,7 @@ func TestLosersOnKey_XDependsOnYsAncestorsButNotNewTip(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2831,7 +2739,11 @@ func TestLosersOnKey_XDependsOnYsAncestorsButNotNewTip(t *testing.T) {
 	// consume it because X.ConsumedTips on el-2 didn't include it), nodeA:28=xBind}.
 	e.index.Insert("el-2", nil, keytrie.NewTipSet(Tip{nodeB, 10}, yBind, x26, xBind))
 
-	losers, _ := e.losersOnKey(logicalAddress("el-2"), nil, nil)
+	losers, choiceErr := e.losersOnKey(logicalAddress("el-2"), nil, nil)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	t.Logf("losersOnKey(el-2) returned: %v", losers)
 
 	if _, ok := losers["txn-X"]; !ok {
@@ -2885,7 +2797,7 @@ func TestLosersOnKey_SharedAncestorConcurrentBinds(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -2964,7 +2876,11 @@ func TestLosersOnKey_SharedAncestorConcurrentBinds(t *testing.T) {
 
 	e.index.Insert("el-1", nil, keytrie.NewTipSet(xBind, yBind))
 
-	losers, _ := e.losersOnKey(logicalAddress("el-1"), nil, nil)
+	losers, choiceErr := e.losersOnKey(logicalAddress("el-1"), nil, nil)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	t.Logf("losersOnKey(el-1) returned: %v", losers)
 
 	if _, ok := losers["txn-X"]; !ok {
@@ -3019,7 +2935,7 @@ func TestLosersOnKey_SideChannelMakesSequential(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3103,7 +3019,11 @@ func TestLosersOnKey_SideChannelMakesSequential(t *testing.T) {
 
 	e.index.Insert("el-1", nil, keytrie.NewTipSet(xBind, yBind))
 
-	losers, _ := e.losersOnKey(logicalAddress("el-1"), nil, nil)
+	losers, choiceErr := e.losersOnKey(logicalAddress("el-1"), nil, nil)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	t.Logf("losersOnKey(el-1) returned: %v", losers)
 
 	if len(losers) != 0 {
@@ -3138,7 +3058,7 @@ func TestIsRealConflict_TransitiveReachMakesSequential(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3213,19 +3133,15 @@ func TestIsRealConflict_TransitiveReachMakesSequential(t *testing.T) {
 
 	ptxn := &pendingTxn{
 		txnID:          "txn-X",
-		txnHLC:         time.Unix(0, 70),
-		originNode:     pb.NodeID(nodeX),
 		forkChoiceHash: xHash,
 		bindOffset:     xBind,
 		keys: []pendingTxnKey{
-			{key: logicalAddress("el-1"), newTip: xData, collection: pb.CollectionKind_ORDERED},
+			{key: logicalAddress("el-1"), newTip: xData},
 		},
-		done: make(chan struct{}),
 	}
 
 	detail := &pb.NackTipDetail{
 		Ref:                &pb.EffectRef{NodeId: yBind[0], Offset: yBind[1]},
-		Hlc:                sTs(35),
 		IsBind:             true,
 		BindForkChoiceHash: yHash,
 		Deps:               []*pb.EffectRef{toPbRef(yData)},
@@ -3253,13 +3169,16 @@ func TestBindKeyClosure_ExpandsViaBindKeysField(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
 		return tip
 	}
 
+	for key, offset := range map[string]uint64{"el-2": 26, "el-3": 27, "el-4": 23} {
+		putAt(Tip{nodeA, offset}, &pb.Effect{Key: []byte(key), NodeId: nodeA, Hlc: sTs(210), TxnId: "txn-X", Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("value"))}})
+	}
 	// Bind X touches el-2, el-3, el-4 (the actual Jepsen txn shape).
 	bind := putAt(Tip{nodeA, 28}, &pb.Effect{
 		Key:    []byte("el-3"),
@@ -3278,7 +3197,7 @@ func TestBindKeyClosure_ExpandsViaBindKeysField(t *testing.T) {
 	})
 	e.index.Insert("el-3", nil, keytrie.NewTipSet(bind))
 
-	closure, _, err := e.bindKeyClosure(logicalAddress("el-3"), nil)
+	closure, _, err := e.bindKeyClosure(logicalAddress("el-3"), e.index.ContainsInternal(logicalAddress("el-3")).Tips(), nil, nil, make(vertices))
 	if err != nil {
 		t.Fatalf("bindKeyClosure: %v", err)
 	}
@@ -3321,7 +3240,7 @@ func TestReconstruct_VerdictSnapshotSurvivesCompaction(t *testing.T) {
 		data, _ := proto.Marshal(eff)
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 
@@ -3450,9 +3369,7 @@ func TestGetSnapshot_NilResultZeroesChainLen(t *testing.T) {
 	// Pre-mark "k" subscribed so ensureSubscribed inside GetSnapshot
 	// doesn't install a SubscriptionEffect — we want the walk to see
 	// only our Noop chain so result genuinely stays nil.
-	sub := &subscriptionState{ready: make(chan struct{})}
-	sub.markReady()
-	e.subscriptions.Store(logicalAddress("k"), sub)
+	preSubscribe(e, "k")
 
 	const nodeA uint64 = 1
 
@@ -3503,9 +3420,7 @@ func TestContextGetSnapshot_NilResultDoesNotPanicCompaction(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 
-	sub := &subscriptionState{ready: make(chan struct{})}
-	sub.markReady()
-	e.subscriptions.Store(logicalAddress("k"), sub)
+	preSubscribe(e, "k")
 
 	const nodeA uint64 = 1
 
@@ -3569,7 +3484,7 @@ func TestReconstruct_TxCutoffDoesNotHideCrossKeyForkLoser(t *testing.T) {
 		}
 
 		log.entries[tip] = data
-		if err := log.effectCache.Put(tip, decodeFixture(t, data)); err != nil {
+		if err := log.engine.putFixture(tip, decodeFixture(t, data)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 

@@ -39,25 +39,17 @@ import (
 	"unsafe"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/keytrie"
+
 	"github.com/swytchdb/engine/memsize"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// errHorizonRetryNeeded is an internal sentinel returned by reconstruct's
-// iterate callback when it encountered a bind in HorizonSet and the caller
-// requested waitForHorizon. The outer reconstruct loop catches it, the
-// wait has already completed inline, and the walk restarts so losersOnKey,
-// snapshotVerdicts, and dependsOnInvisible are recomputed against the new
-// post-resolution state.
-var errHorizonRetryNeeded = errors.New("reconstruct: horizon ancestor resolved, retry")
-
-// leafState is the per-key payload attached to each critbit leaf (the trie's
-// T). It carries the cached subdag for the key so reads reuse the prepared
-// structure instead of rebuilding it. It is created once per key and mutated
-// in place; later stages add eviction metadata (freq, last-access) alongside
-// the subdag, which is why this is a struct rather than a bare subdag pointer.
+// A published leaf establishes interest. Its optional payload holds the
+// progress of synchronization, peer routing and any resident materialization.
 type leafState struct {
+	subscriptionState
+
+	dag    keyDAG
 	subdag atomic.Pointer[cachedDag]
 	// cloudConsulted marks that the Cloud read-miss backstop has received one
 	// complete answer for this key during this leaf's residency. It turns a
@@ -66,7 +58,6 @@ type leafState struct {
 	// the local view current, so one consult per residency is enough. Eviction
 	// reclaims the leaf and the marker with it, re-arming the rehydrate.
 	cloudConsulted atomic.Bool
-	cold           atomic.Bool
 
 	// cloudMu single-flights the Cloud consult for this leaf: concurrent
 	// missers of the same key queue here instead of each paying the WAN
@@ -75,17 +66,16 @@ type leafState struct {
 	// the next miss retries.
 	cloudMu sync.Mutex
 
-	// subscribers is the set of peer node IDs subscribed to this key, used by
+	// Subscribers holds the peer IDs used by
 	// flushTx to address bind broadcast without re-deriving it from the DAG
 	// (reconstruct's Subscribers accumulator can return empty for legitimate
 	// reasons — verdict-only snapshot at LCA, all-lost bind set, NoopEffect
-	// chain). It lives on the leaf so it is reclaimed automatically when the key
-	// is evicted. Permanent peer departure removes its entries; snapshot
+	// chain). The peer list survives residency changes. Permanent peer
+	// departure removes its entries. Snapshot
 	// production also prunes stale bootstrap/notification state against current
 	// membership. Guarded by subMu; lazily allocated.
 	subMu       sync.Mutex
 	subscribers []pb.NodeID
-	covered     atomic.Pointer[keytrie.TipSet]
 }
 
 // cachedDag is the reusable output of dag.prepare for a specific tip set: the
@@ -95,28 +85,17 @@ type leafState struct {
 // against this structure — only the BFS+topo build is cached, so the answer
 // remains derived from the DAG.
 //
-// It deliberately holds no *pb.Effect pointers: the vertex pool is the only
-// owner of effect objects, and topoOrder doubles as the pin set — publishSubdag
-// increfs every tip before the structure becomes reachable, so a cache hit can
-// always re-materialize the node map from the pool. Holding pointers here
-// instead used to let a subdag outlive its nodes' pool residency (an incref
-// that raced reclaim silently no-op'd), accumulating gigabytes of heap-live
-// effects invisible to vertex_count and unreachable by eviction.
+// The prepared node map is immutable. A reader retains its own Go references.
 type cachedDag struct {
-	// Carry reclamation eligibility across frontier changes.
-	lastReclamation *reclamationAttempt
-	foldLatches     bool
-	bytes           int64
-	tips            []Tip
-	topoOrder       []Tip
-	lcaTip          Tip
+	nodes       map[Tip]*vertex
+	foldLatches bool
+	bytes       int64
+	tips        []Tip
+	topoOrder   []Tip
+	lcaTip      Tip
 }
 
-// evictedSubdag is the terminal sentinel releaseChainRefs installs on a
-// leafState whose refs it has released. A dropped leaf can never accept
-// another subdag: a racing read's publish would pin vertices on a leaf no
-// release walk will ever visit again — an unevictable leak. publishSubdag
-// refuses to displace it.
+// A racing publisher cannot install a subdag on a detached leaf.
 var evictedSubdag = &cachedDag{}
 
 // tipsEqual reports whether two tip sets are equal as sets. Tip sets are
@@ -141,12 +120,7 @@ func tipsEqual(a, b []Tip) bool {
 // otherwise. Falls back to a transient build when the key has no leaf (not in
 // the index) — nothing to cache against.
 //
-// A cache hit re-materializes d.nodes from the vertex pool: the subdag's pin
-// (one ref per topoOrder tip, taken in publishSubdag) guarantees residency, so
-// a miss means the pin was released underneath us — a concurrent eviction of
-// this key between our subdag.Load and the pool read. That read races the same
-// window a fresh walk does, so fall through to the full build and let it
-// resolve (or surface the eviction) the same way.
+// The prepared graph stays reachable throughout the read, even after eviction.
 func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 	if e.index == nil {
 		return d.prepare(tips)
@@ -158,37 +132,17 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 	}
 
 	cs := ls.subdag.Load()
-	if cs != nil {
-		d.lastReclamation = cs.lastReclamation
-	}
 
 	if cs != nil && cs != evictedSubdag && tipsEqual(cs.tips, tips) {
-		if nodes, ok := e.materializeSubdag(cs); ok {
-			d.nodes = nodes
-			d.topoOrder = cs.topoOrder
-			d.lcaTip = cs.lcaTip
-			d.foldLatches = cs.foldLatches
-			d.recordHistoryProcessed()
+		d.nodes = cs.nodes
+		d.topoOrder = cs.topoOrder
+		d.lcaTip = cs.lcaTip
+		d.foldLatches = cs.foldLatches
+		d.recordHistoryProcessed()
 
-			err := d.reclaimIfEligible(tips)
-			if cs.lastReclamation != d.lastReclamation {
-				// Transfer the identical DAG and its existing pins to the
-				// replacement only if this is still the resident cache entry.
-				next := *cs
-				next.lastReclamation = d.lastReclamation
-				delta := next.lastReclamation.bytes() - cs.lastReclamation.bytes()
-
-				next.bytes += delta
-				if ls.subdag.CompareAndSwap(cs, &next) {
-					e.cachedDagBytes.Add(delta)
-				}
-			}
-
-			return err
-		}
+		return nil
 	}
 
-	d.compact = true
 	if err := d.prepare(tips); err != nil {
 		if !errors.Is(err, errEffectNotResident) {
 			return err
@@ -206,87 +160,27 @@ func (e *Engine) prepareDag(d *dag, key string, tips []Tip) error {
 	return nil
 }
 
-// materializeSubdag rebuilds the node map for a cached subdag from the vertex
-// pool. Every tip is pool-resident by the pin invariant; ok=false means the
-// pin was concurrently released (racing eviction) and the caller must rebuild.
-func (e *Engine) materializeSubdag(cs *cachedDag) (map[Tip]*pb.Effect, bool) {
-	if e.effectCache == nil {
-		return nil, false
-	}
-
-	nodes := make(map[Tip]*pb.Effect, len(cs.topoOrder))
-	for _, tip := range cs.topoOrder {
-		eff, ok := e.effectCache.Get(tip)
-		if !ok {
-			return nil, false
-		}
-
-		nodes[tip] = eff
-	}
-
-	return nodes, true
-}
-
-// publishSubdag installs d's prepared structure as the leaf's cached subdag.
-// The subdag's pin is what keeps the key's readable window resident: one
-// pool reference per topoOrder tip, taken BEFORE the structure becomes
-// reachable. Order matters — pin, publish, then release the displaced pin:
-//
-//   - An incref that fails (vertex missing or claimed by reclaim) means an
-//     eviction of this key raced the build. Roll back and don't publish;
-//     serving the transient d is still correct for this read, and the next
-//     read rebuilds against the post-eviction index. Publishing anyway would
-//     retain pool-dead effects off the pool's books — the exact off-books
-//     residency the pin protocol exists to prevent.
-//   - A losing CAS builder rolls back its own pin; the winner owns the leaf's
-//     refs. The winner releases the displaced subdag's pin after the swap
-//     (nodes present in both hold two refs for that instant, never zero).
-//
-// A tip that falls below a freshly-converged snapshot LCA simply isn't in the
-// new topoOrder: releasing the old pin drops its read claim while its creation
-// ref (held to eviction) keeps it resident for unconverged forks.
 func (e *Engine) publishSubdag(ls *leafState, d *dag, tips []Tip) {
-	if e.effectCache != nil {
-		for i, tip := range d.topoOrder {
-			if !e.effectCache.incref(tip) {
-				for _, taken := range d.topoOrder[:i] {
-					e.effectCache.decref(taken)
-				}
-
-				return
-			}
-		}
+	if e.evictionTest.immediate() || len(d.nodes) < len(d.topoOrder) {
+		return
 	}
 
 	cs := &cachedDag{
+		nodes:       d.nodes,
 		tips:        append([]Tip(nil), tips...),
 		topoOrder:   d.topoOrder,
 		lcaTip:      d.lcaTip,
 		foldLatches: d.foldLatches,
 	}
-	cs.lastReclamation = d.lastReclamation
-	cs.bytes = memsize.Alloc(int64(unsafe.Sizeof(*cs))) + memsize.Alloc(int64(cap(cs.tips))*16) + memsize.Alloc(int64(cap(cs.topoOrder))*16) + cs.lastReclamation.bytes()
-	e.cachedDagBytes.Add(cs.bytes)
 
 	old := ls.subdag.Load()
+	cs.bytes = memsize.Map(len(cs.nodes), 24) + memsize.Alloc(int64(unsafe.Sizeof(*cs))) + memsize.Alloc(int64(cap(cs.tips))*16) + memsize.Alloc(int64(cap(cs.topoOrder))*16)
+	e.cachedDagBytes.Add(cs.bytes)
+
 	if old == evictedSubdag || !ls.subdag.CompareAndSwap(old, cs) {
 		e.cachedDagBytes.Add(-cs.bytes)
-		// Leaf evicted, or another builder won: roll back our pin. In the
-		// eviction case releaseChainRefs already swept this leafState — a
-		// publish here would pin vertices no release walk will ever visit.
-		if e.effectCache != nil {
-			for _, tip := range d.topoOrder {
-				e.effectCache.decref(tip)
-			}
-		}
 
 		return
-	}
-
-	if e.effectCache != nil && old != nil {
-		for _, tip := range old.topoOrder {
-			e.effectCache.decref(tip)
-		}
 	}
 
 	if old != nil {
@@ -300,8 +194,13 @@ func (e *Engine) publishSubdag(ls *leafState, d *dag, tips []Tip) {
 type verdictEntry struct {
 	verdict     pb.Verdict
 	snapshotTip Tip
+	outstanding *pb.SubscriberSet
 	proven      bool // established by retained proof or completed subscriber responses
 	settled     bool // explicitly no outstanding subscribers; no further competition
+}
+
+func (v verdictEntry) settledWin() bool {
+	return v.settled && v.verdict == pb.Verdict_WON
 }
 
 // verdictMap accumulates snapshot-supplied verdicts during a walk. Recorded
@@ -317,7 +216,7 @@ func (v verdictMap) harvest(snapshotTip Tip, snap *pb.SnapshotEffect) {
 	}
 
 	for txnID, newVerdict := range snap.GetTxnVerdicts() {
-		v.retain(txnID, verdictEntry{verdict: newVerdict, snapshotTip: snapshotTip})
+		v.retain(txnID, verdictEntry{verdict: newVerdict, snapshotTip: snapshotTip, outstanding: snap.GetOutstandingSubscribers()})
 	}
 }
 
@@ -444,8 +343,8 @@ func filterSnapshotAt(result *pb.ReducedEffect, now time.Time) *pb.ReducedEffect
 		result.GetTypeTag() != pb.ValueType_TYPE_STREAM {
 		return nil
 	}
-	// Empty snapshot — either a metadata-only effect (subscription /
-	// serialization, Op=UNKNOWN_OP) or a SCALAR DEL tombstone produced
+	// Empty snapshot — either a metadata-only effect
+	// (Op=UNKNOWN_OP) or a SCALAR DEL tombstone produced
 	// by ReduceChain (Op=REMOVE_OP with no data fields, kept around for
 	// causal continuity). Both are non-existent from the data perspective.
 	if result.GetScalar() == nil && len(result.GetNetAdds()) == 0 && len(result.GetOrderedElements()) == 0 &&
@@ -489,17 +388,6 @@ func (e *Engine) GetSnapshotInternal(key string) (*pb.ReducedEffect, []Tip, int,
 	}
 
 	result, tips, chainLen, err := e.reconstructLocal(key)
-	// A capacity eviction can finish after subscription preparation and before
-	// reconstruction obtains a missing vertex. Retry from the cold package after
-	// reconstruction has released its locks.
-	if err != nil && e.tier != nil {
-		if ls := e.index.LoadDataInternal(key); ls != nil && ls.cold.Load() {
-			if loadErr := e.hydrate(key, e.broadcaster != nil); loadErr == nil {
-				result, tips, chainLen, err = e.reconstructLocal(key)
-			}
-		}
-	}
-
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -509,8 +397,8 @@ func (e *Engine) GetSnapshotInternal(key string) (*pb.ReducedEffect, []Tip, int,
 	// frontier: required missing history is an error, never a readable-subset
 	// success or a fabricated miss. A successful empty reduction is authoritative
 	// for this leaf's residency; subscriptions reconcile subsequent changes.
-	if result == nil && e.cloudReader != nil && e.subscriptionOnlyTips(tips) &&
-		(e.inMajorityPartition() || e.modeForKey(key) == UnsafeMode) {
+	if result == nil && e.cloudReader != nil && e.subscriptionOnlyTips(key, tips) &&
+		Hooks.ApplyCanTrustNegativeLookup(e, key) {
 		ls, _ := e.index.LoadOrStoreDataInternal(key, &leafState{})
 		if ls == nil || !ls.cloudConsulted.Load() {
 			if ls != nil {
@@ -565,84 +453,114 @@ func (e *Engine) GetSnapshotInternal(key string) (*pb.ReducedEffect, []Tip, int,
 	return result, tips, chainLen, nil
 }
 
-// awaitSubscription resolves an ensureSubscribed call that found an existing
-// subscription record. UnsafeMode proceeds on whatever state is local (the
-// background retry keeps healing unreachable tips); SafeMode waits for the
-// bootstrap and re-checks after the wait, because ready may have been closed
-// by a failure path (markFailed) rather than a successful bootstrap — the
-// closeOnce + Store-before-close in markFailed ensures the re-load sees the
-// up-to-date value.
-func (e *Engine) awaitSubscription(key string, existing *subscriptionState, unsafe, allowAsync bool) error {
-	if existing.incomplete.Load() {
-		if unsafe {
-			return nil
-		}
+func (b *bootstrapCollector) hasHistory() bool {
+	select {
+	case <-b.causal:
+		return true
+	default:
+		return false
+	}
+}
 
-		return ErrBootstrapIncomplete
+func (b *bootstrapCollector) wait(mode subscriptionMode) error {
+	if mode == subscriptionBlocking {
+		<-b.done
+
+		return b.err
 	}
 
 	select {
-	case <-existing.ready:
-	default:
-		// An async announcement installs local authority, but does not prove
-		// discovery complete. Upgrade it once when a transaction needs peers.
-		existing.bootstrapMu.Lock()
-		if notify := existing.announcement; notify != nil {
-			if allowAsync {
-				existing.bootstrapMu.Unlock()
-
-				return nil
-			}
-
-			existing.announcement = nil
-			existing.bootstrapMu.Unlock()
-			// Retry work may outlive this caller's borrowed key buffer.
-			return e.bootstrapSubscription(strings.Clone(key), existing, notify, unsafe)
-		}
-		existing.bootstrapMu.Unlock()
-		<-existing.ready
-	}
-
-	if existing.incomplete.Load() {
-		if unsafe {
+	case <-b.causal:
+		return nil
+	case <-b.done:
+		// If both milestones fired, a later peer failure cannot invalidate
+		// the history already acquired for a causal operation.
+		if b.hasHistory() {
 			return nil
 		}
 
-		return ErrBootstrapIncomplete
+		return b.err
+	}
+}
+
+func (e *Engine) awaitSubscription(key string, state *subscriptionState, mode subscriptionMode) error {
+	if e.rttProvider != nil && e.broadcaster != nil {
+		if through := e.rttProvider.RecoveryVersion(); state.covered.Load() < through {
+			if err := e.acquireInterrupted(key, state, through); err != nil {
+				return err
+			}
+		}
 	}
 
-	return nil
+	if !state.pending.Load() {
+		return nil
+	}
+
+	// Joining an active discovery requires no setup lock, even if the
+	// original caller has left and another holder is still streaming.
+	if b := state.discovery.Load(); b != nil {
+		return b.wait(mode)
+	}
+
+	state.bootstrapMu.Lock()
+
+	b := state.discovery.Load()
+	switch {
+	case mode != subscriptionBlocking && state.hasHistory:
+		state.bootstrapMu.Unlock()
+
+		return nil
+	case b != nil:
+		state.bootstrapMu.Unlock()
+
+		return b.wait(mode)
+	case state.announcement == nil && state.pending.Load():
+		// An existing projection can carry evidence without ever having
+		// announced our interest. Use the same enrollment as a new key.
+		state.bootstrapMu.Unlock()
+
+		return e.enroll(key, mode)
+	case state.announcement != nil && (mode != subscriptionOrdinary || state.retry):
+		// Upgrade the original announcement once, owning the caller's
+		// potentially borrowed key until all late replies have arrived.
+		leaf := e.beginPublication(key)
+		if leaf == nil || &leaf.subscriptionState != state {
+			state.bootstrapMu.Unlock()
+			e.endPublication(key, leaf)
+
+			return ErrAuthorityDropped
+		}
+
+		return e.startBootstrap(strings.Clone(key), leaf, state, state.announcement, mode)
+	default:
+		// Either the announcement was asynchronous on a known miss or
+		// discovery completed while we were acquiring bootstrapMu.
+		state.bootstrapMu.Unlock()
+
+		return nil
+	}
 }
 
 // freeMissEligible reports whether a read of key can be answered "absent"
 // without announcing a subscription: this node holds nothing (no subscription
 // record, no index tips), no peer's key filter admits the key, and the
-// cluster view is trustworthy (majority, or UnsafeMode where there is no
-// majority to trust — a SafeMode minority falls through so ensureSubscribed
-// surfaces ErrRegionPartitioned instead of fabricating a miss). No key is
-// special-cased: whatever a key is for, holding nothing of it and hearing no
-// claim on it means there is nothing to announce — a later write (or a peer's
-// claim) puts it on the subscribe path like any other key.
+// configured policy allows trusting this negative lookup.
 func (e *Engine) freeMissEligible(key string) bool {
-	if _, ok := e.subscription(key); ok {
-		return false // already subscribed; ensureSubscribed is a cheap no-op
-	}
-
 	if e.index.ContainsInternal(key) != nil {
-		return false // we hold state (peer arrivals, backfill): formalize authority
+		return false
 	}
 
 	if e.clusterMaybeHasKey(key) {
 		return false // a peer may hold it: bootstrap required
 	}
 
-	if e.cloudReader != nil && e.cloudReader.MayHold(wireKey(key)) {
+	if e.cloudReader != nil && e.cloudReader.MayHold(key) {
 		// Cloud may hold it: the consult path below needs the subscription's
 		// leaf to anchor the cloudConsulted marker that caps WAN round-trips.
 		return false
 	}
 
-	return e.inMajorityPartition() || e.modeForKey(key) == UnsafeMode
+	return Hooks.ApplyCanTrustNegativeLookup(e, key)
 }
 
 // subscriptionOnlyTips reports whether tips carry no data history: every tip
@@ -650,10 +568,9 @@ func (e *Engine) freeMissEligible(key string) bool {
 // whose effect is not cached is treated as data — reconstruction just walked
 // these tips, so a cache miss here means the leaf is being torn down and the
 // next read re-evaluates from scratch anyway.
-func (e *Engine) subscriptionOnlyTips(tips []Tip) bool {
+func (e *Engine) subscriptionOnlyTips(key string, tips []Tip) bool {
 	for _, t := range tips {
-		eff, ok := e.effectCache.Get(t)
-		if !ok || eff.GetSubscription() == nil {
+		if e.vertex(key, t).Effect().GetSubscription() == nil {
 			return false
 		}
 	}
@@ -661,12 +578,8 @@ func (e *Engine) subscriptionOnlyTips(tips []Tip) bool {
 	return true
 }
 
-// reconstructLocal builds a key's materialized state from the tips already in
-// the local index (installed by subscription bootstrap, peer arrivals, or a
-// Cloud rehydrate). It never reaches outside the node for the frontier, so a nil
-// result with no error means the cluster — as this node currently sees it —
-// holds no committed value. Split out of GetSnapshot so the Cloud read-miss
-// backstop can retry it after installing Cloud's frontier.
+// reconstructLocal reads the published frontier, including a cold subscription.
+// A missing required frontier must never look like an absent value.
 func (e *Engine) reconstructLocal(key string) (*pb.ReducedEffect, []Tip, int, error) {
 	// Keep the leaf resident from frontier selection through reconstruction.
 	// Eviction can otherwise release the last reference to a selected tip.
@@ -677,12 +590,12 @@ func (e *Engine) reconstructLocal(key string) (*pb.ReducedEffect, []Tip, int, er
 
 	// Read index tips once — these are the tips the returned snapshot
 	// corresponds to.
-	indexTips := e.index.ContainsInternal(key)
-
-	var snapshotTips []Tip
-	if indexTips != nil {
-		snapshotTips = indexTips.Tips()
+	indexTips, err := e.frontier(key, false)
+	if err != nil {
+		return nil, nil, 0, err
 	}
+
+	snapshotTips := indexTips.Tips()
 
 	// Check index for tips
 	if len(snapshotTips) == 0 {
@@ -693,29 +606,18 @@ func (e *Engine) reconstructLocal(key string) (*pb.ReducedEffect, []Tip, int, er
 		return nil, nil, 0, nil
 	}
 
-	// Visibility fence: exclude in-progress tx tips, substitute pre-tx deps
-	tipOffsets := e.resolveTipDeps(snapshotTips)
-	if len(tipOffsets) == 0 {
-		return nil, nil, 0, nil
-	}
-
-	// Client reads wait for in-flight binds. Recompute adjudication even when
-	// this key's tips are unchanged: associated keys can reveal competitors.
 	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
-		slog.Debug("GetSnapshot: reconstructing", "key", key, "tips", tipOffsets)
+		slog.Debug("GetSnapshot: reconstructing", "key", key, "tips", snapshotTips)
 	}
 
-	result, chainLen, err := e.reconstruct(key, tipOffsets, "", true)
+	var effective []Tip
+
+	result, chainLen, err := e.reconstructRead(key, snapshotTips, "", nil, &effective, nil, nil)
 	if err != nil {
 		// A missing dependency makes the value unknown, not absent. In
 		// particular, membership observers must retain their last valid view.
 		return nil, nil, 0, err
 	}
-
-	// Sync serialization state from reconstruction result before filtering
-	// strips metadata-only snapshots. This populates the in-memory map so
-	// the handler can do fast lookups without a full snapshot.
-	e.updateSerializationState(key, result)
 
 	// Targeted filter: surface a metadata-only ReducedEffect as nil so
 	// callers don't see a "key exists" signal driven by the originator's
@@ -731,41 +633,26 @@ func (e *Engine) reconstructLocal(key string) (*pb.ReducedEffect, []Tip, int, er
 	if result != nil && !preservesEmptyValue(result.GetTypeTag()) && len(result.GetPartitions()) == 0 &&
 		result.GetScalar() == nil && len(result.GetNetAdds()) == 0 && len(result.GetOrderedElements()) == 0 &&
 		(result.GetOp() == pb.EffectOp_UNKNOWN_OP || result.GetOp() == pb.EffectOp_REMOVE_OP) {
-		return nil, snapshotTips, 0, nil
+		return nil, effective, 0, nil
 	}
 	// reconstruct may return a nil result with a non-zero chainLen when the
 	// walk visits a verdict-only snapshot at the LCA, an all-lost bind set,
 	// or a chain of NoopEffects. The caller's compaction branch keys on
 	// chainLen and dereferences result; zero chainLen here so it doesn't.
 	if result == nil {
-		return nil, snapshotTips, 0, nil
+		return nil, effective, 0, nil
 	}
 
-	return result, snapshotTips, chainLen, nil
+	return result, effective, chainLen, nil
 }
 
-// ensureSubscribed records local subscription and emits a SubscriptionEffect.
-// On first access, broadcasts to ALL nodes and waits for NACKs with Tip sets
-// so we can fetch remote state before GetSnapshot proceeds — UNLESS no peer
-// holds the key (authoritative in the majority partition), in which case it
-// announces the subscription fire-and-forget and returns without blocking
-// (there is no remote state to fetch). Used by reads and non-tx writes.
-//
-// Returns ErrRegionPartitioned if the node is in a minority partition and
-// cannot announce the subscription cluster-wide. Per the whitepaper (§3.3),
-// a node must be subscribed to a key before any read or write.
-//
-// In UnsafeMode neither error is possible: there is no majority to gate on.
-// Unreachable peers are skipped without retry, the bootstrap proceeds with
-// whatever peers respond, and the branches merge later via anti-entropy.
+// Ordinary reads and writes can announce asynchronously on a known miss.
+// Otherwise they need one checked history and its handoff to replication.
 func (e *Engine) ensureSubscribed(key string) error {
 	return e.ensureSubscribedMode(key, subscriptionOrdinary)
 }
 
-// ensureSubscribedBlocking forces the synchronous bootstrap even when no peer
-// currently holds the key. The transactional commit path uses this: its
-// fork-choice base-sharing depends on the round-2 tip collection completing
-// before the bind is emitted, so it must never take the async-announce path.
+// Explicit subscriptions and bind admission require completed discovery.
 func (e *Engine) ensureSubscribedBlocking(key string) error {
 	return e.ensureSubscribedMode(key, subscriptionBlocking)
 }
@@ -773,44 +660,73 @@ func (e *Engine) ensureSubscribedBlocking(key string) error {
 type subscriptionMode uint8
 
 const (
-	subscriptionOrdinary subscriptionMode = iota
-	subscriptionBlocking
+	subscriptionOrdinary subscriptionMode = iota // allow asynchronous announcement on a known miss
+	subscriptionCausal                           // require discovery, wait for the first usable history
+	subscriptionBlocking                         // require all applicable discovery evidence
 )
 
 func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
-	e.tryHydrate(key)
-	isUnsafe := e.modeForKey(key) == UnsafeMode
-	// Allocation-free fast path: Emit calls this on every effect, so the
-	// already-subscribed case must not pay the state+channel allocation the
-	// LoadOrStore below needs.
-	if existing, ok := e.subscription(key); ok {
-		return e.awaitSubscription(key, existing, isUnsafe, mode == subscriptionOrdinary)
+	// A closed engine still permits projection of already resident tips.
+	// There is no discovery or replication to perform after shutdown.
+	if e.closed.Load() && e.index.ContainsInternal(key) != nil {
+		return nil
 	}
-	// Callers on the Redis hot path may borrow key from a pooled command
-	// buffer. A new subscription outlives that command, so own the map/trie key
-	// before publishing any state. The already-subscribed path above remains
-	// allocation-free.
-	e.effectCache.holdAdmission(key)
-	defer e.effectCache.finishPublication(key)
 
-	ownedKey := e.retainKey(key)
+	if state, ok := e.subscription(key); ok {
+		return e.awaitSubscription(key, state, mode)
+	}
 
-	state := &subscriptionState{ready: make(chan struct{}), ownedKey: true}
+	return e.enroll(key, mode)
+}
+
+func (e *Engine) enroll(key string, mode subscriptionMode) error {
+	if err := Hooks.ApplyMaySubscribe(e, key, SubscriptionEnrollment); err != nil {
+		return err
+	}
+
+	// The first publisher owns enrollment. Other callers join its discovery
+	// through this same leaf, even when it is still pending publication.
+	leaf := e.beginPublication(key)
+	if leaf == nil {
+		return ErrClosed
+	}
+
+	transferred := false
+	defer func() {
+		if !transferred {
+			e.endPublication(key, leaf)
+		}
+	}()
+
+	// If another event was published before enrollment, retain its tips
+	// when adding the independent membership announcement.
+	if _, err := e.frontier(key, false); err != nil {
+		return err
+	}
+
+	state := &leaf.subscriptionState
 	state.bootstrapMu.Lock()
-	if existing, loaded := e.subscriptions.LoadOrStore(ownedKey, state); loaded {
-		state.bootstrapMu.Unlock()
-		e.releaseKey(ownedKey)
 
-		return e.awaitSubscription(key, existing, isUnsafe, mode == subscriptionOrdinary)
+	current := e.index.ContainsInternal(key)
+	if current != nil && (!state.pending.Load() || state.announcement != nil || state.discovery.Load() != nil) {
+		state.bootstrapMu.Unlock()
+
+		return e.awaitSubscription(key, state, mode)
+	}
+
+	// Cold enrollment already contacts the holders available at its start.
+	// A return during enrollment must still be visible on the next access.
+	if e.rttProvider != nil {
+		state.covered.Store(e.rttProvider.RecoveryVersion())
 	}
 
 	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
-		slog.Debug("ensureSubscribed: bootstrapping", "key", ownedKey)
+		slog.Debug("ensureSubscribed: bootstrapping", "key", key)
 	}
 
 	hlc := timestamppb.New(e.clock.Now())
 	eff := &pb.Effect{
-		Key: []byte(wireKey(ownedKey)), IKey: []byte(ownedKey),
+		Key: []byte(wireKey(key)), IKey: []byte(key),
 		Hlc:            hlc,
 		NodeId:         uint64(e.nodeID),
 		ForkChoiceHash: ComputeForkChoiceHash(e.nodeID, hlc),
@@ -819,12 +735,8 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 		}},
 	}
 
-	data, err := e.effectCache.MarshalEffect(eff)
+	data, err := MarshalEffect(eff)
 	if err != nil {
-		// Marshal failure is a code bug; remove state so a fresh call
-		// retries from scratch and concurrent waiters re-bootstrap.
-		e.dropSubscription(ownedKey)
-		state.markFailed()
 		state.bootstrapMu.Unlock()
 
 		return err
@@ -832,191 +744,225 @@ func (e *Engine) ensureSubscribedMode(key string, mode subscriptionMode) error {
 
 	offset := e.nextOffset()
 
-	if e.effectCache != nil {
-		if err := e.effectCache.Put(offset, eff); err != nil {
-			e.dropSubscription(ownedKey)
-			state.markFailed()
-			state.bootstrapMu.Unlock()
+	node, err := e.makeVertex(offset, eff)
+	if err != nil {
+		state.bootstrapMu.Unlock()
 
-			return err
-		}
+		return err
 	}
 
-	e.updateIndex(ownedKey, nil, offset)
+	e.attach(leaf, offset, node)
+
+	// Providers and late replies may outlive the caller's command buffer.
+	key = immutableKeyString(eff.GetIKey())
+
+	var notify *pb.OffsetNotify
+	if e.broadcaster != nil {
+		notify = BuildOffsetNotify(e.nodeID, offset, eff, data, nil)
+	}
+
+	async := current == nil && notify != nil && mode == subscriptionOrdinary &&
+		Hooks.ApplyCanTrustNegativeLookup(e, key) && !e.clusterMaybeHasKey(key)
+
+	state.pending.Store(notify != nil)
+	e.publishLocal(key, offset)
+	Hooks.RunStoreEffects(e, key, EffectRecord{offset, eff})
+	e.observeInGraph(offset, node, false, nil, &leaf.dag)
 	e.fireLocalEffect(offset, eff)
 
 	if e.broadcaster == nil {
-		state.markReady()
 		state.bootstrapMu.Unlock()
 
 		return nil
 	}
-
-	notify := BuildOffsetNotify(e.nodeID, offset, eff, data, nil)
 
 	// Ordinary accesses can announce asynchronously when no peer holds the
 	// key. This announcement does not claim discovery is complete.
-	if mode == subscriptionOrdinary &&
-		(e.inMajorityPartition() || isUnsafe) && !e.clusterMaybeHasKey(ownedKey) {
-		// Keep ready open: a later blocking caller must perform discovery,
-		// even if this announcement has already been delivered.
+	if async {
 		state.announcement = notify
 
-		go e.broadcaster.BroadcastWithData(notify, notify.GetEffectData())
+		go e.broadcaster.Broadcast(notify)
 		state.bootstrapMu.Unlock()
 
 		return nil
 	}
 
+	transferred = true
+
+	return e.startBootstrap(key, leaf, state, notify, mode)
+}
+
+// startBootstrap takes over the key's admission and bootstrapMu from the
+// creator or the caller upgrading an announcement. No network work holds
+// that lock. The admission keeps eviction out until the last publication.
+func (e *Engine) startBootstrap(key string, leaf *leafState, state *subscriptionState, notify *pb.OffsetNotify, mode subscriptionMode) error {
+	b := &bootstrapCollector{
+		done:      make(chan struct{}),
+		published: make(chan struct{}, 1),
+		causal:    make(chan struct{}),
+	}
+	if state.hasHistory {
+		close(b.causal)
+	}
+
+	state.discovery.Store(b)
+	state.announcement = nil
+
+	// Register before checking for shutdown so Close can drain this work.
+	origin := r(notify.GetOrigin())
+	e.pendingBootstraps.Store(origin, b)
 	state.bootstrapMu.Unlock()
 
-	return e.bootstrapSubscription(ownedKey, state, notify, isUnsafe)
+	// On a failed transfer the caller learns the result immediately. The
+	// same key, announcement and admission stay with its outstanding repair.
+	finish := func(err error) {
+		state.bootstrapMu.Lock()
+		defer state.bootstrapMu.Unlock()
+
+		state.discovery.Store(nil)
+		state.hasHistory = state.hasHistory || b.hasHistory()
+
+		state.retry = err != nil
+		if err == nil {
+			state.pending.Store(false)
+		} else {
+			// Failed acquisition leaves the published subscription intact.
+			state.announcement = notify
+		}
+
+		e.endPublication(key, leaf)
+		e.pendingBootstraps.Delete(origin)
+	}
+
+	run := func() {
+		var retry []Tip
+
+		if e.closed.Load() {
+			b.err = ErrClosed
+		} else {
+			retry, b.err = e.bootstrapSubscription(key, notify, b)
+		}
+
+		if len(retry) == 0 {
+			finish(b.err)
+			close(b.done)
+
+			return
+		}
+
+		b.repair = make(chan struct{})
+		close(b.done)
+
+		go func() {
+			finish(e.retryBootstrap(key, retry))
+			close(b.repair)
+		}()
+	}
+
+	if mode == subscriptionBlocking {
+		run()
+	} else {
+		go run()
+	}
+
+	return b.wait(mode)
 }
 
-// bootstrapSubscription runs the same discovery for a new blocking subscription
-// and an upgrade from an async announcement. Other callers wait on state.ready;
-// no subscription lock is held during network or ancestry work.
-func (e *Engine) bootstrapSubscription(ownedKey string, state *subscriptionState, notify *pb.OffsetNotify, isUnsafe bool) error {
-	succeeded := false
-	defer func() {
-		if succeeded {
-			state.markReady()
-		}
-	}()
-
-	// Register bootstrap collector before broadcasting so NACKs aren't missed
-	collector := &bootstrapCollector{
-		key:   ownedKey,
-		nacks: make(chan *pb.NackNotify, 64),
+// bootstrapSubscription owns the entire round, including responses arriving
+// after the first usable history. It returns only the tips still needing repair.
+func (e *Engine) bootstrapSubscription(key string, notify *pb.OffsetNotify, b *bootstrapCollector) ([]Tip, error) {
+	peers := Hooks.ApplyFilterSubscribers(e, key, e.broadcaster.PeerIDs())
+	if len(peers) == 0 {
+		return nil, nil
 	}
 
-	e.pendingBootstraps.Store(r(notify.GetOrigin()), collector)
-	defer e.pendingBootstraps.Delete(r(notify.GetOrigin()))
+	round := subscriptionRound{discovery: b, history: subscriptionHistory{key: key}}
 
-	// Send to each peer individually and wait for ACKs. Retry if no peers
-	// responded (e.g. noise sessions not yet established after restart).
-	peerIDs := e.broadcaster.PeerIDs()
-	if len(peerIDs) == 0 {
-		succeeded = true
-
-		return nil
-	}
-
-	var allTipOffsets []Tip
-
-	bootstrapDeadline := time.After(30 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 
 	for attempt := 0; ; attempt++ {
-		var expected int
+		round.missing = round.missing[:0]
+		e.collectSubscription(key, notify, peers, &round)
 
-		allTipOffsets, expected = e.collectPeerTips(ownedKey, notify, peerIDs, allTipOffsets)
-		if expected == 0 {
-			// UnsafeMode: unreachable peers never block. Proceed with local
-			// state; the subscription announce reaches recovering peers via
-			// the peer-recovery re-announce, and branches merge later.
-			if isUnsafe {
-				succeeded = true
-
-				return nil
-			}
-			// No peers responded — noise sessions likely not ready yet. Retry.
-			select {
-			case <-bootstrapDeadline:
-				slog.Warn("subscription bootstrap: no peers responded after retries",
-					"key", ownedKey, "attempts", attempt+1)
-
-				goto done
-			case <-time.After(500 * time.Millisecond):
-				slog.Debug("subscription bootstrap: retrying, no peers ACK'd",
-					"key", ownedKey, "attempt", attempt+1)
-
-				continue
-			}
+		if len(round.missing) != len(peers) {
+			break
 		}
 
-		break
-	}
-
-done:
-
-	// Minority partition check: if we couldn't reach a majority of peers,
-	// the subscription wasn't announced cluster-wide. Transactions on
-	// this key must not proceed. Delete the state so a later call
-	// re-bootstraps once the partition resolves; mark failed so any
-	// concurrent waiters re-check incomplete after their <-ready and
-	// also surface ErrBootstrapIncomplete. UnsafeMode skips the gate:
-	// there is no majority to protect, only branches to merge.
-	if !isUnsafe && !e.broadcaster.InMajorityPartition() {
-		e.dropSubscription(ownedKey)
-		state.markFailed()
-
-		return ErrRegionPartitioned
-	}
-
-	// Second round: re-probe all peers to collect tips that arrived during
-	// the first round. When multiple nodes subscribe concurrently, the
-	// first round only gets each peer's pre-subscription tips. By now,
-	// peers have received our subscription AND may have emitted their own.
-	// A second probe collects those updated tips so all nodes converge on
-	// the same tip set — critical for fork-choice conflict detection
-	// (bindsShareBase requires shared consumed tips).
-	allTipOffsets, _ = e.collectPeerTips(ownedKey, notify, peerIDs, allTipOffsets)
-
-	if len(allTipOffsets) == 0 {
-		succeeded = true
-
-		return nil
-	}
-
-	unique := compactTips(allTipOffsets)
-
-	installed, skipped := e.walkAndInstall(ownedKey, unique)
-
-	if installed > 0 {
-		if skipped > 0 {
-			slog.Debug("ensureSubscribed: bootstrap completed with partial reachability",
-				"key", ownedKey, "installed", installed, "skipped", skipped)
+		if Hooks.ApplyMaySubscribe(e, key, SubscriptionIncomplete) == nil {
+			return nil, nil
 		}
-		// Recover subscribers that have been compacted into snapshots. The
-		// NACK-response seeding above only learns peers that are live and
-		// authoritative right now; a peer subscribed before the last compaction
-		// (or one currently partitioned away) survives only in snapshot state.
-		e.seedSubscribersFromDag(ownedKey)
 
-		succeeded = true
+		if e.closed.Load() {
+			return nil, ErrClosed
+		}
 
-		return nil
+		if time.Now().After(deadline) {
+			slog.Warn("subscription bootstrap: no peers responded after retries", "key", key, "attempts", attempt+1)
+
+			break
+		}
+		// Sessions may still be opening after a restart. Discard any
+		// incomplete transfer before the next attempt.
+		round.history.staged = nil
+
+		time.Sleep(500 * time.Millisecond)
 	}
 
-	// No tips reachable but peers did NACK with state. Could be a
-	// real partition or peers all stuck on the same unfetchable
-	// chain; retry in the background. The NACK filter in
-	// buildEnrichedNack prevents propagating the broken state
-	// outward while incomplete. Leaves state in place (incomplete=true)
-	// so retryBootstrap can install tips and markReady when reachable.
-	slog.Debug("ensureSubscribed: incomplete bootstrap, retrying in background",
-		"key", ownedKey, "unreachable_tips", skipped)
-
-	state.incomplete.Store(true)
-	go e.retryBootstrap(ownedKey, state, unique)
-
-	if isUnsafe {
-		return nil
-	}
-
-	return ErrBootstrapIncomplete
+	return round.finish(e, key)
 }
 
-// seedSubscribersFromDag derives the net subscriber set for key from its DAG
-// and merges it into leafState, augmenting the NACK-response seeding done
+// Evaluate enrollment replies independently of the history acquired for
+// advertised tips. Only unresolved tips can be retried by ID.
+func (round *subscriptionRound) finish(e *Engine, key string) ([]Tip, error) {
+	if err := Hooks.ApplyMaySubscribe(e, key, SubscriptionDiscovered); err != nil {
+		return nil, err
+	}
+
+	// A regional majority cannot vouch for a missing holder's frontier.
+	// Only a known negative filter can rule out a non-subscriber.
+	if len(round.missing) != 0 {
+		subscribers := e.PeerSubscribersInternal(key)
+		filters := e.peerFilters.Load()
+		wire := wireKey(key)
+		h := hashKey(wire)
+
+		for _, peer := range round.missing {
+			pf := filters.find(peer)
+			if slices.Contains(subscribers, peer) || pf == nil || !pf.hasBulk() || pf.maybeContains(h) {
+				if err := Hooks.ApplyMaySubscribe(e, key, SubscriptionIncomplete); err != nil {
+					return nil, err
+				}
+
+				break
+			}
+		}
+	}
+
+	if round.installed > 0 {
+		e.seedSubscribersFromDag(key)
+	}
+
+	if len(round.retry) == 0 {
+		return nil, nil
+	}
+
+	err := Hooks.ApplyMaySubscribe(e, key, SubscriptionIncomplete)
+	if err == nil && round.installed > 0 {
+		return nil, nil
+	}
+
+	return round.retry, err
+}
+
+// seedSubscribersFromDag merges retained membership with the NACK-response seeding done
 // during the bootstrap probe. This recovers subscribers compacted into
 // snapshots whose raw SubscriptionEffects are no longer in the chain.
 //
 // Replay the same boundary as data reconstruction: the LCA snapshot supplies
 // one subscription per member, and effects above it carry the changes.
 func (e *Engine) seedSubscribersFromDag(key string) {
-	cs := e.index.ContainsInternal(key)
-	if cs == nil {
+	cs, err := e.frontier(key, false)
+	if err != nil || cs == nil {
 		return
 	}
 
@@ -1034,7 +980,7 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 
 	balance := make(map[pb.NodeID]int)
 
-	err := d.iterate(func(_ Tip, eff *pb.Effect) error {
+	err = d.iterate(func(_ Tip, eff *pb.Effect) error {
 		if state := eff.GetSnapshot().GetState(); state != nil {
 			// The snapshot stores its author's remote peers. The author itself
 			// is also subscribed at this frontier.
@@ -1072,91 +1018,146 @@ func (e *Engine) seedSubscribersFromDag(key string) {
 	}
 }
 
-// Bootstrap admits each reconstructible advertised tip independently. Ingestion
-// merges it and its associated bind projections with the current frontiers.
+// Discovery tracks staged tips until checked publication finishes.
+// Peers may omit overlapping transfers only for this key's projection.
+type subscriptionHistory struct {
+	key    string
+	staged vertices
+}
+
+// Admit each reconstructible advertised tip independently. Ingestion merges
+// it and its associated bind projections with the current frontiers.
+func (e *Engine) installBootstrapTip(key string, tip Tip, history *subscriptionHistory) bool {
+	op := newClosureOperation(e)
+	defer op.release()
+
+	op.bootstrap = history
+	if history != nil && history.staged != nil {
+		op.staged = history.staged
+	}
+	// Closure can finish at an absent history boundary. The advertised
+	// root itself must be available before bootstrap publishes it.
+	op.validateArrival = func() error {
+		v := op.vertex(key, tip)
+		if v != nil && transactionRecord(v.Effect()) {
+			return fmt.Errorf("bootstrap tip %v is an unbound transaction record", tip)
+		}
+
+		if _, ok := op.reserveForPublication(key, tip, v); !ok {
+			return fmt.Errorf("bootstrap tip %v: %w", tip, errEffectNotResident)
+		}
+
+		return nil
+	}
+
+	if _, _, err := op.publish(key, []Tip{tip}, true); err != nil {
+		slog.Debug("bootstrap: skipping unreachable tip", "key", key, "tip", tip, "error", err)
+
+		return false
+	}
+
+	return true
+}
+
 func (e *Engine) walkAndInstall(key string, tips []Tip) (installed, skipped int) {
-	for _, tipOff := range tips {
-		op := newClosureOperation(e, make(map[Tip]error))
-		// Closure can finish at an absent history boundary. The advertised
-		// root itself must be available before bootstrap publishes it.
-		op.validateArrival = func() error {
-			v := e.effectCache.getVertex(tipOff)
-			if v == nil || !op.reserveForPublication(key, tipOff, v) {
-				return fmt.Errorf("bootstrap tip %v: %w", tipOff, errEffectNotResident)
-			}
-
-			return nil
-		}
-		_, _, err := op.publish(key, []Tip{tipOff}, true)
-		op.release()
-
-		if err != nil {
-			slog.Debug("walkAndInstall: skipping unreachable tip", "key", key, "tip", tipOff, "error", err)
-
+	for _, tip := range tips {
+		if e.installBootstrapTip(key, tip, nil) {
+			installed++
+		} else {
 			skipped++
-
-			continue
 		}
-
-		installed++
 	}
 
 	return
 }
 
-// retryBootstrap re-attempts an incomplete bootstrap on a fixed
-// cadence until at least one of the original NACK'd tips becomes
-// reachable or the engine closes. On engine shutdown, fails the
-// subscription state so any caller parked on <-state.ready unblocks
-// and re-checks incomplete (returning ErrBootstrapIncomplete) rather
-// than waiting until process exit.
-func (e *Engine) retryBootstrap(key string, state *subscriptionState, nackTips []Tip) {
+// Recovery reuses the advertised tips without repeating enrollment. Close
+// waits for an active fetch, but no new attempt starts after shutdown.
+func (e *Engine) retryBootstrap(key string, stateTips []Tip) error {
 	const maxRetries = 10
 	for attempt := range maxRetries {
 		if e.closed.Load() {
-			break
+			return ErrClosed
 		}
 
 		time.Sleep(500 * time.Millisecond)
 
 		if e.closed.Load() {
-			break
+			return ErrClosed
 		}
 
-		installed, _ := e.walkAndInstall(key, nackTips)
-		if installed > 0 {
-			slog.Debug("retryBootstrap: complete",
-				"key", key, "installed", installed, "of", len(nackTips))
-			state.incomplete.Store(false)
-			state.markReady()
+		installed, skipped := e.walkAndInstall(key, stateTips)
+		if skipped == 0 || (installed > 0 && Hooks.ApplyMaySubscribe(e, key, SubscriptionIncomplete) == nil) {
+			e.seedSubscribersFromDag(key)
 
-			return
+			return nil
 		}
 
 		slog.Debug("retryBootstrap: still incomplete",
-			"key", key, "tips", len(nackTips), "attempt", attempt+1)
+			"key", key, "tips", len(stateTips), "attempt", attempt+1)
 	}
 
-	slog.Warn("retryBootstrap: giving up, clearing subscription for re-bootstrap",
-		"key", key, "tips", len(nackTips))
-	e.dropSubscription(key)
-	state.markFailed()
+	slog.Warn("subscription history still unavailable after retries", "key", key, "tips", len(stateTips))
+
+	return ErrBootstrapIncomplete
+}
+
+// effectiveReadTips preserves the visible history observed by the read.
+// A losing bind contributes no value, but dropping it from the frontier
+// makes admission mistake it for a new competitor on every subsequent write.
+func (d *dag) effectiveReadTips(tips []Tip, invisible map[Tip]struct{}) ([]Tip, error) {
+	hidden := func(t Tip, eff *pb.Effect) bool {
+		if _, blocked := invisible[t]; blocked {
+			return true
+		}
+
+		return eff.GetTxnId() != "" && eff.GetNoop() == nil && eff.GetTxnBind() == nil
+	}
+	for _, t := range tips {
+		if !hidden(t, d.nodes[t].Effect()) {
+			continue
+		}
+
+		visible, err := d.engine.historicalFrontier(context.Background(), d.key, tips, func(t Tip, eff *pb.Effect) (bool, error) {
+			return !hidden(t, eff), nil
+		})
+		if err != nil || len(visible) <= 1 {
+			return visible, err
+		}
+		// A visible sibling can already cover the base of a hidden bind.
+		frontier, _, err := normalizeTipCandidates(d.key, visible, nil, func(t Tip) (*vertex, error) {
+			return d.nodes[t], nil
+		})
+
+		return frontier, err
+	}
+
+	return tips, nil
 }
 
 // reconstruct rebuilds the materialized state for a key from its effect DAG.
 //
 // Walks the effect graph from tips to the nearest snapshot using the dag
 // walker, which produces a causally ordered sequence with fork-choice
-// ordering baked in. Transactional effects are skipped; bind envelopes
-// are collected and resolved via fork-choice after the main walk.
+// ordering baked in. Cross-key verdicts select value ancestry; transaction
+// operations above the common snapshot are applied at their winning bind.
 //
 // Returns the reduced result and the number of effects walked.
-func (e *Engine) reconstruct(key string, tips []Tip, txID string, waitForHorizon bool) (*pb.ReducedEffect, int, error) {
-	return e.reconstructWithView(key, tips, txID, waitForHorizon, nil)
+func (e *Engine) reconstruct(key string, tips []Tip, txID string) (*pb.ReducedEffect, int, error) {
+	return e.reconstructWithView(key, tips, txID, nil)
 }
 
-func (e *Engine) reconstructWithView(key string, tips []Tip, txID string, waitForHorizon bool, view *snapshotReadView) (*pb.ReducedEffect, int, error) {
-	slog.Debug("reconstruct: start", "key", key, "tips", tips, "txn_id", txID, "wait_for_horizon", waitForHorizon)
+func (e *Engine) reconstructWithView(key string, tips []Tip, txID string, view *snapshotReadView) (*pb.ReducedEffect, int, error) {
+	return e.reconstructRead(key, tips, txID, view, nil, nil, nil)
+}
+
+func (e *Engine) reconstructRead(key string, tips []Tip, txID string, view *snapshotReadView, effective *[]Tip, pending *transactionSnapshot, private vertices) (*pb.ReducedEffect, int, error) {
+	withPending := len(private) > 0
+
+	debug := slog.Default().Enabled(context.Background(), slog.LevelDebug)
+	if debug {
+		slog.Debug("reconstruct: start", "key", key, "tips", tips, "txn_id", txID)
+	}
 
 	var (
 		result           *pb.ReducedEffect
@@ -1182,267 +1183,234 @@ func (e *Engine) reconstructWithView(key string, tips []Tip, txID string, waitFo
 		}
 	}
 
-	// Retry loop: every time iterate encounters an in-horizon bind on the
-	// ancestry of tips AND waitForHorizon is true, the wait completes
-	// inline (WaitForClear waits for MakeVisible or Abort to close ready)
-	// and the callback returns errHorizonRetryNeeded.
-	// We restart with fresh bindKeyClosure / losersOnKey / dependsOnInvisible
-	// state — the resolved bind's verdict is now visible to fork-choice,
-	// and its descendants in the walk no longer trigger the "descends from
-	// invisible ancestor" skip.
-	//
-	// Bounded by the number of distinct in-horizon binds on the ancestry
-	// (each iteration resolves at least one). Each iteration's wait is
-	// bounded by horizonFallbackWait (5s) at worst. Internal callers pass
-	// waitForHorizon=false and get the existing single-pass behavior.
-	for {
-		result = nil
-		subRootEffects = nil
-		count = 0
-		crossKeyWalked = 0
-		resultFromSnapshot = false
+	// Use the same visibility decisions for discovery, fork choice and reduction.
+	visibility := view
+	if visibility == nil {
+		visibility = &snapshotReadView{engine: e}
+	}
 
-		if view != nil {
-			bindsByKey, snapshotVerdicts = view.anchors, view.verdicts
+	var walkedByKey map[string]int
 
-			atomicallyLost = view.lost
-			for k, walked := range view.walked {
-				if k != key {
-					crossKeyWalked += walked
-				}
-			}
-		} else {
-			walks := make(map[string]*bindWalk)
+	if view != nil {
+		bindsByKey, snapshotVerdicts = view.anchors, view.verdicts
 
-			bindsByKey, snapshotVerdicts, err = e.bindKeyClosure(key, walks)
-			if err != nil {
-				return nil, 0, err
-			}
+		atomicallyLost = view.lost
+		if pending == nil {
+			walkedByKey = view.walked
+		}
+	} else {
+		walks := make(map[string]*bindWalk)
 
-			var invisible func(string) bool
-			if e.horizon != nil && !e.horizon.Empty() {
-				invisible = e.horizon.IsInvisible
-			}
-
-			var walkedByKey map[string]int
-
-			atomicallyLost, walkedByKey = e.losersOnKeysAt(bindsByKey, func(k string) []Tip {
-				return e.index.ContainsInternal(k).Tips()
-			}, snapshotVerdicts, invisible, true, walks, nil)
-			for k, walked := range walkedByKey {
-				if k != key {
-					crossKeyWalked += walked
-				}
-			}
+		if private == nil {
+			private = make(vertices)
 		}
 
-		if slog.Default().Enabled(context.Background(), slog.LevelDebug) &&
-			(len(bindsByKey) > 1 || len(atomicallyLost) > 0 || len(snapshotVerdicts) > 0) {
-			closure := make([]string, 0, len(bindsByKey))
-			for k := range bindsByKey {
-				closure = append(closure, k)
-			}
-
-			lost := make([]string, 0, len(atomicallyLost))
-			for txn := range atomicallyLost {
-				lost = append(lost, txn)
-			}
-
-			verdictSrcs := make([]string, 0, len(snapshotVerdicts))
-			for txn, entry := range snapshotVerdicts {
-				verdictSrcs = append(verdictSrcs, fmt.Sprintf("%s=%s@%v", txn, entry.verdict.String(), entry.snapshotTip))
-			}
-
-			slog.Debug("reconstruct: cross-key closure",
-				"key", key,
-				"closure", closure,
-				"atomically_lost", lost,
-				"snapshot_verdicts", verdictSrcs,
-				"cross_key_walked", crossKeyWalked)
-		}
-
-		d = newDag(e, key, txID)
-		if view != nil && view.historical {
-			d.compact = txID != "" && e.index != nil
-			err = d.prepare(tips)
-		} else {
-			err = e.prepareDag(d, key, tips)
-		}
-
+		bindsByKey, snapshotVerdicts, err = e.bindKeyClosure(key, tips, walks, visibility.isInvisible, private)
 		if err != nil {
 			return nil, 0, err
 		}
 
-		// An empty horizon means nothing is mid-wait, so no walked bind can be
-		// invisible — skip the precompute (2 map allocs + a full topoOrder scan)
-		// and the per-bind checks below entirely.
-		var isInvisible func(string) bool
-		if e.horizon != nil && !e.horizon.Empty() {
-			isInvisible = e.horizon.IsInvisible
+		atomicallyLost, walkedByKey, err = e.losersOnKeysAt(bindsByKey, func(k string) []Tip {
+			if k == key {
+				return tips
+			}
+
+			return walks[k].frontier
+		}, snapshotVerdicts, visibility.isInvisible, true, walks, private, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+
+	// Only diagnostics need a total across the other keys.
+	if debug {
+		for k, walked := range walkedByKey {
+			if k != key {
+				crossKeyWalked += walked
+			}
+		}
+	}
+
+	if debug && (len(bindsByKey) > 1 || len(atomicallyLost) > 0 || len(snapshotVerdicts) > 0) {
+		closure := make([]string, 0, len(bindsByKey))
+		for k := range bindsByKey {
+			closure = append(closure, k)
 		}
 
-		if view != nil {
-			isInvisible = view.isInvisible
+		lost := make([]string, 0, len(atomicallyLost))
+		for txn := range atomicallyLost {
+			lost = append(lost, txn)
 		}
 
-		// Propagate HorizonSet invisibility along DAG dep edges. A visible
-		// bind whose causal chain reaches an invisible bind cannot be
-		// honored: its writes describe a state that's only consistent if
-		// the ancestor's pending verdict resolves WON. Until that verdict
-		// lands, including the descendant while skipping the ancestor would
-		// surface a "future without its past" (Elle :incompatible-order).
-		// Walk d.topoOrder (parents before children, includes tx-data tips
-		// iterate filters from the processor stream) and mark every tip
-		// that transitively depends on an invisible bind.
-		//
-		// When waitForHorizon is true, the iterate callback below will
-		// block on the invisible ancestor (parents visited first in topo
-		// order) and signal retry; on the next iteration this precompute
-		// runs against the post-resolution state, so the marked set will
-		// be empty by the time we reach a descendant that would have been
-		// skipped here.
-		var dependsOnInvisible map[Tip]struct{}
+		verdictSrcs := make([]string, 0, len(snapshotVerdicts))
+		for txn, entry := range snapshotVerdicts {
+			verdictSrcs = append(verdictSrcs, fmt.Sprintf("%s=%s@%v", txn, entry.verdict.String(), entry.snapshotTip))
+		}
 
-		if isInvisible != nil {
-			dependsOnInvisible = make(map[Tip]struct{})
+		slog.Debug("reconstruct: cross-key closure",
+			"key", key,
+			"closure", closure,
+			"atomically_lost", lost,
+			"snapshot_verdicts", verdictSrcs,
+			"cross_key_walked", crossKeyWalked)
+	}
 
-			for _, t := range d.topoOrder {
-				eff := d.nodes[t]
+	d = newDag(e, key, txID)
 
-				if eff.GetTxnBind() != nil && isInvisible(eff.GetTxnId()) {
+	d.private = private
+	if view != nil {
+		d.acquired = view.acquired
+	}
+
+	if pending != nil {
+		d.checkpoint = pending.checkpoints[key]
+	}
+
+	d.lost = atomicallyLost
+	if view != nil && (view.historical || txID != "") {
+		err = d.prepare(tips)
+	} else if len(d.lost) != 0 || txID != "" || withPending {
+		// A loss on another key can change this value DAG with identical
+		// local tips. Shared DAG caches and reclamation use structural edges.
+		err = d.prepare(tips)
+		if errors.Is(err, errEffectNotResident) {
+			err = d.ingest(tips)
+		}
+	} else {
+		err = e.prepareDag(d, key, tips)
+	}
+
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// Propagate HorizonSet invisibility along DAG dep edges. A visible
+	// bind whose causal chain reaches an invisible bind cannot be
+	// honored: its writes describe a state that's only consistent if
+	// the ancestor's pending verdict resolves WON. Until that verdict
+	// lands, including the descendant while skipping the ancestor would
+	// surface a "future without its past" (Elle :incompatible-order).
+	// Walk d.topoOrder (parents before children, includes tx-data tips
+	// iterate filters from the processor stream) and mark every tip
+	// that transitively depends on an invisible bind.
+	var dependsOnInvisible map[Tip]struct{}
+
+	if view != nil || visibility.sawInvisible || (e.horizon != nil && !e.horizon.Empty()) {
+		dependsOnInvisible = make(map[Tip]struct{})
+
+		for _, t := range d.topoOrder {
+			node := d.nodes[t]
+
+			eff := node.Effect()
+			if txID != "" && view != nil {
+				e.observeInGraph(t, node, false, d.nodes, nil)
+			}
+
+			if eff.GetTxnBind() != nil && visibility.isInvisible(eff.GetTxnId()) {
+				dependsOnInvisible[t] = struct{}{}
+
+				continue
+			}
+
+			for ref := range valueDeps(d.nodes[t], key, nil) {
+				if _, ok := dependsOnInvisible[r(ref)]; ok {
 					dependsOnInvisible[t] = struct{}{}
 
-					continue
-				}
-
-				for ref := range keyDeps(key, eff) {
-					if _, ok := dependsOnInvisible[r(ref)]; ok {
-						dependsOnInvisible[t] = struct{}{}
-
-						break
-					}
+					break
 				}
 			}
 		}
+	}
 
-		var pending latchFold
+	batches := d.boundValueEffects(dependsOnInvisible)
+
+	var fold latchFold
+	if d.foldLatches {
+		fold.ancestry = &causalIndex{key: key, ids: make(map[Tip]int), load: func(t Tip) (*pb.Effect, error) { return d.nodes[t].Effect(), nil }}
+	}
+
+	apply := func(tip Tip, batch []*pb.Effect) {
 		if d.foldLatches {
-			pending.ancestry = newCausalIndex(e, key)
-			// Reachability stops at the snapshot cut selected for this fold.
-			pending.ancestry.load = func(t Tip) (*pb.Effect, error) { return d.nodes[t], nil }
+			for _, eff := range batch {
+				fold.add(tip, eff)
+			}
+
+			return
 		}
 
-		apply := func(tip Tip, batch []*pb.Effect) {
-			if d.foldLatches {
-				for _, eff := range batch {
-					pending.add(tip, eff)
-				}
+		ensureResultOwned()
 
-				return
-			}
+		result = reduceChainOwned(result, batch)
+	}
 
-			ensureResultOwned()
+	err = d.iterate(func(tip Tip, eff *pb.Effect) error {
+		count++
 
-			result = reduceChainOwned(result, batch)
+		// Follow the same visibility rule as effectiveReadTips for every
+		// version, including nontransactional writes after a hidden bind.
+		if _, blocked := dependsOnInvisible[tip]; blocked {
+			return nil
 		}
 
-		err = d.iterate(func(tip Tip, eff *pb.Effect) error {
-			count++
+		if snap := eff.GetSnapshot(); snap != nil && snap.GetState() != nil {
+			fold.items = nil
+			result = snap.GetState()
+			resultFromSnapshot = true
 
-			if snap := eff.GetSnapshot(); snap != nil && snap.GetState() != nil {
-				pending.items = nil
-				result = snap.GetState()
-				resultFromSnapshot = true
+			return nil
+		}
 
-				return nil
-			}
+		if eff.GetSubscription() != nil && len(eff.GetDeps()) == 0 {
+			subRootEffects = append(subRootEffects, eff)
 
-			if eff.GetSubscription() != nil && len(eff.GetDeps()) == 0 {
-				subRootEffects = append(subRootEffects, eff)
+			return nil
+		}
 
-				return nil
-			}
-
-			if bind := eff.GetTxnBind(); bind != nil {
-				if isInvisible != nil && isInvisible(eff.GetTxnId()) {
-					if waitForHorizon && e.horizon != nil {
-						// Wait for resolution, then rebuild fork choice and
-						// visibility from the newly available history.
-						slog.Debug("reconstruct: waiting on in-horizon ancestor",
-							"key", key, "txn", eff.GetTxnId())
-
-						e.horizon.WaitForClear(eff.GetTxnId())
-
-						return errHorizonRetryNeeded
-					}
-
-					slog.Debug("reconstruct: skip bind (invisible)", "key", key, "txn", eff.GetTxnId())
-
-					return nil
-				}
-
-				if dependsOnInvisible != nil {
-					if _, ok := dependsOnInvisible[tip]; ok {
-						slog.Debug("reconstruct: skip bind (descends from invisible ancestor)",
-							"key", key, "txn", eff.GetTxnId())
-
-						return nil
-					}
-				}
-
-				if _, lost := atomicallyLost[eff.GetTxnId()]; lost {
-					if entry, fromSnap := snapshotVerdicts[eff.GetTxnId()]; fromSnap && entry.verdict == pb.Verdict_LOST {
-						slog.Debug("reconstruct: skip bind (snapshot verdict LOST)",
-							"key", key, "txn", eff.GetTxnId(),
-							"snapshot", entry.snapshotTip)
-					} else {
-						slog.Debug("reconstruct: skip bind (atomically lost)", "key", key, "txn", eff.GetTxnId())
-					}
-
-					return nil
-				}
-
-				if entry, fromSnap := snapshotVerdicts[eff.GetTxnId()]; fromSnap && entry.verdict == pb.Verdict_WON {
-					slog.Debug("reconstruct: include bind (snapshot verdict WON)",
+		if bind := eff.GetTxnBind(); bind != nil {
+			if _, lost := atomicallyLost[eff.GetTxnId()]; lost {
+				if entry, fromSnap := snapshotVerdicts[eff.GetTxnId()]; fromSnap && entry.verdict == pb.Verdict_LOST {
+					slog.Debug("reconstruct: skip bind (snapshot verdict LOST)",
 						"key", key, "txn", eff.GetTxnId(),
 						"snapshot", entry.snapshotTip)
 				} else {
-					slog.Debug("reconstruct: include bind", "key", key, "txn", eff.GetTxnId())
+					slog.Debug("reconstruct: skip bind (atomically lost)", "key", key, "txn", eff.GetTxnId())
 				}
-
-				bindEffects, fetchErr := e.collectBindEffects(eff, key)
-				if fetchErr != nil {
-					return fetchErr
-				}
-
-				apply(tip, bindEffects)
 
 				return nil
 			}
 
-			apply(tip, []*pb.Effect{eff})
-
-			return nil
-		})
-		if errors.Is(err, errHorizonRetryNeeded) {
-			if view != nil {
-				return nil, 0, err // the entire batch must retry with fresh decisions
+			if entry, fromSnap := snapshotVerdicts[eff.GetTxnId()]; fromSnap && entry.verdict == pb.Verdict_WON {
+				slog.Debug("reconstruct: include bind (snapshot verdict WON)",
+					"key", key, "txn", eff.GetTxnId(),
+					"snapshot", entry.snapshotTip)
+			} else {
+				slog.Debug("reconstruct: include bind", "key", key, "txn", eff.GetTxnId())
 			}
 
-			continue
+			apply(tip, batches[tip])
+
+			return nil
 		}
 
+		apply(tip, []*pb.Effect{eff})
+
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+
+	if len(fold.items) > 0 {
+		ensureResultOwned()
+
+		result = fold.reduce(result)
+	}
+
+	if effective != nil {
+		*effective, err = d.effectiveReadTips(tips, dependsOnInvisible)
 		if err != nil {
 			return nil, 0, err
 		}
-
-		if len(pending.items) > 0 {
-			ensureResultOwned()
-
-			result = pending.reduce(result)
-		}
-
-		break
 	}
 
 	if count == 0 {
@@ -1461,28 +1429,79 @@ func (e *Engine) reconstructWithView(key string, tips []Tip, txID string, waitFo
 	// the result, so the single-clone invariant holds.
 	ensureResultOwned()
 
-	slog.Debug("reconstruct: done", "key", key, "txn_id", txID,
-		"count", count, "cross_key_walked", crossKeyWalked,
-		"result_nil", result == nil)
+	if debug {
+		slog.Debug("reconstruct: done", "key", key, "txn_id", txID,
+			"count", count, "cross_key_walked", crossKeyWalked,
+			"result_nil", result == nil)
+	}
 
-	// Compaction is driven by causal history size, including transaction
-	// observations filtered out of value reconstruction by shouldEmit.
-	return result, len(d.topoOrder) + crossKeyWalked, nil
+	// A partial value cannot stand in for the full frontier in a snapshot.
+	if len(dependsOnInvisible) != 0 {
+		return result, 0, nil
+	}
+
+	// A snapshot can compact only this key's history. Cross-key evidence
+	// contributes to reconstruction cost, not this key's snapshot threshold.
+	return result, len(d.topoOrder), nil
 }
 
-// walkBindEvidence follows the same common-snapshot boundary as reconstruction.
-// The starting set includes cross-key bind anchors: a snapshot that covered the
-// local frontier alone may not cover those anchors. PrevSnapshot is a separate
-// non-owning verdict shortcut, never a required dependency or a reason to
-// traverse data below the common boundary. Required proof uses Evidence refs.
-func (e *Engine) walkBindEvidence(key string, tips []Tip, visit func(Tip, *pb.Effect)) error {
+// Select the evidence above the common snapshot from the current walk.
+// Callers that need missing records acquire them through walkEvidence.
+func (d *dag) bindEvidence(tips []Tip) (evidenceGraph, error) {
+	d.nodes = make(map[Tip]*vertex)
+	d.topoOrder = nil
+	d.lcaTip = Tip{}
+	d.discoverLosses = true
+
+	paths, err := d.profiledCollectPaths(tips, true, nil, bindEvidenceWalk)
+	defer paths.recycle()
+
+	if err != nil {
+		return nil, err
+	}
+
+	if d.lcaTip != (Tip{}) {
+		d.topoOrder = d.topoOrder[paths[d.lcaTip].order:]
+	}
+	// Only the suffix is evidence. Missing records outside it are irrelevant.
+	nodes := make(evidenceGraph, len(d.topoOrder))
+	for _, tip := range d.topoOrder {
+		nodes[tip] = d.nodes[tip].Effect()
+		if nodes[tip] == nil {
+			err = errEffectNotResident
+		}
+	}
+
+	if d.lcaTip != (Tip{}) {
+		nodes[d.lcaTip] = nil
+	}
+
+	return nodes, err
+}
+
+// walkBindEvidenceAt follows the same common-snapshot boundary as reconstruction.
+// Cross-key projections participate in boundary selection alongside indexed tips.
+// A nil visitor requests just the graph for conflict heads.
+func (e *Engine) walkBindEvidenceAt(key string, tips []Tip, visit func(Tip, *pb.Effect)) (evidenceGraph, error) {
+	return e.walkEvidence(key, tips, make(vertices), visit)
+}
+
+func (e *Engine) walkEvidence(key string, tips []Tip, staged vertices, visit func(Tip, *pb.Effect)) (evidenceGraph, error) {
 	d := newDag(e, key, "")
+	d.private = staged
+
+	return d.walkEvidence(tips, false, visit)
+}
+
+// Certification and reconstruction use the same boundary. Certification can
+// recover cold records locally without opening another peer exchange.
+func (d *dag) walkEvidence(tips []Tip, noReentry bool, visit func(Tip, *pb.Effect)) (evidenceGraph, error) {
 	failed := make(map[Tip]error)
 
-	var selected []Tip
+	var nodes evidenceGraph
 
 	load := func(t Tip) *pb.Effect {
-		if eff := d.nodes[t]; eff != nil {
+		if eff := d.nodes[t].Effect(); eff != nil {
 			return eff
 		}
 
@@ -1490,7 +1509,11 @@ func (e *Engine) walkBindEvidence(key string, tips []Tip, visit func(Tip, *pb.Ef
 			return nil
 		}
 
-		eff, err := e.getEffect(key, t)
+		if d.private == nil {
+			d.private = make(vertices)
+		}
+
+		eff, err := d.engine.acquireForWalk(d.key, t, d.private, noReentry)
 		if err != nil {
 			failed[t] = err
 		}
@@ -1499,86 +1522,42 @@ func (e *Engine) walkBindEvidence(key string, tips []Tip, visit func(Tip, *pb.Ef
 	}
 
 	for {
-		d.nodes = make(map[Tip]*pb.Effect)
-		d.topoOrder = nil
-		d.lcaTip = Tip{}
+		var err error
 
-		paths, err := d.profiledCollectPaths(tips, true, nil, bindEvidenceWalk)
-		if err != nil {
-			// Tolerant callers still inspect cyclic evidence. Use the collected
-			// key records without claiming a common snapshot or walking again.
-			for tip, eff := range d.nodes {
-				if eff == nil || effectHasAddress(eff, key) {
-					selected = append(selected, tip)
-				}
-			}
-
+		nodes, err = d.bindEvidence(tips)
+		if err == nil {
 			break
 		}
-		// Ingestion normally supplies the resident graph. If required effects
-		// must be fetched, establish the boundary again before interpreting it.
-		// The post-order prefix below the LCA is folded, possibly reclaimed.
-		start := 0
-		if d.lcaTip != (Tip{}) {
-			start = paths[d.lcaTip].order
+
+		if !errors.Is(err, errEffectNotResident) {
+			return nil, err
 		}
 
 		loaded := false
 
-		for _, t := range d.topoOrder[start:] {
-			if d.nodes[t] == nil && load(t) != nil {
+		for _, tip := range d.topoOrder {
+			if d.nodes[tip] == nil && load(tip) != nil {
 				loaded = true
 			}
 		}
 
 		if !loaded {
-			selected = d.topoOrder[start:]
-
 			break
 		}
 	}
 
-	seen := make(map[Tip]bool)
+	// The selected state snapshot is inclusive. PrevSnapshot is not a
+	// dependency and must not reopen history below that boundary.
+	if visit != nil {
+		for _, t := range d.topoOrder {
+			if eff := load(t); eff != nil {
+				// Keep the bind we actually walked for sibling projections
+				// and conflict reporting, even if its key is later evicted.
+				if eff.GetTxnBind() != nil && d.nodes[t] != nil {
+					d.private[t] = d.nodes[t]
+				}
 
-	var snapshots []Tip
-
-	// Interpret reconstruction's selected graph. Following dependency edges
-	// again would reopen excluded cross-key observations and folded history.
-	for _, t := range selected {
-		seen[t] = true
-
-		eff := load(t)
-		if eff == nil {
-			continue
-		}
-
-		visit(t, eff)
-
-		if prev := eff.GetSnapshot().GetPrevSnapshot(); prev != nil {
-			snapshots = append(snapshots, r(prev))
-		}
-	}
-
-	for len(snapshots) > 0 {
-		t := snapshots[len(snapshots)-1]
-		snapshots = snapshots[:len(snapshots)-1]
-
-		if seen[t] {
-			continue
-		}
-
-		seen[t] = true
-
-		// Compaction may reclaim a shortcut target. Keep any available
-		// verdicts, but do not turn this optional fetch into a read failure.
-		// If the same vertex was required by the value DAG, its load failure
-		// is already recorded above and remains an error.
-		eff, _ := e.getEffect(key, t)
-		if snap := eff.GetSnapshot(); snap != nil {
-			visit(t, eff)
-
-			if prev := snap.GetPrevSnapshot(); prev != nil {
-				snapshots = append(snapshots, r(prev))
+				visit(t, eff)
 			}
 		}
 	}
@@ -1586,19 +1565,18 @@ func (e *Engine) walkBindEvidence(key string, tips []Tip, visit func(Tip, *pb.Ef
 	var failures []error
 
 	for t, err := range failed {
-		if seen[t] {
-			failures = append(failures, err)
+		if _, seen := nodes[t]; seen {
+			failures = append(failures, fmt.Errorf("required history %v: %w: %w", t, errEffectNotResident, err))
 		}
 	}
 
-	return errors.Join(failures...)
+	return nodes, errors.Join(failures...)
 }
 
 // bindKeyClosure widens outward from startKey along bind cross-key links
 // until a fixed point. A bind is atomic across every key it touches, so
-// determining whether a bind we encounter on startKey was a winner
-// requires per-key verdicts on every key it touches — and transitively
-// on every key reachable from those binds.
+// determining its outcome may require discovering competitors on other
+// keys unless a proof already supplies the outcome.
 //
 // As each new key K' enters the closure, ensureSubscribed(K') is called
 // synchronously. Without it, the local index has no tipset for K' and
@@ -1606,39 +1584,41 @@ func (e *Engine) walkBindEvidence(key string, tips []Tip, visit func(Tip, *pb.Ef
 // surface as a winner. Failing the read on bootstrap error is correct:
 // we can't reconstruct K without authoritative state on K'.
 //
-// The returned map contains every closure key, with nil anchors when none
-// were discovered. bindsByKey[K'] is the set of bind envelope offsets found during
-// the closure walk. Callers pass these as extra starting tips to
-// losersOnKey(K') so the per-key walk reaches those binds even when an
-// intervening snapshot on K' would otherwise truncate the walk before
-// them.
-func (e *Engine) bindKeyClosure(startKey string, walks map[string]*bindWalk) (map[string][]Tip, verdictMap, error) {
-	return e.bindKeyClosureFrom([]string{startKey}, func(key string) ([]Tip, error) {
+// The returned map contains every closure key and its unresolved bind anchors.
+func (e *Engine) bindKeyClosure(startKey string, startTips []Tip, walks map[string]*bindWalk, isInvisible func(string) bool, acquired vertices) (map[string][]Tip, verdictMap, error) {
+	return e.bindKeyClosureWithVerdicts([]string{startKey}, func(key string) ([]Tip, error) {
+		// Reconstruct the captured frontier. A later index update may introduce
+		// unrelated history or hide a competitor from this read.
+		if key == startKey {
+			return startTips, nil
+		}
+
 		if err := e.ensureSubscribed(key); err != nil {
 			return nil, err
 		}
 
-		return e.index.ContainsInternal(key).Tips(), nil
-	}, false, walks)
+		set, err := e.frontier(key, false)
+
+		return set.Tips(), err
+	}, walks, nil, isInvisible, acquired)
 }
 
 // bindWalk belongs to one discovery pass. Fork choice can reuse its bind
 // envelopes and the verdicts already harvested for these exact inputs.
 type bindWalk struct {
 	frontier, anchors []Tip
-	binds             []bindEnvelope
+	nodes             evidenceGraph
+	binds             []Tip
 	visited           int
 }
 
-type bindEnvelope struct {
-	tip    Tip
-	effect *pb.Effect
-}
+// Seed discovery with decisions already made by the publishing transaction.
+// Its own bind need not reopen every participant for each compacted key.
+func (e *Engine) bindKeyClosureWithVerdicts(startKeys []string, tipsFor func(string) ([]Tip, error), walks map[string]*bindWalk, verdicts verdictMap, isInvisible func(string) bool, acquired vertices) (map[string][]Tip, verdictMap, error) {
+	if verdicts == nil {
+		verdicts = make(verdictMap)
+	}
 
-// bindKeyClosureFrom shares the same traversal between live single-key reads
-// and batch reads with a captured frontier. Batch reads require every branch
-// to be available before deciding which transactions survive.
-func (e *Engine) bindKeyClosureFrom(startKeys []string, tipsFor func(string) ([]Tip, error), strict bool, walks map[string]*bindWalk) (map[string][]Tip, verdictMap, error) {
 	bindsByKey := make(map[string][]Tip)
 
 	var queue []string
@@ -1652,17 +1632,63 @@ func (e *Engine) bindKeyClosureFrom(startKeys []string, tipsFor func(string) ([]
 		}
 	}
 
-	// Only anchor discovery survives a key revisit. The walk's visited set is
-	// local to its current frontier, since a new anchor can move the LCA.
+	// Visit participant frontiers before using foreign binds as starting
+	// points. A settled outcome on a sibling key can make an otherwise
+	// unreachable branch below this key's state snapshot unnecessary.
 	type location struct {
 		key string
 		tip Tip
 	}
 
-	anchored := make(map[location]bool)
-	verdicts := make(verdictMap)
+	anchored := make(map[location]string)
 
-	for len(queue) > 0 {
+	var (
+		pending  []location
+		failures map[string]error
+	)
+
+	enqueue := func(key string) {
+		if !queued[key] {
+			queue = append(queue, key)
+			queued[key] = true
+		}
+	}
+
+	for {
+		if len(queue) == 0 {
+			// A later round can prove a previously admitted bind. Discard its
+			// anchor and recompute that walk, including any missing dependencies.
+			for key, tips := range bindsByKey {
+				if len(tips) == 0 {
+					continue
+				}
+
+				remaining := slices.DeleteFunc(tips, func(t Tip) bool {
+					return verdicts[anchored[location{key, t}]].proven
+				})
+				if len(remaining) != len(tips) {
+					bindsByKey[key] = remaining
+					enqueue(key)
+				}
+			}
+
+			for _, a := range pending {
+				if verdicts[anchored[a]].proven {
+					continue
+				}
+				// A snapshot common to the indexed tips may not cover this bind.
+				// Select the boundary again with the projection included.
+				bindsByKey[a.key] = append(bindsByKey[a.key], a.tip)
+				enqueue(a.key)
+			}
+
+			pending = pending[:0]
+
+			if len(queue) == 0 {
+				break
+			}
+		}
+
 		k := queue[len(queue)-1]
 		queue = queue[:len(queue)-1]
 		queued[k] = false
@@ -1676,10 +1702,12 @@ func (e *Engine) bindKeyClosureFrom(startKeys []string, tipsFor func(string) ([]
 
 		var proofErr error
 
-		err = e.walkBindEvidence(k, slices.Concat(frontier, bindsByKey[k]), func(t Tip, eff *pb.Effect) {
+		nodes, err := e.walkEvidence(k, slices.Concat(frontier, walk.anchors), acquired, func(t Tip, eff *pb.Effect) {
 			walk.visited++
-			if eff.GetTxnBind() != nil {
-				walk.binds = append(walk.binds, bindEnvelope{t, eff})
+			// Follow local ancestry to the visible base, but only visible
+			// binds can introduce competition on other keys.
+			if eff.GetTxnBind() != nil && (isInvisible == nil || !isInvisible(eff.GetTxnId())) {
+				walk.binds = append(walk.binds, t)
 			}
 
 			if eff.GetSnapshot() != nil {
@@ -1693,80 +1721,106 @@ func (e *Engine) bindKeyClosureFrom(startKeys []string, tipsFor func(string) ([]
 
 		if walks != nil {
 			if err == nil {
+				walk.nodes = nodes
 				walks[k] = &walk
 			} else {
 				delete(walks, k)
 			}
 		}
 
-		for _, envelope := range walk.binds {
-			t, eff := envelope.tip, envelope.effect
-			// An owned proof supplies the historical cross-key outcome without
-			// reopening another key's compacted value DAG. Bare cached labels
-			// retain the legacy discovery path.
-			if bind := eff.GetTxnBind(); bind != nil && !verdicts[eff.GetTxnId()].proven {
+		for _, t := range walk.binds {
+			eff := nodes[t]
+			// A defeated bind cannot invalidate another key. Other outcomes
+			// still use the existing proof and competition rules.
+			if bind := eff.GetTxnBind(); bind != nil && !verdicts[eff.GetTxnId()].proven && verdicts[eff.GetTxnId()].verdict != pb.Verdict_LOST {
 				for _, kb := range bind.GetKeys() {
-					other := string(kb.GetKey())
+					other := bindKeyString(kb)
 
 					anchor := location{other, t}
-					if other != k && !anchored[anchor] {
-						// Start at the envelope, not its NewTip ancestor.
-						anchored[anchor] = true
+					if _, seen := anchored[anchor]; other == k || seen {
+						continue
+					}
 
-						bindsByKey[other] = append(bindsByKey[other], t)
-						if !queued[other] {
-							queue = append(queue, other)
-							queued[other] = true
-						}
+					anchored[anchor] = eff.GetTxnId()
+					pending = append(pending, anchor)
+
+					if _, known := bindsByKey[other]; !known {
+						bindsByKey[other] = nil
+						enqueue(other)
 					}
 				}
 			}
 		}
 
-		if err != nil && strict {
-			return nil, nil, err
+		if err != nil {
+			if len(walk.anchors) == 0 {
+				return nil, nil, err
+			}
+
+			if failures == nil {
+				failures = make(map[string]error)
+			}
+
+			failures[k] = err
+		} else {
+			delete(failures, k)
 		}
+	}
+
+	for _, err := range failures {
+		return nil, nil, err
 	}
 
 	return bindsByKey, verdicts, nil
 }
 
-// losersOnKey returns the txnIDs of binds on `key` that lost fork choice,
-// plus the count of effects walked. Binds with a LOST verdict in any
-// reachable snapshot (or in snapshotVerdicts from the caller) bypass the
-// pairwise hash comparison. WON only records a decision against the competitors
-// known to that snapshot, so those binds still run pairwise hash + predicate
-// refinement against concurrent binds. extraTips augments the starting set with bind envelopes
-// the caller harvested on other closure keys.
-func (e *Engine) losersOnKey(key string, extraTips []Tip, snapshotVerdicts verdictMap) (map[string]struct{}, int) {
+// losersOnKey returns the txnIDs of binds on `key` that lost fork choice.
+// Binds with a LOST verdict in any reachable snapshot or in snapshotVerdicts
+// bypass the pairwise hash comparison. WON only records a decision against the
+// competitors known to that snapshot, so those binds still run pairwise hash
+// and predicate refinement against concurrent binds. extraTips augments the
+// starting set with bind envelopes the caller harvested on other closure keys.
+func (e *Engine) losersOnKey(key string, extraTips []Tip, snapshotVerdicts verdictMap) (map[string]struct{}, error) {
 	var isInvisible func(string) bool
 	if e.horizon != nil && !e.horizon.Empty() {
 		isInvisible = e.horizon.IsInvisible
 	}
 
-	return e.losersOnKeyAt(key, e.index.ContainsInternal(key).Tips(), extraTips, snapshotVerdicts, isInvisible, true)
+	current, err := e.frontier(key, false)
+	if err != nil {
+		return nil, err
+	}
+
+	losers, _, err := e.losersOnKeyAt(key, current.Tips(), extraTips, snapshotVerdicts, isInvisible, true)
+
+	return losers, err
 }
 
-func (e *Engine) losersOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdicts verdictMap, isInvisible func(string) bool, reportConflicts bool) (map[string]struct{}, int) {
-	losers, walked, _ := e.forkChoicesOnKeyAt(key, tips, extraTips, snapshotVerdicts, isInvisible, reportConflicts, nil, nil, nil)
+func (e *Engine) losersOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdicts verdictMap, isInvisible func(string) bool, reportConflicts bool) (map[string]struct{}, int, error) {
+	losers, walked, _, err := e.forkChoicesOnKeyAt(key, tips, extraTips, snapshotVerdicts, isInvisible, reportConflicts, nil, nil, make(vertices), nil)
 
-	return losers, walked
+	return losers, walked, err
 }
 
 // losersOnKeysAt uses the existing per-key walks to discover conflict edges,
 // then resolves them in hash priority across the whole transaction closure.
 // A bind that loses on one key cannot eliminate another bind on a different
 // key. Cached verdicts skip work; they do not change this ordering.
-func (e *Engine) losersOnKeysAt(anchors map[string][]Tip, tipsFor func(string) []Tip, verdicts verdictMap, isInvisible func(string) bool, report bool, walks map[string]*bindWalk, packaged map[Tip]*pb.Effect) (map[string]struct{}, map[string]int) {
+func (e *Engine) losersOnKeysAt(anchors map[string][]Tip, tipsFor func(string) []Tip, verdicts verdictMap, isInvisible func(string) bool, report bool, walks map[string]*bindWalk, acquired vertices, packaged map[Tip]*pb.Effect) (map[string]struct{}, map[string]int, error) {
 	competitors := make(map[string][]string)
 	walked := make(map[string]int, len(anchors))
 	losses := make(map[string]bool)
 
 	for key, extra := range anchors {
-		_, count, observed := e.forkChoicesOnKeyAt(key, tipsFor(key), extra, verdicts, isInvisible, report, func(winner, loser string) {
+		_, count, observed, err := e.forkChoicesOnKeyAt(key, tipsFor(key), extra, verdicts, isInvisible, report, func(winner, loser string) {
 			competitors[loser] = append(competitors[loser], winner)
-		}, walks[key], packaged)
+		}, walks, acquired, packaged)
+		if err != nil {
+			return nil, nil, err
+		}
+
 		walked[key] = count
+		// A reused walk returns nil here. Shared losses are folded once below.
 		// Indexes may advance after closure discovery. Preserve cached losses
 		// found by this walk, without retaining its provisional pairwise losers.
 		for txn, entry := range observed {
@@ -1817,10 +1871,10 @@ func (e *Engine) losersOnKeysAt(anchors map[string][]Tip, tipsFor func(string) [
 		}
 	}
 
-	return losers, walked
+	return losers, walked, nil
 }
 
-func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdicts verdictMap, isInvisible func(string) bool, reportConflicts bool, compete func(winner, loser string), walk *bindWalk, packaged map[Tip]*pb.Effect) (map[string]struct{}, int, verdictMap) {
+func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotVerdicts verdictMap, isInvisible func(string) bool, reportConflicts bool, compete func(winner, loser string), walks map[string]*bindWalk, acquired vertices, packaged map[Tip]*pb.Effect) (map[string]struct{}, int, verdictMap, error) {
 	losers := make(map[string]struct{})
 
 	startTips := append([]Tip(nil), tips...)
@@ -1842,14 +1896,14 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 	}
 
 	if len(startTips) == 0 {
-		return losers, 0, snapshotVerdicts
+		return losers, 0, nil, nil
 	}
 
-	// Local verdict map, seeded from any verdicts the caller harvested via
-	// bindKeyClosure on other closure keys. Extended as we encounter
-	// snapshots during our own walk on this key.
-	verdicts := make(verdictMap, len(snapshotVerdicts))
-	maps.Copy(verdicts, snapshotVerdicts)
+	// Reused walks visit only binds. Share their verdicts until a fresh
+	// walk encounters a snapshot, keeping any new evidence local to this key.
+	verdicts := snapshotVerdicts
+
+	var local verdictMap
 
 	type seenBind struct {
 		txnID      string
@@ -1861,12 +1915,22 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 	var binds []seenBind
 
 	walked := 0
-	// Preserve this caller's tolerant handling of unavailable evidence.
+
+	var proofErr error
+
 	visit := func(t Tip, eff *pb.Effect) {
 		walked++
 
 		if snap := eff.GetSnapshot(); snap != nil && packaged == nil {
-			_ = e.harvestProofVerdicts(t, eff, verdicts)
+			if local == nil {
+				local = make(verdictMap, len(snapshotVerdicts))
+				maps.Copy(local, snapshotVerdicts)
+				verdicts = local
+			}
+
+			if proofErr == nil {
+				proofErr = e.harvestProofVerdicts(t, eff, local)
+			}
 		}
 
 		if bind := eff.GetTxnBind(); bind != nil && (isInvisible == nil || !isInvisible(eff.GetTxnId())) {
@@ -1885,13 +1949,9 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 		}
 	}
 
-	load := func(t Tip) (*pb.Effect, error) {
-		if packaged != nil {
-			return packaged[t], nil
-		}
+	walk := walks[key]
 
-		return e.getEffect(key, t)
-	}
+	nodes := evidenceGraph(packaged)
 	if packaged != nil {
 		// Explicit proof membership, not a value frontier. Never expand data
 		// ancestry or trust the cached labels when recomputing this proof.
@@ -1899,13 +1959,19 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 			visit(t, packaged[t])
 		}
 	} else if walk != nil && slices.Equal(tips, walk.frontier) && slices.Equal(extraTips, walk.anchors) {
-		for _, envelope := range walk.binds {
-			visit(envelope.tip, envelope.effect)
+		nodes = walk.nodes
+		for _, t := range walk.binds {
+			visit(t, nodes[t])
 		}
 
 		walked = walk.visited
 	} else {
-		_ = e.walkBindEvidence(key, startTips, visit)
+		var err error
+
+		nodes, err = e.walkEvidence(key, startTips, acquired, visit)
+		if err != nil || proofErr != nil {
+			return nil, walked, nil, errors.Join(err, proofErr)
+		}
 	}
 
 	type bindWithSource struct {
@@ -1920,23 +1986,21 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 
 	for _, b := range binds {
 		if entry, ok := verdicts[b.txnID]; ok {
+			verdictAdjudicated[b.txnID] = bindWithSource{seenBind: b, verdictSrc: entry.snapshotTip}
 			if entry.verdict == pb.Verdict_LOST {
 				losers[b.txnID] = struct{}{}
 			}
 
-			verdictAdjudicated[b.txnID] = bindWithSource{seenBind: b, verdictSrc: entry.snapshotTip}
-			if entry.verdict == pb.Verdict_WON && !entry.settled {
-				candidates = append(candidates, b)
+			if verdicts.adjudicated(b.txnID) {
+				continue
 			}
-
-			continue
 		}
 
 		candidates = append(candidates, b)
 	}
 
 	if len(candidates) < 2 {
-		return losers, walked, verdicts
+		return losers, walked, local, nil
 	}
 
 	// Discover higher-priority competitors first. A single-key evaluation
@@ -1949,8 +2013,9 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 		candidateTips[i] = b.bindOffset
 	}
 
-	ancestry := newCausalIndex(e, key)
-	ancestry.load = load
+	// Both ancestry and predicate evidence must stay inside discovery.
+	ancestry := nodes.ancestry(key)
+	ancestry.losses = losers
 	ancestry.add(candidateTips...)
 
 	// Check reporting eligibility once per envelope for this scan, and defer
@@ -1959,9 +2024,20 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 	if reportConflicts && !strings.HasPrefix(key, conflictKeyPrefix) && len(candidates) > 1 {
 		reportable = make(map[Tip]bool, len(candidates))
 		for _, b := range candidates {
-			if verdicts[b.txnID].verdict == pb.Verdict_WON {
-				reportable[b.bindOffset] = e.unresolvedConflictTip(key, b.bindOffset, startTips, ancestry.reaches)
+			if verdicts[b.txnID].verdict != pb.Verdict_WON {
+				continue
 			}
+
+			unresolved, err := e.unresolvedConflictTip(key, b.bindOffset, startTips, nodes, ancestry, walks, acquired)
+			if err != nil {
+				// Only reporting needs the latest sibling heads. Adjudicate
+				// the captured view and leave the report open for a later read.
+				slog.Warn("conflict report check failed", "key", key, "txn", b.txnID, "error", err)
+
+				continue
+			}
+
+			reportable[b.bindOffset] = unresolved
 		}
 	}
 
@@ -1976,17 +2052,12 @@ func (e *Engine) forkChoicesOnKeyAt(key string, tips, extraTips []Tip, snapshotV
 
 	// Evidence belongs to a candidate, not a pair. Collect it at most once
 	// in this read, including when many concurrent candidates are disjoint.
-	type evidence struct {
-		obs []*pb.ObservationEffect
-		rw  []*pb.RowWriteEffect
-	}
-
-	proofs := make([]*evidence, len(candidates))
-	proof := func(i int) *evidence {
+	proofs := make([]*predicateEvidence, len(candidates))
+	proof := func(i int) *predicateEvidence {
 		if proofs[i] == nil {
 			b := candidates[i]
-			obs, rw := collectTxnEffects(b.txnID, key, load, b.newTip)
-			proofs[i] = &evidence{obs: obs, rw: rw}
+			projection := collectTxnEffects(b.txnID, key, nodes.load, b.newTip)
+			proofs[i] = &projection
 		}
 
 		return proofs[i]
@@ -2026,7 +2097,7 @@ candidateLoop:
 				if other.txnID != "" && b.txnID != "" {
 					otherProof, ourProof := proof(j), proof(i)
 
-					conflict, bothHadEvidence := predicateEvidenceConflict(otherProof.obs, otherProof.rw, ourProof.obs, ourProof.rw)
+					conflict, bothHadEvidence := predicateEvidenceConflict(*otherProof, *ourProof)
 					if bothHadEvidence && !conflict {
 						continue
 					}
@@ -2104,13 +2175,81 @@ candidateLoop:
 			"pairwise_candidates", len(candidates))
 	}
 
-	return losers, walked, verdicts
+	return losers, walked, local, nil
 }
 
-// on the given key. Walks from the bind's NewTip following deps until it
+// boundValueEffects assigns the admitted suffix to its bind in reverse
+// topological order. Only dependencies reachable from the bind's per-key
+// NewTip belong to its batch. Rejected binds and history folded into the
+// LCA contribute no operations. Reduction still places the batch at the
+// bind's position relative to concurrent effects.
+func (d *dag) boundValueEffects(invisible map[Tip]struct{}) map[Tip][]*pb.Effect {
+	var (
+		owners  map[Tip]Tip
+		batches map[Tip][]*pb.Effect
+	)
+
+	for _, tip := range slices.Backward(d.topoOrder) {
+		if tip == d.lcaTip {
+			continue
+		}
+
+		eff := d.nodes[tip].Effect()
+		if eff.GetTxnBind() != nil {
+			if _, blocked := invisible[tip]; blocked {
+				continue
+			}
+
+			if _, loses := d.lost[eff.GetTxnId()]; loses {
+				continue
+			}
+
+			if owners == nil {
+				owners = make(map[Tip]Tip)
+				batches = make(map[Tip][]*pb.Effect)
+			}
+
+			for ref := range valueDeps(d.nodes[tip], d.key, nil) {
+				if dep := d.nodes[r(ref)].Effect(); dep != nil && dep.GetTxnId() == eff.GetTxnId() {
+					owners[r(ref)] = tip
+				}
+			}
+
+			continue
+		}
+
+		bind, bound := owners[tip]
+		if !bound {
+			continue
+		}
+
+		if eff.GetSnapshot() == nil {
+			batches[bind] = append(batches[bind], eff)
+		}
+
+		for _, dep := range eff.GetDeps() {
+			if parent := d.nodes[r(dep)].Effect(); parent != nil && parent.GetTxnId() == eff.GetTxnId() {
+				owners[r(dep)] = bind
+			}
+		}
+	}
+
+	for _, batch := range batches {
+		slices.Reverse(batch)
+	}
+
+	return batches
+}
+
+// collectBindEffects returns complete per-key transaction operations for
+// conflict detection and reporting. Walks from the bind's NewTip following deps until it
 // reaches the ConsumedTips (the pre-transaction state), collecting only
 // effects that belong to the same transaction.
 func (e *Engine) collectBindEffects(bindEff *pb.Effect, key string) ([]*pb.Effect, error) {
+	return collectBindEffects(bindEff, key, func(t Tip) (*pb.Effect, error) { return e.getEffect(key, t) })
+}
+
+func collectBindEffects(bindEff *pb.Effect, key string, load func(Tip) (*pb.Effect, error)) ([]*pb.Effect, error) {
 	bind := bindEff.GetTxnBind()
 	txnID := bindEff.GetTxnId()
 
@@ -2150,7 +2289,7 @@ func (e *Engine) collectBindEffects(bindEff *pb.Effect, key string) ([]*pb.Effec
 
 		visited[t] = true
 
-		eff, err := e.getEffect(key, t)
+		eff, err := load(t)
 		if err != nil {
 			return nil, err
 		}
@@ -2173,42 +2312,56 @@ func (e *Engine) collectBindEffects(bindEff *pb.Effect, key string) ([]*pb.Effec
 	return effects, nil
 }
 
-// getEffect returns the deserialized Effect at the given offset, fetching
-// from the effect cache, peers, or the cloud CDN as needed. key is the key
-// the walk runs on — it picks the fetch source order via fetchHint — and may
-// be "" when the caller has no single-key context (cross-key bind
-// adjudication), which defaults to peers-first.
+// getEffect asks the registered providers for an effect by canonical key and tip.
+func (e *Engine) GetEffect(key string, offset Tip) *pb.Effect {
+	return Hooks.ApplyGetEffects(e, key, false, offset)[offset]
+}
+
 func (e *Engine) getEffect(key string, offset Tip) (*pb.Effect, error) {
-	// Check deserialized effect cache
-	if e.effectCache != nil {
-		if cached, ok := e.effectCache.Get(offset); ok {
-			return cached, nil
+	eff := e.GetEffect(key, offset)
+	if eff == nil {
+		return nil, fmt.Errorf("effect %v: %w", offset, ErrEffectNotFound)
+	}
+
+	return eff, nil
+}
+
+func (e *Engine) getEffectForWalk(key string, offset Tip, staged vertices) (*pb.Effect, error) {
+	return e.acquireForWalk(key, offset, staged, false)
+}
+
+func (e *Engine) acquireForWalk(key string, offset Tip, staged vertices, noReentry bool) (*pb.Effect, error) {
+	batch := Hooks.ApplyGetEffects(e, key, noReentry, offset)
+	if batch[offset] == nil {
+		return nil, fmt.Errorf("effect %v: %w", offset, ErrEffectNotFound)
+	}
+
+	if err := e.retainBatch(key, batch, staged); err != nil {
+		return nil, err
+	}
+
+	return batch[offset], nil
+}
+
+// A provider can supply ancestors in the same result. Keep the final
+// contributions for this operation. Only publication selects DAG members.
+func (e *Engine) retainBatch(key string, batch Effects, staged vertices) error {
+	for tip, eff := range batch {
+		if eff != nil {
+			if _, err := e.retainEffect(key, tip, eff, staged); err != nil {
+				return err
+			}
 		}
 	}
 
-	// Not in cache — try to fetch from remote
-	if e.broadcaster == nil {
-		return nil, fmt.Errorf("getEffect: offset %d not cached and no broadcaster", offset)
-	}
+	return nil
+}
 
-	fetchedData, fetchErr := e.broadcaster.FetchFromAny(toPbRef(offset), e.fetchHint(key))
-	if fetchErr != nil {
-		return nil, fmt.Errorf("getEffect: offset %d fetch failed: %w", offset, fetchErr)
-	}
-
-	if storeErr := e.storeWireData(offset, fetchedData); storeErr != nil {
-		return nil, fmt.Errorf("getEffect: failed to store fetched offset %d: %w", offset, storeErr)
-	}
-	// storeWireData puts it in effectCache; try again
-	if e.effectCache != nil {
-		if cached, ok := e.effectCache.Get(offset); ok {
-			return cached, nil
-		}
-	}
-	// Fallback: parse wire data directly
-	eff, parseErr := parseWireEffect(fetchedData)
-	if parseErr != nil {
-		return nil, fmt.Errorf("getEffect: offset %d parse failed: %w", offset, parseErr)
+func (e *Engine) retainEffect(key string, tip Tip, eff *pb.Effect, staged vertices) (*pb.Effect, error) {
+	if v := e.vertex(key, tip); v != nil && v.Effect() == eff {
+		staged[tip] = v
+	} else if err := e.putIngested(tip, eff, staged); err != nil {
+		return nil, err
 	}
 
 	return eff, nil
@@ -2222,13 +2375,11 @@ func parseWireEffect(wireData []byte) (*pb.Effect, error) {
 	}
 
 	keyLen := binary.LittleEndian.Uint32(wireData[:4])
-
-	var protoData []byte
-	if keyLen > 0 && uint32(len(wireData)) >= 4+keyLen {
-		protoData = wireData[4+keyLen:]
-	} else {
-		protoData = wireData
+	if uint64(keyLen) >= uint64(len(wireData)-4) {
+		return nil, fmt.Errorf("invalid effect frame key length %d", keyLen)
 	}
+
+	protoData := wireData[4+int(keyLen):]
 
 	eff := &pb.Effect{}
 	if err := UnmarshalEffect(protoData, eff); err != nil {

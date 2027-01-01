@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -16,6 +39,26 @@ func bindEvidenceSnapshot(key string, proof *pb.BindEvidence) *pb.Effect {
 	return &pb.Effect{Key: []byte(key), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{Evidence: proof}}}
 }
 
+// closureBind fixtures have one layer of data records per bind. Describe
+// the stored package explicitly, including any non-candidate connectors.
+func storedBindEvidence(t *testing.T, log *snapshotLog, candidates []Tip, connectors ...Tip) *pb.BindEvidence {
+	t.Helper()
+
+	proof := &pb.BindEvidence{Binds: toPbRefs(candidates), Deps: toPbRefs(connectors)}
+	for _, group := range [][]Tip{candidates, connectors} {
+		for _, tip := range group {
+			bind, ok := log.engine.residentEffect(tip)
+			if !ok || bind.GetTxnBind() == nil {
+				t.Fatalf("missing fixture bind %v", tip)
+			}
+
+			proof.Deps = append(proof.Deps, bind.GetDeps()...)
+		}
+	}
+
+	return proof
+}
+
 func TestSnapshotEvidenceReconstructsPriorityChainWithoutLabels(t *testing.T) {
 	log := newSnapshotLog()
 	source := newSnapshotEngine(log)
@@ -28,27 +71,14 @@ func TestSnapshotEvidenceReconstructsPriorityChainWithoutLabels(t *testing.T) {
 	// Unrelated history is available at the sender but is not proof.
 	unrelated := log.putEffect(scalarSet("bc", "not part of the proof"))
 
-	cProof, err := source.bindProof(c, map[string]Tip{"B": b}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cSnapshot := log.putEffect(bindEvidenceSnapshot("bc", cProof))
-	source.effectCache.releaseEvidence(evidenceTips(cProof))
-
-	aProof, err := source.bindProof(a, nil, []Tip{cSnapshot})
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	aProof := storedBindEvidence(t, log, []Tip{a, b, c})
 	snapshot := bindEvidenceSnapshot("winner", aProof)
 	snapshot.Deps = toPbRefs([]Tip{a})
 	owner := log.putEffect(snapshot)
 
-	source.effectCache.releaseEvidence(evidenceTips(aProof))
-	snapshot, _ = source.effectCache.Get(owner)
+	snapshot, _ = source.residentEffect(owner)
 
-	data, err := source.effectCache.MarshalEffect(snapshot)
+	data, err := source.MarshalEffect(snapshot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +88,7 @@ func TestSnapshotEvidenceReconstructsPriorityChainWithoutLabels(t *testing.T) {
 	t.Cleanup(func() { _ = fresh.Close() })
 	preSubscribe(fresh, "winner")
 
-	if _, err := fresh.HandleRemote(&pb.OffsetNotify{Origin: toPbRef(owner), Key: []byte("winner"), EffectData: data}); err != nil {
+	if _, err := fresh.HandleRemote(BuildOffsetNotify(source.nodeID, owner, snapshot, data, nil)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -67,111 +97,96 @@ func TestSnapshotEvidenceReconstructsPriorityChainWithoutLabels(t *testing.T) {
 		t.Fatalf("fresh-node reconstruction=%v err=%v, want A", got, err)
 	}
 
-	if _, ok := fresh.subscriptions.Load(logicalAddress("bc")); ok {
+	if _, ok := fresh.subscription(logicalAddress("bc")); ok {
 		t.Fatal("proof evaluation subscribed to another key")
 	}
 
-	if _, ok := fresh.effectCache.Get(unrelated); ok {
+	if _, ok := fresh.residentEffect(unrelated); ok {
 		t.Fatal("proof package included unrelated key history")
 	}
 
-	stored, _ := fresh.effectCache.Get(owner)
+	stored, _ := fresh.residentEffect(owner)
 
 	verdicts, err := fresh.proofVerdicts(owner, stored)
 	if err != nil || verdicts["A"].verdict != pb.Verdict_WON || verdicts["B"].verdict != pb.Verdict_LOST || verdicts["C"].verdict != pb.Verdict_WON {
 		t.Fatalf("derived verdicts=%v err=%v", verdicts, err)
 	}
 
-	fresh.releaseChainRefs(logicalAddress("winner"), fresh.index.Contains("winner").Tips(), fresh.index.LoadData("winner"))
-	drainEvidence(fresh.effectCache)
+	fresh.dropFixtureDAG(logicalAddress("winner"), fresh.index.LoadData("winner"))
 
-	if fresh.effectCache.EntryCount() != 0 {
+	if fresh.VertexCount() != 0 {
 		t.Fatal("reclaiming the final proof owner leaked evidence")
 	}
 }
 
-func drainEvidence(p *VertexPool) {
-	for p.reclaimPending.Load() != 0 {
-		p.drainReclaim()
-	}
-}
-
 func TestSnapshotEvidenceOwnership(t *testing.T) {
-	p := newVertexPool()
+	p := &Engine{}
 
 	proof, first, second := Tip{1, 1}, Tip{1, 2}, Tip{1, 3}
-	if err := p.PutSizedCache(proof, residentScalarSet("foreign", "proof"), 0); err != nil {
+	if err := p.putFixture(proof, residentScalarSet("foreign", "proof")); err != nil {
 		t.Fatal(err)
 	}
 
 	for _, tip := range []Tip{first, second, first} {
-		if err := p.Put(tip, evidenceSnapshot("k", proof, proof)); err != nil {
+		if err := p.putFixture(tip, evidenceSnapshot("k", proof, proof)); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	drainEvidence(p)
+	held := p.fixtureVertex(first)
+	p.detach(logicalAddress("foreign"), proof)
 
-	if got := p.getVertex(proof).refs.Load(); got != 2 {
-		t.Fatalf("evidence refs=%d, want one per snapshot vertex", got)
+	if len(held.proof) != 1 || held.proof[proof] == nil || p.fixtureVertex(second).proof[proof] == nil {
+		t.Fatal("each snapshot must retain its evidence")
 	}
 
-	if !p.Incref(first) {
-		t.Fatal("pin first snapshot")
+	p.detach(logicalAddress("k"), first)
+	p.detach(logicalAddress("k"), second)
+
+	if held.proof[proof] == nil {
+		t.Fatal("reader lost proof")
 	}
 
-	p.decrefChainNode(logicalAddress("k"), first)
-	p.decrefChainNode(logicalAddress("k"), second)
-	drainEvidence(p)
-
-	if got := p.getVertex(proof).refs.Load(); got != 1 {
-		t.Fatalf("evidence refs after key release=%d, want independent snapshot pin to keep one", got)
-	}
-
-	p.Decref(first)
-	drainEvidence(p)
-
-	if p.EntryCount() != 0 || p.vertexBytes.Load() != 0 {
+	if p.VertexCount() != 0 || p.vertexBytes.Load() != 0 {
 		t.Fatal("snapshot reclamation leaked its proof or accounting")
 	}
 }
 
 func TestSnapshotEvidenceMissingMemberRollsBack(t *testing.T) {
-	p := newVertexPool()
+	p := &Engine{}
 
 	proof, missing, owner := Tip{1, 1}, Tip{1, 2}, Tip{1, 3}
-	if err := p.PutSizedCache(proof, residentScalarSet("foreign", "proof"), 0); err != nil {
+	if err := p.putFixture(proof, residentScalarSet("foreign", "proof")); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := p.Put(owner, evidenceSnapshot("k", proof, missing)); err == nil {
+	if err := p.putFixture(owner, evidenceSnapshot("k", proof, missing)); err == nil {
 		t.Fatal("published snapshot with missing evidence")
 	}
 
-	drainEvidence(p)
+	p.detach(logicalAddress("foreign"), proof)
 
-	if p.EntryCount() != 0 {
+	if p.VertexCount() != 0 {
 		t.Fatal("failed evidence installation retained partial ownership")
 	}
 }
 
 func TestSnapshotEvidencePackage(t *testing.T) {
-	source := newVertexPool()
+	source := &Engine{}
 	proof, previous, owner := Tip{1, 1}, Tip{1, 2}, Tip{1, 3}
 	// This unavailable ordinary dependency must never be fetched merely
 	// because the proof package includes this vertex.
 	payload := residentScalarSet("foreign", "proof")
 
 	payload.Deps = toPbRefs([]Tip{{99, 99}})
-	if err := source.Put(proof, payload); err != nil {
+	if err := source.putFixture(proof, payload); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := source.Put(previous, evidenceSnapshot("foreign", proof)); err != nil {
-		t.Fatal(err)
-	}
+	prior := evidenceSnapshot("foreign", proof)
 
 	snapshot := evidenceSnapshot("k", previous, proof)
+	supplyRecords(t, source, Effects{previous: prior, proof: payload})
 
 	data, err := source.MarshalEffect(snapshot)
 	if err != nil {
@@ -195,47 +210,34 @@ func TestSnapshotEvidencePackage(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
-			if err := e.putIngested(owner, decoded); err != nil {
+			if err := e.InstallCloudTips("k", []Tip{owner}, []CloudEffect{{Tip: owner, Eff: decoded}}); err != nil {
 				t.Error(err)
 			}
 		})
 	}
 
-	done := make(chan struct{})
+	wg.Wait()
 
-	go func() { wg.Wait(); close(done) }()
-
-reclaim:
-	for {
-		select {
-		case <-done:
-			break reclaim
-		default:
-			e.effectCache.drainReclaim()
-		}
+	stored, _ := e.residentEffect(owner)
+	if stored == nil || len(stored.GetEvidencePackage()) != 2 {
+		t.Fatal("owner lost its proof package")
 	}
 
-	stored, _ := e.effectCache.Get(owner)
-	if stored == nil || len(stored.GetEvidencePackage()) != 0 {
-		t.Fatal("pool retained transport package or failed to install owner")
-	}
-
-	if _, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{owner}, make(map[Tip]error)); err != nil || !complete {
+	if _, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{owner}); err != nil || !complete {
 		t.Fatalf("closure tried to reconstruct the foreign proof: complete=%t err=%v", complete, err)
 	}
 
-	if _, subscribed := e.subscriptions.Load(logicalAddress("foreign")); subscribed {
+	if _, subscribed := e.subscription(logicalAddress("foreign")); subscribed {
 		t.Fatal("receiving proof subscribed to the foreign key")
 	}
 
-	if got := e.effectCache.getVertex(proof).refs.Load(); got != 2 {
-		t.Fatalf("duplicate package installation added evidence ownership: %d", got)
+	if records := e.fixtureVertex(owner).proof; len(records) != 2 || records[proof] == nil || records[previous] == nil {
+		t.Fatal("missing or duplicate proof")
 	}
 
-	e.effectCache.decrefChainNode(logicalAddress("k"), owner)
-	drainEvidence(e.effectCache)
+	e.detach(logicalAddress("k"), owner)
 
-	if e.effectCache.EntryCount() != 0 {
+	if e.VertexCount() != 0 {
 		t.Fatal("nested proof leaked after owner reclamation")
 	}
 }
@@ -248,27 +250,14 @@ func TestSnapshotEvidenceSupportingBindIsNotCandidate(t *testing.T) {
 
 	old := closureBind(log, "old", 1, []string{"k"}, nil)
 
-	oldProof, err := e.bindProof(old, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	prior := log.putEffect(bindEvidenceSnapshot("k", oldProof))
-	e.effectCache.releaseEvidence(evidenceTips(oldProof))
-
 	connector := closureBind(log, "connector", 0, []string{"k"}, map[string]Tip{"k": old})
 	current := closureBind(log, "current", 2, []string{"k"}, map[string]Tip{"k": connector})
 
-	proof, err := e.bindProof(current, nil, []Tip{prior})
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	proof := storedBindEvidence(t, log, []Tip{old, current}, connector)
 	owner := log.putEffect(bindEvidenceSnapshot("k", proof))
-	e.effectCache.releaseEvidence(evidenceTips(proof))
-	eff, _ := e.effectCache.Get(owner)
+	eff, _ := e.residentEffect(owner)
 
-	data, err := e.effectCache.MarshalEffect(eff)
+	data, err := e.MarshalEffect(eff)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,11 +271,11 @@ func TestSnapshotEvidenceSupportingBindIsNotCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := fresh.effectCache.Put(owner, wire); err != nil {
+	if err := fresh.putFixture(owner, wire); err != nil {
 		t.Fatal(err)
 	}
 
-	stored, _ := fresh.effectCache.Get(owner)
+	stored, _ := fresh.residentEffect(owner)
 
 	verdicts, err := fresh.proofVerdicts(owner, stored)
 	if err != nil {
@@ -297,13 +286,13 @@ func TestSnapshotEvidenceSupportingBindIsNotCandidate(t *testing.T) {
 		t.Fatalf("ordered proof binds must both win, connector must not be evaluated: %v", verdicts)
 	}
 
-	if _, ok := fresh.effectCache.Get(connector); !ok {
+	if fresh.fixtureVertex(owner).proof[connector] == nil {
 		t.Fatal("proof omitted connecting ancestry")
 	}
 }
 
 func TestSnapshotEvidenceMalformedPackageRollsBack(t *testing.T) {
-	p := newVertexPool()
+	p := &Engine{}
 	member, nested, owner := Tip{1, 1}, Tip{1, 2}, Tip{1, 3}
 
 	data, err := MarshalEffect(scalarSet("foreign", "proof"))
@@ -322,48 +311,39 @@ func TestSnapshotEvidenceMalformedPackageRollsBack(t *testing.T) {
 		{Ref: toPbRef(member), EffectData: data},
 		{Ref: toPbRef(nested), EffectData: broken},
 	}
-	if err := p.Put(owner, eff); err == nil {
+	if err := p.putFixture(owner, eff); err == nil {
 		t.Fatal("installed incomplete nested evidence")
 	}
 
-	drainEvidence(p)
-
-	if p.EntryCount() != 0 || p.vertexBytes.Load() != 0 {
+	if p.VertexCount() != 0 || p.vertexBytes.Load() != 0 {
 		t.Fatal("failed package retained partial ownership")
 	}
 }
 
 func TestSnapshotEvidenceDurabilityKeepsProofOutOfFrontiers(t *testing.T) {
-	dir := t.TempDir()
-	source := newVertexPool()
-
 	member, owner := Tip{1, 1}, Tip{1, 2}
-	if err := source.Put(member, residentScalarSet("foreign", "proof")); err != nil {
-		t.Fatal(err)
-	}
 
-	data, err := source.MarshalEffect(evidenceSnapshot("k", member))
+	dir := t.TempDir()
+	e := durableTestEngine(t, dir)
+
+	data, err := MarshalEffect(scalarSet("foreign", "proof"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	wire := &pb.Effect{}
-	if err := UnmarshalEffect(data, wire); err != nil {
+	eff := evidenceSnapshot("k", member)
+
+	eff.EvidencePackage = []*pb.EvidenceRecord{{Ref: toPbRef(member), EffectData: data}}
+	if err := e.putFixture(owner, eff); err != nil {
 		t.Fatal(err)
 	}
 
-	// Seed the released format directly through its vertex writer.
-	e := legacyTestEngine(t, dir)
-	if err := e.effectCache.Put(owner, wire); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := e.Close(); err != nil {
-		t.Fatal(err)
-	}
+	e.updateIndex(logicalAddress("k"), nil, owner)
+	Hooks.RunStoreEffects(e, logicalAddress("k"), EffectRecord{owner, eff})
+	closeTestEngine(t, e)
 
 	e = durableTestEngine(t, dir)
-	if !e.index.Contains("k").Contains(owner) {
+	if !publishedTips(t, e, "k").Contains(owner) {
 		t.Fatal("proof owner not restored")
 	}
 
@@ -371,15 +351,19 @@ func TestSnapshotEvidenceDurabilityKeepsProofOutOfFrontiers(t *testing.T) {
 		t.Fatal("proof became foreign value frontier after restart")
 	}
 
-	if v := e.effectCache.getVertex(member); v == nil || v.refs.Load() != 1 {
+	loaded := make(vertices)
+	if _, err := e.getEffectForWalk(logicalAddress("k"), owner, loaded); err != nil {
+		t.Fatal(err)
+	}
+
+	if v := loaded[owner]; v == nil || v.proof[member] == nil {
 		t.Fatal("proof ownership not restored")
 	}
 
-	e.releaseChainRefs(logicalAddress("k"), e.index.Contains("k").Tips(), nil)
+	e.dropFixtureDAG(logicalAddress("k"), nil)
 	e.index.Delete("k", e.index.Contains("k"))
-	drainEvidence(e.effectCache)
 
-	if _, ok := e.effectCache.Get(member); ok {
+	if _, ok := e.residentEffect(member); ok {
 		t.Fatal("restored proof leaked after owner reclaim")
 	}
 }

@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/swytchdb/engine/cluster"
+	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
 // bootstrap performs peer discovery (DNS, or the cloud membership roster when
@@ -127,20 +128,27 @@ func (b *Beacon) cloudCandidates(ctx context.Context) ([]string, error) {
 	var lastComplaint time.Time // zero value: the first failure warns
 
 	backoff := backoffStart
+	discover := func(_ uint64, key string) (*pb.ReducedEffect, error) {
+		return b.cfg.Cloud.DiscoverMembers(ctx, key)
+	}
 
 	for attempt := 1; ; attempt++ {
+		var members map[uint64]MemberInfo
+
 		reduced, err := b.cfg.Cloud.DiscoverMembers(ctx, MembershipKey)
+		if err == nil {
+			members, err = resolveMembership(reduced, nil, uint64(b.cfg.NodeID), discover)
+		}
+
 		if err == nil {
 			if attempt > 1 {
 				slog.Info("beacon: cloud member discovery succeeded after retries",
 					"attempts", attempt, "elapsed", time.Since(started))
 			}
 
-			addrs := make([]string, 0, len(reduced.GetNetAdds()))
-			for id, addr := range membershipEntries(reduced) {
-				if id != uint64(b.cfg.NodeID) {
-					addrs = append(addrs, string(addr))
-				}
+			addrs := make([]string, 0, len(members))
+			for _, member := range members {
+				addrs = append(addrs, member.Addr)
 			}
 
 			return addrs, nil
@@ -219,10 +227,7 @@ func (b *Beacon) resolveJoinAddrWithRetry(ctx context.Context) ([]string, error)
 // is replaced with actual NodeIDs.
 func (b *Beacon) setTemporaryTopology(candidates []string) {
 	nodes := make([]cluster.NodeConfig, 1, 1+len(candidates))
-	nodes[0] = cluster.NodeConfig{
-		ID:      b.cfg.NodeID,
-		Address: b.cfg.AdvertiseAddr,
-	}
+	nodes[0] = b.localNode()
 
 	for i, addr := range candidates {
 		// Use synthetic NodeIDs for temporary peers. These are distinguishable

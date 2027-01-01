@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package graph
 
 import (
@@ -137,6 +160,21 @@ func (g *Graph) NeighborAddresses[T Value](
 // the runtime implementation; a missing snapshot seeds an empty value without
 // queuing effects. The observed absence tips are retained.
 func (g *Graph) GetNode[T Value](from string, c *effects.Context, typ Type[T]) (*Node[T], error) {
+	return g.getNode(from, c.GetSnapshotInternal, typ)
+}
+
+// GetNodeForPredicate loads a node whose caller certifies the read with
+// explicit predicate evidence. See effects.Context.ReadForPredicate.
+func (g *Graph) GetNodeForPredicate[T Value](from string, c *effects.Context, typ Type[T]) (*Node[T], error) {
+	return g.getNode(from, c.ReadForPredicate, typ)
+}
+
+// GetNodeCausal reads a navigation node without adding it to the transaction.
+func (g *Graph) GetNodeCausal[T Value](from string, c *effects.Context, typ Type[T]) (*Node[T], error) {
+	return g.getNode(from, c.ReadCausalInternal, typ)
+}
+
+func (g *Graph) getNode[T Value](from string, read func(string) (*pb.ReducedEffect, []effects.Tip, error), typ Type[T]) (*Node[T], error) {
 	if g.pending == nil {
 		g.pending = make(map[string]EmitsGraph)
 	}
@@ -153,7 +191,7 @@ func (g *Graph) GetNode[T Value](from string, c *effects.Context, typ Type[T]) (
 		return typed, nil
 	}
 
-	snap, tips, err := c.GetSnapshotInternal(from)
+	snap, tips, err := read(from)
 	if err != nil {
 		return nil, err
 	}

@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -13,12 +36,13 @@ func TestClosureParentLinksBoundIncrementalDiscovery(t *testing.T) {
 			e := newSnapshotEngine(nil)
 			defer func() { _ = e.Close() }()
 
-			if e.closedFrontiers != nil {
-				e.closedFrontiers.Close()
-				e.closedFrontiers = nil
-			}
-
+			before, _, _ := e.DAGStats()
 			total := 0
+
+			preSubscribe(e, "k")
+
+			arrivals := make(Effects)
+			supplyRecords(t, e, arrivals)
 
 			for n := 1; n <= length; n++ {
 				tip := Tip{7, uint64(n)}
@@ -28,7 +52,7 @@ func TestClosureParentLinksBoundIncrementalDiscovery(t *testing.T) {
 					deps = []Tip{{7, uint64(n - 1)}}
 				}
 
-				putCutEffects(t, e, map[Tip]*pb.Effect{tip: cutEffect(tip, deps...)})
+				arrivals[tip] = residentCutEffect(tip, deps...)
 
 				walked, err := publishCountedClosure(t, e, tip)
 				if err != nil {
@@ -43,7 +67,14 @@ func TestClosureParentLinksBoundIncrementalDiscovery(t *testing.T) {
 				requireFrontier(t, e, tip)
 			}
 
-			t.Logf("%d arrivals expanded %d vertices without the closure cache", length, total)
+			// Include publication maintenance in the work bound. This
+			// chain has no snapshots, so it cannot yield a reclamation cut.
+			after, _, _ := e.DAGStats()
+			if after-before > uint64(12*length) {
+				t.Fatalf("%d arrivals caused %d vertex lookups", length, after-before)
+			}
+
+			t.Logf("%d arrivals expanded %d vertices, %d pool hits", length, total, after-before)
 		})
 	}
 }
@@ -55,14 +86,14 @@ func TestClosureParentLinksPreserveDelayedAncestorAndSibling(t *testing.T) {
 	base, middle, current, sibling := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}, Tip{8, 1}
 	putCutEffects(t, e, map[Tip]*pb.Effect{
 		base: cutEffect(base), middle: cutEffect(middle, base),
-		current: cutEffect(current, middle), sibling: cutEffect(sibling, base),
+		current: cutEffect(current, middle),
 	})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{sibling: cutEffect(sibling, base)})
 	e.installIngestedTips(logicalAddress("k"), current)
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
-	op.cacheDisabled = true
 	vertices, _ := countClosureWork(op)
 
 	live, complete, err := op.publish(logicalAddress("k"), []Tip{base, sibling}, true)
@@ -102,11 +133,9 @@ func TestClosureParentLinksAfterLocalPublication(t *testing.T) {
 		}
 
 		e.updateIndex(key, e.index.ContainsInternal(key), tip)
-		op := newClosureOperation(e, make(map[Tip]error))
-		op.cacheDisabled = true
+		op := newClosureOperation(e)
 		vertices, _ := countClosureWork(op)
-		// Associated-key discovery retains its work without publishing a key
-		// or recording a closed-frontier cache entry.
+		// Associated-key discovery retains its work without publishing a key.
 		live, complete, err := op.run(key, []Tip{tip}, false, true)
 		op.release()
 
@@ -116,13 +145,13 @@ func TestClosureParentLinksAfterLocalPublication(t *testing.T) {
 
 		requireCutTips(t, live, []Tip{tip})
 
-		want := 2
+		limit := 2 // The arrival and its immediate predecessor.
 		if n == length {
-			want = length // New key: establish all previously unknown history.
+			limit = length // New key: establish all previously unknown history.
 		}
 
-		if len(vertices) != want {
-			t.Fatalf("arrival %d expanded %d vertices, want %d", n, len(vertices), want)
+		if len(vertices) > limit {
+			t.Fatalf("arrival %d expanded %d vertices, limit %d", n, len(vertices), limit)
 		}
 	}
 }

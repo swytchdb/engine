@@ -24,17 +24,14 @@
 package effects
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
-	clox "github.com/swytchdb/engine/cache"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/crdt"
 	"github.com/swytchdb/engine/keytrie"
@@ -45,26 +42,18 @@ import (
 // --- mock broadcaster ---
 
 type mockBroadcaster struct {
-	mu               sync.Mutex
-	broadcasts       []*pb.OffsetNotify
-	replicates       []*pb.OffsetNotify
-	replicateErr     error
-	replicateToPeers []pb.NodeID // tracked ReplicateTo calls
-	peerIDs          []pb.NodeID
-	nackResponses    map[pb.NodeID]*pb.NackNotify // per-peer ReplicateTo NACK responses
-	sentNacks        []*pb.NackNotify
-	// nackTarget: if set, ReplicateTo sends an empty NACK to this engine
-	// for the key in the notify, simulating the full bootstrap protocol.
-	nackTarget *Engine
-
+	mu                      sync.Mutex
+	broadcasts              []*pb.OffsetNotify
+	replicates              []*pb.OffsetNotify
+	replicateErr            error
+	replicateToPeers        []pb.NodeID // tracked ReplicateTo calls
+	peerIDs                 []pb.NodeID
+	nackResponses           map[pb.NodeID]*pb.NackNotify // per-peer ReplicateTo NACK responses
 	allRegionPeersReachable bool
 }
 
-func (m *mockBroadcaster) BroadcastWithData(notify *pb.OffsetNotify, effectData []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.broadcasts = append(m.broadcasts, notify)
+func (m *mockBroadcaster) BroadcastVerdict(notify *pb.OffsetNotify) {
+	m.Broadcast(notify)
 }
 
 func (m *mockBroadcaster) Broadcast(notify *pb.OffsetNotify) {
@@ -74,20 +63,41 @@ func (m *mockBroadcaster) Broadcast(notify *pb.OffsetNotify) {
 	m.broadcasts = append(m.broadcasts, notify)
 }
 
-func (m *mockBroadcaster) Replicate(notify *pb.OffsetNotify, wireData []byte) error {
+func (m *mockBroadcaster) ReplicateAsync(notify *pb.OffsetNotify) func() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.replicates = append(m.replicates, notify)
 
-	return m.replicateErr
+	err := m.replicateErr
+
+	return func() error { return err }
 }
 
-func (m *mockBroadcaster) ReplicateMarshalled(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	return m.ReplicateTo(notify, notify.GetEffectData(), target)
+func (m *mockBroadcaster) ReplicateTransaction(body []byte, _ []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	n, err := decodeTestBind(body)
+	if err != nil {
+		return nil, err
+	}
+
+	return m.ReplicateTo(n, target)
 }
 
-func (m *mockBroadcaster) ReplicateTo(notify *pb.OffsetNotify, wireData []byte, targetNodeID pb.NodeID) ([]*pb.NackNotify, error) {
+func (m *mockBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify, peer pb.NodeID, _ bool,
+	_ func(Tip) bool, _ func(Tip, []byte, bool) error,
+) (*pb.NackNotify, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.replicateToPeers = append(m.replicateToPeers, peer)
+	if nack := m.nackResponses[peer]; nack != nil {
+		return nack, m.replicateErr
+	}
+
+	return &pb.NackNotify{Key: []byte(key), NotSubscribed: true}, m.replicateErr
+}
+
+func (m *mockBroadcaster) ReplicateTo(notify *pb.OffsetNotify, targetNodeID pb.NodeID) ([]*pb.NackNotify, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -103,37 +113,19 @@ func (m *mockBroadcaster) ReplicateTo(notify *pb.OffsetNotify, wireData []byte, 
 			return nil, m.replicateErr
 		}
 	}
-	// Simulate the bootstrap protocol: send an empty NACK back through
-	// the engine's HandleNack so subscription bootstrapping completes.
-	if m.nackTarget != nil && len(notify.GetKey()) != 0 {
-		_ = m.nackTarget.HandleNack(&pb.NackNotify{Key: notify.GetKey()})
-	}
 
 	return nil, m.replicateErr
 }
 
-func (m *mockBroadcaster) SendNack(nack *pb.NackNotify, targetNodeID pb.NodeID) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.sentNacks = append(m.sentNacks, nack)
+func (*mockBroadcaster) FetchAncestryForKey(string, *pb.EffectRef, ...Tip) (map[Tip][]byte, error) {
+	return nil, ErrEffectNotFound
 }
 
-func (m *mockBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
-	return nil, nil
-}
-
-func (m *mockBroadcaster) Fetch(ref *pb.EffectRef) ([]byte, error) {
-	return nil, nil
-}
 func (m *mockBroadcaster) PeerIDs() []pb.NodeID          { return m.peerIDs }
 func (m *mockBroadcaster) AllRegionPeersReachable() bool { return m.allRegionPeersReachable }
 func (m *mockBroadcaster) InMajorityPartition() bool     { return m.allRegionPeersReachable }
-func (m *mockBroadcaster) ForwardTransaction(_ context.Context, _ pb.NodeID, _ *pb.ForwardedTransaction) (*pb.ForwardedResponse, error) {
-	return nil, fmt.Errorf("not implemented")
-}
 
-// broadcastCount returns the number of BroadcastWithData/Broadcast calls,
+// broadcastCount returns the number of Broadcast/BroadcastVerdict calls,
 // safe to read while the async subscription announce goroutine is in flight.
 func (m *mockBroadcaster) broadcastCount() int {
 	m.mu.Lock()
@@ -172,20 +164,17 @@ func waitForBroadcast(t *testing.T, bc *mockBroadcaster) {
 
 func newTestEngine(bc Broadcaster) *Engine {
 	e := &Engine{
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       bc,
-		nodeID:            42,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
+		index:       keytrie.NewCritbit[leafState](),
+		broadcaster: bc,
+		nodeID:      42,
+		clock:       crdt.NewHLC(),
+
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
-		effectCache:       newVertexPool(),
 	}
+
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	SetTestPolicy(e, false)
 
 	return e
 }
@@ -196,9 +185,7 @@ func newTestEngine(bc Broadcaster) *Engine {
 // expectations.
 func preSubscribe(e *Engine, keys ...string) {
 	for _, k := range keys {
-		st := &subscriptionState{ready: make(chan struct{})}
-		st.markReady()
-		e.subscriptions.Store(logicalAddress(k), st)
+		e.index.Insert(k, nil, keytrie.NewTipSet())
 	}
 }
 
@@ -234,7 +221,7 @@ func TestEmitSingle(t *testing.T) {
 	}
 
 	// index NOT updated yet
-	if tips := e.index.Contains("foo"); tips != nil {
+	if tips := e.index.Contains("foo"); tips.Len() != 0 {
 		t.Fatal("index should not be updated before Flush")
 	}
 
@@ -276,7 +263,7 @@ func TestEmitTwoSameKey(t *testing.T) {
 	// Verify dep chaining: the tip (meta effect) should depend on the first effect
 	tipOff := tips.Tips()[0]
 
-	cached, ok := e.effectCache.Get(tipOff)
+	cached, ok := e.residentEffect(tipOff)
 	if !ok {
 		t.Fatal("expected effect in cache")
 	}
@@ -291,7 +278,7 @@ func TestEmitForkResolution(t *testing.T) {
 	preSubscribe(e, "k")
 
 	// Pre-populate index with 2 tips (simulating fork)
-	e.index.Insert("k", nil, keytrie.NewTipSet(Tip{0, 10}, Tip{0, 20}))
+	e.index.Insert("k", e.index.Contains("k"), keytrie.NewTipSet(Tip{0, 10}, Tip{0, 20}))
 
 	ctx := e.NewContext()
 	if err := ctx.Emit(dataEffect("k")); err != nil {
@@ -311,7 +298,7 @@ func TestEmitForkResolution(t *testing.T) {
 	// Deps should include both original tips (fork resolution)
 	tipOff := tips.Tips()[0]
 
-	cached, ok := e.effectCache.Get(tipOff)
+	cached, ok := e.residentEffect(tipOff)
 	if !ok {
 		t.Fatal("expected effect in cache")
 	}
@@ -324,7 +311,7 @@ func TestEmitForkResolution(t *testing.T) {
 func TestFlushSafeMode(t *testing.T) {
 	bc := &mockBroadcaster{allRegionPeersReachable: true}
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 	// A peer holds "k", so SafeMode has a durable-replication target and must
 	// take the synchronous first-ACK path (rather than the no-target downgrade).
 	e.peerFilterAdd(pb.NodeID(2), logicalAddress("k"))
@@ -343,7 +330,7 @@ func TestFlushSafeMode(t *testing.T) {
 	}
 
 	if len(bc.broadcasts) != 0 {
-		t.Fatal("should not call BroadcastWithData in safe mode")
+		t.Fatal("should not call Broadcast in safe mode")
 	}
 }
 
@@ -355,7 +342,7 @@ func TestFlushSafeMode(t *testing.T) {
 func TestFlushSafeMode_DowngradesWhenKeyHeldNowhere(t *testing.T) {
 	bc := &mockBroadcaster{peerIDs: []pb.NodeID{2}, allRegionPeersReachable: true}
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 	// No peerFilterAdd: clusterMaybeHasKey("k") is false.
 
 	ctx := e.NewContext()
@@ -381,7 +368,7 @@ func TestFlushSafeModeError_ReplicateFailAfterPrecheck(t *testing.T) {
 	// (index updated). Flush should succeed — the pre-check is the safety gate.
 	bc := &mockBroadcaster{replicateErr: errors.New("quorum unreachable"), allRegionPeersReachable: true}
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 	e.peerFilterAdd(pb.NodeID(2), logicalAddress("k")) // a peer holds "k": exercises the Replicate-fails path
 
 	ctx := e.NewContext()
@@ -397,7 +384,7 @@ func TestFlushSafeModeError_ReplicateFailAfterPrecheck(t *testing.T) {
 func TestFlushSafeMode_AllowsWhenAllPeersReachable(t *testing.T) {
 	bc := &mockBroadcaster{allRegionPeersReachable: true}
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 	e.peerFilterAdd(pb.NodeID(2), logicalAddress("k")) // a peer holds "k": real replication target
 
 	ctx := e.NewContext()
@@ -433,7 +420,7 @@ func TestFlushUnsafeMode_AllowsWhenPeersUnreachable(t *testing.T) {
 func TestFlushTx_SafeMode_RejectsWhenPeersUnreachable(t *testing.T) {
 	bc := &mockBroadcaster{allRegionPeersReachable: false}
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 
 	ctx := e.NewContext()
 	ctx.BeginTx()
@@ -467,7 +454,7 @@ func TestFlushUnsafeMode(t *testing.T) {
 	}
 
 	if len(bc.broadcasts) != 1 {
-		t.Fatalf("expected 1 BroadcastWithData call, got %d", len(bc.broadcasts))
+		t.Fatalf("expected 1 Broadcast call, got %d", len(bc.broadcasts))
 	}
 
 	if len(bc.replicates) != 0 {
@@ -511,7 +498,7 @@ func TestBeginTxSetsFlag(t *testing.T) {
 	found := false
 
 	for _, off := range tips.Tips() {
-		cached := bindAtTip(t, e, off)
+		cached := bindAtTip(t, e, logicalAddress("k"), off)
 
 		if cached.GetTxnId() != "" {
 			found = true
@@ -544,7 +531,7 @@ func TestAbort(t *testing.T) {
 	}
 
 	// Index unchanged
-	if tips := e.index.Contains("k"); tips != nil {
+	if tips := e.index.Contains("k"); tips.Len() != 0 {
 		t.Fatal("index should not be updated after Abort")
 	}
 }
@@ -638,8 +625,12 @@ func TestCASRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate concurrent writer: inject a new tip before Flush
-	e.index.Insert("k", nil, keytrie.NewTipSet(Tip{0, 999}))
+	// Simulate a concurrent publication with a reachable effect.
+	if err := e.putFixture(Tip{0, 999}, residentCutEffect(Tip{0, 999})); err != nil {
+		t.Fatal(err)
+	}
+
+	e.index.Insert("k", e.index.Contains("k"), keytrie.NewTipSet(Tip{0, 999}))
 
 	if err := ctx.Flush(); err != nil {
 		t.Fatal(err)
@@ -748,7 +739,7 @@ func TestIndexInvisibleBeforeFlush(t *testing.T) {
 	}
 
 	// Before flush: index still empty
-	if tips := e.index.Contains("k"); tips != nil {
+	if tips := e.index.Contains("k"); tips.Len() != 0 {
 		t.Fatal("index should not be updated before Flush")
 	}
 
@@ -772,11 +763,10 @@ type txnMockBroadcaster struct {
 	replicateToCalls   []pb.NodeID // node IDs called
 }
 
-func (m *txnMockBroadcaster) ReplicateMarshalled(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	return m.ReplicateTo(notify, notify.GetEffectData(), target)
-}
+func (m *txnMockBroadcaster) ReplicateTransaction(_ []byte, _ []*pb.OffsetNotify, targetNodeID pb.NodeID) ([]*pb.NackNotify, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
-func (m *txnMockBroadcaster) ReplicateTo(notify *pb.OffsetNotify, wireData []byte, targetNodeID pb.NodeID) ([]*pb.NackNotify, error) {
 	m.replicateToCalls = append(m.replicateToCalls, targetNodeID)
 	if m.replicateToErr != nil {
 		return nil, m.replicateToErr
@@ -807,20 +797,17 @@ func newTxnTestEngine(bc Broadcaster) *Engine {
 	}
 
 	e := &Engine{
-		index:             keytrie.NewCritbit[leafState](),
-		broadcaster:       bc,
-		nodeID:            42,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
+		index:       keytrie.NewCritbit[leafState](),
+		broadcaster: bc,
+		nodeID:      42,
+		clock:       crdt.NewHLC(),
+
 		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
 		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
-		effectCache:       newVertexPool(),
 	}
+
 	e.index.SetEvictDetachInternal(e.detachEvictedKey)
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
+	SetTestPolicy(e, false)
 
 	return e
 }
@@ -894,13 +881,11 @@ func TestFlushTx_NonTransactionalNack_Commits(t *testing.T) {
 	bc := &txnMockBroadcaster{
 		replicateToResults: map[pb.NodeID]*pb.NackNotify{
 			99: {
-				Key: []byte("k"),
+				Key: []byte(logicalAddress("k")),
 				TipDetails: []*pb.NackTipDetail{
 					{
-						Ref:        &pb.EffectRef{NodeId: 0, Offset: 700},
-						Hlc:        timestamppb.New(time.Unix(0, 150)),
-						IsData:     true,
-						Collection: pb.CollectionKind_SCALAR,
+						Ref:    &pb.EffectRef{NodeId: 0, Offset: 700},
+						IsData: true,
 					},
 				},
 			},
@@ -942,11 +927,10 @@ func TestFlushTx_FakeConflict_Commits(t *testing.T) {
 	bc := &txnMockBroadcaster{
 		replicateToResults: map[pb.NodeID]*pb.NackNotify{
 			99: {
-				Key: []byte("k"),
+				Key: []byte(logicalAddress("k")),
 				TipDetails: []*pb.NackTipDetail{
 					{
 						Ref:    &pb.EffectRef{NodeId: 0, Offset: 700},
-						Hlc:    timestamppb.New(time.Unix(0, 150)),
 						IsData: false, // MetaEffect — commutative, not a real conflict
 						IsBind: false,
 					},
@@ -1035,19 +1019,12 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	bc := &txnMockBroadcaster{
 		replicateToResults: map[pb.NodeID]*pb.NackNotify{
 			peerNodeID: {
-				Key: []byte(sharedKey),
+				Key: []byte(logicalAddress(sharedKey)),
 				TipDetails: []*pb.NackTipDetail{
 					{
 						Ref:                toPbRef(loserBindOffset),
-						Hlc:                timestamppb.New(time.Unix(0, 50)),
 						IsBind:             true,
-						IsTransactional:    true,
-						BindHlc:            timestamppb.New(time.Unix(0, 50)),
-						BindNodeId:         uint64(loserNodeID),
 						BindForkChoiceHash: loserHash,
-						BindConsumedTips: []*pb.KeyConsumedTips{
-							{Key: []byte(sharedKey), ConsumedTips: []*pb.EffectRef{}},
-						},
 					},
 				},
 			},
@@ -1060,7 +1037,7 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	// snapshot's emit set. Independent NodeId so reachesFromTx returns
 	// false (loser is not in our DAG ancestry).
 	loserBindHlc := timestamppb.New(time.Unix(0, 50))
-	if err := e.effectCache.Put(loserBindOffset, &pb.Effect{
+	if err := e.putFixture(loserBindOffset, &pb.Effect{
 		IKey:           []byte(logicalAddress(sharedKey)),
 		TxnId:          loserTxnID,
 		NodeId:         uint64(loserNodeID),
@@ -1087,7 +1064,7 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 		eff.IKey = []byte(logicalAddress(key))
 
 		eff.TxnId = loserTxnID
-		if err := e.effectCache.Put(tip, eff); err != nil {
+		if err := e.putFixture(tip, eff); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1137,7 +1114,7 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	foundLoserOnlyVerdict := false
 
 	for _, tip := range loserOnlyTips.Tips() {
-		eff, ok := e.effectCache.Get(tip)
+		eff, ok := e.residentEffect(tip)
 		if !ok {
 			continue
 		}
@@ -1158,9 +1135,17 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 				loserOnlyKey, loserTxnID, v)
 		}
 
-		derived, err := e.proofVerdicts(tip, eff)
+		// The winner has no local frontier here. Its verdict must extend
+		// the defeated bind rather than introduce a disconnected data root.
+		if deps := eff.GetDeps(); len(deps) != 1 || r(deps[0]) != loserBindOffset {
+			t.Fatalf("verdict on %q has dependencies %v, want defeated bind %v", loserOnlyKey, deps, loserBindOffset)
+		}
+
+		derived := make(verdictMap)
+
+		err := e.harvestProofVerdicts(tip, eff, derived)
 		if err != nil || derived[loserTxnID].verdict != pb.Verdict_LOST {
-			t.Fatalf("loser-only proof: verdicts=%v error=%v", derived, err)
+			t.Fatalf("loser-only snapshot: verdicts=%v error=%v", derived, err)
 		}
 
 		if !proto.Equal(snap.GetOutstandingSubscribers(), outstanding) || derived[loserTxnID].settled {
@@ -1185,7 +1170,7 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	foundSharedVerdict := false
 
 	for _, tip := range sharedTips.Tips() {
-		eff, ok := e.effectCache.Get(tip)
+		eff, ok := e.residentEffect(tip)
 		if !ok {
 			continue
 		}
@@ -1205,50 +1190,6 @@ func testVerdictSnapshotOnLoserKeys(t *testing.T, subscribers, outstanding *pb.S
 	if !foundSharedVerdict {
 		t.Fatalf("no verdict snapshot on shared key %q records the loser as LOST", sharedKey)
 	}
-}
-
-func TestEmit_ExcludesInProgressTxTips(t *testing.T) {
-	e := newTxnTestEngine(nil)
-	preSubscribe(e, "k")
-
-	// Simulate an in-progress tx tip at offset 500 with pre-tx deps [200]
-	e.pendingTxTips.Store(Tip{42, 500}, []Tip{{42, 200}})
-
-	// Set up index with tip 500
-	e.index.Insert("k", nil, keytrie.NewTipSet(Tip{42, 500}))
-
-	// Non-tx emit should resolve tip 500 → pre-tx dep 200
-	ctx := e.NewContext()
-	if err := ctx.Emit(dataEffect("k")); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := ctx.Flush(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Check the emitted effect's deps via effectCache
-	tips := e.index.Contains("k")
-	if tips == nil {
-		t.Fatal("expected index entry for key k")
-	}
-
-	for _, off := range tips.Tips() {
-		cached, ok := e.effectCache.Get(off)
-		if !ok {
-			continue
-		}
-
-		if cached.GetData() != nil {
-			if len(cached.GetDeps()) != 1 || cached.GetDeps()[0].GetOffset() != 200 {
-				t.Fatalf("expected deps with offset 200 (pre-tx dep), got %v", cached.GetDeps())
-			}
-
-			return
-		}
-	}
-
-	t.Fatal("did not find data effect in cache")
 }
 
 func TestFlushNonTx_Unchanged(t *testing.T) {
@@ -1283,128 +1224,7 @@ func TestFlushNonTx_Unchanged(t *testing.T) {
 	}
 }
 
-func TestResolveTipDeps_NoPendingTips(t *testing.T) {
-	e := newTxnTestEngine(nil)
-
-	tips := []Tip{{42, 100}, {42, 200}, {42, 300}}
-	resolved := e.resolveTipDeps(tips)
-
-	if len(resolved) != 3 {
-		t.Fatalf("expected 3 tips, got %d", len(resolved))
-	}
-
-	for i, tip := range tips {
-		if resolved[i] != tip {
-			t.Fatalf("expected tip %v, got %v", tip, resolved[i])
-		}
-	}
-}
-
-func TestResolveTipDeps_WithPendingTips(t *testing.T) {
-	e := newTxnTestEngine(nil)
-
-	// {42,200} is an in-progress tx tip, with pre-tx deps [{42,50}, {42,60}]
-	e.pendingTxTips.Store(Tip{42, 200}, []Tip{{42, 50}, {42, 60}})
-
-	tips := []Tip{{42, 100}, {42, 200}, {42, 300}}
-	resolved := e.resolveTipDeps(tips)
-
-	// Should be [{42,100}, {42,50}, {42,60}, {42,300}] (200 replaced with 50, 60)
-	expected := map[Tip]bool{{42, 100}: true, {42, 50}: true, {42, 60}: true, {42, 300}: true}
-
-	if len(resolved) != 4 {
-		t.Fatalf("expected 4 resolved tips, got %d: %v", len(resolved), resolved)
-	}
-
-	for _, r := range resolved {
-		if !expected[r] {
-			t.Fatalf("unexpected tip %v in resolved %v", r, resolved)
-		}
-	}
-}
-
-func TestFlushTx_SerializationEscalation_AfterNAborts(t *testing.T) {
-	if !adaptiveSerializationEnabled {
-		t.Skip("adaptive serialization disabled")
-	}
-
-	bc := &txnMockBroadcaster{
-		replicateToResults: map[pb.NodeID]*pb.NackNotify{
-			99: {
-				Key: []byte("k"),
-				TipDetails: []*pb.NackTipDetail{
-					{
-						Ref:        &pb.EffectRef{NodeId: 0, Offset: 700},
-						Hlc:        timestamppb.New(time.Unix(0, 150)),
-						IsData:     true,
-						Collection: pb.CollectionKind_SCALAR,
-					},
-				},
-			},
-		},
-	}
-	e := newTxnTestEngine(bc)
-
-	// Add subscriber
-	subCtx := e.NewContext()
-
-	subEff := &pb.Effect{
-		Key: []byte("k"),
-		Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{
-			SubscriberNodeId: 99,
-		}},
-	}
-	if err := subCtx.Emit(subEff); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := subCtx.Flush(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Abort DefaultSerializationThreshold times
-	for i := range DefaultSerializationThreshold {
-		ctx := e.NewContext()
-		ctx.BeginTx()
-
-		if err := ctx.Emit(dataEffect("k")); err != nil {
-			t.Fatal(err)
-		}
-
-		err := ctx.Flush()
-		if !errors.Is(err, ErrTxnAborted) {
-			t.Fatalf("iteration %d: expected ErrTxnAborted, got %v", i, err)
-		}
-	}
-
-	// After N aborts, a SerializationEffect should have been emitted.
-	// Check via the index: the serialization effect should be a tip for key "k".
-	tips := e.index.Contains("k")
-	if tips == nil {
-		t.Fatal("expected index entry for key k after serialization escalation")
-	}
-
-	found := false
-
-	for _, off := range tips.Tips() {
-		cached, ok := e.effectCache.Get(off)
-		if !ok {
-			continue
-		}
-
-		if cached.GetSerialization() != nil {
-			found = true
-
-			break
-		}
-	}
-
-	if !found {
-		t.Fatal("expected SerializationEffect after consecutive aborts")
-	}
-}
-
-func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
+func TestHandleRemoteBind_ArrivalCannotOverrideForkChoice(t *testing.T) {
 	for _, localWins := range []bool{true, false} {
 		t.Run(fmt.Sprintf("localWins=%t", localWins), func(t *testing.T) {
 			log := newSnapshotLog()
@@ -1439,37 +1259,27 @@ func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
 			remote, remoteBind, _ := makeBind("remote", 2, remoteStamp)
 			ptxn := &pendingTxn{
 				txnID: "local", bindOffset: localBind, forkChoiceHash: local.GetForkChoiceHash(),
-				keys: []pendingTxnKey{{key: logicalAddress("k"), newTip: localTip, consumedTips: []Tip{base}}},
-				done: make(chan struct{}),
+				keys:     []pendingTxnKey{{key: logicalAddress("k"), newTip: localTip}},
+				resolved: make(chan struct{}),
 			}
 			e.pendingTxns.Store(localBind, ptxn)
-			e.pendingTxTips.Store(localTip, []Tip{base})
 			e.updateIndex(logicalAddress("k"), nil, localBind)
 			e.updateIndex(logicalAddress("k"), nil, remoteBind)
 
-			// Legacy senders may list our tentative tip even when our already
-			// published bind wins. Arrival alone cannot decide either outcome.
-			remote.GetTxnBind().AbortDeps = toPbRefs([]Tip{localTip})
+			// Arrival alone cannot decide either outcome.
 			e.handleRemoteBind(remote.GetTxnBind(), remoteBind, "remote")
 
-			if ptxn.state.Load() != txnStatePending {
-				t.Fatal("abort_deps decided the transaction before bind conflict classification")
-			}
-
-			if _, ok := e.pendingTxTips.Load(localTip); !ok {
-				t.Fatal("abort_deps released another transaction's tentative tip")
-			}
+			assertPendingBind(t, e, ptxn)
 
 			if err := e.HandleNack(&pb.NackNotify{
-				Key: []byte("k"), Tips: toPbRefs([]Tip{remoteBind}),
-				TipDetails: []*pb.NackTipDetail{nackTipDetail(remoteBind, remote)},
+				Key: []byte(logicalAddress("k")), Tips: toPbRefs([]Tip{remoteBind}),
+				TipDetails: []*pb.NackTipDetail{nackCandidateDetail(remoteBind, remote)},
 			}); err != nil {
 				t.Fatal(err)
 			}
 
-			if ptxn.state.Load() != txnStatePending {
-				t.Fatal("asynchronous NACK evaluated before priority was established")
-			}
+			assertPendingBind(t, e, ptxn)
+
 			// Supply the winner's evidence before evaluating the tracked
 			// response. A bare competing hash is only a priority relation.
 			proof := log.putEffect(&pb.Effect{Key: []byte("k"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
@@ -1491,7 +1301,6 @@ func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
 			}
 
 			e.pendingTxns.Delete(localBind)
-			e.pendingTxTips.Delete(localTip)
 
 			value, _, _, err := e.GetSnapshot("k")
 			if err != nil {
@@ -1510,63 +1319,17 @@ func TestHandleRemoteBind_AbortDepsCannotOverrideForkChoice(t *testing.T) {
 	}
 }
 
-func TestHandleRemoteBind_CleansNormalKeyTips(t *testing.T) {
-	e := newTxnTestEngine(nil)
+func assertPendingBind(t *testing.T, e *Engine, txn *pendingTxn) {
+	t.Helper()
 
-	// Set up a pending tx tip for a key that will be committed (not aborted)
-	e.pendingTxTips.Store(Tip{99, 600}, []Tip{{99, 300}})
-
-	bind := &pb.TransactionalBindEffect{
-		TxnHlc:           timestamppb.New(time.Unix(0, 50)),
-		OriginatorNodeId: 99,
-		Keys: []*pb.TransactionalBindEffect_KeyBind{
-			{Key: []byte("k"), NewTip: &pb.EffectRef{NodeId: 99, Offset: 600}},
-		},
+	if got, ok := e.pendingTxns.Load(txn.bindOffset); !ok || got != txn {
+		t.Fatal("incoming evidence retired the local bind before certification")
 	}
 
-	e.handleRemoteBind(bind, Tip{99, 7777}, "99:50:2")
-
-	// pendingTxTips for the committed key should be cleaned
-	if _, ok := e.pendingTxTips.Load(Tip{99, 600}); ok {
-		t.Fatal("pendingTxTips should be cleaned for committed key tip")
-	}
-}
-
-func TestResolveTipDeps_DeduplicatesOverlapping(t *testing.T) {
-	e := newTxnTestEngine(nil)
-
-	// Two in-progress tx tips both resolve to the same pre-tx dep
-	e.pendingTxTips.Store(Tip{42, 200}, []Tip{{42, 50}})
-	e.pendingTxTips.Store(Tip{42, 300}, []Tip{{42, 50}})
-
-	tips := []Tip{{42, 200}, {42, 300}}
-	resolved := e.resolveTipDeps(tips)
-
-	// Should deduplicate: just [{42,50}]
-	if len(resolved) != 1 || resolved[0] != (Tip{42, 50}) {
-		t.Fatalf("expected [{42,50}], got %v", resolved)
-	}
-}
-
-func TestResolveTipDeps_NilDepsKeepsTip(t *testing.T) {
-	e := newTxnTestEngine(nil)
-
-	// {42,200} is an in-progress tx tip that created a new key (nil pre-tx deps)
-	e.pendingTxTips.Store(Tip{42, 200}, []Tip(nil))
-
-	tips := []Tip{{42, 100}, {42, 200}, {42, 300}}
-	resolved := e.resolveTipDeps(tips)
-
-	// {42,200} should be kept since it has no pre-tx deps (key creation)
-	if len(resolved) != 3 {
-		t.Fatalf("expected 3 resolved tips, got %d: %v", len(resolved), resolved)
-	}
-
-	expected := []Tip{{42, 100}, {42, 200}, {42, 300}}
-	for i, r := range resolved {
-		if r != expected[i] {
-			t.Fatalf("expected tip %v at index %d, got %v; full: %v", expected[i], i, r, resolved)
-		}
+	select {
+	case <-txn.resolved:
+		t.Fatal("incoming evidence released priority responders before certification")
+	default:
 	}
 }
 
@@ -1575,9 +1338,9 @@ func TestHandleNack_NonTransactional_NoOp(t *testing.T) {
 
 	// No pending txns — HandleNack should be a no-op
 	nack := &pb.NackNotify{
-		Key: []byte("k"),
+		Key: []byte(logicalAddress("k")),
 		TipDetails: []*pb.NackTipDetail{
-			{Ref: &pb.EffectRef{NodeId: 0, Offset: 100}, IsData: true, Collection: pb.CollectionKind_SCALAR},
+			{Ref: &pb.EffectRef{NodeId: 0, Offset: 100}, IsData: true},
 		},
 	}
 
@@ -1590,24 +1353,20 @@ func TestHandleNack_TransactionalKey_DefersEvaluation(t *testing.T) {
 	e := newTxnTestEngine(nil)
 
 	ptxn := &pendingTxn{
-		txnHLC:     time.Unix(0, 100),
-		originNode: 42,
 		bindOffset: Tip{42, 9999},
 		keys: []pendingTxnKey{
-			{key: logicalAddress("k"), newTip: Tip{42, 500}, collection: pb.CollectionKind_SCALAR},
+			{key: logicalAddress("k"), newTip: Tip{42, 500}},
 		},
-		done: make(chan struct{}),
+		resolved: make(chan struct{}),
 	}
-	e.pendingTxns.Store(Tip{42, 9999}, ptxn)
+	e.pendingTxns.Store(ptxn.bindOffset, ptxn)
 
 	nack := &pb.NackNotify{
-		Key: []byte("k"),
+		Key: []byte(logicalAddress("k")),
 		TipDetails: []*pb.NackTipDetail{
 			{
-				Ref:        &pb.EffectRef{NodeId: 0, Offset: 700},
-				Hlc:        timestamppb.New(time.Unix(0, 150)),
-				IsData:     true,
-				Collection: pb.CollectionKind_SCALAR,
+				Ref:    &pb.EffectRef{NodeId: 0, Offset: 700},
+				IsData: true,
 			},
 		},
 	}
@@ -1616,96 +1375,10 @@ func TestHandleNack_TransactionalKey_DefersEvaluation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if ptxn.state.Load() != txnStatePending {
-		t.Fatal("asynchronous NACK must not evaluate before all subscriber responses")
-	}
+	assertPendingBind(t, e, ptxn)
 
 	if _, err := e.evaluateNacks(ptxn, []*pb.NackNotify{nack}); err != nil {
 		t.Fatalf("completed responses must not treat non-transactional data as a defeated bind: %v", err)
-	}
-}
-
-func TestGetSnapshot_ExcludesPendingTxTips(t *testing.T) {
-	e := newTxnTestEngine(nil)
-
-	// Write a committed effect via normal emit
-	ctxCommit := e.NewContext()
-	if err := ctxCommit.Emit(scalarSet("k", "committed")); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := ctxCommit.Flush(); err != nil {
-		t.Fatal(err)
-	}
-
-	committedTips := e.index.Contains("k")
-	if committedTips == nil || committedTips.Len() != 1 {
-		t.Fatal("expected 1 tip after committed write")
-	}
-
-	committedOff := committedTips.Tips()[0]
-
-	// Write an in-progress tx effect
-	ctxTx := e.NewContext()
-	ctxTx.BeginTx()
-
-	if err := ctxTx.Emit(scalarSet("k", "uncommitted")); err != nil {
-		t.Fatal(err)
-	}
-	// Flush the tx (this updates the index), then simulate it being pending
-	if err := ctxTx.Flush(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Get the new tip (the tx BIND)
-	txTips := e.index.Contains("k")
-	if txTips == nil {
-		t.Fatal("expected tips after tx flush")
-	}
-	// Find the tx bind tip (differs from committed offset, and skip the
-	// originator's own subscription tip that ensureSubscribed installed
-	// during the tx flush — that one is commutative metadata, not the
-	// bind we want to simulate as pending).
-	var txOff Tip
-
-	for _, off := range txTips.Tips() {
-		if off == committedOff {
-			continue
-		}
-
-		eff, ok := e.effectCache.Get(off)
-		if !ok {
-			continue
-		}
-
-		if eff.GetSubscription() != nil {
-			continue
-		}
-
-		txOff = off
-
-		break
-	}
-
-	if txOff == (Tip{}) {
-		t.Fatal("did not find tx bind tip in index after tx flush")
-	}
-
-	// Register as in-progress tx tip (simulating the tx being pending)
-	e.pendingTxTips.Store(txOff, []Tip{committedOff})
-
-	// GetSnapshot should see the committed state, not the uncommitted tx
-	result, _, _, err := e.GetSnapshot("k")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if result == nil {
-		t.Fatal("expected non-nil result")
-	}
-
-	if string(result.GetScalar().GetRaw()) != "committed" {
-		t.Fatalf("expected committed value, got %q", string(result.GetScalar().GetRaw()))
 	}
 }
 
@@ -1816,8 +1489,6 @@ func TestSSI_ReadWriteConflict_Aborts(t *testing.T) {
 func TestSSI_SubscriberNACK_UnresolvedPriorityIsAmbiguous(t *testing.T) {
 	// Use the smallest possible hash (all zeros) to guarantee FWW victory
 	// against any real SHA-256 hash the engine will compute.
-	theirNode := pb.NodeID(0)
-	theirHLC := timestamppb.New(time.Unix(0, 11))
 	theirHash := make([]byte, 32) // all zeros — always lower than any real hash
 	bc := &txnMockBroadcaster{}
 	e := newTxnTestEngine(bc)
@@ -1846,34 +1517,16 @@ func TestSSI_SubscriberNACK_UnresolvedPriorityIsAmbiguous(t *testing.T) {
 	if err := setupCtx.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	// The setup write's offset is the shared causal base
-	setupTips := e.index.Contains("x")
-
-	var sharedBase []*pb.EffectRef
-
-	if setupTips != nil {
-		for _, t := range setupTips.Tips() {
-			sharedBase = append(sharedBase, toPbRef(t))
-		}
-	}
-
-	// Now configure the NACK response with shared consumed tips
+	// Advertise a higher-priority bind without making its records available.
 	bc.replicateToResults = map[pb.NodeID]*pb.NackNotify{
 		99: {
-			Key: []byte("x"),
+			Key: []byte(logicalAddress("x")),
 			TipDetails: []*pb.NackTipDetail{
 				{
 					Ref:                &pb.EffectRef{NodeId: 0, Offset: 700},
-					Hlc:                timestamppb.New(time.Unix(0, 50)),
 					IsData:             true,
 					IsBind:             true,
-					BindHlc:            theirHLC,
-					BindNodeId:         uint64(theirNode),
 					BindForkChoiceHash: theirHash,
-					Collection:         pb.CollectionKind_SCALAR,
-					BindConsumedTips: []*pb.KeyConsumedTips{
-						{Key: []byte("x"), ConsumedTips: sharedBase},
-					},
 				},
 			},
 		},
@@ -2091,119 +1744,21 @@ func TestFlushTx_ConsumesTips_LinearChain(t *testing.T) {
 				i, len(postTips.Tips()), postTips.Tips())
 		}
 
-		// Verify the tip is a verdict snapshot with evidence for the bind.
+		// The verdict retains the bind through its ordinary dependency.
 		snapshotOffset := postTips.Tips()[0]
 
-		cached, ok := e.effectCache.Get(snapshotOffset)
+		cached, ok := e.residentEffect(snapshotOffset)
 		if !ok {
 			t.Fatalf("iteration %d: could not find snapshot at offset %v in effectCache", i, snapshotOffset)
 		}
 
-		if len(cached.GetSnapshot().GetEvidence().GetBinds()) != 1 {
-			t.Fatalf("iteration %d: tip at offset %v lacks bind evidence", i, snapshotOffset)
+		if cached.GetSnapshot() == nil || len(cached.GetDeps()) != 1 || bindAtTip(t, e, logicalAddress("k"), snapshotOffset).GetTxnBind() == nil {
+			t.Fatalf("iteration %d: tip at offset %v lacks a bind dependency", i, snapshotOffset)
 		}
 	}
 }
 
-// TestSpokenBinds_PopulatedOnHandleRemoteBind verifies that handleRemoteBind
-// records the bind offset under every consumed tip in spokenBinds.
-// handleRemoteBind is the canonical entry point HandleRemote
-// uses for every remote bind it processes — ACK and NACK paths both pass
-// through here, so populating once at this site covers both response shapes.
-func TestSpokenBinds_PopulatedOnHandleRemoteBind(t *testing.T) {
-	e := NewTestEngine()
-	defer func() { _ = e.Close() }()
-
-	const remoteNodeID pb.NodeID = 42
-
-	ct1 := Tip{uint64(remoteNodeID), 7}
-	ct2 := Tip{uint64(remoteNodeID), 8}
-
-	bind := &pb.TransactionalBindEffect{
-		TxnHlc:           timestamppb.New(e.clock.Now()),
-		OriginatorNodeId: uint64(remoteNodeID),
-		Keys: []*pb.TransactionalBindEffect_KeyBind{
-			{
-				Key:          []byte("k1"),
-				ConsumedTips: []*pb.EffectRef{toPbRef(ct1)},
-				NewTip:       toPbRef(Tip{uint64(remoteNodeID), 10}),
-			},
-			{
-				Key:          []byte("k2"),
-				ConsumedTips: []*pb.EffectRef{toPbRef(ct2)},
-				NewTip:       toPbRef(Tip{uint64(remoteNodeID), 11}),
-			},
-		},
-	}
-
-	e.handleRemoteBind(bind, Tip{uint64(remoteNodeID), 12}, "txn-remote")
-
-	if binds, ok := e.spokenBinds.Get(ct1, 0); !ok || len(binds.snapshot()) != 1 || binds.snapshot()[0] != (Tip{uint64(remoteNodeID), 12}) {
-		t.Fatalf("expected consuming bind for %v, got %v", ct1, binds)
-	}
-
-	if binds, ok := e.spokenBinds.Get(ct2, 0); !ok || len(binds.snapshot()) != 1 || binds.snapshot()[0] != (Tip{uint64(remoteNodeID), 12}) {
-		t.Fatalf("expected consuming bind for %v, got %v", ct2, binds)
-	}
-}
-
-// TestSpokenBinds_PreflightAbortsOnHit verifies that emitting a local bind
-// whose initialTips share a spoken tip is rejected when the consuming bind
-// cannot be proved to be an ancestor, even if it is absent from the index.
-func TestSpokenBinds_PreflightAbortsOnHit(t *testing.T) {
-	e := NewTestEngine()
-	defer func() { _ = e.Close() }()
-
-	if err := e.ensureSubscribed(logicalAddress("k")); err != nil {
-		t.Fatalf("subscribe: %v", err)
-	}
-
-	// Seed an initial tip on "k" so the local emit has a non-empty
-	// initialTips. The simplest way: emit a non-tx effect and flush.
-	ctx := e.NewContext()
-	if err := ctx.Emit(&pb.Effect{
-		Key:  []byte("k"),
-		Kind: &pb.Effect_Data{Data: orderedInsert(pb.Placement_PLACE_TAIL, "seed", []byte("seed"))},
-	}); err != nil {
-		t.Fatalf("seed emit: %v", err)
-	}
-
-	if err := ctx.Flush(); err != nil {
-		t.Fatalf("seed flush: %v", err)
-	}
-
-	// Record a consuming bind which has not yet appeared in the index.
-	tips := e.index.Contains("k")
-	if tips == nil || len(tips.Tips()) == 0 {
-		t.Fatalf("expected at least one tip on 'k' after seed")
-	}
-
-	spokenTip := tips.Tips()[0]
-	history := &spokenBindHistory{}
-	history.add(Tip{99, 1})
-	e.spokenBinds.Put(spokenTip, history)
-
-	// Start a transactional emit on "k" — pre-flight should abort.
-	ctx2 := e.NewContext()
-	ctx2.BeginTx()
-
-	if err := ctx2.Emit(&pb.Effect{
-		Key:  []byte("k"),
-		Kind: &pb.Effect_Data{Data: orderedInsert(pb.Placement_PLACE_TAIL, "newer", []byte("newer"))},
-	}); err != nil {
-		t.Fatalf("tx emit: %v", err)
-	}
-
-	err := ctx2.Flush()
-	if !errors.Is(err, ErrTxnAborted) {
-		t.Fatalf("expected ErrTxnAborted from pre-flight spokenBinds hit, got %v", err)
-	}
-}
-
-// TestSpokenBinds_PreflightAllowsOnMiss verifies the inverse: when no
-// (key, initialTip) pair is in spokenBinds, the pre-flight does not abort
-// and the local emit proceeds.
-func TestSpokenBinds_PreflightAllowsOnMiss(t *testing.T) {
+func TestAdmissionUncontendedWrite(t *testing.T) {
 	e := NewTestEngine()
 	defer func() { _ = e.Close() }()
 
@@ -2223,7 +1778,6 @@ func TestSpokenBinds_PreflightAllowsOnMiss(t *testing.T) {
 		t.Fatalf("seed flush: %v", err)
 	}
 
-	// Do NOT populate spokenBinds. Pre-flight should not abort.
 	ctx2 := e.NewContext()
 	ctx2.BeginTx()
 

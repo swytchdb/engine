@@ -26,30 +26,9 @@ package keytrie
 import (
 	"sync"
 	"sync/atomic"
-
-	"github.com/puzpuzpuz/xsync/v4"
 )
 
-const (
-	defaultCritbitArenaChunkSize = 2048
-
-	// maxLeafFreq caps the per-leaf access-frequency counter. The eviction
-	// policy protects leaves whose freq exceeds the shard's adaptive
-	// threshold; saturating keeps a hot key from running away.
-	maxLeafFreq = 15
-
-	// reapQueueCapacity bounds the pending-unlink queue. Deleted/evicted leaves
-	// are pushed here at delete time (we already know which node went dead, so
-	// there is no need to BFS the tree to rediscover them); a background worker
-	// drains it in small batches under brief write-lock holds. On overflow a push
-	// is dropped and a full-tree reap is scheduled as a backstop, so nothing leaks.
-	reapQueueCapacity = 1 << 16
-
-	// reapBatchSize is how many queued leaves the worker unlinks per write-lock
-	// acquisition — small, so inserts interleave between batches instead of
-	// stalling behind a whole-tree pass.
-	reapBatchSize = 64
-)
+const maxLeafFreq = 15
 
 // critNode represents an internal branch or a leaf; its role never changes.
 // Structural fields come first for traversal locality. Leaf payloads belong to
@@ -62,26 +41,22 @@ type critNode[T any] struct {
 	// pinned is the eviction decider's verdict, fixed before publication.
 	// pins counts dynamic holds taken by Pin/Unpin.
 	pinned   bool
-	keyOwned bool // an ownership callback retained this leaf's key
 	key      string
 	ownedKey string // canonical allocation returned by the configured key owner
 	tips     atomic.Pointer[TipSet]
-	deleted  atomic.Bool
 	// Negative frequency marks a ghost: a deleted leaf retaining its frequency
 	// for a warm restart. Live accesses update frequency and recency atomically.
-	freq       atomic.Int32
-	chunkIdx   uint32 // owning arena chunk, for reclamation
-	lastAccess atomic.Uint64
-	pins       atomic.Int32
-	data       atomic.Pointer[T]
-	// Sweep decay and ghost promotion can both update this under reapMu.RLock.
+	freq           atomic.Int32
+	pins           atomic.Int32
+	lastAccess     atomic.Uint64
+	data           atomic.Pointer[T]
 	lastDecayEpoch atomic.Uint64
 }
 
 func noop() {}
 
 func (n *critNode[T]) isDeleted() bool {
-	return n.deleted.Load()
+	return n.tips.Load() == nil
 }
 
 // Critbit is a crit-bit trie with per-leaf payload type T. Its existing key
@@ -94,27 +69,9 @@ type Critbit[T any] struct {
 	logicalSize atomic.Int64
 	closed      atomic.Bool
 
-	deletedCount atomic.Int64 // deleted-but-linked leaves still in the tree
-	reapRunning  atomic.Bool  // prevents concurrent reap goroutines
-
-	// reapQueue holds leaves that have gone dead (deleted/evicted) and need to be
-	// unlinked from the tree. Populated at delete time, drained by a background
-	// worker (see drainReap) so the unlink never rides the hot path. reapDropped
-	// counts pushes lost to a full queue; a non-zero value schedules a full-tree
-	// reap as a backstop.
-	reapQueue     atomic.Pointer[xsync.MPMCQueue[*critNode[T]]]
-	reapQueueOnce sync.Once // allocate only when a leaf needs unlinking
-	reapDropped   atomic.Int64
-
-	// Eviction policy (lifted from CloxCache as a single bounded domain;
-	// see evict.go). Sweeps run serialized under evictMu — a cold path —
-	// while the read path only bumps per-leaf freq/lastAccess + the window
-	// counters. A sweep advances a CLOCK hand over the leaf arena's slots
-	// (CloxCache's slot scan, adapted to the trie), reading them sequentially
-	// rather than by per-sample tree descent. evictHand is the hand position,
-	// mutated only under evictMu (no atomics needed).
+	// The eviction cursor keeps just the last sampled address, never a subtree.
 	evictMu        sync.Mutex
-	evictHand      uint64
+	evictHand      string
 	evictClock     uint64        // reclaims since the last decay-epoch step (under evictMu)
 	decayEvery     atomic.Uint64 // reclaims per freq-decay step (0 = auto-scale, MaxUint64 = disabled)
 	decayEpochN    atomic.Uint64 // completed decay intervals; leaves absorb the delta on sweep visit
@@ -139,7 +96,7 @@ type Critbit[T any] struct {
 	// counted only while this is true, so adaptive-k measures the current
 	// eviction episode instead of accumulating graduations across idle pauses.
 	underPressure func() bool
-	onFrontier    func(string, *T, bool)
+	onFrontier    func(string, *TipSet)
 	evictActive   atomic.Bool // true once eviction hooks are installed
 
 	// refDelta, if set, is called on every leaf tip-set transition so the
@@ -157,24 +114,13 @@ type Critbit[T any] struct {
 	releaseKey func(string)
 
 	initOnce sync.Once
-	// Two arenas of the same node type — leaves and internal nodes never migrate
-	// between roles (isLeaf is set at alloc and never flipped), so a node born in
-	// one arena dies there. Splitting them lets the eviction sweep scan only the
-	// leaf arena (dense, no internal-node skipping) and lets the sweep reclaim a
-	// whole leaf chunk once every slot in it is dead. Individual slots are never
-	// reused in place; reclamation is at chunk granularity, and a
-	// reclaimed chunk's slot range is recycled through a fresh, never-published
-	// array via the arena free list (see dropChunk).
-	leafArena     critbitArena[critNode[T]]
-	internalArena critbitArena[critNode[T]]
 
-	// reapMu protects node lifetimes and deletion transitions. Readers and
-	// inserts share the read lock; deletion, eviction, and the reaper take the
-	// write lock so revival cannot race with clearing a leaf or its accounting.
-	reapMu sync.RWMutex
-	// Incremented under the write lock when existing paths are detached. Range
-	// cursors restart after their last key instead of following retired nodes.
-	readRevision uint64
+	// CAS writers can run together. An unlink must exclude them or a
+	// successful CAS could publish into a detached parent and lose the key.
+	// Readers need no lock: unlinked paths remain valid Go objects.
+	mutationMu sync.RWMutex
+	leaves     atomic.Int64 // includes ghosts and pending first publications
+	extraBytes atomic.Int64 // key bytes, tip sets and payload headers
 }
 
 // NewCritbit creates a new crit-bit trie with leaf payload type T.
@@ -187,51 +133,21 @@ func NewCritbit[T any]() *Critbit[T] {
 
 func (c *Critbit[T]) ensureInit() {
 	c.initOnce.Do(func() {
-		// Leaf slots are born deleted=true (and isLeaf=true) so the eviction sweep
-		// skips a slot until allocLeafNode has written it and Insert has published
-		// it (deleted=false) after linking. See the sweep in evict.go.
-		c.leafArena.init(defaultCritbitArenaChunkSize, func(n *critNode[T]) {
-			n.isLeaf = true
-			n.deleted.Store(true)
-		})
-		c.internalArena.init(defaultCritbitArenaChunkSize, nil)
 		c.evictK.Store(defaultProtectedFreqThreshold)
 		c.rateLow.Store(defaultRateLow)
 		c.rateHigh.Store(defaultRateHigh)
 	})
 }
 
-// allocLeafNode returns a fresh leaf from the leaf arena. The node is born
-// deleted=true (the arena init hook) and stays so while its fields are written,
-// so the eviction sweep — which scans the leaf arena directly — skips it; the
-// caller flips deleted=false only after linking it into the tree, which is also
-// when its fields become visible to readers (release).
+// Routing fields and key strings are immutable once a node is linked.
 func (c *Critbit[T]) allocLeafNode(key string, ts *TipSet) *critNode[T] {
-	n, ci := c.leafArena.alloc() // born deleted=true via the arena init hook
-	n.chunkIdx = ci
-
+	n := &critNode[T]{isLeaf: true}
 	c.retainLeafKey(n, key)
-	key = n.key
-	c.leafArena.addExtra(ci, c.keyBytes(key)+tipSetBytes(ts))
-	// A decider returning false means "do not evict" → pinned. When no decider is
-	// installed, no sweep ever runs, so the default false is inert.
-	n.pinned = c.evictDecider != nil && !c.evictDecider(key)
+	n.pinned = c.evictDecider != nil && !c.evictDecider(n.key)
 	n.tips.Store(ts)
-	n.freq.Store(1) // start warm enough to survive one sweep
+	n.freq.Store(1)
 	n.lastAccess.Store(monotonic())
-	// Start the decay epoch at "now": a recycled arena slot retains the epoch
-	// of its previous occupant, and a stale epoch would make the sweep charge
-	// this leaf for decay it never lived through.
 	n.lastDecayEpoch.Store(c.decayEpoch())
-
-	return n
-}
-
-func (c *Critbit[T]) allocInternalNode(bytePos uint32, otherbits uint8) *critNode[T] {
-	n, ci := c.internalArena.alloc()
-	n.chunkIdx = ci
-	n.bytePos = bytePos
-	n.otherbits = otherbits
 
 	return n
 }
@@ -283,7 +199,8 @@ func getDirection(key string, bytePos uint32, otherbits uint8) int {
 }
 
 // InsertInternal attempts to store a TipSet for a raw trie key using CAS.
-// It does not add a namespace prefix.
+// It does not add a namespace prefix. A nil newTips is invalid.
+// Use NewTipSet() to publish an empty frontier.
 //
 // For new keys (old is nil): CAS retry loop for tree structural insertion.
 // For existing keys: single CAS comparing old to the current pointer.
@@ -291,6 +208,25 @@ func getDirection(key string, bytePos uint32, otherbits uint8) int {
 // On success: returns (nil, true).
 // On CAS failure: returns (currentTips, false) — the conflicting tip set.
 func (c *Critbit[T]) InsertInternal(key string, old *TipSet, newTips *TipSet) (*TipSet, bool) {
+	if newTips == nil {
+		return nil, false
+	}
+
+	return c.insertInternal(key, old, newTips, nil)
+}
+
+// EnsureDataInternal returns the payload even before a first frontier is
+// published. A leaf with only data is invisible to key readers and scans.
+func (c *Critbit[T]) EnsureDataInternal(key string) *T {
+	var data *T
+	if _, ok := c.insertInternal(key, nil, nil, &data); !ok {
+		return nil
+	}
+
+	return data
+}
+
+func (c *Critbit[T]) insertInternal(key string, old, newTips *TipSet, data **T) (*TipSet, bool) {
 	if c.closed.Load() {
 		return nil, false
 	}
@@ -298,43 +234,48 @@ func (c *Critbit[T]) InsertInternal(key string, old *TipSet, newTips *TipSet) (*
 	c.ensureInit()
 
 	for {
-		c.reapMu.RLock()
+		c.mutationMu.RLock()
 
 		if c.closed.Load() {
-			c.reapMu.RUnlock()
+			c.mutationMu.RUnlock()
 
 			return nil, false
 		}
 
-		// Load the root under the read lock so reclamation cannot detach and
-		// clear a path before insertion finishes following it. A structural
-		// CAS on a detached node would link a leaf into an unreachable subtree.
 		rootNode := c.root.Load()
 
 		bestLeaf := c.findBestMatch(rootNode, key)
 		if bestLeaf != nil && bestLeaf.key == key {
-			// Deleted leaves have nil tips after deletion completes. A
-			// non-nil frontier on a hidden leaf belongs to a publisher
-			// between its successful CAS and making the leaf visible.
-			if bestLeaf.tips.CompareAndSwap(old, newTips) {
-				c.leafArena.addExtra(bestLeaf.chunkIdx, tipSetBytes(newTips)-tipSetBytes(old))
+			if data != nil {
+				for {
+					*data = bestLeaf.data.Load()
+					if *data != nil {
+						break
+					}
 
-				if bestLeaf.deleted.CompareAndSwap(true, false) {
-					c.addSize(key, 1)
-					// A ghost (freq < 0) was never counted as a deleted leaf;
-					// promote it instead of decrementing deletedCount.
-					if bestLeaf.freq.Load() < 0 {
-						c.promoteIfGhost(bestLeaf)
-					} else {
-						c.deletedCount.Add(-1)
+					*data = new(T)
+					if bestLeaf.data.CompareAndSwap(nil, *data) {
+						c.extraBytes.Add(payloadBytes(*data))
+
+						break
 					}
 				}
 
-				c.reapMu.RUnlock()
+				c.mutationMu.RUnlock()
 
-				if c.onFrontier != nil {
-					c.onFrontier(key, bestLeaf.data.Load(), false)
+				return nil, true
+			}
+			// Nil tips denote a pending publication or a ghost. The CAS
+			// publishes the first frontier and elects one writer to count it.
+			if bestLeaf.tips.CompareAndSwap(old, newTips) {
+				c.extraBytes.Add(tipSetBytes(newTips) - tipSetBytes(old))
+
+				if old == nil {
+					c.addSize(key, 1)
+					c.promoteIfGhost(bestLeaf)
 				}
+
+				c.mutationMu.RUnlock()
 
 				c.fireTipDelta(old, newTips, nil)
 
@@ -343,13 +284,17 @@ func (c *Critbit[T]) InsertInternal(key string, old *TipSet, newTips *TipSet) (*
 
 			tips := bestLeaf.tips.Load()
 
-			c.reapMu.RUnlock()
+			c.mutationMu.RUnlock()
 
 			return tips, false
 		}
 
-		// Locate the link to replace before allocating any arena slots. The
-		// root and child links use the same publication and retirement path.
+		if old != nil {
+			c.mutationMu.RUnlock()
+
+			return nil, false
+		}
+
 		link, node := &c.root, rootNode
 
 		var (
@@ -365,9 +310,9 @@ func (c *Critbit[T]) InsertInternal(key string, old *TipSet, newTips *TipSet) (*
 			}
 
 			// A concurrent insert may have introduced the same critical bit or
-			// changed the matching leaf. Retry before allocating orphan slots.
+			// changed the matching leaf. Retry with the updated path.
 			if node == nil || (!node.isLeaf && !shouldInsertBefore(bytePos, otherbits, node.bytePos, node.otherbits)) {
-				c.reapMu.RUnlock()
+				c.mutationMu.RUnlock()
 
 				continue
 			}
@@ -375,46 +320,50 @@ func (c *Critbit[T]) InsertInternal(key string, old *TipSet, newTips *TipSet) (*
 			if node.isLeaf {
 				actualPos, actualBits := findCritBit(key, node.key)
 				if actualPos != bytePos || actualBits != otherbits {
-					c.reapMu.RUnlock()
+					c.mutationMu.RUnlock()
 
 					continue
 				}
 			}
 		}
 
-		newLeaf := c.allocLeafNode(key, newTips) // deleted until linked
+		newLeaf := c.allocLeafNode(key, newTips)
+		charge := c.keyBytes(key) + tipSetBytes(newTips)
+
+		if data != nil {
+			*data = new(T)
+			newLeaf.data.Store(*data)
+			charge += payloadBytes(*data)
+		}
+
 		replacement := newLeaf
 
 		if node != nil {
-			replacement = c.allocInternalNode(bytePos, otherbits)
+			replacement = &critNode[T]{bytePos: bytePos, otherbits: otherbits}
 			dir := getDirection(key, bytePos, otherbits)
 			replacement.child[dir].Store(newLeaf)
 			replacement.child[1-dir].Store(node)
 		}
 
 		if link.CompareAndSwap(node, replacement) {
-			newLeaf.deleted.Store(false)
-			c.addSize(key, 1)
-			c.reapMu.RUnlock()
+			c.leaves.Add(1)
+			c.extraBytes.Add(charge)
 
-			if c.onFrontier != nil {
-				c.onFrontier(key, newLeaf.data.Load(), false)
+			if data == nil {
+				c.addSize(key, 1)
 			}
 
-			c.fireTipDelta(old, newTips, nil)
+			c.mutationMu.RUnlock()
+
+			if data == nil {
+				c.fireTipDelta(nil, newTips, nil)
+			}
 
 			return nil, true
 		}
 
-		// Unlinked slots must be retired exactly once so they do not pin
-		// their chunks. The leaf is still deleted, so eviction skips it.
-		c.retireLeaf(newLeaf)
-
-		if replacement != newLeaf {
-			c.retireInternal(replacement)
-		}
-
-		c.reapMu.RUnlock()
+		c.releaseLeafKey(newLeaf)
+		c.mutationMu.RUnlock()
 	}
 }
 
@@ -450,20 +399,18 @@ func (c *Critbit[T]) fireTipDelta(old, newTips *TipSet, droppedData *T) {
 	}
 }
 
-// RemoveTipsInternal drops refs from key's tip set (CAS retry). The CAS runs under the
-// reap read-lock like every other leaf-field mutation: compaction (write lock)
-// relocates leaves, and a CAS landing on a relocated husk would be silently
-// lost. The delta fires outside the lock (the hook may re-enter the trie).
+// RemoveTipsInternal drops refs from key's tip set by CAS. Notify the
+// consumer after releasing the mutation lock so it can re-enter the trie.
 func (c *Critbit[T]) RemoveTipsInternal(key string, refs []EffectRef) {
 	if len(refs) == 0 {
 		return
 	}
 
-	c.reapMu.RLock()
+	c.mutationMu.RLock()
 
 	leaf := c.liveLeaf(key)
 	if leaf == nil {
-		c.reapMu.RUnlock()
+		c.mutationMu.RUnlock()
 
 		return
 	}
@@ -471,25 +418,25 @@ func (c *Critbit[T]) RemoveTipsInternal(key string, refs []EffectRef) {
 	for {
 		current := leaf.tips.Load()
 		if current == nil {
-			c.reapMu.RUnlock()
+			c.mutationMu.RUnlock()
 
 			return
 		}
 
 		kept := tipDifference(current.tips, refs)
 		if len(kept) == len(current.tips) {
-			c.reapMu.RUnlock()
+			c.mutationMu.RUnlock()
 
 			return // nothing to remove
 		}
 
 		newTips := &TipSet{tips: kept}
 		if leaf.tips.CompareAndSwap(current, newTips) {
-			c.leafArena.addExtra(leaf.chunkIdx, tipSetBytes(newTips)-tipSetBytes(current))
-			c.reapMu.RUnlock()
+			c.extraBytes.Add(tipSetBytes(newTips) - tipSetBytes(current))
+			c.mutationMu.RUnlock()
 
 			if c.onFrontier != nil {
-				c.onFrontier(key, leaf.data.Load(), false)
+				c.onFrontier(key, newTips)
 			}
 
 			c.fireTipDelta(current, newTips, nil)
@@ -508,39 +455,40 @@ func (c *Critbit[T]) DeleteInternal(key string, old *TipSet) bool {
 // DeleteAndSnapshotInternal removes a raw trie key only if its current tips match old
 // (CAS). Returns the previous tip set on success, nil on failure.
 func (c *Critbit[T]) DeleteAndSnapshotInternal(key string, old *TipSet) *TipSet {
-	c.reapMu.Lock()
+	return c.removeLeaf(key, old, true)
+}
+
+// DetachInternal relinquishes local interest without announcing that the
+// published frontier was deleted.
+func (c *Critbit[T]) DetachInternal(key string, old *TipSet) bool {
+	return c.removeLeaf(key, old, false) != nil
+}
+
+func (c *Critbit[T]) removeLeaf(key string, old *TipSet, announce bool) *TipSet {
+	c.mutationMu.Lock()
 
 	leaf := c.liveLeaf(key)
 	if leaf == nil {
-		c.reapMu.Unlock()
+		c.mutationMu.Unlock()
 
 		return nil
 	}
 
 	if !leaf.tips.CompareAndSwap(old, nil) {
-		c.reapMu.Unlock()
+		c.mutationMu.Unlock()
 
 		return nil
 	}
 
-	leaf.deleted.Store(true)
-	// The tips CAS already detached old; release the payload and account both.
 	droppedData := c.clearLeaf(leaf, old)
-	deleted := c.deletedCount.Add(1)
-	c.enqueueReap(leaf)
+	c.unlinkLeaf(leaf)
+	c.mutationMu.Unlock()
 
-	c.reapMu.Unlock()
-
-	if c.onFrontier != nil {
-		c.onFrontier(key, droppedData, true)
+	if announce && c.onFrontier != nil {
+		c.onFrontier(key, nil)
 	}
 
 	c.fireTipDelta(old, nil, droppedData)
-
-	live := c.size.Load()
-	if deleted > 0 && deleted > (live+deleted)/10 {
-		c.maybeReap()
-	}
 
 	return old
 }
@@ -552,18 +500,6 @@ func (c *Critbit[T]) SizeInternal() int64 {
 	}
 
 	return c.size.Load()
-}
-
-// ArenaBytes returns the combined slot-array footprint of the leaf and internal
-// arenas. Append-only growth means this tracks the high-water mark of allocated
-// nodes and only drops when a whole chunk is reclaimed — so it is the direct
-// measure of trie-skeleton memory, distinct from the vertex pool's effect bytes.
-func (c *Critbit[T]) ArenaBytes() int64 {
-	if c.closed.Load() {
-		return 0
-	}
-
-	return c.leafArena.bytes() + c.internalArena.bytes()
 }
 
 // RangeInternal iterates over raw trie keys in lexicographic order.
@@ -634,15 +570,23 @@ func (c *Critbit[T]) MatchPatternInternal(pattern string) []string {
 	return result
 }
 
-// liveLeaf resolves an exact, live key. The caller holds reapMu until it has
-// finished using the node, including any mutation and memory accounting.
-func (c *Critbit[T]) liveLeaf(key string) *critNode[T] {
+// A reader can finish on the path it loaded even after an unlink.
+func (c *Critbit[T]) lookup(key string) *critNode[T] {
 	if c.closed.Load() {
 		return nil
 	}
 
 	leaf := c.findBestMatch(c.root.Load(), key)
-	if leaf == nil || leaf.key != key || leaf.isDeleted() {
+	if leaf == nil || leaf.key != key {
+		return nil
+	}
+
+	return leaf
+}
+
+func (c *Critbit[T]) liveLeaf(key string) *critNode[T] {
+	leaf := c.lookup(key)
+	if leaf == nil || leaf.isDeleted() {
 		return nil
 	}
 
@@ -651,9 +595,6 @@ func (c *Critbit[T]) liveLeaf(key string) *critNode[T] {
 
 // TryClaimKeyInternal checks a raw key and returns a no-op release on success.
 func (c *Critbit[T]) TryClaimKeyInternal(key string) (exists bool, release ReleaseClaimFunc) {
-	c.reapMu.RLock()
-	defer c.reapMu.RUnlock()
-
 	if c.liveLeaf(key) == nil {
 		return false, nil
 	}
@@ -694,37 +635,31 @@ func (c *Critbit[T]) Closed() bool {
 }
 
 func (c *Critbit[T]) Close() error {
-	c.reapMu.Lock()
-	defer c.reapMu.Unlock()
+	c.mutationMu.Lock()
+	defer c.mutationMu.Unlock()
 
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 
-	c.root.Store(nil)
-	c.readRevision++
+	root := c.root.Swap(nil)
 	c.size.Store(0)
 	c.logicalSize.Store(0)
+	c.ghostCount.Store(0)
+	c.leaves.Store(0)
+	c.extraBytes.Store(0)
 
 	if c.releaseKey != nil {
-		for _, chunk := range c.leafArena.list.Load().chunks {
-			if chunk == nil {
-				continue
-			}
+		walkLeaves(root, "", false, 0, func(leaf *critNode[T]) bool {
+			c.releaseLeafKey(leaf)
 
-			for i := range chunk.nodes {
-				c.releaseLeafKey(&chunk.nodes[i])
-			}
-		}
+			return true
+		})
 	}
-
-	c.leafArena.clear()
-	c.internalArena.clear()
-	c.reapQueue.Store(nil)
 
 	return nil
 }
 
-// SetFrontierObserver installs a startup-only observer of successful frontier
-// transitions. The observer runs outside trie locks and may see a newer frontier.
-func (c *Critbit[T]) SetFrontierObserver(fn func(string, *T, bool)) { c.onFrontier = fn }
+// SetRemovalObserver observes tip removals and explicit key deletions.
+// Ordinary publications are announced by the owner after installing the DAG.
+func (c *Critbit[T]) SetRemovalObserver(fn func(string, *TipSet)) { c.onFrontier = fn }

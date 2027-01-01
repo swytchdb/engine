@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -31,8 +54,8 @@ func TestClosurePublicationCrossKeyErrorSurvivesCASRetry(t *testing.T) {
 	preSubscribe(e, "k", "other")
 
 	base, bind, missing := Tip{7, 1}, Tip{8, 1}, Tip{9, 1}
-	putCutEffects(t, e, map[Tip]*pb.Effect{
-		base: cutEffect(base),
+	putCutEffects(t, e, map[Tip]*pb.Effect{base: cutEffect(base)})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{
 		bind: {
 			Key: []byte("k"), ForkChoiceHash: []byte{8},
 			Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{
@@ -57,11 +80,11 @@ func TestClosurePublicationCrossKeyErrorSurvivesCASRetry(t *testing.T) {
 		return nil, failure
 	}}
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	attempts := 0
-	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+	op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		attempts++
 		if attempts <= 3 {
 			if _, ok := e.index.InsertInternal(key, old, keytrie.NewTipSet(old.Tips()...)); !ok {
@@ -69,11 +92,11 @@ func TestClosurePublicationCrossKeyErrorSurvivesCASRetry(t *testing.T) {
 			}
 		}
 
-		return e.index.InsertInternal(key, old, next)
+		return op.commit(key, leaf, old, next)
 	}
 
 	_, complete, err := op.publish(logicalAddress("k"), []Tip{bind}, false)
-	if complete || !errors.Is(err, failure) {
+	if complete || !errors.Is(err, ErrEffectNotFound) {
 		t.Fatalf("cross-key transport failure lost across retry: complete=%t err=%v", complete, err)
 	}
 
@@ -99,19 +122,19 @@ func TestAssociatedPublicationRetriesAgainstConcurrentDescendant(t *testing.T) {
 		Deps: toPbRefs([]Tip{bind}), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("new"))},
 	})
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	other := logicalAddress("other")
 	advanced := false
-	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+	op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		if key == other && !advanced {
 			advanced = true
 
 			e.updateIndex(key, old, child)
 		}
 
-		return e.index.InsertInternal(key, old, next)
+		return op.commit(key, leaf, old, next)
 	}
 	frontiers := make(ingestedFrontiers)
 	frontiers.add(logicalAddress("k"), bind)
@@ -144,12 +167,14 @@ func TestHistoricalBindAcrossCompactedGapStaysOffFrontier(t *testing.T) {
 			child.Key = []byte("b")
 			child.Hlc = sTs(42)
 			child.ForkChoiceHash = ComputeForkChoiceHash(pb.NodeID(child.GetNodeId()), child.GetHlc())
-			putCutEffects(t, e, map[Tip]*pb.Effect{cut: snapshot, arrival: child})
-			e.effectCache.getVertex(cut).markRoot()
-			e.index.Insert("a", nil, keytrie.NewTipSet(cut))
+
+			putCutEffects(t, e, map[Tip]*pb.Effect{cut: snapshot})
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{arrival: child})
+			e.vertex(logicalAddress("a"), cut).MarkRoot()
+			e.index.Insert("a", e.index.Contains("a"), keytrie.NewTipSet(cut))
 
 			if path == "nack" {
-				if err := e.ingestNackTips(&pb.NackNotify{Key: []byte("b"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(arrival)}}}); err != nil {
+				if err := e.HandleNack(&pb.NackNotify{Key: []byte(logicalAddress("b")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(arrival)}}}); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -205,7 +230,8 @@ func TestClosurePublicationRetryResumesUnresolvedBoundary(t *testing.T) {
 	records := map[Tip]*pb.Effect{
 		base: cutEffect(base), incoming: cutEffect(incoming, missing), missing: cutEffect(missing, base),
 	}
-	putCutEffects(t, e, map[Tip]*pb.Effect{base: records[base], incoming: records[incoming]})
+	putCutEffects(t, e, map[Tip]*pb.Effect{base: records[base]})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{incoming: records[incoming]})
 	e.installTips("k", []Tip{base})
 
 	loads := 0
@@ -219,13 +245,13 @@ func TestClosurePublicationRetryResumesUnresolvedBoundary(t *testing.T) {
 		return nil, errors.New("peer unavailable")
 	}}
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	vertices, edges := countClosureWork(op)
 	attempts := 0
 
-	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+	op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		attempts++
 		if attempts == 1 {
 			putCutEffects(t, e, map[Tip]*pb.Effect{missing: records[missing]})
@@ -235,7 +261,7 @@ func TestClosurePublicationRetryResumesUnresolvedBoundary(t *testing.T) {
 			}
 		}
 
-		return e.index.InsertInternal(key, old, next)
+		return op.commit(key, leaf, old, next)
 	}
 	if _, complete, err := op.publish(logicalAddress("k"), []Tip{incoming}, false); !complete || err != nil {
 		t.Fatalf("available boundary was not resumed: complete=%t err=%v", complete, err)
@@ -273,10 +299,10 @@ func TestClosurePublicationCASRetriesReuseDiscovery(t *testing.T) {
 	records := map[Tip]*pb.Effect{
 		base: cutEffect(base), middle: cutEffect(middle, base), incoming: cutEffect(incoming, middle),
 	}
-	putCutEffects(t, e, records)
+	receiveCutEffects(t, e, records)
 	e.installTips("k", []Tip{base})
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	vertices, edges := countClosureWork(op)
@@ -285,7 +311,7 @@ func TestClosurePublicationCASRetriesReuseDiscovery(t *testing.T) {
 
 	attempts := 0
 
-	op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+	op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 		attempts++
 		if attempts <= failures {
 			// Replace the pointer without changing causal history. Force the
@@ -295,7 +321,7 @@ func TestClosurePublicationCASRetriesReuseDiscovery(t *testing.T) {
 			}
 		}
 
-		return e.index.InsertInternal(key, old, next)
+		return op.commit(key, leaf, old, next)
 	}
 	if _, complete, err := op.publish(logicalAddress("k"), []Tip{incoming}, false); err != nil || !complete {
 		t.Fatalf("publication: complete=%t err=%v", complete, err)
@@ -331,16 +357,16 @@ func TestClosurePublicationConcurrentTipExtendsCuts(t *testing.T) {
 				base: cutEffect(base), left: cutEffect(left, base), incoming: cutEffect(incoming, left),
 				right: cutEffect(right, rightDep), concurrent: cutEffect(concurrent, right),
 			}
-			putCutEffects(t, e, records)
+			receiveCutEffects(t, e, records)
 			e.installTips("k", []Tip{base})
 
-			op := newClosureOperation(e, make(map[Tip]error))
+			op := newClosureOperation(e)
 			defer op.release()
 
 			vertices, edges := countClosureWork(op)
 			attempts := 0
 
-			op.cas = func(key string, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+			op.cas = func(key string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
 				attempts++
 				if attempts == 1 {
 					// This local publication consumes the former indexed tip.
@@ -348,7 +374,7 @@ func TestClosurePublicationConcurrentTipExtendsCuts(t *testing.T) {
 					e.updateIndex(key, old, concurrent)
 				}
 
-				return e.index.InsertInternal(key, old, next)
+				return op.commit(key, leaf, old, next)
 			}
 			if _, complete, err := op.publish(logicalAddress("k"), []Tip{incoming}, false); err != nil || !complete {
 				t.Fatalf("publication: complete=%t err=%v", complete, err)
@@ -395,7 +421,7 @@ func (e *Engine) installTips(key string, tips []Tip) {
 		offsets = append(offsets, tips...)
 
 		newTips := keytrie.NewTipSet(offsets...)
-		if _, ok := e.index.InsertInternal(key, current, newTips); ok {
+		if _, ok := e.index.Insert(key, current, newTips); ok {
 			if current.Len() != newTips.Len() || !current.ContainsAll(newTips.Tips()) {
 				e.notifyKeyChanged(key)
 			}

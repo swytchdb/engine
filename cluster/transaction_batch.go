@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package cluster
 
 import (
@@ -16,35 +39,15 @@ import (
 
 // A transaction uses one notification stream and one existing ACK/NACK. Each
 // frame keeps the ordinary size limit; no whole-transaction buffer is required.
-// Enabled only after the cluster's minimum version supports batch delivery.
 const wireTransaction byte = 2
 
-type transactionTransport interface {
-	SendTransaction(NodeId, []byte, []*pb.OffsetNotify) error
-}
-
-type transactionHandler interface {
-	HandleTransaction(*pb.OffsetNotify, effects.TransactionReceiver) ([]*pb.NackNotify, error)
-}
-
-type transactionPacketHandler interface {
-	HandleTransactionNotify(NodeId, uint64, *pb.OffsetNotify, effects.TransactionReceiver)
-}
-
-func (pm *PeerManager) ReplicateTransaction(_ *pb.OffsetNotify, body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+func (pm *PeerManager) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
 	if pm.replicator == nil {
 		return nil, ErrNoPeers
 	}
 
-	return pm.replicator.replicateBodyWith(body, target, func(packet []byte, written func(int, error)) {
-		transport, ok := pm.replicator.transport.(transactionTransport)
-		if !ok {
-			written(0, fmt.Errorf("transaction transport unavailable"))
-
-			return
-		}
-
-		written(0, transport.SendTransaction(target, packet, records))
+	return pm.replicator.replicatePacketWith(AssembleNotifyPacket(0, body), target, func(packet []byte, written func(int, error)) {
+		written(0, pm.replicator.transport.SendTransaction(target, packet, records))
 	})
 }
 
@@ -53,8 +56,8 @@ func (pm *PeerManager) HandleTransactionNotify(peer NodeId, request uint64, noti
 		return
 	}
 
-	handler, ok := pm.replicator.handler.(transactionHandler)
-	if !ok {
+	handler := pm.replicator.handler
+	if handler == nil {
 		return
 	}
 
@@ -69,6 +72,11 @@ func (pm *PeerManager) HandleTransactionNotify(peer NodeId, request uint64, noti
 }
 
 func (h *EngineEffectHandler) HandleTransaction(notify *pb.OffsetNotify, receive effects.TransactionReceiver) ([]*pb.NackNotify, error) {
+	if !h.accept() {
+		return nil, errQuiesced
+	}
+	defer h.ingress.RUnlock()
+
 	if h.engine == nil {
 		return nil, fmt.Errorf("transaction receiver unavailable")
 	}
@@ -182,13 +190,29 @@ func readReplicationFrame(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 
+	var buffers replicationBuffers
+
+	return buffers.readPayload(r, header)
+}
+
+// A frame has one wire payload and, for zstd, separate decoded bytes.
+// The returned packet is valid until these buffers are reused.
+type replicationBuffers struct {
+	wire, decoded []byte
+}
+
+func (b *replicationBuffers) readPayload(r io.Reader, header [5]byte) ([]byte, error) {
 	size := binary.LittleEndian.Uint32(header[:4])
 	if size > maxFrameSize {
 		return nil, fmt.Errorf("replication frame exceeds limit: %d", size)
 	}
 
-	data := make([]byte, size)
-	if _, err := io.ReadFull(r, data); err != nil {
+	if cap(b.wire) < int(size) {
+		b.wire = make([]byte, size)
+	}
+
+	b.wire = b.wire[:size]
+	if _, err := io.ReadFull(r, b.wire); err != nil {
 		return nil, err
 	}
 
@@ -196,20 +220,21 @@ func readReplicationFrame(r io.Reader) ([]byte, error) {
 	case wireZstd:
 		var err error
 
-		data, err = effects.Decompress(data)
+		b.decoded, err = effects.DecompressInto(b.decoded, b.wire)
 		if err != nil {
 			return nil, err
 		}
+
+		if len(b.decoded) > maxFrameSize {
+			return nil, fmt.Errorf("decoded replication frame exceeds limit: %d", len(b.decoded))
+		}
+
+		return b.decoded, nil
 	case wireRaw:
+		return b.wire, nil
 	default:
 		return nil, fmt.Errorf("invalid replication frame compression")
 	}
-
-	if len(data) > maxFrameSize {
-		return nil, fmt.Errorf("decoded replication frame exceeds limit: %d", len(data))
-	}
-
-	return data, nil
 }
 
 func receiveTransactionRecords(r io.Reader, accept func(*pb.FetchResponse) error) error {
@@ -258,8 +283,7 @@ func (t *QUICNotifyTransport) handleTransactionStream(peer NodeId, stream *quic.
 		return
 	}
 
-	handler, ok := t.handler.(transactionPacketHandler)
-	if !ok {
+	if t.handler == nil {
 		return
 	}
 
@@ -269,7 +293,7 @@ func (t *QUICNotifyTransport) handleTransactionStream(peer NodeId, stream *quic.
 	}
 	defer t.activeNotifies.Delete(key)
 
-	handler.HandleTransactionNotify(peer, request, notify, func(accept func(*pb.FetchResponse) error) error {
+	t.handler.HandleTransactionNotify(peer, request, notify, func(accept func(*pb.FetchResponse) error) error {
 		return receiveTransactionRecords(stream, accept)
 	})
 }

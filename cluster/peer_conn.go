@@ -42,19 +42,17 @@ const (
 	backoffBase = 100 * time.Millisecond
 	backoffCap  = 10 * time.Second
 
-	// Bidirectional request types; notifications use QUIC uni-streams.
-	streamTypeFetch   byte = 0x02
-	streamTypeForward byte = 0x04
+	// Bidirectional fetch request; notifications use QUIC uni-streams.
+	streamTypeFetch byte = 0x02
 )
 
 // PeerConn manages a single QUIC connection to a peer node.
-// Used for fetch, forward, and notification transport.
+// Used for fetch and notification transport.
 type PeerConn struct {
-	nodeID      NodeId
-	addr        string
-	region      string // peer's region
-	localRegion string // this node's region
-	tlsConfig   *tls.Config
+	nodeID    NodeId
+	addr      string
+	regions   *Replicator
+	tlsConfig *tls.Config
 
 	quicConn atomic.Pointer[quic.Conn]
 
@@ -80,15 +78,14 @@ type PeerConn struct {
 func newPeerConn(
 	nodeID NodeId,
 	addr string,
-	peerRegion, localRegion string,
+	regions *Replicator,
 	tlsConfig *tls.Config,
 	onConnected func(*quic.Conn),
 ) *PeerConn {
 	return &PeerConn{
 		nodeID:       nodeID,
 		addr:         addr,
-		region:       peerRegion,
-		localRegion:  localRegion,
+		regions:      regions,
 		tlsConfig:    tlsConfig,
 		onConnected:  onConnected,
 		firstAttempt: make(chan struct{}),
@@ -100,9 +97,16 @@ func (pc *PeerConn) GetQuicConn() *quic.Conn {
 	return pc.quicConn.Load()
 }
 
-// IsSameRegion returns true if the peer is in the same region as the local node.
+// IsSameRegion uses the current replication topology. A peer can announce a
+// new region over the same connection.
 func (pc *PeerConn) IsSameRegion() bool {
-	return pc.region != "" && pc.region == pc.localRegion
+	if pc.regions == nil {
+		return false
+	}
+
+	region, known := pc.regions.regionsSnapshot()[pc.nodeID]
+
+	return known && region == pc.regions.localRegion
 }
 
 // Start dials the peer and begins the connection loop in a goroutine.
@@ -124,45 +128,15 @@ func (pc *PeerConn) Stop() {
 	}
 }
 
-// Fetch opens a short-lived QUIC stream to request effect data from this peer.
-func (pc *PeerConn) Fetch(ctx context.Context, offset *pb.EffectRef) ([]byte, error) {
-	return fetchOverConn(ctx, pc.GetQuicConn(), offset)
-}
-
-// fetchOverConn runs the fetch request/response protocol on an already-open
-// QUIC connection. Shared by PeerConn.Fetch (a connection we dialed) and the
-// PeerManager's inbound-connection fallback, so a peer we only have an inbound
-// connection to is still a valid fetch source — symmetric with the send path,
-// which already falls back to inboundConns in the notify transport.
-func fetchOverConn(ctx context.Context, conn *quic.Conn, offset *pb.EffectRef) ([]byte, error) {
-	resp := &pb.FetchResponse{}
-	if err := requestOverConn(ctx, conn, streamTypeFetch, &pb.FetchRequest{Ref: offset}, resp); err != nil {
-		return nil, err
-	}
-
-	return resp.GetEffectData(), nil
-}
-
-// ForwardTransaction opens a QUIC stream to forward a transaction to this peer
-// (the serialization leader). Returns the leader's response.
-func (pc *PeerConn) ForwardTransaction(ctx context.Context, tx *pb.ForwardedTransaction) (*pb.ForwardedResponse, error) {
-	resp := &pb.ForwardedResponse{}
-	if err := requestOverConn(ctx, pc.GetQuicConn(), streamTypeForward, tx, resp); err != nil {
-		return nil, err
-	}
-
-	return resp, nil
-}
-
-// requestOverConn owns the shared fetch/forward stream lifecycle and framing.
-func requestOverConn(ctx context.Context, conn *quic.Conn, streamType byte, request, response proto.Message) error {
+// fetchOverConn uses either a dialed or an accepted connection.
+func fetchOverConn(ctx context.Context, conn *quic.Conn, req *pb.FetchRequest) ([]byte, error) {
 	if conn == nil {
-		return ErrPeerUnavailable
+		return nil, ErrPeerUnavailable
 	}
 
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		return fmt.Errorf("open stream: %w", err)
+		return nil, fmt.Errorf("open stream: %w", err)
 	}
 	defer stream.CancelRead(0)
 
@@ -175,24 +149,25 @@ func requestOverConn(ctx context.Context, conn *quic.Conn, streamType byte, requ
 	defer stop()
 
 	// Write stream type prefix
-	if _, err := stream.Write([]byte{streamType}); err != nil {
-		return fmt.Errorf("write stream type: %w", err)
+	if _, err := stream.Write([]byte{streamTypeFetch}); err != nil {
+		return nil, fmt.Errorf("write stream type: %w", err)
 	}
 
-	if err := writeMessage(stream, request); err != nil {
-		return fmt.Errorf("write request: %w", err)
+	if err := writeMessage(stream, req); err != nil {
+		return nil, fmt.Errorf("write request: %w", err)
 	}
 
 	// Close write side to signal we're done sending
 	if err := stream.Close(); err != nil {
-		return fmt.Errorf("close write side: %w", err)
+		return nil, fmt.Errorf("close write side: %w", err)
 	}
 
-	if err := readMessage(stream, response); err != nil {
-		return fmt.Errorf("read response: %w", err)
+	resp := &pb.FetchResponse{}
+	if err := readMessage(stream, resp); err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
 	}
 
-	return nil
+	return resp.GetEffectData(), nil
 }
 
 // IsStreamReady returns true if the QUIC connection is established.
@@ -243,13 +218,14 @@ func (pc *PeerConn) connectLoop(ctx context.Context) {
 		RecordPeerConnected(pc.nodeID)
 		RecordPeerReconnect(pc.nodeID)
 
-		pc.streamReady.Store(true)
-
 		conn := pc.GetQuicConn()
 		if pc.onConnected != nil {
 			pc.onConnected(conn)
 		}
 
+		// A waiter may read an existing subscription as soon as we signal
+		// readiness. Publish the recovery version first.
+		pc.streamReady.Store(true)
 		attempted()
 
 		// Wait for connection to close
@@ -280,7 +256,7 @@ func (pc *PeerConn) dial(ctx context.Context) error {
 	// fall back to Noise-layer identity verification otherwise.
 	tlsCfg = tlsCfg.Clone()
 
-	tlsCfg.NextProtos = []string{"swytch-cluster"}
+	tlsCfg.NextProtos = []string{clusterALPN}
 	if tlsCfg.RootCAs == nil {
 		tlsCfg.InsecureSkipVerify = true
 	}
@@ -319,9 +295,13 @@ func writeMessage(w io.Writer, msg proto.Message) error {
 	return err
 }
 
-// maxFrameSize is the upper bound on a single framed protobuf message (16 MiB).
+// maxFrameSize bounds normal replication and control frames.
 // Prevents a malicious/buggy peer from triggering unbounded allocations.
 const maxFrameSize = 16 << 20
+
+// A peer may already hold a larger individual effect. Permit recovery on
+// solicited fetch responses only, keeping all other message limits intact.
+const maxFetchResponseSize = 48 << 20
 
 // readMessage reads a [4-byte LE length][data] framed protobuf message.
 func readMessage(r io.Reader, msg proto.Message) error {
@@ -331,8 +311,14 @@ func readMessage(r io.Reader, msg proto.Message) error {
 	}
 
 	length := binary.LittleEndian.Uint32(lenBuf[:])
-	if length > maxFrameSize {
-		return fmt.Errorf("frame size %d exceeds maximum %d", length, maxFrameSize)
+
+	limit := uint32(maxFrameSize)
+	if _, fetch := msg.(*pb.FetchResponse); fetch {
+		limit = maxFetchResponseSize
+	}
+
+	if length > limit {
+		return fmt.Errorf("frame size %d exceeds maximum %d", length, limit)
 	}
 
 	data := make([]byte, length)

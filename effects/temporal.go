@@ -34,11 +34,12 @@ import (
 
 // The elapsed-clock contract permits up to 0.1% rate error. Clock origins
 // need not agree. NewHLC projects monotonic elapsed time into wire timestamps;
-// node incarnation IDs delimit restarts. This bound is not an RTT estimate.
+// durable offset ranges delimit restarts within a stable node ID. This bound is not an RTT estimate.
 const elapsedClockRatePPM = 1000
 
 type temporalEvidence struct {
-	current atomic.Pointer[stn.Clocks]
+	current    atomic.Pointer[stn.Clocks]
+	firstEpoch uint64
 }
 
 type temporalObservation struct {
@@ -78,8 +79,18 @@ func (t *temporalEvidence) merge(base *stn.Clocks, observations []temporalObserv
 	}
 }
 
-func effectSample(eff *pb.Effect) stn.Sample {
-	return stn.Sample{Domain: eff.GetNodeId(), Tick: eff.GetHlc().AsTime().UnixNano()}
+// Existing effects encode their clock domain in the high bits of the
+// zero-based sequence. Crossing a domain is valid within a running engine.
+func sampleEpoch(seq uint64) uint64 { return (max(seq, 1) - 1) >> 46 }
+
+func (e *Engine) clockEpoch() uint64 {
+	// Before the first mint, nextOff can still name the previous lifetime.
+	return max(e.temporal.firstEpoch, sampleEpoch(e.nextOff.Load()))
+}
+
+func effectSample(t Tip, eff *pb.Effect) stn.Sample {
+	// Offsets start at one. Pending transaction tips can still have offset zero.
+	return stn.Sample{Domain: eff.GetNodeId(), Epoch: sampleEpoch(t[1]), Tick: eff.GetHlc().AsTime().UnixNano()}
 }
 
 func (e *Engine) clockEvidence() *stn.Clocks {
@@ -99,29 +110,26 @@ func (e *Engine) clockEvidence() *stn.Clocks {
 	return e.temporal.current.Load()
 }
 
-// observeTemporal accumulates inequalities from resident DAG dependencies.
+// observeInGraph accumulates inequalities from resident DAG dependencies.
 // It never fetches history, gates a read, or chooses a transaction winner.
 // Only ingestion samples a receipt. A prepared DAG retries dependency evidence
 // until all parents have been observed; completed resident vertices are skipped.
-// Immutable versions let BeginTx retain evidence in O(1).
-func (e *Engine) observeTemporal(tip Tip, eff *pb.Effect, receipt bool) {
-	if eff.GetHlc() == nil || e.effectCache == nil {
+// A publisher already holds the projection for the effect's own address.
+// Each key in a bind has a separate projection.
+func (e *Engine) observeInGraph(tip Tip, v *vertex, receipt bool, nodes vertices, projection *keyDAG) {
+	eff := v.Effect()
+	if eff.GetHlc() == nil {
 		return
 	}
 
-	var observed uint32
-
-	v, _ := e.effectCache.m.Load(tip)
-	if v != nil {
-		observed = v.temporal.Load()
-	}
+	observed := v.Temporal()
 
 	receipt = receipt && eff.GetNodeId() != uint64(e.nodeID) && observed&temporalReceiptObserved == 0
 	if observed&temporalDepsObserved != 0 && !receipt {
 		return
 	}
 
-	child := effectSample(eff)
+	child := effectSample(tip, eff)
 
 	// Most effects have only a few dependencies. Keep that common case on
 	// the stack, while allowing transaction envelopes with larger frontiers.
@@ -133,18 +141,33 @@ func (e *Engine) observeTemporal(tip Tip, eff *pb.Effect, receipt bool) {
 	if observed&temporalDepsObserved == 0 {
 		completed |= temporalDepsObserved
 
-		for ref := range allDeps(eff) {
-			parent, ok := e.effectCache.Get(r(ref))
-			if !ok {
+		observeParent := func(key string, ref *pb.EffectRef, dag *keyDAG) {
+			parent := nodes[r(ref)].Effect()
+			if parent == nil {
+				if dag == nil {
+					dag = e.dagFor(key)
+				}
+
+				parent = e.lookupVertex(dag, r(ref)).Effect()
+			}
+
+			if parent == nil {
 				completed &^= temporalDepsObserved
 
-				continue
+				return
 			}
 			// Immutable effects with no timestamp cannot supply numerical
 			// evidence; unlike an absent parent, retrying cannot fix them.
 			if parent.GetHlc() != nil {
-				observations = append(observations, temporalObservation{effectSample(parent), child})
+				observations = append(observations, temporalObservation{effectSample(r(ref), parent), child})
 			}
+		}
+		for _, ref := range eff.GetDeps() {
+			observeParent(string(eff.GetIKey()), ref, projection)
+		}
+
+		for _, kb := range eff.GetTxnBind().GetKeys() {
+			observeParent(bindKeyString(kb), kb.GetNewTip(), nil)
 		}
 	}
 
@@ -152,7 +175,7 @@ func (e *Engine) observeTemporal(tip Tip, eff *pb.Effect, receipt bool) {
 		// Actual local receipt is a causal observation, not a claim of
 		// symmetric delay. DAG timestamp differences remain the primary
 		// information source; this also bounds old, sparsely written keys.
-		received := stn.Sample{Domain: uint64(e.nodeID), Tick: e.clock.Now().UnixNano()}
+		received := stn.Sample{Domain: uint64(e.nodeID), Epoch: e.clockEpoch(), Tick: e.clock.Now().UnixNano()}
 		observations = append(observations, temporalObservation{child, received})
 		completed |= temporalReceiptObserved
 	}
@@ -161,20 +184,10 @@ func (e *Engine) observeTemporal(tip Tip, eff *pb.Effect, receipt bool) {
 		e.temporal.merge(e.clockEvidence(), observations)
 	}
 
-	if v != nil && completed != 0 {
+	if completed != 0 {
 		// Publish completion after merging. Concurrent observers may repeat
 		// work, but never skip evidence that is still waiting to publish.
-		v.temporal.Or(completed)
-	}
-}
-
-func (e *Engine) observeTemporalDag(d *dag) {
-	if d == nil {
-		return
-	}
-
-	for _, tip := range d.topoOrder {
-		e.observeTemporal(tip, d.nodes[tip], false)
+		v.MarkTemporal(completed)
 	}
 }
 

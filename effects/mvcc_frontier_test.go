@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -13,8 +36,65 @@ import (
 	"github.com/swytchdb/engine/stn"
 )
 
+func TestMVCCViewOption(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts ContextOptions
+		want string
+	}{
+		{"enabled", ContextWith(MysqlRepeatableRead...), "old"},
+		{"disabled", ContextWith(MvccViewOff), "new"},
+		{"disabled-with-observations", ContextWith(MvccViewOff, EmitReadObservations), "new"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewEngine(EngineConfig{})
+
+			t.Cleanup(func() {
+				if err := e.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			historicalTestWrite(t, e, map[string]string{"a": "old", "b": "old"}, false)
+			tx := e.NewContext()
+			tx.SetTxnOpts(tc.opts)
+
+			tx.BeginTx()
+			defer tx.Abort()
+
+			for _, key := range []string{"a", "b"} {
+				if key == "b" {
+					tx.RefreshMvccView()
+				}
+
+				historicalTestWrite(t, e, map[string]string{key: "new"}, false)
+
+				got, _, err := tx.GetSnapshot(key)
+				if err != nil || string(got.GetScalar().GetRaw()) != tc.want {
+					t.Fatalf("read %s = %v, %v, want %q", key, got, err, tc.want)
+				}
+
+				if !tc.opts.HasMvccView() && (tx.txSnapshot != nil || tx.history.progress != nil) {
+					t.Fatal("disabled MVCC retained a historical view")
+				}
+
+				if slices.Contains(tx.PendingKeys(), key) != tc.opts.HasReadObservations() {
+					t.Fatalf("unexpected read observations: %v", tx.PendingKeys())
+				}
+			}
+
+			if err := tx.Emit(scalarSet("result", "written")); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := tx.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestMVCCBlindWriteDefersReadViewAndConflictCheck(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: SafeMode, BuildVersion: "dev"})
+	e := NewEngine(EngineConfig{})
 
 	t.Cleanup(func() { _ = e.Close() })
 	historicalTestWrite(t, e, map[string]string{"k": "base"}, true)
@@ -57,7 +137,7 @@ func TestMVCCBlindWriteDefersReadViewAndConflictCheck(t *testing.T) {
 func TestMVCCCompletedBindSelectsOnlyAccessedFrontiers(t *testing.T) {
 	for _, width := range []int{2, 128} {
 		t.Run(fmt.Sprint(width), func(t *testing.T) {
-			e := NewEngine(EngineConfig{DefaultMode: SafeMode, BuildVersion: "dev"})
+			e := NewEngine(EngineConfig{})
 
 			t.Cleanup(func() { _ = e.Close() })
 
@@ -104,9 +184,8 @@ func TestMVCCReconstructsCompactedHistoricalFrontiers(t *testing.T) {
 			t.Cleanup(func() { _ = e.Close() })
 
 			s := &transactionSnapshot{engine: e, at: stn.Sample{Domain: 1, Tick: 500}, expiryAt: time.Now(), clocks: e.clockEvidence()}
-			for _, key := range []string{"a", "b"} {
-				preSubscribe(e, key)
 
+			for _, key := range []string{"a", "b"} {
 				makeSnapshot := func(stamp int64, value string, deps ...Tip) Tip {
 					return log.putEffect(&pb.Effect{
 						Key: []byte(key), NodeId: 1, Hlc: sTs(stamp), Deps: toPbRefs(deps),
@@ -132,7 +211,7 @@ func TestMVCCReconstructsCompactedHistoricalFrontiers(t *testing.T) {
 					t.Fatalf("historical tips for %s: %v, %v", key, tips, err)
 				}
 
-				got, _, err := e.reconstructWithView(internal, tips.Tips(), "reader", true, s.views[internal])
+				got, _, err := e.reconstructWithView(internal, tips.Tips(), "reader", s.views[internal])
 				if err != nil || string(got.GetScalar().GetRaw()) != "old-"+key {
 					t.Fatalf("reconstructed %s: %v, %v", key, got, err)
 				}
@@ -155,6 +234,7 @@ func TestMVCCHistoricalFrontierIgnoresCrossKeyObservations(t *testing.T) {
 	}
 	old := put("a", "old-a", 100)
 	other := put("b", "not-a", 200)
+	supplyRecords(t, e, Effects{other: e.vertex(logicalAddress("b"), other).Effect()})
 	current := put("a", "new-a", 600, old, other)
 	s := &transactionSnapshot{engine: e, at: stn.Sample{Domain: 1, Tick: 500}, clocks: e.clockEvidence(), decided: make(map[Tip]bool)}
 
@@ -165,7 +245,7 @@ func TestMVCCHistoricalFrontierIgnoresCrossKeyObservations(t *testing.T) {
 		t.Fatalf("historical tips contain another key: %v, %v", tips, err)
 	}
 
-	got, _, err := e.reconstructWithView(logicalAddress("a"), tips, "reader", false, nil)
+	got, _, err := e.reconstructWithView(logicalAddress("a"), tips, "reader", nil)
 	if err != nil || string(got.GetScalar().GetRaw()) != "old-a" {
 		t.Fatalf("reconstructed: %v, %v", got, err)
 	}
@@ -188,7 +268,7 @@ func TestMVCCReconstructionStillRequiresValueHistory(t *testing.T) {
 		t.Fatalf("frontier selection demanded value history: %v, %v", tips, err)
 	}
 
-	if _, _, err := e.reconstructWithView(logicalAddress("a"), tips, "reader", false, nil); err == nil {
+	if _, _, err := e.reconstructWithView(logicalAddress("a"), tips, "reader", nil); err == nil {
 		t.Fatalf("reconstruction hid required missing history: %v", err)
 	}
 }
@@ -196,7 +276,7 @@ func TestMVCCReconstructionStillRequiresValueHistory(t *testing.T) {
 func TestMVCCHistoricalBindRetreatsToConsumedTips(t *testing.T) {
 	for _, first := range []string{"a", "b"} {
 		t.Run(first, func(t *testing.T) {
-			e := NewEngine(EngineConfig{DefaultMode: SafeMode, BuildVersion: "dev"})
+			e := NewEngine(EngineConfig{})
 
 			t.Cleanup(func() { _ = e.Close() })
 
@@ -246,7 +326,7 @@ func TestMVCCTemporalChoiceSurvivesEvidenceTightening(t *testing.T) {
 			if included {
 				var err error
 
-				s.clocks, err = s.clocks.Before(stn.Sample{Domain: 1, Tick: 600}, effectSample(eff))
+				s.clocks, err = s.clocks.Before(stn.Sample{Domain: 1, Tick: 600}, effectSample(tip, eff))
 				if err != nil {
 					t.Fatal(err)
 				}

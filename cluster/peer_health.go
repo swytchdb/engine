@@ -39,19 +39,38 @@ type PeerHealth struct {
 	// symmetric indicates bidirectional path verification.
 	symmetric atomic.Bool
 
+	// Latest opportunity to acquire missed writes. A connection can close
+	// and be replaced while the participant remains alive.
+	returned atomic.Uint64
+	paths    atomic.Pointer[peerPaths]
+
 	// clock holds the per-peer measurement windows (offsets, inter-arrival)
 	// and derives RTT_min / skew / inter-arrival statistics from them.
 	clock *peerClockStats
-
-	// Wire version learned from inbound ticks. Unknown peers are probed with
-	// the current version; v1 peers select the legacy layout on first contact.
-	// Membership owns this state so a new incarnation negotiates independently.
-	tickVersion atomic.Uint32
 
 	// Each direction has the two counters carried by a heartbeat. Membership
 	// owns their lifetime; a new node identity starts without prior evidence.
 	sent, processed         atomic.Uint64
 	peerSent, peerProcessed atomic.Uint64
+}
+
+// QUIC can carry replication in either direction. Keep only the close
+// signals so a new connection can detect a gap before any close handler runs.
+type peerPaths struct {
+	dialed, inbound <-chan struct{}
+}
+
+func pathOpen(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return false
+	default:
+		return done != nil
+	}
+}
+
+func (p *peerPaths) available() bool {
+	return pathOpen(p.dialed) || pathOpen(p.inbound)
 }
 
 func advanceEffectCounter(counter *atomic.Uint64, value uint64) {
@@ -70,9 +89,30 @@ func (ph *PeerHealth) IsReplicationTarget() bool {
 
 // PeerHealthTable maps peer node IDs to their health state.
 type PeerHealthTable struct {
-	peers           *xsync.Map[NodeId, *PeerHealth]
-	cfg             ClockConfig
-	OnPeerRecovered func(peerID NodeId) // called when a peer transitions from dead to alive
+	peers   *xsync.Map[NodeId, *PeerHealth]
+	cfg     ClockConfig
+	returns atomic.Uint64
+}
+
+// RecoveryVersion advances on first contact and after a gap in replication.
+func (t *PeerHealthTable) RecoveryVersion() uint64 { return t.returns.Load() }
+
+// RecoveredSince lists the independently interrupted paths now available.
+// Acquisition records only the version it sampled before asking for peers.
+func (t *PeerHealthTable) RecoveredSince(version uint64) []NodeId {
+	var peers []NodeId
+
+	t.peers.Range(func(id NodeId, ph *PeerHealth) bool {
+		if ph.returned.Load() > version {
+			if paths := ph.paths.Load(); paths == nil || paths.available() {
+				peers = append(peers, id)
+			}
+		}
+
+		return true
+	})
+
+	return peers
 }
 
 // NewPeerHealthTable creates an empty health table. Zero-valued cfg fields
@@ -240,6 +280,15 @@ func (t *PeerHealthTable) PruneUnknownPeers(known map[NodeId]struct{}) {
 	})
 }
 
+// DeclaredDead distinguishes heartbeat expiry from a peer awaiting its
+// first tick. ProcessInboundTick sets symmetric only after marking the
+// peer alive. Only CheckLiveness clears alive for that incarnation.
+func (t *PeerHealthTable) DeclaredDead(id NodeId) bool {
+	ph := t.Get(id)
+
+	return ph != nil && ph.symmetric.Load() && !ph.alive.Load()
+}
+
 // CheckLiveness marks peers as dead when the monotonic elapsed time since
 // their last tick exceeds their timeout. Once a peer's inter-arrival window
 // is primed, the timeout adapts to its observed tick rate
@@ -269,11 +318,26 @@ func (t *PeerHealthTable) CheckLiveness() {
 
 		RecordPeerLivenessTimeout(nodeID, int64(timeout))
 
-		if elapsed > timeout {
-			ph.alive.Store(false)
+		if elapsed > timeout && ph.expire(now, elapsed) {
 			RecordPeerAlive(nodeID, false)
 		}
 
 		return true
 	})
+}
+
+// A heartbeat can arrive while CheckLiveness computes the timeout. Expire
+// only the sampled arrival, under the same lock used to record a new one.
+func (ph *PeerHealth) expire(now time.Time, elapsed time.Duration) bool {
+	ph.clock.mu.Lock()
+	defer ph.clock.mu.Unlock()
+
+	if now.Sub(ph.clock.lastArrival) != elapsed || !ph.alive.Load() {
+		return false
+	}
+
+	ph.returned.Store(0)
+	ph.alive.Store(false)
+
+	return true
 }

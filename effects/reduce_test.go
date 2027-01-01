@@ -611,49 +611,6 @@ func TestReduceBranch_SkipsNonDataEffects(t *testing.T) {
 	}
 }
 
-// --- Subscription reduction tests ---
-
-// --- Serialization reduction tests ---
-
-func TestReduceBranch_SerializationRequest(t *testing.T) {
-	effects := []*pb.Effect{
-		makeDataEffect(1, scalarInsertRaw([]byte("val"))),
-		{Key: []byte("k"), Hlc: rTs(2), NodeId: 1, Kind: &pb.Effect_Serialization{Serialization: &pb.SerializationEffect{LeaderNodeId: 5}}},
-	}
-
-	r := ReduceBranch(effects)
-	if r.SerializationLeader == nil || r.GetSerializationLeader() != 5 {
-		t.Fatalf("expected leader=5, got %v", r.SerializationLeader)
-	}
-}
-
-func TestReduceBranch_SerializationRelease(t *testing.T) {
-	effects := []*pb.Effect{
-		{Key: []byte("k"), Hlc: rTs(1), NodeId: 1, Kind: &pb.Effect_Serialization{Serialization: &pb.SerializationEffect{LeaderNodeId: 5}}},
-		{Key: []byte("k"), Hlc: rTs(2), NodeId: 1, Kind: &pb.Effect_Serialization{Serialization: &pb.SerializationEffect{LeaderNodeId: 5, Release: true}}},
-	}
-
-	r := ReduceBranch(effects)
-	if r.SerializationLeader != nil {
-		t.Fatalf("expected nil leader after release, got %v", r.GetSerializationLeader())
-	}
-}
-
-func TestReduceBranch_SerializationOnly(t *testing.T) {
-	effects := []*pb.Effect{
-		{Key: []byte("k"), Hlc: rTs(1), NodeId: 1, Kind: &pb.Effect_Serialization{Serialization: &pb.SerializationEffect{LeaderNodeId: 3}}},
-	}
-
-	r := ReduceBranch(effects)
-	if r == nil {
-		t.Fatal("expected non-nil for serialization-only branch")
-	}
-
-	if r.SerializationLeader == nil || r.GetSerializationLeader() != 3 {
-		t.Fatalf("expected leader=3, got %v", r.SerializationLeader)
-	}
-}
-
 func TestReduceBranch_MaxInt(t *testing.T) {
 	effects := []*pb.Effect{
 		makeDataEffect(1, scalarInsertInt(pb.MergeRule_MAX_INT, 3)),

@@ -54,10 +54,10 @@ func TestSTNRealHistoryNumericalInference(t *testing.T) {
 	epoch := time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC)
 	skews := map[uint64]time.Duration{}
 	newNode := func(skew time.Duration) *Engine {
-		e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+		e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 		skews[uint64(e.NodeID())] = skew
 		e.clock.SetClock(func() time.Time { return epoch.Add(time.Since(start)).Add(skew) })
-		e.SetOnLocalEffect(func(tip Tip, eff *pb.Effect) {
+		e.SetOnLocalMint(func(tip Tip, eff *pb.Effect) {
 			history = append(history, record{tip, proto.Clone(eff).(*pb.Effect)})
 		})
 		t.Cleanup(func() {
@@ -379,7 +379,7 @@ func TestSTNRealHistoryNumericalInference(t *testing.T) {
 }
 
 func TestSTNRejectsInjectedClockDiscontinuity(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 	defer func() {
 		if err := e.Close(); err != nil {
 			t.Error(err)
@@ -392,7 +392,7 @@ func TestSTNRejectsInjectedClockDiscontinuity(t *testing.T) {
 
 	var emitted []*pb.Effect
 
-	e.SetOnLocalEffect(func(_ Tip, eff *pb.Effect) {
+	e.SetOnLocalMint(func(_ Tip, eff *pb.Effect) {
 		if eff.GetData() != nil {
 			emitted = append(emitted, proto.Clone(eff).(*pb.Effect))
 		}

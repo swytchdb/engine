@@ -24,8 +24,9 @@
 package effects
 
 import (
+	"fmt"
 	"slices"
-	"sync"
+	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/memsize"
@@ -35,117 +36,355 @@ func subscriberSliceBytes(ids []pb.NodeID) int64 { return memsize.Alloc(int64(ca
 
 // setSubscribers updates the engine charge from the owned backing arrays.
 // The caller holds ls.subMu.
-func (e *Engine) setSubscribers(key string, ls *leafState, ids []pb.NodeID) {
+func (e *Engine) setSubscribers(ls *leafState, ids []pb.NodeID) {
 	if cap(ids) != cap(ls.subscribers) {
 		e.subscriberBytes.Add(subscriberSliceBytes(ids) - subscriberSliceBytes(ls.subscribers))
 	}
 
-	changed := len(ids) != len(ls.subscribers)
-
 	ls.subscribers = ids
-	if changed {
-		e.evaluateStoragePolicy(key, ls)
-	}
 }
 
-// collectPeerTips announces a subscription concurrently, then folds the replies
-// on the caller. Each worker owns one slot; Wait publishes those slots without
-// a result mutex or atomic counter. Both bootstrap rounds use this same path.
-func (e *Engine) collectPeerTips(key string, notify *pb.OffsetNotify, peers []pb.NodeID, tips []Tip) ([]Tip, int) {
-	replies := make([]struct {
-		nacks []*pb.NackNotify
-		err   error
-	}, len(peers))
+// Route the single history request using the best available ownership
+// evidence, then measured RTT. A slow or unreachable peer still enrolls.
+func (e *Engine) subscriptionProvider(key string, peers []pb.NodeID) int {
+	subscribers := e.PeerSubscribersInternal(key)
+	filters := e.peerFilters.Load()
+	wire := wireKey(key)
+	h := hashKey(wire)
 
-	var wg sync.WaitGroup
+	var bestRTT time.Duration
+
+	best, priority := -1, -1
+
 	for i, peer := range peers {
-		wg.Go(func() {
-			replies[i].nacks, replies[i].err = e.broadcaster.ReplicateTo(notify, notify.GetEffectData(), peer)
-		})
+		pf := filters.find(peer)
+		rank := 0
+
+		switch {
+		case slices.Contains(subscribers, peer):
+			rank = 3
+		case pf != nil && pf.maybeContains(h):
+			rank = 2
+		case pf == nil || !pf.hasBulk():
+			rank = 1
+		}
+
+		var rtt time.Duration
+
+		if e.rttProvider != nil {
+			if e.rttProvider.DeclaredDead(peer) {
+				rank = -1
+			}
+
+			rtt = e.rttProvider.GetRTT(peer)
+		}
+
+		if best < 0 || rank > priority || (rank == priority && rtt > 0 && (bestRTT == 0 || rtt < bestRTT)) {
+			best, priority, bestRTT = i, rank, rtt
+		}
 	}
 
-	wg.Wait()
+	return best
+}
 
-	acknowledged := 0
+type subscriptionReply struct {
+	peer     pb.NodeID
+	nack     *pb.NackNotify
+	err      error
+	provider bool
+	staged   vertices
+}
 
-	for i, reply := range replies {
-		if reply.err != nil {
+// RefreshSubscriptionFrom resends an existing local subscription tip to a
+// provider outside the configured topology. This lets a seed learn a joining
+// peer's address over its inbound connection using checked history.
+func (e *Engine) RefreshSubscriptionFrom(key string, peer pb.NodeID) error {
+	key = logicalAddress(key)
+	if len(Hooks.ApplyFilterSubscribers(e, key, []pb.NodeID{peer})) == 0 {
+		return ErrAuthorityDropped
+	}
+
+	frontier, err := e.frontier(key, false)
+	if err != nil {
+		return err
+	}
+
+	if frontier == nil {
+		return ErrAuthorityDropped
+	}
+
+	if e.broadcaster == nil {
+		return ErrBootstrapIncomplete
+	}
+
+	for _, tip := range frontier.Tips() {
+		if tip[0] != uint64(e.nodeID) {
 			continue
 		}
 
-		acknowledged++
-		// A NACK means this peer holds authoritative state for the key.
-		if len(reply.nacks) > 0 {
-			e.addPeerSubscriber(key, peers[i])
+		sub := Hooks.ApplyGetEffects(e, key, false, tip)[tip]
+		if sub.GetSubscription() == nil || sub.GetSubscription().GetUnsubscribe() {
+			continue
 		}
 
-		for _, nack := range reply.nacks {
-			e.storagePeerFrontier(key, peers[i], nack)
+		data, err := MarshalEffect(sub)
+		if err != nil {
+			return err
+		}
 
-			for _, ref := range nack.GetTips() {
-				tips = append(tips, r(ref))
+		notify := BuildOffsetNotify(e.nodeID, tip, sub, data, nil)
+
+		round := subscriptionRound{
+			discovery: &bootstrapCollector{causal: make(chan struct{})},
+			history:   subscriptionHistory{key: key},
+		}
+
+		e.collectSubscription(key, notify, []pb.NodeID{peer}, &round)
+
+		if len(round.missing) != 0 || len(round.retry) != 0 {
+			return ErrBootstrapIncomplete
+		}
+
+		if round.installed > 0 {
+			e.seedSubscribersFromDag(key)
+		}
+
+		return nil
+	}
+
+	return nil
+}
+
+func (e *Engine) enrollPeer(key string, notify *pb.OffsetNotify, peer pb.NodeID, provider bool) subscriptionReply {
+	reply := subscriptionReply{peer: peer, provider: provider}
+	if provider {
+		reply.staged = make(vertices)
+	}
+
+	reply.nack, reply.err = e.broadcaster.SubscribeAncestry(key, notify, peer, provider,
+		func(tip Tip) bool { return e.vertex(key, tip) != nil },
+		func(tip Tip, data []byte, root bool) error {
+			if !provider {
+				return fmt.Errorf("unsolicited ancestry from peer %d", peer)
+			}
+
+			return e.receiveAncestry(key, tip, data, root, reply.staged)
+		})
+	if reply.err == nil && reply.nack == nil {
+		reply.err = ErrBootstrapIncomplete
+	}
+
+	return reply
+}
+
+// A round has a single consumer. Each peer sends one terminal reply, and
+// only the chosen reply supplies the staged evidence for this walk.
+type subscriptionRound struct {
+	discovery *bootstrapCollector
+	missing   []pb.NodeID
+	history   subscriptionHistory
+	checked   map[Tip]bool
+	installed int
+	retry     []Tip
+}
+
+// Check each distinct tip once per round, including failures. A later
+// holder often advertises exactly the history already published here.
+func (s *subscriptionRound) install(e *Engine, key string, tips []Tip) bool {
+	if len(tips) > 0 && s.checked == nil {
+		s.checked = make(map[Tip]bool, len(tips))
+	}
+
+	complete := true
+
+	for _, tip := range tips {
+		success, seen := s.checked[tip]
+		if !seen {
+			success = e.installBootstrapTip(key, tip, &s.history)
+
+			s.checked[tip] = success
+			if success {
+				s.installed++
+			} else {
+				s.retry = append(s.retry, tip)
+			}
+		}
+
+		complete = complete && success
+	}
+
+	return complete
+}
+
+func (s *subscriptionRound) handoff(e *Engine, key string, tips []Tip) {
+	if !s.install(e, key, tips) || s.discovery.hasHistory() {
+		return
+	}
+
+	// Two first-time subscribers can exchange announcements before either
+	// has heard from an existing holder. Those replies establish membership
+	// but cannot by themselves supply an initial value or prove absence.
+	if !e.subscriptionOnlyTips(key, tips) && Hooks.ApplyMaySubscribe(e, key, SubscriptionDiscovered) == nil {
+		close(s.discovery.causal)
+	}
+}
+
+// A publisher never waits for a subscriber. One pending wakeup covers
+// every change because the receiver rechecks the published history.
+func (e *Engine) notifySubscriptionProgress(key string) {
+	if state, ok := e.subscription(key); ok {
+		if b := state.discovery.Load(); b != nil {
+			select {
+			case b.published <- struct{}{}:
+			default:
 			}
 		}
 	}
-
-	return tips, acknowledged
 }
 
-// addPeerSubscriber records that peer is subscribed to key. Idempotent.
-// Called from ensureSubscribed (peers that NACK back during bootstrap)
-// and HandleRemote (foreign SubscriptionEffect arrival). The subscriber set
-// lives on the key's leaf; if the key has no leaf (never read/written or
-// already evicted), there is nothing to subscribe to and the call is a no-op.
+// A concurrent delivery may already have published the advertised history.
+// Use exploration only to decide whether to try now. The usual checked
+// installation still has to verify coverage of this projection.
+func (e *Engine) subscriptionHistoryAvailable(key string, tips []Tip) bool {
+	for _, tip := range tips {
+		v := e.vertex(key, tip)
+		if v == nil || !v.Explored() {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (e *Engine) collectSubscription(key string, notify *pb.OffsetNotify, peers []pb.NodeID, round *subscriptionRound) {
+	provider := e.subscriptionProvider(key, peers)
+
+	replies := make(chan subscriptionReply, len(peers))
+	for i, peer := range peers {
+		go func() {
+			replies <- e.enrollPeer(key, notify, peer, i == provider)
+		}()
+	}
+
+	// Metadata can arrive before its history. Do not start a duplicate fetch
+	// while the designated provider is still streaming the same frontier.
+	var pending [][]Tip
+
+	waiting := provider >= 0
+
+	for left := len(peers); left > 0; {
+		var progress <-chan struct{}
+		if len(pending) > 0 && !round.discovery.hasHistory() {
+			progress = round.discovery.published
+		}
+
+		var reply subscriptionReply
+		select {
+		case <-progress:
+			pending = slices.DeleteFunc(pending, func(tips []Tip) bool {
+				if !e.subscriptionHistoryAvailable(key, tips) {
+					return false
+				}
+
+				round.handoff(e, key, tips)
+
+				return true
+			})
+
+			continue
+		case reply = <-replies:
+			left--
+		}
+
+		if reply.provider {
+			round.history.staged = reply.staged
+			waiting = false
+		}
+
+		if reply.err != nil {
+			round.missing = append(round.missing, reply.peer)
+		} else if nack := reply.nack; !nack.GetNotSubscribed() {
+			e.addPeerSubscriber(key, reply.peer)
+
+			var tips []Tip
+
+			for _, ref := range nack.GetTips() {
+				if r(ref) != r(notify.GetOrigin()) {
+					tips = append(tips, r(ref))
+				}
+			}
+
+			if waiting && !e.subscriptionHistoryAvailable(key, tips) {
+				pending = append(pending, tips)
+			} else {
+				round.handoff(e, key, tips)
+			}
+		}
+
+		if reply.provider {
+			for _, tips := range pending {
+				round.handoff(e, key, tips)
+			}
+
+			pending = nil
+		}
+	}
+}
+
+// apply is shared by the private bind-time membership calculation and the
+// in-memory update at publication. The caller owns the slice.
+func (op subOp) apply(ids []pb.NodeID) []pb.NodeID {
+	i := slices.Index(ids, op.peer)
+	if !op.unsubscribe && i < 0 {
+		return append(ids, op.peer)
+	}
+
+	if op.unsubscribe && i >= 0 {
+		return shrinkSlice(slices.Delete(ids, i, i+1))
+	}
+
+	return ids
+}
+
 func (e *Engine) addPeerSubscriber(key string, peer pb.NodeID) {
-	if peer == e.nodeID {
-		return
-	}
-
-	ls := e.index.LoadDataInternal(key)
-	if ls == nil {
-		ls, _ = e.index.LoadOrStoreDataInternal(key, &leafState{})
-	}
-
-	if ls == nil {
-		return
-	}
-
-	ls.subMu.Lock()
-	if ls.subdag.Load() == evictedSubdag {
-		ls.subMu.Unlock()
-
-		return
-	}
-
-	added := !slices.Contains(ls.subscribers, peer)
-	if added {
-		e.setSubscribers(key, ls, append(ls.subscribers, peer))
-	}
-	ls.subMu.Unlock()
+	e.applyPeerChange(key, subOp{peer: peer})
 }
 
-// removePeerSubscriber removes peer from the subscriber set for key.
-// Called from HandleRemote on a foreign unsubscribe SubscriptionEffect.
 func (e *Engine) removePeerSubscriber(key string, peer pb.NodeID) {
-	ls := e.index.LoadDataInternal(key)
-	if ls == nil {
+	e.applyPeerChange(key, subOp{peer: peer, unsubscribe: true})
+}
+
+// Membership storage is in the leaf. Reapply just the staged delta to
+// preserve unrelated subscriptions that arrived since the participant read.
+func (e *Engine) applyPeerChange(key string, op subOp) {
+	if op.peer == e.nodeID {
 		return
 	}
 
-	ls.subMu.Lock()
-	if i := slices.Index(ls.subscribers, peer); i >= 0 {
-		e.setSubscribers(key, ls, shrinkSlice(slices.Delete(ls.subscribers, i, i+1)))
+	ls := e.index.LoadDataInternal(key)
+	if ls == nil {
+		if op.unsubscribe {
+			return
+		}
+
+		ls, _ = e.index.LoadOrStoreDataInternal(key, &leafState{})
+		if ls == nil {
+			// A subscription alone cannot create a trie leaf.
+			return
+		}
 	}
-	ls.subMu.Unlock()
+
+	ls.subMu.Lock()
+	defer ls.subMu.Unlock()
+
+	if ls.subdag.Load() == evictedSubdag {
+		return
+	}
+
+	e.setSubscribers(ls, op.apply(ls.subscribers))
 }
 
-// snapshotSubscribers returns the key's current subscriber set in the proto
-// map form, for stamping into a compaction SnapshotEffect's reduced state so
-// the set survives chain compaction and is available to a bootstrapping peer.
-// Returns nil when there are no subscribers. Sourced from the authoritative
-// leafState set — no DAG walk. Prune departed peers as well as filtering the
-// snapshot: late notifications or old bootstrap snapshots must not accumulate
-// stale IDs in a long-lived leaf. Configured but unreachable peers remain.
+// Filter permanent departures from the snapshot without mutating a durable leaf.
 func (e *Engine) snapshotSubscribers(key string) map[uint64]bool {
 	ls := e.index.LoadDataInternal(key)
 	if ls == nil {
@@ -155,19 +394,21 @@ func (e *Engine) snapshotSubscribers(key string) map[uint64]bool {
 	ls.subMu.Lock()
 	defer ls.subMu.Unlock()
 
+	ids := slices.Clone(ls.subscribers)
+
 	if e.broadcaster != nil {
 		members := e.broadcaster.PeerIDs()
-		e.setSubscribers(key, ls, shrinkSlice(slices.DeleteFunc(ls.subscribers, func(peer pb.NodeID) bool {
-			return !slices.Contains(members, peer)
-		})))
+
+		ids = slices.DeleteFunc(ids, func(id pb.NodeID) bool { return !slices.Contains(members, id) })
+		e.setSubscribers(ls, shrinkSlice(ids))
 	}
 
-	if len(ls.subscribers) == 0 {
+	if len(ids) == 0 {
 		return nil
 	}
 
-	m := make(map[uint64]bool, len(ls.subscribers))
-	for _, id := range ls.subscribers {
+	m := make(map[uint64]bool, len(ids))
+	for _, id := range ids {
 		m[uint64(id)] = true
 	}
 
@@ -196,8 +437,7 @@ func (e *Engine) PeerSubscribersInternal(key string) []pb.NodeID {
 }
 
 // collectSubscribers returns distinct subscribers that are still cluster members.
-// Unreachable members remain required; only departed peers are excluded. The
-// leaf's subscriber set is authoritative, including after DAG compaction.
+// Unreachable members remain required until explicit departure.
 func (c *Context) collectSubscribers() []pb.NodeID {
 	var members []pb.NodeID
 	if c.engine.broadcaster != nil {
@@ -206,14 +446,15 @@ func (c *Context) collectSubscribers() []pb.NodeID {
 
 	var result []pb.NodeID
 
-	for key := range c.keys {
-		ls := c.engine.index.LoadDataInternal(key)
-		if ls == nil {
-			continue
+	for key, ck := range c.keys {
+		ids := c.engine.PeerSubscribersInternal(key)
+		for _, op := range ck.subOps {
+			if op.peer != c.engine.nodeID {
+				ids = op.apply(ids)
+			}
 		}
 
-		ls.subMu.Lock()
-		for _, id := range ls.subscribers {
+		for _, id := range Hooks.ApplyFilterSubscribers(c.engine, key, ids) {
 			if c.engine.broadcaster != nil && !slices.Contains(members, id) {
 				continue
 			}
@@ -222,26 +463,42 @@ func (c *Context) collectSubscribers() []pb.NodeID {
 				result = append(result, id)
 			}
 		}
-		ls.subMu.Unlock()
 	}
 
 	return result
 }
 
+// canCertify checks missing replies after fan-out. A send failure or an
+// ACK timeout alone says nothing about whether a subscriber is dead.
+func (e *Engine) canCertify(subscribers []pb.NodeID, responded map[uint64]bool) bool {
+	if len(responded) == len(subscribers)+1 {
+		return true
+	} // includes origin
+
+	if e.rttProvider == nil || !e.inMajorityPartition() {
+		return false
+	}
+
+	for _, peer := range subscribers {
+		if !responded[uint64(peer)] && !e.rttProvider.DeclaredDead(peer) {
+			return false
+		}
+	}
+
+	return true
+}
+
 // competitionOutstanding covers the whole adjudicated competition, not just
 // the committing bind's fan-out. Unknown membership cannot certify closure.
-func (e *Engine) competitionOutstanding(proof *pb.BindEvidence, responded map[uint64]bool) *pb.SubscriberSet {
-	if len(proof.GetBinds()) == 0 {
+func (e *Engine) competitionOutstanding(binds []*pb.TransactionalBindEffect, responded map[uint64]bool) *pb.SubscriberSet {
+	if len(binds) == 0 {
 		return nil
 	}
 
 	required := make(map[uint64]bool)
 
-	for _, ref := range proof.GetBinds() {
-		eff, err := e.getEffect("", r(ref))
-
-		bind := eff.GetTxnBind()
-		if err != nil || bind.GetSubscribers() == nil {
+	for _, bind := range binds {
+		if bind.GetSubscribers() == nil {
 			return nil
 		}
 
@@ -264,27 +521,42 @@ func (e *Engine) competitionOutstanding(proof *pb.BindEvidence, responded map[ui
 	return outstanding
 }
 
-// verdictOutstanding accounts for closure independently of retained evidence.
-// Predecessor snapshots already record their unanswered participants; carry
-// those forward even when the predecessor intentionally has no proof package.
-func (e *Engine) verdictOutstanding(bind Tip, defeated map[string]Tip, sources []Tip, responded map[uint64]bool) *pb.SubscriberSet {
-	refs := make([]*pb.EffectRef, 0, 1+len(defeated))
-
-	refs = append(refs, toPbRef(bind))
-	for _, tip := range defeated {
-		refs = append(refs, toPbRef(tip))
+// The losing origin answers for itself on the earlier win. Replies to its
+// own bind neither discharge other subscribers nor reopen the winner's wait.
+func (e *Engine) outstandingAfterLoss(prior *pb.SubscriberSet) *pb.SubscriberSet {
+	if prior == nil {
+		return nil
 	}
 
-	outstanding := e.competitionOutstanding(&pb.BindEvidence{Binds: refs}, responded)
+	remaining := &pb.SubscriberSet{}
+
+	for _, id := range prior.GetNodeIds() {
+		if id != uint64(e.nodeID) {
+			remaining.NodeIds = append(remaining.NodeIds, id)
+		}
+	}
+
+	return remaining
+}
+
+// verdictOutstanding accounts for closure independently of retained evidence.
+// Predecessor snapshots already record their unanswered participants; carry
+// those forward to the new verdict.
+func (e *Engine) verdictOutstanding(bind *pb.TransactionalBindEffect, defeated map[string]EffectRecord, sources map[Tip]*pb.SubscriberSet, responded map[uint64]bool) *pb.SubscriberSet {
+	binds := make([]*pb.TransactionalBindEffect, 1, 1+len(defeated))
+	binds[0] = bind
+
+	for _, record := range defeated {
+		binds = append(binds, record.Effect.GetTxnBind())
+	}
+
+	outstanding := e.competitionOutstanding(binds, responded)
 	if outstanding == nil {
 		return nil
 	}
 
-	for _, source := range sources {
-		eff, err := e.getEffect("", source)
-
-		prior := eff.GetSnapshot().GetOutstandingSubscribers()
-		if err != nil || prior == nil {
+	for _, prior := range sources {
+		if prior == nil {
 			return nil
 		}
 

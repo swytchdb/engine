@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package proto
 
 import (
@@ -72,8 +95,6 @@ func (x *Effect) EstimatedResidentBytes() int64 {
 		n += memsize.Alloc(int64(unsafe.Sizeof(*value))) + value.Snapshot.residentBytes()
 	case *Effect_Subscription:
 		n += memsize.Alloc(int64(unsafe.Sizeof(*value))) + value.Subscription.residentBytes()
-	case *Effect_Serialization:
-		n += memsize.Alloc(int64(unsafe.Sizeof(*value))) + value.Serialization.residentBytes()
 	case *Effect_Noop:
 		n += memsize.Alloc(int64(unsafe.Sizeof(*value))) + value.Noop.residentBytes()
 	case *Effect_Observation:
@@ -158,11 +179,6 @@ func (x *TransactionalBindEffect) residentBytes() int64 {
 
 	n += timestampBytes(x.GetTxnHlc())
 
-	n += sliceBytes(x.GetAbortDeps())
-	for _, item := range x.GetAbortDeps() {
-		n += item.residentBytes()
-	}
-
 	n += x.GetSubscribers().residentBytes()
 
 	return n
@@ -189,14 +205,6 @@ func (x *SnapshotEffect) residentBytes() int64 {
 }
 
 func (x *SubscriptionEffect) residentBytes() int64 {
-	if x == nil {
-		return 0
-	}
-
-	return memsize.Alloc(int64(unsafe.Sizeof(*x))) + sliceBytes(x.unknownFields)
-}
-
-func (x *SerializationEffect) residentBytes() int64 {
 	if x == nil {
 		return 0
 	}
@@ -269,7 +277,6 @@ func (x *TransactionalBindEffect_KeyBind) residentBytes() int64 {
 
 	n := memsize.Alloc(int64(unsafe.Sizeof(*x))) + sliceBytes(x.unknownFields)
 	n += sliceBytes(x.GetKey())
-	n += sliceBytes(x.GetHeads())
 
 	n += sliceBytes(x.GetConsumedTips())
 	for _, item := range x.GetConsumedTips() {
@@ -319,9 +326,6 @@ func (x *ReducedEffect) residentBytes() int64 {
 	n += timestampBytes(x.GetExpiresAt())
 
 	n += mapBytes(x.GetSubscribers())
-	if x.SerializationLeader != nil {
-		n += 8
-	}
 
 	n += sliceBytes(x.GetForkChoiceHash())
 

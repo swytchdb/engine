@@ -1,14 +1,38 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	dp "github.com/swytchdb/engine/cluster/proto/dataplane"
 	"github.com/swytchdb/engine/effects"
 	"github.com/swytchdb/engine/keytrie"
+	_ "github.com/swytchdb/engine/modules/graphstore"
 )
 
 // Only the bind is sent eagerly. Both data branches must arrive through the
@@ -36,12 +60,118 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 
 	pms := startConfiguredNNodeCluster(t,
 		[]EffectHandler{NewEngineEffectHandler(source), NewEngineEffectHandler(target)},
-		[]LogReader{NewEngineLogReader(source.EffectCache()), NewEngineLogReader(target.EffectCache())},
+		[]LogReader{NewEngineLogReader(source), NewEngineLogReader(target)},
 		func(i int, pm *PeerManager) {
 			if i == 1 {
 				target.SetBroadcaster(pm)
 			}
 		}, source.NodeID(), target.NodeID())
+
+	last, envelope := writeInternalTransaction(t, source, address)
+
+	wire, err := effects.MarshalEffect(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoded := &pb.Effect{}
+	if err := effects.UnmarshalEffect(wire, decoded); err != nil {
+		t.Fatal(err)
+	}
+
+	// Logical addresses sort before graph addresses, regardless of emit order.
+	canonical := keytrie.LogicalAddress("counter")
+	if string(decoded.GetKey()) != "counter" || string(decoded.GetIKey()) != canonical {
+		t.Fatalf("mixed bind key = %q, address = %q", decoded.GetKey(), decoded.GetIKey())
+	}
+
+	keys := decoded.GetTxnBind().GetKeys()
+	if len(keys) != 2 || string(keys[0].GetKey()) != canonical || string(keys[1].GetKey()) != address {
+		t.Fatalf("unexpected bind projections: %v", keys)
+	}
+
+	visited := make(map[effects.Tip]bool)
+
+	if err := ancestryOverConn(t.Context(), pms[1].ancestryConn(source.NodeID()), address, last, func(effects.Tip) bool { return false }, func(tip effects.Tip, _ []byte, _ bool) error {
+		visited[tip] = true
+
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(visited) < 2 {
+		t.Fatal("graph ancestry omitted its data branch")
+	}
+
+	notify := effects.BuildOffsetNotify(source.NodeID(), last, envelope, wire, nil)
+	if _, err := pms[0].ReplicateTo(notify, target.NodeID()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Receipt must acquire both branches even while the bind is invisible.
+	for _, projection := range envelope.GetTxnBind().GetKeys() {
+		ref := projection.GetNewTip()
+		if !target.HasProjection(string(projection.GetKey()), effects.Tip{ref.GetNodeId(), ref.GetOffset()}) {
+			t.Fatalf("bind did not acquire %q", projection.GetKey())
+		}
+	}
+
+	// Deliver the origin's decision without sending either value. A bare
+	// bind does not tell a remote reader whether the transaction won.
+	tips, err := source.NewContext().ObserveInternal(address)
+	if err != nil || len(tips) != 1 {
+		t.Fatalf("source graph tips = %v, error = %v", tips, err)
+	}
+
+	verdict := source.GetEffect(address, tips[0])
+	ok := verdict != nil
+
+	snap := verdict.GetSnapshot()
+	if !ok || snap.GetState() != nil || snap.GetTxnVerdicts()[envelope.GetTxnId()] != pb.Verdict_WON {
+		t.Fatalf("expected a decision without materialized state, got %v", verdict)
+	}
+
+	data, err := effects.MarshalEffect(verdict)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decision := effects.BuildOffsetNotify(source.NodeID(), tips[0], verdict, data, nil)
+	if _, err := pms[0].ReplicateTo(decision, target.NodeID()); err != nil {
+		t.Fatal(err)
+	}
+
+	state, _, _, err := target.GetSnapshotInternal(address)
+	if err != nil || string(state.GetScalar().GetRaw()) != "otter" {
+		t.Fatalf("graph value = %v, error = %v", state, err)
+	}
+
+	state, _, _, err = target.GetSnapshot("counter")
+	if err != nil || string(state.GetScalar().GetRaw()) != "one" {
+		t.Fatalf("application value = %v, error = %v", state, err)
+	}
+
+	_, after, _, err := target.GetSnapshot("animals")
+	if err != nil || len(after) != len(descriptorTips) {
+		t.Fatalf("descriptor changed: %v, %v", after, err)
+	}
+
+	for i := range after {
+		if after[i] != descriptorTips[i] {
+			t.Fatal("graph receipt advanced descriptor")
+		}
+	}
+
+	for _, key := range target.MatchKeys("*") {
+		if key == address {
+			t.Fatal("application scan exposed graph node")
+		}
+	}
+}
+
+func writeInternalTransaction(t *testing.T, source *effects.Engine, address string) (effects.Tip, *pb.Effect) {
+	t.Helper()
 
 	var last effects.Tip
 
@@ -74,135 +204,65 @@ func TestInternalAddressTransactionFetch(t *testing.T) {
 		t.Fatal("expected transaction bind")
 	}
 
-	wire, err := effects.MarshalEffect(envelope)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	decoded := &pb.Effect{}
-	if err := effects.UnmarshalEffect(wire, decoded); err != nil {
-		t.Fatal(err)
-	}
-
-	if string(decoded.GetKey()) != address {
-		t.Fatal("mixed bind exposed an application wire identity")
-	}
-
-	visited := make(map[effects.Tip]bool)
-
-	if err := pms[1].FetchAncestry(address, last, []pb.NodeID{source.NodeID()}, func(effects.Tip) bool { return false }, func(tip effects.Tip, _ []byte, _ bool) error {
-		visited[tip] = true
-
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	if len(visited) < 2 {
-		t.Fatal("graph ancestry omitted its data branch")
-	}
-
-	data, err := effects.MarshalEffect(envelope)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	notify := effects.BuildOffsetNotify(source.NodeID(), last, envelope, data, nil)
-	if _, err := pms[0].ReplicateTo(notify, notify.GetEffectData(), target.NodeID()); err != nil {
-		t.Fatal(err)
-	}
-
-	state, _, _, err := target.GetSnapshotInternal(address)
-	if err != nil || string(state.GetScalar().GetRaw()) != "otter" {
-		t.Fatalf("graph value = %v, error = %v", state, err)
-	}
-
-	state, _, _, err = target.GetSnapshot("counter")
-	if err != nil || string(state.GetScalar().GetRaw()) != "one" {
-		t.Fatalf("application value = %v, error = %v", state, err)
-	}
-
-	_, after, _, err := target.GetSnapshot("animals")
-	if err != nil || len(after) != len(descriptorTips) {
-		t.Fatalf("descriptor changed: %v, %v", after, err)
-	}
-
-	for i := range after {
-		if after[i] != descriptorTips[i] {
-			t.Fatal("graph receipt advanced descriptor")
-		}
-	}
-
-	for _, key := range target.MatchKeys("*") {
-		if key == address {
-			t.Fatal("application scan exposed graph node")
-		}
-	}
+	return last, envelope
 }
 
-func TestInternalAddressCloudReconcileAndPin(t *testing.T) {
-	e := ancestryTestEngine(t)
-	if err := e.Subscribe("animals"); err != nil {
-		t.Fatal(err)
-	}
+func TestFetchRecoveredTransactionEffect(t *testing.T) {
+	cfg := effects.EngineConfig{DataDir: t.TempDir()}
+	open := func() *effects.Engine {
+		e, err := effects.OpenEngine(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
 
+		return e
+	}
+	source := open()
 	address := keytrie.InternalKey("animals", "root")
-	tip := effects.Tip{42, 1000}
+	_, bind := writeInternalTransaction(t, source, address)
 
-	eff := &pb.Effect{Key: []byte(address), IKey: []byte(address), Kind: &pb.Effect_Data{Data: &pb.DataEffect{
-		Op: pb.EffectOp_INSERT_OP, Collection: pb.CollectionKind_SCALAR,
-		Value: &pb.DataEffect_Raw{Raw: []byte("otter")},
-	}}}
-	if err := e.EffectCache().Put(tip, eff); err != nil {
+	var ref *pb.EffectRef
+
+	for _, kb := range bind.GetTxnBind().GetKeys() {
+		if string(kb.GetKey()) == address {
+			ref = kb.GetNewTip()
+		}
+	}
+
+	if ref == nil {
+		t.Fatal("missing data tip")
+	}
+
+	want, err := NewEngineLogReader(source).ReadEffectForKey(address, ref)
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	keyNameKey := DeriveKeyNameKey("graph-cloud-test")
-	client := &sequencedTipsClient{responses: []*dp.GetTipsResponse{{Keys: []*dp.KeyTips{{
-		Key: CloudKeyName(keyNameKey, eff.GetKey()), Tips: []*dp.EffectRef{{NodeId: tip[0], Offset: tip[1]}},
-	}}}}}
-	cs := &CloudSync{engine: e, keyNameKey: keyNameKey, client: client, ctx: context.Background(), wake: make(chan struct{}, 1)}
-	cs.markPendingInternal(address)
-	cs.reconcileBatch(cs.reconcileKeys())
-
-	if len(cs.reconcileKeys()) != 0 {
-		t.Fatal("graph reconciliation did not complete")
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
 	}
 
-	state, _, _, err := e.GetSnapshotInternal(address)
-	if err != nil || string(state.GetScalar().GetRaw()) != "otter" {
-		t.Fatalf("cloud graph = %v, error = %v", state, err)
+	peer := open()
+
+	t.Cleanup(func() {
+		if err := peer.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	pm := startNNodeCluster(t, []EffectHandler{&recordingHandler{}, &recordingHandler{}},
+		[]LogReader{newStaticLogReader(), NewEngineLogReader(peer)})[0]
+
+	for range 2 {
+		key := address
+
+		got, err := pm.FetchFromAnyForKey(key, ref)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("fetch %q: got %d bytes, want %d, err=%v", key, len(got), len(want), err)
+		}
 	}
 
-	if e.PinKey(address) {
-		t.Fatal("cloud installed graph into application namespace")
+	missing := &pb.EffectRef{NodeId: ref.GetNodeId(), Offset: ref.GetOffset() + 100}
+	if _, err := pm.FetchFromAnyForKey(address, missing); !errors.Is(err, effects.ErrEffectNotFound) {
+		t.Fatalf("unknown ID: %v", err)
 	}
-
-	cs.handleLocalEffect(tip, eff)
-
-	if !cs.pendingKeys[address].pinned {
-		t.Fatal("outbox failed to pin graph leaf")
-	}
-	// A failed cloud consult must retain the full address in the existing
-	// reconciliation set, while looking up the same wire key in the outbox.
-	cs.client = &sequencedTipsClient{err: errors.New("offline")}
-
-	tips, _, _, err := cs.CloudTipsInternal(context.Background(), address)
-	if err != nil || len(tips) != 1 || tips[0] != tip {
-		t.Fatalf("outbox read: %v, %v", tips, err)
-	}
-
-	if got := cs.reconcileKeys(); len(got) != 1 || got[0] != address {
-		t.Fatalf("lost reconcile address: %q", got)
-	}
-
-	if !cs.retire(tip) {
-		t.Fatal("outbox did not retire")
-	}
-
-	if !e.PinKeyInternal(address) {
-		t.Fatal("lost graph leaf")
-	}
-
-	e.UnpinKeyInternal(address)
 }

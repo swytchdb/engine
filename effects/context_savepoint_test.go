@@ -24,15 +24,12 @@
 package effects
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"runtime"
 	"slices"
 	"testing"
 	"time"
-
-	"github.com/swytchdb/engine/durability"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
@@ -108,10 +105,8 @@ func TestRolledBackReadOwnsOnlyItsMarker(t *testing.T) {
 	tx.RestoreSavepoint(empty)
 	tx.RestoreSavepoint(retained)
 
-	e.effectCache.drainReclaim()
-
 	for _, tip := range []Tip{discarded, write} {
-		if _, ok := e.effectCache.Get(tip); ok {
+		if _, ok := e.residentEffect(tip); ok {
 			t.Fatalf("retaining read also retained discarded write %v", tip)
 		}
 	}
@@ -128,8 +123,59 @@ func TestRolledBackReadOwnsOnlyItsMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := e.index.ContainsInternal(key).Tips(); !slices.Equal(got, []Tip{marker}) {
-		t.Fatalf("saved read published %v, want %v", got, marker)
+	if e.index.ContainsInternal(key).Contains(marker) {
+		t.Fatal("restoring an aborted transaction exposed a standalone read")
+	}
+
+	bind := findBindOnKey(t, e, "missing")
+	if len(bind.GetKeys()) != 1 || len(bind.GetKeys()[0].GetConsumedTips()) != 0 {
+		t.Fatalf("restored read lost its absence observation: %v", bind)
+	}
+
+	if eff, ok := e.residentEffect(r(bind.GetKeys()[0].GetNewTip())); !ok || eff.GetNoop() == nil {
+		t.Fatalf("missing bound read marker: %v", eff)
+	}
+}
+
+func TestRestoredTransactionRetainsAbsentRead(t *testing.T) {
+	e := newTestEngine(&mockBroadcaster{})
+	defer closeTestEngine(t, e)
+
+	preSubscribe(e, "missing", "result")
+
+	tx := e.NewContext()
+	tx.BeginTx()
+
+	if value, _, err := tx.GetSnapshot("missing"); err != nil || value != nil {
+		t.Fatalf("read missing key: %v, %v", value, err)
+	}
+
+	for _, value := range []string{"first", "second"} {
+		if err := tx.Emit(scalarSet("result", value)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	id := tx.txnID
+	saved := tx.TakeSavepoint()
+	tx.Abort()
+	historicalTestWrite(t, e, map[string]string{"missing": "concurrent"}, false)
+	tx.RestoreSavepoint(saved)
+
+	if tx.txnID == "" || tx.txnID == id {
+		t.Fatalf("expected a fresh transaction, got %q", tx.txnID)
+	}
+
+	if value, _, err := tx.GetSnapshot("result"); err != nil || string(value.GetScalar().GetRaw()) != "second" {
+		t.Fatalf("restored write chain: %v, %v", value, err)
+	}
+
+	if err := tx.Flush(); !errors.Is(err, ErrTxnAborted) {
+		t.Fatalf("restored transaction ignored the concurrent insert: %v", err)
+	}
+
+	if value, _, _, err := e.GetSnapshot("result"); err != nil || value != nil {
+		t.Fatalf("failed restoration published a write: %v, %v", value, err)
 	}
 }
 
@@ -243,16 +289,14 @@ func TestSavepointRollbackReclaimsOnlyDiscardedEffects(t *testing.T) {
 	c.RestoreSavepoint(saved)
 
 	for _, tip := range discarded {
-		v := e.effectCache.getVertex(tip)
-		if v == nil || v.refs.Load() != 0 {
+		v := e.fixtureVertex(tip)
+		if v != nil {
 			t.Fatalf("discarded effect still owned: %v, %v", tip, v)
 		}
 	}
 
-	e.effectCache.drainReclaim()
-
-	if e.effectCache.EntryCount() != 1 {
-		t.Fatalf("retained %d vertices, want one", e.effectCache.EntryCount())
+	if e.VertexCount() != 0 || len(c.keys[logicalAddress("keep")].pendingNodes()) != 1 {
+		t.Fatal("expected one private write and no publication")
 	}
 
 	if c.keys[logicalAddress("keep")].lastOffset != first || len(c.keys) != 1 {
@@ -262,8 +306,6 @@ func TestSavepointRollbackReclaimsOnlyDiscardedEffects(t *testing.T) {
 	if err := c.Flush(); err != nil {
 		t.Fatal(err)
 	}
-
-	e.effectCache.drainReclaim()
 
 	if got := e.index.Contains("keep").Tips(); !slices.Equal(got, []Tip{first}) {
 		t.Fatalf("wrong committed tips: %v", got)
@@ -294,7 +336,7 @@ func TestPendingHistoryReclaimsOnAbortAndFailedFlush(t *testing.T) {
 					t.Fatalf("flush: %v", err)
 				}
 			case "preflight":
-				e.safety.Store(&safetyMap{defaultMode: SafeMode})
+				SetTestPolicy(e, true)
 				e.broadcaster = &mockBroadcaster{}
 
 				if err := c.Flush(); !errors.Is(err, ErrRegionPartitioned) {
@@ -302,9 +344,7 @@ func TestPendingHistoryReclaimsOnAbortAndFailedFlush(t *testing.T) {
 				}
 			}
 
-			e.effectCache.drainReclaim()
-
-			if got := e.effectCache.EntryCount(); got != 0 {
+			if got := e.VertexCount(); got != 0 {
 				t.Fatalf("%s left %d unpublished vertices", failure, got)
 			}
 
@@ -326,9 +366,8 @@ func TestSavepointRetainsEffectsAcrossAbortAndRepublication(t *testing.T) {
 
 	saved := c.TakeSavepoint()
 	c.Abort()
-	e.effectCache.drainReclaim()
 
-	if e.effectCache.EntryCount() != len(tips) {
+	if e.VertexCount() != 0 || len(saved.state.position.after.pendingNodes()) != len(tips) {
 		t.Fatal("abort reclaimed a retained savepoint")
 	}
 
@@ -340,13 +379,11 @@ func TestSavepointRetainsEffectsAcrossAbortAndRepublication(t *testing.T) {
 	// Model compaction/eviction releasing the indexed chain's ownership while
 	// the retained savepoint still holds its independent pins.
 	for _, tip := range tips {
-		e.effectCache.decrefChainNode(logicalAddress("key"), tip)
+		e.detach(logicalAddress("key"), tip)
 	}
 
-	e.effectCache.drainReclaim()
-
-	if e.effectCache.EntryCount() != len(tips) {
-		t.Fatal("published savepoint lost its pins")
+	if e.VertexCount() != 0 {
+		t.Fatal("savepoint kept detached history indexed")
 	}
 
 	c.RestoreSavepoint(saved)
@@ -356,8 +393,8 @@ func TestSavepointRetainsEffectsAcrossAbortAndRepublication(t *testing.T) {
 	}
 
 	for _, tip := range tips {
-		v := e.effectCache.getVertex(tip)
-		if v == nil || !e.effectCache.ownsCreation(logicalAddress("key"), tip) {
+		v := e.fixtureVertex(tip)
+		if v == nil || !e.HasProjection(logicalAddress("key"), tip) {
 			t.Fatalf("restoring published history did not reacquire key ownership: %v", tip)
 		}
 	}
@@ -376,9 +413,8 @@ func TestUnreachableSavepointReleasesHistory(t *testing.T) {
 
 		saved := c.TakeSavepoint()
 		c.Abort()
-		e.effectCache.drainReclaim()
 
-		if e.effectCache.EntryCount() != 10 {
+		if len(saved.state.position.after.pendingNodes()) != 10 {
 			t.Fatal("live savepoint was reclaimed")
 		}
 
@@ -386,15 +422,14 @@ func TestUnreachableSavepointReleasesHistory(t *testing.T) {
 	}()
 
 	deadline := time.Now().Add(5 * time.Second)
-	for e.effectCache.EntryCount() != 0 && time.Now().Before(deadline) {
+	for e.vertexBytes.Load() != 0 && time.Now().Before(deadline) {
 		runtime.GC()
 		runtime.Gosched()
-		e.effectCache.drainReclaim()
 		time.Sleep(time.Millisecond)
 	}
 
-	if got := e.effectCache.EntryCount(); got != 0 {
-		t.Fatalf("unreachable savepoint retained %d vertices", got)
+	if e.vertexBytes.Load() != 0 {
+		t.Fatal("unreachable savepoint held publication open")
 	}
 }
 
@@ -415,7 +450,7 @@ func TestSavepointClearsDiscardedSliceStorage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Three entries leave spare capacity in the append-backed slices.
+	// Three entries leave spare capacity in the notification slice.
 	for _, id := range []string{"a", "b", "c"} {
 		emit(id)
 	}
@@ -426,27 +461,27 @@ func TestSavepointClearsDiscardedSliceStorage(t *testing.T) {
 	emit("discarded")
 
 	notices := state.notifies[:cap(state.notifies)]
-
-	ids := state.elementIDs[:cap(state.elementIDs)]
-	if notices[3] == nil || ids[3] == nil {
+	if notices[3] == nil {
 		t.Fatal("fixture did not share append storage")
 	}
 
 	c.RestoreSavepoint(saved)
 
-	if notices[3] != nil || ids[3] != nil {
+	if notices[3] != nil {
 		t.Fatal("retained prefix still holds discarded payloads beyond its length")
 	}
 
 	emit("replacement")
+
+	replacement := c.keys[logicalAddress("key")].notifies[3]
 
 	later := c.TakeSavepoint()
 	c.RestoreSavepoint(saved)
 	emit("other")
 	c.RestoreSavepoint(later)
 
-	if got := c.keys[logicalAddress("key")].elementIDs; string(got[3]) != "replacement" {
-		t.Fatalf("later savepoint was overwritten: %q", got)
+	if got := c.keys[logicalAddress("key")].notifies[3]; got != replacement {
+		t.Fatal("later savepoint notification was overwritten")
 	}
 
 	c.Abort()
@@ -473,93 +508,35 @@ func TestSavepointRestoresReadErrorWithoutChangingReadView(t *testing.T) {
 	}
 }
 
-func TestPendingHistoryDurabilityAndFailedEmit(t *testing.T) {
-	store, err := durability.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	e := newHorizonTestEngine()
-	e.effectCache.mirror = store
+func TestPendingHistoryRecoveryExcludesAbortedSavepoint(t *testing.T) {
+	dir := t.TempDir()
+	e := durableTestEngine(t, dir)
 	c := e.NewContext()
-	tip := pendingTestEmit(t, c, "key")
-
-	var persisted bool
-
-	if err := store.Recover(context.Background(), 1, func(id durability.ID, _ []byte) error {
-		if id == tip {
-			persisted = true
-		}
-
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	if !persisted {
-		t.Fatal("pending-history pin skipped persistence")
-	}
-
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-
+	discarded := pendingTestEmit(t, c, "key")
 	saved := c.TakeSavepoint()
-	if err := c.Emit(scalarSet("key", "failed")); err == nil {
-		t.Fatal("write to closed store succeeded")
-	}
-
-	if c.pending != saved.state.position || c.keys[logicalAddress("key")].lastOffset != tip {
-		t.Fatal("failed emission changed the saved pending state")
-	}
-	// Reclamation against a closed mirror is intentionally retried by the pool;
-	// detach it here so this test can check in-memory cleanup independently.
-	e.effectCache.mirror = nil
-
 	c.Abort()
+	first := pendingTestEmit(t, c, "key")
+
+	last := pendingTestEmit(t, c, "key")
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	closeTestEngine(t, e)
+
+	recovered := durableTestEngine(t, dir)
+	if got := publishedTips(t, recovered, "key"); got.Len() != 1 || !got.Contains(last) {
+		t.Fatalf("recovered frontier %v, want %v", got.Tips(), last)
+	}
+
+	for id, want := range map[Tip]bool{discarded: false, first: true, last: true} {
+		eff := Hooks.ApplyGetEffects(recovered, logicalAddress("key"), false, id)[id]
+		if (eff != nil) != want {
+			t.Errorf("recovered effect %v: present=%v, want %v", id, eff != nil, want)
+		}
+	}
+
 	runtime.KeepAlive(saved)
-}
-
-func TestFailedBindPersistenceKeepsPublishedHistory(t *testing.T) {
-	store, err := durability.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	e := newTestEngine(nil)
-	c := e.NewContext()
-	c.BeginTx()
-
-	tips := make(map[string]Tip)
-	for _, key := range []string{"one", "two", "three"} {
-		tips[key] = pendingTestEmit(t, c, key)
-	}
-	// Individual effects are already resident. The bind's persistence fails
-	// after Flush has published them, so Abort must not release their ownership.
-	e.effectCache.mirror = store
-
-	if err := c.Flush(); err == nil {
-		t.Fatal("bind persistence unexpectedly succeeded")
-	}
-
-	e.effectCache.mirror = nil
-
-	c.Abort()
-	e.effectCache.drainReclaim()
-
-	for key, tip := range tips {
-		if _, ok := e.effectCache.Get(tip); !ok {
-			t.Fatalf("abort reclaimed published effect for %s", key)
-		}
-
-		if got := e.index.Contains(key).Tips(); !slices.Equal(got, []Tip{tip}) {
-			t.Fatalf("wrong published frontier for %s: %v", key, got)
-		}
-	}
 }
 
 func TestCopiedAndZeroSavepoints(t *testing.T) {
@@ -571,10 +548,9 @@ func TestCopiedAndZeroSavepoints(t *testing.T) {
 	c.Abort()
 	runtime.GC()
 	runtime.Gosched()
-	e.effectCache.drainReclaim()
 	c.RestoreSavepoint(&copied)
 
-	if _, ok := e.effectCache.Get(tip); !ok {
+	if c.keys[logicalAddress("key")].pendingNodes()[tip] == nil {
 		t.Fatal("copy lost the retained effect")
 	}
 

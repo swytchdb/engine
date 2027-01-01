@@ -29,59 +29,30 @@ import (
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/keytrie"
 )
 
-func TestMemorySharedPrimaryKeyOwners(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
-
-	t.Cleanup(func() {
-		if err := e.Close(); err != nil {
-			t.Error(err)
-		}
-	})
+func TestMemorySubscriptionAndLeafKeys(t *testing.T) {
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
+	defer closeTestEngine(t, e)
 
 	key := strings.Repeat("shared", 100)
-	owned := e.retainKey(logicalAddress(key))
-	e.subscriptions.Store(owned, &subscriptionState{ownedKey: true})
-	e.index.Insert(key, nil, keytrie.NewTipSet(Tip{1, 1}))
-	e.index.Range(func(indexKey string) bool {
-		if indexKey != key {
-			t.Fatal("logical iteration changed key")
-		}
-
-		return true
-	})
-	before := e.keyBytes
-	e.dropSubscription(logicalAddress(key))
-
-	if e.keyBytes >= before {
-		t.Fatal("subscription allocation was not released")
-	}
-
-	before = e.keyBytes
-
-	e.index.SetEvictHooksInternal(func(string) bool { return true }, nil, nil)
-
-	if e.index.EvictBatch(1) != 1 {
-		t.Fatal("no eviction")
-	}
-
-	if e.keyBytes != before {
-		t.Fatal("ghost lost its key charge")
-	}
-
-	if err := e.index.Close(); err != nil {
+	if err := e.Subscribe(key); err != nil {
 		t.Fatal(err)
 	}
 
-	if e.keyBytes != 0 || len(e.keyOwners) != 0 {
-		t.Fatal("last key owner was not released")
+	before := e.MemoryStats()
+	if err := e.UnsubscribeBeforeLeave(logicalAddress(key)); err != nil {
+		t.Fatal(err)
+	}
+
+	after := e.MemoryStats()
+	if after.IndexBytes >= before.IndexBytes || before.MetadataBytes != after.MetadataBytes || e.index.Contains(key) != nil {
+		t.Fatal("subscription did not share the trie's key lifetime")
 	}
 }
 
 func TestMemoryClusterFiltersHaveIndependentBudget(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -97,7 +68,7 @@ func TestMemoryClusterFiltersHaveIndependentBudget(t *testing.T) {
 		e.peerFilterAdd(pb.NodeID(123), logicalAddress(key))
 	}
 
-	e.OwnKeyFilterSnapshot()
+	e.OwnBloomFilterSnapshot()
 
 	after := e.MemoryStats()
 	if after.ResidentBytes != before.ResidentBytes {

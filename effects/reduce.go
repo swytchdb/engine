@@ -247,22 +247,6 @@ func reduceFlatOwned(r *pb.ReducedEffect, effects []*pb.Effect) *pb.ReducedEffec
 			continue
 		}
 
-		// SerializationEffect: track leader state (commutative metadata)
-		if ser := e.GetSerialization(); ser != nil {
-			if r == nil {
-				r = &pb.ReducedEffect{Commutative: true}
-			}
-
-			if ser.GetRelease() {
-				r.SerializationLeader = nil
-			} else {
-				id := ser.GetLeaderNodeId()
-				r.SerializationLeader = &id
-			}
-
-			continue
-		}
-
 		// Skip non-data effects (bind, etc.)
 		if data == nil {
 			continue
@@ -776,16 +760,15 @@ func cloneReducedFlat(r *pb.ReducedEffect) *pb.ReducedEffect {
 	}
 
 	c := &pb.ReducedEffect{
-		Op:                  r.GetOp(),
-		Merge:               r.GetMerge(),
-		Collection:          r.GetCollection(),
-		Hlc:                 r.GetHlc(),
-		NodeId:              r.GetNodeId(),
-		Commutative:         r.GetCommutative(),
-		TypeTag:             r.GetTypeTag(),
-		ExpiresAt:           r.GetExpiresAt(),
-		SerializationLeader: r.SerializationLeader,
-		ForkChoiceHash:      r.GetForkChoiceHash(),
+		Op:             r.GetOp(),
+		Merge:          r.GetMerge(),
+		Collection:     r.GetCollection(),
+		Hlc:            r.GetHlc(),
+		NodeId:         r.GetNodeId(),
+		Commutative:    r.GetCommutative(),
+		TypeTag:        r.GetTypeTag(),
+		ExpiresAt:      r.GetExpiresAt(),
+		ForkChoiceHash: r.GetForkChoiceHash(),
 	}
 	if r.GetScalar() != nil {
 		c.Scalar = cloneData(r.GetScalar())

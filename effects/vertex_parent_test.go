@@ -1,54 +1,57 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
-import (
-	"fmt"
-	"strings"
-	"testing"
-	"unsafe"
+import "testing"
 
-	"github.com/swytchdb/engine/memsize"
-)
+func TestBindExplorationEndsWithResidency(t *testing.T) {
+	p := &Engine{}
 
-func TestReverseHintMemoryIsBoundedAndReclaimed(t *testing.T) {
-	p := newVertexPool()
-
-	tip, parent := Tip{7, 1}, Tip{7, 2}
-	if err := p.Put(tip, residentCutEffect(tip)); err != nil {
+	tip := Tip{7, 1}
+	if err := p.putFixture(tip, residentCutEffect(tip)); err != nil {
 		t.Fatal(err)
 	}
 
-	v := p.getVertex(tip)
-	key := logicalAddress(strings.Repeat("k", 1024))
-	p.addParent(v, parent, key)
+	v := p.vertex(logicalAddress("k"), tip)
+	v.MarkExplored()
+	p.detach(logicalAddress("k"), tip)
 
-	charged := p.Bytes()
-	for i := range 12557 {
-		p.addParent(v, Tip{8, uint64(i + 1)}, fmt.Sprintf("%s/%d", key, i))
+	if p.vertexBytes.Load() != 0 || p.VertexCount() != 0 {
+		t.Fatal("reclamation retained vertex memory")
 	}
 
-	if p.Bytes() != charged {
-		t.Fatalf("reverse hints grew memory from %d to %d", charged, p.Bytes())
+	if err := p.putFixture(tip, residentCutEffect(tip)); err != nil {
+		t.Fatal(err)
 	}
 
-	if got, ok := v.firstParent(key, p.admissionEpoch(key)); !ok || got != parent {
-		t.Fatalf("established hint changed: %v, %t", got, ok)
+	if p.vertex(logicalAddress("k"), tip).Explored() {
+		t.Fatal("new residency inherited exploration")
 	}
+}
 
-	if _, ok := v.firstParent(key+"/0", p.admissionEpoch(key+"/0")); ok {
-		t.Fatal("reverse navigation crossed keys")
-	}
+func (p *Engine) lookupHits() uint64 {
+	hits, _, _ := p.DAGStats()
 
-	// Releasing ownership recalculates accounting; the retained key must
-	// remain charged until the vertex itself is reclaimed.
-	p.decrefChainNode(logicalAddress("k"), tip)
-
-	if want := memsize.Alloc(int64(len(key))); p.Bytes()-int64(unsafe.Sizeof(*p))-v.size != want {
-		t.Fatalf("reverse hint charge = %d, want %d", p.Bytes()-int64(unsafe.Sizeof(*p))-v.size, want)
-	}
-
-	p.drainReclaim()
-
-	if p.vertexBytes.Load() != 0 || p.EntryCount() != 0 {
-		t.Fatal("reclamation retained reverse hint memory")
-	}
+	return hits
 }

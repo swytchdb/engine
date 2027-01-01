@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package critbit
 
 import (
@@ -232,13 +255,13 @@ func TestCommittedRoundTrip(t *testing.T) {
 
 	var emitted atomic.Int64
 
-	e.SetOnLocalEffect(func(_ effects.Tip, effect *pb.Effect) {
+	e.SetOnLocalMint(func(_ effects.Tip, effect *pb.Effect) {
 		// Engine snapshot materialization is not a graph mutation.
 		if effect.GetData() != nil || effect.GetMeta() != nil {
 			emitted.Add(1)
 		}
 	})
-	defer e.SetOnLocalEffect(nil)
+	defer e.SetOnLocalMint(nil)
 
 	for _, key := range []string{"a", "z", "absent", "m"} {
 		if _, err := tree.Find(key); err != nil {
@@ -310,7 +333,7 @@ func TestConcurrentPayloadSlotsAndWriterCleanup(t *testing.T) {
 
 	var emitted atomic.Int64
 
-	e.SetOnLocalEffect(func(_ effects.Tip, effect *pb.Effect) {
+	e.SetOnLocalMint(func(_ effects.Tip, effect *pb.Effect) {
 		// Engine snapshot materialization is not a graph mutation.
 		if effect.GetData() != nil || effect.GetMeta() != nil {
 			emitted.Add(1)
@@ -318,7 +341,7 @@ func TestConcurrentPayloadSlotsAndWriterCleanup(t *testing.T) {
 	})
 	requireValue(t, tree, "key", values[len(values)-1])
 	commit(t, tree, c)
-	e.SetOnLocalEffect(nil)
+	e.SetOnLocalMint(nil)
 
 	if emitted.Load() != 0 {
 		t.Fatal("reader reconciled competing values")
@@ -385,7 +408,7 @@ func TestConcurrentRoutingReconciliation(t *testing.T) {
 
 			var emitted atomic.Int64
 
-			e.SetOnLocalEffect(func(_ effects.Tip, effect *pb.Effect) {
+			e.SetOnLocalMint(func(_ effects.Tip, effect *pb.Effect) {
 				// Engine snapshot materialization is not a graph mutation.
 				if effect.GetData() != nil || effect.GetMeta() != nil {
 					emitted.Add(1)
@@ -399,7 +422,7 @@ func TestConcurrentRoutingReconciliation(t *testing.T) {
 			}
 
 			commit(t, tree, c)
-			e.SetOnLocalEffect(nil)
+			e.SetOnLocalMint(nil)
 
 			if emitted.Load() != 0 {
 				t.Fatal("reader reconciled competing paths")

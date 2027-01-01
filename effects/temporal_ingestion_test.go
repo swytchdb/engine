@@ -36,8 +36,8 @@ import (
 // its newest effect naturally discovers the child before its dependencies;
 // no effects, timestamps, DAG edges, or index frontiers are fabricated.
 func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
-	source := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
-	reader := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	source := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
+	reader := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := reader.Close(); err != nil {
@@ -77,7 +77,9 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		return origin.Add(time.Since(origin))
 	})
 
-	eff, err := reader.getEffect(key, newest)
+	staged := make(vertices)
+
+	eff, err := reader.getEffectForWalk(logicalAddress(key), newest, staged)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,12 +88,12 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		t.Fatal("emitted history has no dependencies")
 	}
 
-	v, ok := reader.effectCache.m.Load(newest)
+	v, ok := staged[newest]
 	if !ok {
 		t.Fatal("fetched effect missing from cache")
 	}
 
-	if got := v.temporal.Load(); got != temporalReceiptObserved {
+	if got := v.Temporal(); got != temporalReceiptObserved {
 		t.Fatalf("expected receipt with dependencies still missing, got %b", got)
 	}
 
@@ -100,17 +102,13 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 	}
 
 	initialEvidence := reader.clockEvidence()
-	initialHits := reader.effectCache.hits.Load()
+	reader.attach(reader.index.DataInternal(logicalAddress(key)), newest, v)
 
 	const repeats = 100
 	for range repeats {
-		if got, err := reader.getEffect(key, newest); err != nil || got != eff {
+		if got, err := reader.getEffect(logicalAddress(key), newest); err != nil || got != eff {
 			t.Fatalf("cached read: effect=%p err=%v", got, err)
 		}
-	}
-
-	if got := reader.effectCache.hits.Load() - initialHits; got != repeats {
-		t.Fatalf("cache hits walked dependencies: %d lookups for %d reads", got, repeats)
 	}
 
 	if clockReads.Load() != 1 || reader.clockEvidence() != initialEvidence {
@@ -125,9 +123,11 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 	// must finish the child's evidence without sampling another receipt.
 	beforeCompletion := clockReads.Load()
 
-	reader.observeTemporalDag(d)
+	for _, tip := range d.topoOrder {
+		reader.observeInGraph(tip, d.nodes[tip], false, d.nodes, nil)
+	}
 
-	if got := v.temporal.Load(); got != temporalDepsObserved|temporalReceiptObserved {
+	if got := v.Temporal(); got != temporalDepsObserved|temporalReceiptObserved {
 		t.Fatalf("prepared history did not complete observation: %b", got)
 	}
 
@@ -135,19 +135,20 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 		t.Fatal("dependency completion resampled receipts")
 	}
 
-	data, _, err := reader.reconstruct(logicalAddress(key), []Tip{newest}, "", false)
+	data, _, err := reader.reconstruct(logicalAddress(key), []Tip{newest}, "")
 	if err != nil || string(data.GetScalar().GetRaw()) != "new" {
 		t.Fatalf("fetched reconstruction: %v, %v", data, err)
 	}
 
-	wire, err := reader.broadcaster.FetchFromAny(toPbRef(newest), reader.fetchHint(logicalAddress(key)))
+	frames, err := reader.broadcaster.FetchAncestryForKey(logicalAddress(key), toPbRef(newest))
+	wire := frames[newest]
+
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	stableEvidence := reader.clockEvidence()
 	stableReceipts := clockReads.Load()
-	stableHits := reader.effectCache.hits.Load()
 
 	var wg sync.WaitGroup
 	for range 8 {
@@ -155,9 +156,9 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 			for range repeats {
 				// Completed DAG observations and duplicate deliveries must
 				// also skip dependency lookup and solver work.
-				reader.observeTemporal(newest, eff, false)
+				reader.observeInGraph(newest, v, false, nil, nil)
 
-				if err := reader.storeWireData(newest, wire); err != nil {
+				if err := reader.storeWireData(logicalAddress(key), newest, wire, make(vertices)); err != nil {
 					t.Error(err)
 
 					return
@@ -168,7 +169,7 @@ func TestTemporalFetchedHistoryObservedOnce(t *testing.T) {
 
 	wg.Wait()
 
-	if reader.effectCache.hits.Load() != stableHits || clockReads.Load() != stableReceipts || reader.clockEvidence() != stableEvidence {
+	if clockReads.Load() != stableReceipts || reader.clockEvidence() != stableEvidence {
 		t.Fatal("completed observation repeated dependency/receipt work")
 	}
 }

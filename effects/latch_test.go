@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -69,7 +92,7 @@ func TestLatchHistories(t *testing.T) {
 
 					for range 2 {
 						eng := newSnapshotEngine(log)
-						preSubscribe(eng, "value")
+
 						slices.Reverse(frontier)
 						eng.index.Insert("value", nil, keytrie.NewTipSet(frontier...))
 
@@ -124,7 +147,7 @@ func TestLatchSnapshotBoundary(t *testing.T) {
 		a := put(write(pb.MergeRule_ADDITIVE_INT, 5), 1, root)
 		b := put(write(pb.MergeRule_ADDITIVE_INT, 5), 2, root)
 		read := func(tips ...Tip) *pb.ReducedEffect {
-			state, _, err := eng.reconstruct(logicalAddress("counter"), tips, "", false)
+			state, _, err := eng.reconstruct(logicalAddress("counter"), tips, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -161,7 +184,6 @@ func TestLatchSnapshotBoundary(t *testing.T) {
 func TestLatchInWinningBindAtFork(t *testing.T) {
 	log := newSnapshotLog()
 	eng := newSnapshotEngine(log)
-	preSubscribe(eng, "counter")
 
 	put := func(eff *pb.Effect, hash byte, deps ...Tip) Tip {
 		eff.Key = []byte("counter")

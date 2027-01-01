@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -44,7 +67,7 @@ func emitGraphNode(c *Context, value *pb.Effect) error {
 }
 
 func TestGraphEmissionIndependentFrontiers(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -76,7 +99,7 @@ func TestGraphEmissionIndependentFrontiers(t *testing.T) {
 				t.Fatalf("node %q has tips %v", address, tips)
 			}
 
-			state, _, err := e.reconstruct(keytrie.InternalKey(key, address), tips, "", false)
+			state, _, err := e.reconstruct(keytrie.InternalKey(key, address), tips, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -85,7 +108,7 @@ func TestGraphEmissionIndependentFrontiers(t *testing.T) {
 				t.Fatalf("mixed node and descriptor: %v", state)
 			}
 
-			eff, _ := e.effectCache.Get(tips[0])
+			eff, _ := e.residentEffect(tips[0])
 			for dep := range keyDeps(string(eff.GetIKey()), eff) {
 				parent, err := e.getEffect(string(eff.GetIKey()), r(dep))
 				if err != nil || !effectHasAddress(parent, string(eff.GetIKey())) {
@@ -129,13 +152,15 @@ func (b *graphRecorder) RecordHistorySent(peer pb.NodeID, offset uint64) {
 	b.historySent[peer] = append(b.historySent[peer], offset)
 }
 
-// Ordinary subscription discovery is protocol traffic, not a graph publication.
-func (b *graphRecorder) BroadcastWithData(n *pb.OffsetNotify, data []byte) {
+func (b *graphRecorder) BroadcastVerdict(n *pb.OffsetNotify) { b.Broadcast(n) }
+
+// Count graph publications separately from subscription announcements.
+func (b *graphRecorder) Broadcast(n *pb.OffsetNotify) {
 	if eff, err := parseWireEffect(n.GetEffectData()); err == nil && eff.GetSubscription() != nil {
 		return
 	}
 
-	b.mockBroadcaster.BroadcastWithData(n, data)
+	b.mockBroadcaster.Broadcast(n)
 }
 
 type graphSource struct {
@@ -144,8 +169,8 @@ type graphSource struct {
 	source *Engine
 }
 
-func (b *graphSource) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
-	eff, ok := b.source.effectCache.Get(r(ref))
+func (b *graphSource) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
+	eff, ok := b.source.residentEffect(r(ref))
 	if !ok {
 		return nil, ErrEffectNotFound
 	}
@@ -155,12 +180,12 @@ func (b *graphSource) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, erro
 		return nil, err
 	}
 
-	return BuildOffsetNotify(b.source.nodeID, r(ref), eff, data, nil).GetEffectData(), nil
+	return map[Tip][]byte{r(ref): BuildOffsetNotify(b.source.nodeID, r(ref), eff, data, nil).GetEffectData()}, nil
 }
 
 func TestGraphRemoteAndBackfillUseInternalIdentity(t *testing.T) {
-	sender := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
-	receiver := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	sender := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
+	receiver := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := sender.Close(); err != nil {
@@ -186,7 +211,7 @@ func TestGraphRemoteAndBackfillUseInternalIdentity(t *testing.T) {
 	}
 
 	tips := sender.index.ContainsInternal(keytrie.InternalKey("animals", "n")).Tips()
-	eff, _ := sender.effectCache.Get(tips[0])
+	eff, _ := sender.residentEffect(tips[0])
 
 	data, err := MarshalEffect(eff)
 	if err != nil {
@@ -228,7 +253,7 @@ func TestGraphRemoteAndBackfillUseInternalIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	state, _, err := receiver.reconstruct(keytrie.InternalKey("animals", "n"), receiver.index.ContainsInternal(keytrie.InternalKey("animals", "n")).Tips(), "", false)
+	state, _, err := receiver.reconstruct(keytrie.InternalKey("animals", "n"), receiver.index.ContainsInternal(keytrie.InternalKey("animals", "n")).Tips(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +264,7 @@ func TestGraphRemoteAndBackfillUseInternalIdentity(t *testing.T) {
 }
 
 func TestGraphTransactionBindsDistinctInternalNodes(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -267,12 +292,12 @@ func TestGraphTransactionBindsDistinctInternalNodes(t *testing.T) {
 	for i, address := range []string{"left", "right"} {
 		tips := e.index.ContainsInternal(keytrie.InternalKey("animals", address)).Tips()
 
-		eff := bindAtTip(t, e, tips[0])
+		eff := bindAtTip(t, e, keytrie.InternalKey("animals", address), tips[0])
 		if len(eff.GetTxnBind().GetKeys()) != 2 {
 			t.Fatal("collapsed internal key binds")
 		}
 
-		state, _, err := e.reconstruct(keytrie.InternalKey("animals", address), tips, "", false)
+		state, _, err := e.reconstruct(keytrie.InternalKey("animals", address), tips, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -284,7 +309,7 @@ func TestGraphTransactionBindsDistinctInternalNodes(t *testing.T) {
 }
 
 func TestGraphSharedDescriptorAndNodeBindRemainsANodeDependency(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -314,14 +339,14 @@ func TestGraphSharedDescriptorAndNodeBindRemainsANodeDependency(t *testing.T) {
 	// Local commits now emit a separate verdict snapshot for each address.
 	descriptorTips := e.index.Contains("animals")
 
-	snapshot, err := e.getEffect("", descriptorTips.Tips()[0])
+	snapshot, err := e.getEffect(logicalAddress("animals"), descriptorTips.Tips()[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	binds := snapshot.GetSnapshot().GetEvidence().GetBinds()
-	if len(binds) != 1 {
-		t.Fatalf("expected evidence for one shared bind, got %v", binds)
+	binds := snapshot.GetDeps()
+	if snapshot.GetSnapshot() == nil || len(binds) != 1 || bindAtTip(t, e, logicalAddress("animals"), descriptorTips.Tips()[0]).GetTxnBind() == nil {
+		t.Fatalf("expected one shared bind dependency, got %v", binds)
 	}
 
 	bindTip := r(binds[0])
@@ -345,7 +370,7 @@ func TestGraphSharedDescriptorAndNodeBindRemainsANodeDependency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	state, _, err := e.reconstruct(keytrie.InternalKey("animals", "n"), e.index.ContainsInternal(keytrie.InternalKey("animals", "n")).Tips(), "", false)
+	state, _, err := e.reconstruct(keytrie.InternalKey("animals", "n"), e.index.ContainsInternal(keytrie.InternalKey("animals", "n")).Tips(), "")
 	if err != nil || state.GetScalar().GetIntVal() != 1 {
 		t.Fatalf("descriptor filtering discarded the node's shared dependency: %v %v", state, err)
 	}
@@ -356,7 +381,7 @@ func TestGraphSharedDescriptorAndNodeBindRemainsANodeDependency(t *testing.T) {
 }
 
 func TestGraphCompactionUsesExactNodeSubscribers(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -393,7 +418,7 @@ func TestGraphCompactionUsesExactNodeSubscribers(t *testing.T) {
 
 	tip := e.index.ContainsInternal(address).Tips()[0]
 
-	eff, ok := e.effectCache.Get(tip)
+	eff, ok := e.residentEffect(tip)
 	if !ok || eff.GetSnapshot() == nil {
 		t.Fatal("expected compaction snapshot")
 	}

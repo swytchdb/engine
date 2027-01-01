@@ -32,133 +32,44 @@ import (
 	"weak"
 )
 
-// Reproduces the old retaining path: detached internal slots in a partially
-// occupied current chunk pointed into an old leaf array after it was recycled.
-func TestReclaimDetachedInternalDoesNotRetainLeafChunk(t *testing.T) {
-	c := NewCritbit[struct{}]()
-
-	t.Cleanup(func() { closeTestTrie(t, c) })
-
-	c.leafArena.chunkSize, c.internalArena.chunkSize = 2, 8
-
-	c.reapRunning.Store(true)
-	defer c.reapRunning.Store(false)
-
-	for _, key := range []string{"a", "b", "c", "d", "e"} {
-		c.Insert(key, nil, NewTipSet(tip(1)))
-	}
-
-	old := weak.Make(c.findBestMatch(c.root.Load(), LogicalKeyPrefix+"a"))
-	for _, key := range []string{"a", "b"} {
-		c.Delete(key, c.Contains(key))
-	}
-
-	drainAllReaps(c)
-	runtime.GC()
-	runtime.GC()
-
-	if weakNodeAlive(old) {
-		t.Fatal("detached internal slots retain the recycled leaf array")
-	}
-
-	for _, key := range []string{"c", "d", "e"} {
-		if c.Contains(key) == nil {
-			t.Fatalf("surviving key %q lost", key)
-		}
-	}
-
-	runtime.KeepAlive(c)
-}
-
-//go:noinline
-func weakNodeAlive[T any](p weak.Pointer[critNode[T]]) bool { return p.Value() != nil }
-
-func TestReclaimRelocationReleasesOldChunkAndPreservesEscapedValues(t *testing.T) {
+func TestDetachedPathRemainsReadableUntilLastReference(t *testing.T) {
 	c := NewCritbit[int]()
+	defer closeTestTrie(t, c)
 
-	t.Cleanup(func() { closeTestTrie(t, c) })
-
-	c.leafArena.chunkSize, c.internalArena.chunkSize = 4, 4
-
-	c.reapRunning.Store(true)
-	defer c.reapRunning.Store(false)
-
-	for _, key := range []string{"a", "b", "c", "d", "e"} {
-		c.Insert(key, nil, NewTipSet(tip(1)))
-	}
+	c.Insert("a", nil, NewTipSet(tip(1)))
+	c.Insert("b", nil, NewTipSet(tip(2)))
 
 	value := 42
 	c.LoadOrStoreData("a", &value)
-	escapedTips, escapedData := c.Contains("a"), c.LoadData("a")
-	c.findBestMatch(c.root.Load(), LogicalKeyPrefix+"a").lastDecayEpoch.Store(7)
+	tips, data := c.Contains("a"), c.LoadData("a")
 
-	old := weak.Make(c.findBestMatch(c.root.Load(), LogicalKeyPrefix+"a"))
-	for _, key := range []string{"b", "c", "d"} {
-		c.Delete(key, c.Contains(key))
+	root := c.root.Load()
+	old := c.lookup(LogicalKeyPrefix + "a")
+
+	branch, leaf := weak.Make(root), weak.Make(old)
+	if !c.Delete("a", tips) || c.root.Load() != c.lookup(LogicalKeyPrefix+"b") {
+		t.Fatal("sibling did not replace the detached parent")
 	}
 
-	drainAllReaps(c)
+	c.Insert("a", nil, NewTipSet(tip(3)))
 
-	if c.compactLeafChunks(1) != 1 {
-		t.Fatal("fixture did not evacuate the sparse chunk")
+	if c.findBestMatch(root, LogicalKeyPrefix+"a") != old || old.key != LogicalKeyPrefix+"a" {
+		t.Fatal("unlink or reinsertion invalidated a reader's path")
 	}
 
-	runtime.GC()
-	runtime.GC()
-
-	if weakNodeAlive(old) {
-		t.Fatal("relocated leaf chunk remains cache-owned")
-	}
-
-	if !escapedTips.Contains(tip(1)) || escapedData != &value || *escapedData != 42 {
-		t.Fatal("relocation invalidated escaped immutable values")
-	}
-
-	if c.LoadData("a") != escapedData || c.Contains("a") != escapedTips {
-		t.Fatal("relocated leaf did not preserve value identity")
-	}
-
-	if c.findBestMatch(c.root.Load(), LogicalKeyPrefix+"a").lastDecayEpoch.Load() != 7 {
-		t.Fatal("relocation lost the leaf's decay history")
-	}
-
-	runtime.KeepAlive(c)
-}
-
-func TestReclaimInternalRelocationReleasesOldChunk(t *testing.T) {
-	c := NewCritbit[struct{}]()
-
-	t.Cleanup(func() { closeTestTrie(t, c) })
-
-	c.leafArena.chunkSize, c.internalArena.chunkSize = 4, 4
-
-	c.reapRunning.Store(true)
-	defer c.reapRunning.Store(false)
-
-	for _, key := range []string{"a", "b", "c", "d", "e"} {
-		c.Insert(key, nil, NewTipSet(tip(1)))
-	}
-
-	for _, key := range []string{"b", "c", "d"} {
-		c.Delete(key, c.Contains(key))
-	}
-
-	drainAllReaps(c)
-
-	old := weak.Make(c.root.Load())
-	if c.compactInternalChunks(1) != 1 {
-		t.Fatal("fixture did not evacuate the sparse internal chunk")
+	if c.lookup(LogicalKeyPrefix+"a") == old || c.LoadData("a") != nil {
+		t.Fatal("reinsertion reused the detached leaf")
 	}
 
 	runtime.GC()
 	runtime.GC()
 
-	if weakNodeAlive(old) {
-		t.Fatal("relocated internal chunk remains cache-owned")
+	if branch.Value() != nil || leaf.Value() != nil {
+		t.Fatal("the live trie retained an unlinked node")
 	}
 
-	if got := c.Keys(); !slices.Equal(got, []string{"a", "e"}) {
-		t.Fatalf("internal relocation changed surviving keys: %v", got)
+	if !tips.Contains(tip(1)) || data != &value || *data != 42 {
+		t.Fatal("unlink invalidated a reader's tips or payload")
 	}
 
 	runtime.KeepAlive(c)
@@ -170,11 +81,6 @@ func TestRangeCallbacksCanReclaimPaths(t *testing.T) {
 			c := NewCritbit[struct{}]()
 
 			t.Cleanup(func() { closeTestTrie(t, c) })
-
-			c.leafArena.chunkSize, c.internalArena.chunkSize = 4, 4
-
-			c.reapRunning.Store(true)
-			defer c.reapRunning.Store(false)
 
 			var expected []string
 
@@ -198,9 +104,6 @@ func TestRangeCallbacksCanReclaimPaths(t *testing.T) {
 			visit := func(key string) bool {
 				got = append(got, key)
 				c.Delete(key, c.Contains(key))
-				drainAllReaps(c)
-				c.compactLeafChunks(4)
-				c.compactInternalChunks(4)
 
 				return true
 			}
@@ -223,19 +126,18 @@ func TestRangeCallbacksCanReclaimPaths(t *testing.T) {
 
 func TestReclaimConcurrentReadersKeepStableKeys(t *testing.T) {
 	c := NewCritbit[int]()
-	c.reapRunning.Store(true) // the writer below owns draining and compaction
 
 	t.Cleanup(func() { closeTestTrie(t, c) })
 
-	c.leafArena.chunkSize, c.internalArena.chunkSize = 16, 16
-
 	const stable = 64
+
+	var payloads [stable]int
 	for i := range stable {
 		key := fmt.Sprintf("stable:%03d", i)
 		c.Insert(key, nil, NewTipSet(tip(1)))
 
-		value := i
-		c.LoadOrStoreData(key, &value)
+		payloads[i] = i
+		c.LoadOrStoreData(key, &payloads[i])
 	}
 
 	stop := make(chan struct{})
@@ -252,6 +154,12 @@ func TestReclaimConcurrentReadersKeepStableKeys(t *testing.T) {
 
 				for i := range stable {
 					key := fmt.Sprintf("stable:%03d", i)
+					if c.DataInternal(LogicalKeyPrefix+key) != &payloads[i] {
+						t.Errorf("stable key %q lost its payload during unlink", key)
+
+						return
+					}
+
 					if tips := c.Contains(key); tips == nil || !tips.Contains(tip(1)) {
 						t.Errorf("stable key %q missing during reclamation", key)
 
@@ -309,25 +217,66 @@ func TestReclaimConcurrentReadersKeepStableKeys(t *testing.T) {
 			key := fmt.Sprintf("churn:%d:%d", cycle, i)
 			c.Delete(key, c.Contains(key))
 		}
-
-		drainAllReaps(c)
-		c.compactLeafChunks(8)
-		c.compactInternalChunks(8)
 	}
 
 	close(stop)
 	readers.Wait()
 }
 
+// An insert into the sibling of a concurrently removed leaf must remain
+// reachable after the parent is spliced out. Interleave the workers' keys
+// so insertions and deletions modify the same paths.
+func TestConcurrentUnlinkPreservesOtherInsertions(t *testing.T) {
+	c := NewCritbit[int]()
+	defer closeTestTrie(t, c)
+
+	const workers, keys = 4, 4096
+
+	var writers sync.WaitGroup
+	for w := range workers {
+		writers.Go(func() {
+			for i := w; i < keys; i += workers {
+				key := fmt.Sprintf("k:%04d", i)
+				ref := tip(uint64(i + 1))
+				c.Insert(key, nil, NewTipSet(ref))
+
+				value := i
+				c.LoadOrStoreData(key, &value)
+
+				if i%2 == 0 {
+					c.RemoveTips(key, []EffectRef{ref})
+					c.Delete(key, c.Contains(key))
+				}
+			}
+		})
+	}
+
+	writers.Wait()
+
+	for i := range keys {
+		key := fmt.Sprintf("k:%04d", i)
+		if i%2 == 0 {
+			if findLeaf(c, key) != nil {
+				t.Fatalf("deleted key %q still linked", key)
+			}
+
+			continue
+		}
+
+		if data := c.LoadData(key); data == nil || *data != i || !c.Contains(key).Contains(tip(uint64(i+1))) {
+			t.Fatalf("lost publication on %q", key)
+		}
+	}
+
+	if c.Size() != keys/2 || c.leaves.Load() != keys/2 {
+		t.Fatal("incorrect live or linked key count after concurrent unlink")
+	}
+}
+
 func TestReclaimReleasesSharedKeysOnce(t *testing.T) {
 	c := NewCritbit[int]()
 
 	t.Cleanup(func() { closeTestTrie(t, c) })
-
-	c.leafArena.chunkSize, c.internalArena.chunkSize = 4, 4
-
-	c.reapRunning.Store(true)
-	defer c.reapRunning.Store(false)
 
 	owners := make(map[string]int)
 
@@ -347,36 +296,25 @@ func TestReclaimReleasesSharedKeysOnce(t *testing.T) {
 		c.Insert(key, nil, NewTipSet(tip(1)))
 	}
 
-	// Retiring one leaf must release its key even while survivors keep the
-	// rest of the chunk resident. Replaying its stale queue entry is harmless.
-	old := c.findBestMatch(c.root.Load(), LogicalKeyPrefix+"b")
+	old := c.lookup(LogicalKeyPrefix + "b")
 	c.Delete("b", c.Contains("b"))
-	drainAllReaps(c)
 
-	if owners["b"] != 0 {
-		t.Fatal("retired key remains owned by a partially occupied chunk")
+	if owners["b"] != 0 || old.ownedKey != "b" {
+		t.Fatal("unlink must release ownership while preserving the escaped string")
 	}
 
-	c.reapMu.Lock()
-	unlinked := c.unlinkLeaf(old)
-	c.reapMu.Unlock()
+	c.Insert("b", nil, NewTipSet(tip(2)))
 
-	if unlinked || owners["b"] != 0 {
-		t.Fatal("stale reap entry released a retired leaf twice")
+	if owners["b"] != 1 {
+		t.Fatal("reinsertion did not acquire its own key")
 	}
 
 	for _, key := range []string{"c", "d"} {
 		c.Delete(key, c.Contains(key))
 	}
 
-	drainAllReaps(c)
-
-	if c.compactLeafChunks(1) != 1 {
-		t.Fatal("fixture did not relocate the surviving leaf")
-	}
-
 	if owners["a"] != 1 || owners["e"] != 1 || owners["c"] != 0 || owners["d"] != 0 {
-		t.Fatalf("relocation changed shared key ownership: %v", owners)
+		t.Fatalf("deletion changed shared key ownership: %v", owners)
 	}
 
 	closeTestTrie(t, c)

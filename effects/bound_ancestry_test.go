@@ -51,10 +51,10 @@ func TestIngestionReusesAssociatedAncestry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	before := e.effectCache.hits.Load()
+	before := e.lookupHits()
 	e.installIngestedTips(logicalAddress("winner"), parents["winner"])
 
-	if reads := e.effectCache.hits.Load() - before; reads > 10*binds {
+	if reads := e.lookupHits() - before; reads > 10*binds {
 		t.Fatalf("repeated the same associated-key history: %d reads for %d binds", reads, binds)
 	}
 

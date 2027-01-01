@@ -1,8 +1,31 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package cluster
 
 import (
+	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -14,26 +37,23 @@ import (
 
 const streamTypeAncestry byte = 0x05
 
-type ancestryReader interface {
-	ReadAncestry(string, effects.Tip, func(*pb.AncestryResponse) error) error
-}
+// Keep requests small even when a provider supplied a large graph.
+const maxAcquiredTips = effects.MaxAcquiredTips
 
-// ReadAncestry streams resident ancestry through its missing boundaries. No
-// network loads or frontier publication happen on the serving node. QUIC
-// backpressure bounds buffered bytes; each frame retains the normal size limit.
-func (r *EngineLogReader) ReadAncestry(key string, root effects.Tip, send func(*pb.AncestryResponse) error) error {
-	if r.effectCache == nil {
-		return fmt.Errorf("effect cache not initialized")
+// ReadFrontier streams one projection of the retained graph for all requested roots.
+func (r *EngineLogReader) ReadFrontier(key string, roots, acquired []effects.Tip, send func(*pb.AncestryResponse) error) error {
+	if r.engine == nil {
+		return fmt.Errorf("engine not initialized")
 	}
 
 	var sendErr error
 
 	count, bytes := 0, 0
 
-	loadErr := r.effectCache.VisitStoredAncestryInternal(key, root, func(tip effects.Tip, eff *pb.Effect, isRoot bool) bool {
+	r.engine.ServeFrontierInternal(key, roots, acquired, func(tip effects.Tip, eff *pb.Effect, isRoot bool) bool {
 		resp := &pb.AncestryResponse{Ref: &pb.EffectRef{NodeId: tip[0], Offset: tip[1]}, IsRoot: isRoot}
 		if eff != nil {
-			resp.EffectData, sendErr = MarshalEffectWire(eff, r.effectCache)
+			resp.EffectData, sendErr = MarshalEffectWire(eff, r.engine)
 			if sendErr != nil {
 				return false
 			}
@@ -55,12 +75,71 @@ func (r *EngineLogReader) ReadAncestry(key string, root effects.Tip, send func(*
 
 		return sendErr == nil
 	})
-	slog.Debug("ancestry: served stream", "key", key, "root", root, "records", count, "bytes", bytes, "error", sendErr)
+	slog.Debug("ancestry: served stream", "key", key, "roots", len(roots), "records", count, "bytes", bytes, "error", sendErr)
 
-	return errors.Join(sendErr, loadErr)
+	return sendErr
 }
 
-func handleAncestryStream(stream *quic.Stream, reader LogReader) {
+// serveAncestry handles both an ordinary root request and a subscription
+// whose roots are determined by the receiver after enrollment.
+func serveAncestry(req *pb.AncestryRequest, reader LogReader, handler EffectHandler, send func(*pb.AncestryResponse) error) error {
+	key, root, sub := string(req.GetKey()), req.GetRoot(), req.GetSubscription()
+	if key == "" || (root == nil) == (sub == nil) {
+		return fmt.Errorf("invalid ancestry request")
+	}
+
+	if root != nil {
+		if reader == nil {
+			return fmt.Errorf("resident ancestry reader unavailable")
+		}
+
+		tip := effects.Tip{root.GetNodeId(), root.GetOffset()}
+		known := req.GetAcquired()[:min(maxAcquiredTips, len(req.GetAcquired()))]
+
+		acquired := make([]effects.Tip, 0, len(known))
+		for _, ref := range known {
+			id := effects.Tip{ref.GetNodeId(), ref.GetOffset()}
+			if id != tip {
+				acquired = append(acquired, id)
+			}
+		}
+
+		return reader.ReadFrontier(key, []effects.Tip{tip}, acquired, send)
+	}
+
+	if handler == nil {
+		return fmt.Errorf("subscription handoff unavailable")
+	}
+
+	reply, err := handler.HandleSubscriptionInternal(key, sub)
+	if err != nil {
+		return err
+	}
+
+	if err := send(&pb.AncestryResponse{Subscription: reply}); err != nil {
+		return err
+	}
+
+	if !req.GetIncludeHistory() || len(reply.GetTips()) == 0 {
+		return nil
+	}
+
+	if reader == nil {
+		return fmt.Errorf("subscription ancestry reader unavailable")
+	}
+
+	roots := make([]effects.Tip, 0, len(reply.GetTips()))
+	for _, ref := range reply.GetTips() {
+		// The subscriber already holds its own announcement.
+		if ref.GetNodeId() != sub.GetOrigin().GetNodeId() || ref.GetOffset() != sub.GetOrigin().GetOffset() {
+			roots = append(roots, effects.Tip{ref.GetNodeId(), ref.GetOffset()})
+		}
+	}
+
+	return reader.ReadFrontier(key, roots, nil, send)
+}
+
+func handleAncestryStream(peer NodeId, stream *quic.Stream, reader LogReader, handler EffectHandler) {
 	defer stream.CancelRead(0)
 	// Bound a stalled reader without holding any node/publication locks.
 	if err := stream.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
@@ -72,19 +151,19 @@ func handleAncestryStream(stream *quic.Stream, reader LogReader) {
 		return
 	}
 
-	var err error
-	if source, ok := reader.(ancestryReader); ok && req.GetRoot() != nil && len(req.GetKey()) != 0 {
-		err = source.ReadAncestry(string(req.GetKey()), effects.Tip{req.GetRoot().GetNodeId(), req.GetRoot().GetOffset()},
-			func(resp *pb.AncestryResponse) error {
-				if err := stream.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
-					return err
-				}
+	if len(filterSubscribers(handler, string(req.GetKey()), []NodeId{peer})) == 0 {
+		stream.CancelWrite(0)
 
-				return writeMessage(stream, resp)
-			})
-	} else {
-		err = fmt.Errorf("resident ancestry reader unavailable or invalid request")
+		return
 	}
+
+	err := serveAncestry(req, reader, handler, func(resp *pb.AncestryResponse) error {
+		if err := stream.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			return err
+		}
+
+		return writeMessage(stream, resp)
+	})
 
 	end := &pb.AncestryResponse{Done: true}
 	if err != nil {
@@ -96,16 +175,52 @@ func handleAncestryStream(stream *quic.Stream, reader LogReader) {
 	}
 }
 
-func ancestryOverConn(ctx context.Context, conn *quic.Conn, key string, root effects.Tip,
+// FetchAncestryForKey collects a complete response from one holder. Replies
+// are scoped to this request, including when another holder wins the race.
+func (pm *PeerManager) FetchAncestryForKey(key string, ref *pb.EffectRef, acquired ...effects.Tip) (map[effects.Tip][]byte, error) {
+	req := &pb.AncestryRequest{Key: []byte(key), Root: ref}
+	for _, tip := range acquired[:min(maxAcquiredTips, len(acquired))] {
+		req.Acquired = append(req.Acquired, &pb.EffectRef{NodeId: tip[0], Offset: tip[1]})
+	}
+
+	return firstPeerReply(pm.ctx, pm.fetchConnsFor(key), func(ctx context.Context, c *quic.Conn) (map[effects.Tip][]byte, error) {
+		records := make(map[effects.Tip][]byte)
+
+		_, err := exchangeAncestry(ctx, c, req, func(t effects.Tip) bool { return records[t] != nil }, func(t effects.Tip, data []byte, _ bool) error {
+			if len(data) > 0 {
+				records[t] = data
+			}
+
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		return records, nil
+	})
+}
+
+// SubscribeAncestry enrolls this subscriber at one peer. A reset, including
+// after a valid header, cannot complete the handoff.
+func (pm *PeerManager) SubscribeAncestry(key string, notify *pb.OffsetNotify, peer NodeId, history bool,
 	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error,
-) error {
+) (*pb.NackNotify, error) {
+	req := &pb.AncestryRequest{Key: []byte(key), Subscription: notify, IncludeHistory: history}
+
+	return exchangeAncestry(pm.ctx, pm.ancestryConn(peer), req, have, receive)
+}
+
+func exchangeAncestry(ctx context.Context, conn *quic.Conn, req *pb.AncestryRequest,
+	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error,
+) (*pb.NackNotify, error) {
 	if conn == nil {
-		return ErrPeerUnavailable
+		return nil, ErrPeerUnavailable
 	}
 
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer stream.CancelRead(0)
 	defer stream.CancelWrite(0)
@@ -117,65 +232,92 @@ func ancestryOverConn(ctx context.Context, conn *quic.Conn, key string, root eff
 	defer stop()
 
 	if err := stream.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		return err
+		return nil, err
 	}
 
 	if _, err := stream.Write([]byte{streamTypeAncestry}); err != nil {
-		return err
+		return nil, err
 	}
 
-	if err := writeMessage(stream, &pb.AncestryRequest{Key: []byte(key), Root: &pb.EffectRef{NodeId: root[0], Offset: root[1]}}); err != nil {
-		return err
+	if err := writeMessage(stream, req); err != nil {
+		return nil, err
 	}
 
 	if err := stream.Close(); err != nil {
-		return err
+		return nil, err
 	}
 
+	root := effects.Tip{req.GetRoot().GetNodeId(), req.GetRoot().GetOffset()}
 	found, answered := false, false
 
-	var missing []effects.Tip
+	var (
+		reply   *pb.NackNotify
+		missing []effects.Tip
+	)
 
 	for count := 0; ; count++ {
 		if err := stream.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
-			return err
+			return nil, err
 		}
 
 		resp := &pb.AncestryResponse{}
 		if err := readMessage(stream, resp); err != nil {
-			return err
+			return nil, err
 		}
 
 		if resp.GetError() != "" {
-			return fmt.Errorf("ancestry source: %s", resp.GetError())
+			return nil, fmt.Errorf("ancestry source: %s", resp.GetError())
+		}
+
+		if sub := req.GetSubscription(); sub != nil {
+			if count == 0 {
+				reply = resp.GetSubscription()
+				if reply == nil || resp.GetDone() || resp.GetRef() != nil ||
+					!bytes.Equal(reply.GetKey(), req.GetKey()) || reply.GetConflicting() == nil ||
+					reply.GetConflicting().GetNodeId() != sub.GetOrigin().GetNodeId() ||
+					reply.GetConflicting().GetOffset() != sub.GetOrigin().GetOffset() ||
+					(reply.GetNotSubscribed() && len(reply.GetTips()) != 0) {
+					return nil, fmt.Errorf("ancestry source returned an invalid subscription reply")
+				}
+
+				continue
+			}
+
+			if resp.GetDone() {
+				return reply, nil
+			}
+
+			if !req.GetIncludeHistory() || reply.GetNotSubscribed() {
+				return nil, fmt.Errorf("unsolicited subscription history")
+			}
 		}
 
 		if resp.GetDone() {
 			if !answered {
-				return fmt.Errorf("ancestry source omitted root")
+				return nil, fmt.Errorf("ancestry source omitted root")
 			}
 
 			if !found {
-				return effects.ErrEffectNotFound
+				return nil, effects.ErrEffectNotFound
 			}
 
 			// Publish boundary evidence only after the stream finishes.
 			for _, tip := range missing {
 				if err := receive(tip, nil, false); err != nil {
-					return err
+					return nil, err
 				}
 			}
 
-			return nil
+			return nil, nil
 		}
 
 		if resp.GetRef() == nil {
-			return fmt.Errorf("ancestry source omitted effect identity")
+			return nil, fmt.Errorf("ancestry source omitted effect identity")
 		}
 
 		tip := effects.Tip{resp.GetRef().GetNodeId(), resp.GetRef().GetOffset()}
 		if count == 0 && tip != root {
-			return fmt.Errorf("ancestry source returned a different root")
+			return nil, fmt.Errorf("ancestry source returned a different root")
 		}
 
 		if tip == root {
@@ -183,7 +325,11 @@ func ancestryOverConn(ctx context.Context, conn *quic.Conn, key string, root eff
 		}
 
 		if len(resp.GetEffectData()) == 0 {
-			missing = append(missing, tip)
+			// A subscription must still run checked closure. A hole at
+			// this provider says nothing about another holder.
+			if reply == nil {
+				missing = append(missing, tip)
+			}
 
 			continue
 		}
@@ -191,7 +337,7 @@ func ancestryOverConn(ctx context.Context, conn *quic.Conn, key string, root eff
 		if have(tip) {
 			if resp.GetIsRoot() {
 				if err := receive(tip, nil, true); err != nil {
-					return err
+					return nil, err
 				}
 			}
 			// Residency does not prove that this vertex or its siblings have closure.
@@ -199,7 +345,7 @@ func ancestryOverConn(ctx context.Context, conn *quic.Conn, key string, root eff
 		}
 
 		if err := receive(tip, resp.GetEffectData(), resp.GetIsRoot()); err != nil {
-			return err
+			return nil, err
 		}
 	}
 }
@@ -221,61 +367,4 @@ func (pm *PeerManager) ancestryConn(peer NodeId) *quic.Conn {
 	}
 
 	return conn
-}
-
-// FetchAncestry streams one selected holder's available closure, with one
-// fallback peer. Subscription replication reconciles further divergence.
-func (pm *PeerManager) FetchAncestry(key string, root effects.Tip, peers []pb.NodeID,
-	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error,
-) error {
-	var unavailable error
-
-	for _, peer := range peers[:min(2, len(peers))] {
-		err := ancestryOverConn(pm.ctx, pm.ancestryConn(peer), key, root, have, receive)
-		if err == nil {
-			return nil
-		}
-
-		if !errors.Is(err, effects.ErrEffectNotFound) {
-			unavailable = errors.Join(unavailable, fmt.Errorf("peer %d: %w", peer, err))
-		}
-	}
-
-	token := pm.mu.RLock()
-	cdn := pm.cdnFetcher
-	pm.mu.RUnlock(token)
-
-	if cdn != nil {
-		ctx, cancel := context.WithTimeout(pm.ctx, cloudBackstopTimeout)
-		defer cancel()
-
-		data, err := cdn.FetchFromCDN(ctx, &pb.EffectRef{NodeId: root[0], Offset: root[1]})
-		if err == nil && len(data) > 0 {
-			return receive(root, data, false)
-		}
-
-		if err != nil && !errors.Is(err, effects.ErrCDNBlobMissing) {
-			unavailable = errors.Join(unavailable, err)
-		}
-
-		if unavailable != nil {
-			return unavailable
-		}
-
-		if err != nil {
-			return err
-		}
-
-		return fmt.Errorf("CDN returned empty ancestry effect without absence evidence")
-	}
-
-	if unavailable != nil {
-		return unavailable
-	}
-
-	if len(peers) == 0 {
-		return ErrPeerUnavailable
-	}
-
-	return effects.ErrEffectNotFound
 }

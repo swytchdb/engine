@@ -24,6 +24,7 @@
 package cluster
 
 import (
+	"errors"
 	"io"
 	"log/slog"
 
@@ -33,7 +34,7 @@ import (
 )
 
 // handleStream dispatches an incoming QUIC bidirectional stream based on its type prefix.
-func handleStream(stream *quic.Stream, logReader LogReader, forwardHandler ForwardHandler) {
+func handleStream(peer NodeId, stream *quic.Stream, logReader LogReader, handler EffectHandler) {
 	defer func() {
 		if err := stream.Close(); err != nil {
 			slog.Debug("failed to close QUIC stream", "error", err)
@@ -50,11 +51,9 @@ func handleStream(stream *quic.Stream, logReader LogReader, forwardHandler Forwa
 
 	switch typeBuf[0] {
 	case streamTypeFetch:
-		handleFetchStream(stream, logReader)
+		handleFetchStream(peer, stream, logReader, handler)
 	case streamTypeAncestry:
-		handleAncestryStream(stream, logReader)
-	case streamTypeForward:
-		handleForwardStream(stream, forwardHandler)
+		handleAncestryStream(peer, stream, logReader, handler)
 	default:
 		slog.Warn("unknown stream type", "type", typeBuf[0])
 	}
@@ -62,7 +61,7 @@ func handleStream(stream *quic.Stream, logReader LogReader, forwardHandler Forwa
 
 // handleFetchStream reads a FetchRequest, serves the effect data, and writes
 // the FetchResponse back on the same stream.
-func handleFetchStream(stream *quic.Stream, logReader LogReader) {
+func handleFetchStream(peer NodeId, stream *quic.Stream, logReader LogReader, handler EffectHandler) {
 	req := &pb.FetchRequest{}
 	if err := readMessage(stream, req); err != nil {
 		slog.Debug("failed to read fetch request", "error", err)
@@ -70,7 +69,7 @@ func handleFetchStream(stream *quic.Stream, logReader LogReader) {
 		return
 	}
 
-	if logReader == nil {
+	if logReader == nil || len(filterSubscribers(handler, string(req.GetKey()), []NodeId{peer})) == 0 {
 		resp := &pb.FetchResponse{}
 		if err := writeMessage(stream, resp); err != nil {
 			slog.Debug("failed to write empty fetch response", "error", err)
@@ -79,7 +78,14 @@ func handleFetchStream(stream *quic.Stream, logReader LogReader) {
 		return
 	}
 
-	data, err := logReader.ReadEffect(req.GetRef())
+	data, err := logReader.ReadEffectForKey(string(req.GetKey()), req.GetRef())
+	// An empty response proves absence. A failed disk read cannot.
+	if err != nil && !errors.Is(err, effects.ErrEffectNotFound) {
+		slog.Warn("could not serve effect", "offset", req.GetRef(), "error", err)
+
+		return
+	}
+
 	if err != nil {
 		slog.Debug("effect not found for fetch",
 			"offset", req.GetRef(),
@@ -110,40 +116,29 @@ func handleFetchStream(stream *quic.Stream, logReader LogReader) {
 	}
 }
 
-// handleForwardStream reads a ForwardedTransaction, executes it via the
-// ForwardHandler, and writes the ForwardedResponse back on the stream.
-func handleForwardStream(stream *quic.Stream, handler ForwardHandler) {
-	if handler == nil {
-		slog.Warn("received forward stream but no ForwardHandler configured")
-
-		resp := &pb.ForwardedResponse{Error: true, ErrorMessage: "forwarding not supported"}
-		_ = writeMessage(stream, resp)
-
-		return
-	}
-
-	req := &pb.ForwardedTransaction{}
-	if err := readMessage(stream, req); err != nil {
-		slog.Debug("failed to read forwarded transaction", "error", err)
-
-		return
-	}
-
-	resp := handler.HandleForwardedTransaction(req)
-	if err := writeMessage(stream, resp); err != nil {
-		slog.Debug("failed to write forwarded response", "error", err)
-	}
-}
-
 // acceptStreams accepts incoming QUIC bidirectional streams on a connection and dispatches them.
-func acceptStreams(conn *quic.Conn, logReader LogReader, forwardHandler ForwardHandler) {
+func (pm *PeerManager) acceptStreams(conn *quic.Conn, peer NodeId) {
 	for {
 		stream, err := conn.AcceptStream(conn.Context())
 		if err != nil {
 			return // connection closed
 		}
 
-		go handleStream(stream, logReader, forwardHandler)
+		// For accepted connections the first heartbeat identifies the peer.
+		if peer == 0 {
+			pm.inboundMu.RLock()
+
+			for id, inbound := range pm.inboundConns {
+				if inbound == conn {
+					peer = id
+
+					break
+				}
+			}
+
+			pm.inboundMu.RUnlock()
+		}
+		go handleStream(peer, stream, pm.logReader, pm.handler)
 	}
 }
 

@@ -26,103 +26,103 @@ package effects
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
-	clox "github.com/swytchdb/engine/cache"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/crdt"
 	"github.com/swytchdb/engine/keytrie"
+	"github.com/swytchdb/engine/memsize"
 	"github.com/swytchdb/engine/tracing"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
-	"golang.org/x/sync/semaphore"
-	"golang.org/x/sync/singleflight"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// isServed reports whether this node subscribes to key. Effects on served keys are
-// pooled "owned" (PutSized seeds a creation ref so a never-read key's chain survives reclaim until eviction);
-// effects on un-served keys are pooled as reclaimable cache (PutSizedCache, no
-// creation ref) because we fetch them only to read through (cross-key bind
-// adjudication) and can refetch from a peer. Routing ingest/fetch through this
-// keeps the invariant "an owned, creation-ref'd vertex is reachable from a tip we
-// serve", so reclaim never strands an un-served fetch as a permanent leak.
+// isServed reports local subscription membership.
 func (e *Engine) isServed(key []byte) bool {
-	_, sub := e.subscriptions.Load(string(key))
-
-	return sub
+	return e.index.ContainsInternal(string(key)) != nil
 }
 
-// putIngested pools a fetched/ingested effect, taking ownership for each served
-// key in a bind, or its single key otherwise. The routing point for every ingest path
-// (HandleRemote, backfill, NACK causal-chain prefetch, getEffect's storeWireData).
-func (e *Engine) putIngested(tip Tip, eff *pb.Effect) error {
-	if e.effectCache == nil {
-		return nil
-	}
+// A transfer and any closure work it starts share these ordinary references.
+// Dropping the operation never mutates a published DAG.
+type vertices map[Tip]*vertex
 
-	if err := e.effectCache.put(tip, eff, true, e.isServed); err != nil {
+func (e *Engine) putIngested(tip Tip, eff *pb.Effect, records vertices) error {
+	v, err := e.makeVertex(tip, eff)
+	if err != nil {
 		return err
 	}
-	// Preserve the actual receipt observation even when the application has
-	// not read this key yet. A later prepared DAG fills any missing parents.
-	e.observeTemporal(tip, eff, true)
+
+	records[tip] = v
+	e.observeInGraph(tip, v, true, records, nil)
 
 	return nil
 }
 
-// bootstrapCollector collects NACKs during subscription bootstrapping.
-// ensureSubscribed registers one per key and waits for NACKs from peers.
+// bootstrapCollector correlates replies to the same in-flight acquisition.
+// Subscription callers join at either causal readiness or full completion.
 type bootstrapCollector struct {
-	key   string // canonical address of the request; replies carry its wire name
-	nacks chan *pb.NackNotify
+	published chan struct{} // coalesced wakeup for outstanding metadata
+	causal    chan struct{} // a holder's post-enrollment history passed checked closure
+	done      chan struct{} // all replies processed, err and repair are final
+	repair    chan struct{} // only when unreachable tips require background recovery
+	err       error
+}
+
+func (e *Engine) notifyKeyAdded(key string) {
+	Hooks.OnKeyAdded.Run(func(cb func(*Engine, string)) {
+		cb(e, wireKey(key))
+	})
+
+	if e.OnKeyDataAdded != nil {
+		e.OnKeyDataAdded(wireKey(key))
+	}
+}
+
+func (e *Engine) notifyKeyDeleted(key string) {
+	Hooks.OnKeyDeleted.Run(func(cb func(*Engine, string)) {
+		cb(e, wireKey(key))
+	})
+
+	if e.OnKeyDeleted != nil {
+		e.OnKeyDeleted(wireKey(key))
+	}
 }
 
 // Engine is the central coordinator for the causal effect log.
-// The index and vertex pool synchronize their own state. Engine locks protect
+// The index and DAG synchronize their own state. Engine locks protect
 // lifecycle transitions and shared bookkeeping; Context owns command-local state.
 type Engine struct {
-	tier     *diskTier
-	recovery atomic.Pointer[recoveryRun]
-	// index is the per-key tip frontier. Its leaf payload is *leafState,
-	// which carries the cached subdag (and, later, eviction metadata) for
-	// each key — one structure, the trie, owns both the tips and the
-	// derived read cache.
-	index         *keytrie.Critbit[leafState]
-	broadcaster   Broadcaster        // nil for standalone
-	cloudReader   CloudReader        // nil when no cloud is configured (standalone/dev)
-	ancestryLoads singleflight.Group // active per-key downloads; no completed-result cache
+	evictionTest evictionTestMode
+
+	// Each leaf owns the published DAG, its frontier and its prepared read cache.
+	index       *keytrie.Critbit[leafState]
+	broadcaster Broadcaster // nil for standalone
+	cloudReader CloudReader // nil when no cloud is configured (standalone/dev)
 
 	nodeID       pb.NodeID
-	buildVersion string
+	capabilities []string
+	location     []string
 	clock        *crdt.HLC
 	temporal     temporalEvidence
 
-	// In-memory offset generator (no durable log)
 	nextOff atomic.Uint64
 
 	historyMu       sync.Mutex
 	historyOverlays *historyOverlay
 
-	subscriptions *xsync.Map[string, *subscriptionState]
-
-	safety atomic.Pointer[safetyMap]
+	rttProvider PeerRTTProvider
 
 	// Transaction state
-	pendingTxns   *xsync.Map[keytrie.EffectRef, *pendingTxn]
-	pendingTxTips *xsync.Map[keytrie.EffectRef, []Tip]
-	txAbortCounts *xsync.Map[string, *atomic.Int32]
-
-	// Adaptive serialization state (§5)
-	rttProvider        PeerRTTProvider
-	serializationState *xsync.Map[string, *keySerializationState]
+	pendingTxns *xsync.Map[keytrie.EffectRef, *pendingTxn]
 
 	// Subscription bootstrapping: request reference → *bootstrapCollector
 	pendingBootstraps *xsync.Map[Tip, *bootstrapCollector]
@@ -131,35 +131,28 @@ type Engine struct {
 	// keyfilter.go and keyfilter_bloom.go). ownKeyFilter holds the keys this
 	// node has data for; the cluster layer ships it to each peer at
 	// connection establishment so peers can answer a read-miss without
-	// subscribing. Until every member runs keyFilterBloomVersion, ownCuckoo
-	// holds the same keys in the format older members read, under
-	// keyFilterMu. peerFilters caches each peer's keys — bulk from the
+	// subscribing. peerFilters caches each peer's keys — bulk from the
 	// connection handshake, real-time from inbound SubscriptionEffects — and
 	// is read without locks; peerFiltersMu serializes replacing it.
-	// ownSnapshotMu guards the marshaled own filters and their version.
+	// ownSnapshotMu guards the serialized filter and its version.
 	ownKeyFilter   BloomChain
 	ownFilterDirty atomic.Bool
-	keyFilterMu    sync.RWMutex
-	ownCuckoo      CuckooChain
-	cuckooRetired  atomic.Bool
 	ownSnapshotMu  sync.Mutex
 	ownFilterVer   uint64
 	ownBloomBytes  []byte
-	ownCuckooBytes []byte
 	peerFilters    atomic.Pointer[peerFilterSet]
 	peerFiltersMu  sync.Mutex
 
-	// Deserialized effect store — effects are immutable once written.
-	// Replaces the per-offset CloxCache; eviction is driven by the engine
-	// memory governor (see startMemoryGovernor), not the pool itself.
-	effectCache *VertexPool
+	evictionEpoch, coldEvictions, reclaimed atomic.Uint64
+	vertexBytes, vertexCount                atomic.Int64
+	hits, misses                            lookupCounter
 
 	// Memory governor lifecycle (owned-capacity eviction).
 	memGovStop  chan struct{}
 	memGovWg    sync.WaitGroup
 	memPressure atomic.Pointer[memoryPressure]
 
-	// memTarget is the resolved byte budget the governor holds the pool under
+	// memTarget is the resolved byte budget for resident engine data
 	// (0 = unbounded). Exposed via MemoryTarget for heartbeat telemetry.
 	memTarget       int64
 	cacheTarget     int64
@@ -167,10 +160,6 @@ type Engine struct {
 	cachedDagBytes  atomic.Int64
 	subscriberBytes atomic.Int64
 	memWake         chan struct{}
-	keyMemoryMu     sync.Mutex
-	keyOwners       map[string]keyOwner
-	keyHighWater    int
-	keyBytes        int64
 
 	// compressValues makes Emit store data values zstd-compressed inside the
 	// effect (--compress). Write-side only: reading inflates unconditionally,
@@ -181,20 +170,6 @@ type Engine struct {
 	// The governor drains references and remeasures ownership between batches.
 	evictBudget atomic.Int64
 
-	// Each queued admission retains its exact creation references until the
-	// governor drains it. A readmission can acquire the same vertices meanwhile.
-	//
-	// This is deliberately a mutex+slice pair and NOT xsync's UMPSCQueue: that
-	// queue never zeroes a dequeued slot and pools consumed segments fully
-	// populated, so every evictedKey it ever carried — and the leafState → subdag
-	// → effect-payload chain each one pins — stayed reachable for GC cycles after
-	// being "drained". Under an eviction storm that phantom live set reached
-	// gigabytes and locked the governor permanently over target. The buffers here
-	// are explicitly cleared after every drain (see drainPendingReleases).
-	releaseMu    sync.Mutex
-	releaseItems []evictedKey
-	releaseSpare []evictedKey
-
 	closed atomic.Bool
 
 	// Transaction ID counter
@@ -203,26 +178,19 @@ type Engine struct {
 	// Striped locks for per-key atomic operations
 	locks [4096]sync.Mutex
 
-	// Closure admission is separate from command locks, which callers may
-	// already hold. One active walk per shard bounds traversal allocations.
-	closedFrontiers *clox.CloxCache[uint64, closedFrontier]
-
-	// Notification callbacks — fired after effects are durable
+	// Notification callbacks for published key changes.
 	OnKeyDataAdded func(key string) // wake oldest waiter (data inserted)
 	OnKeyDeleted   func(key string) // wake all waiters (key removed)
 	keyChanged     atomic.Pointer[func(string)]
 
-	// OnLocalEffect fires once for every effect this node mints and persists —
-	// data/meta/bind via Context, verdict snapshots, subscriptions,
-	// unsubscribes. This is the originator-uploads-its-own-writes hook for
-	// cloud durability: exactly the locally-authored DAG, never a peer's
-	// effects and never wire-only probes (discovery subscriptions, ephemeral
-	// pub/sub, PUBLISH payloads — those bypass the mint path entirely). Called
-	// synchronously on the emit path; implementations must not block. Bind
-	// emission holds the node publication lock: hooks must not flush a
-	// transaction, ingest a remote bind, or wait for work that does either.
+	// OnLocalEffect reports locally published frontier effects, including
+	// binds, verdicts and subscription changes. The engine holds the vertex
+	// for the call. Private records are reachable through a published head's
+	// dependencies and never announced individually. Publication of a bind
+	// precedes its decision. Hooks must be nonblocking and non-reentrant.
 	localEffectMu sync.RWMutex
 	OnLocalEffect func(offset Tip, eff *pb.Effect)
+	onLocalMint   func(offset Tip, eff *pb.Effect)
 
 	// Ephemeral pub/sub callbacks — fired from HandleRemote on
 	// receive of wire-only effects that are never stored or indexed.
@@ -237,47 +205,18 @@ type Engine struct {
 	// Horizon wait for bind visibility
 	horizon *HorizonSet
 
-	// Remote binds indexed by the tips they consumed. A shared consumed
-	// tip is only a conflict when the new transaction does not also depend
-	// on every bind we already took a position on. The bounded cache
-	// supplements the causal admission check.
-	spokenBinds   *clox.CloxCache[Tip, *spokenBindHistory]
-	spokenBindsMu sync.Mutex // serializes append-only history updates
-	nodeMu        sync.Mutex // bind publication / response ordering; see takeNodeLock
-
-	// Anti-entropy
-	antiEntropyStop chan struct{}
-	antiEntropyWg   sync.WaitGroup
-
-	// Debounced reconvergence — coalesces multiple peer recovery events
-	// into a single background anti-entropy pass.
-	reconvergeTrigger chan struct{}
+	nodeMu sync.Mutex // bind publication / response ordering; see takeNodeLock
 }
 
 // subscriptionState tracks a subscription's readiness.
-// The ready channel is closed once bootstrapping completes.
 type subscriptionState struct {
 	bootstrapMu  sync.Mutex       // serializes setup and upgrade from an async announcement
-	announcement *pb.OffsetNotify // non-nil until a blocking caller starts discovery
-	ownedKey     bool
-	ready        chan struct{}
-	incomplete   atomic.Bool // true if bootstrap saw unreachable effects
-	closeOnce    sync.Once   // guards close(ready)
-}
-
-// markReady unblocks any waiters on this subscription state. Safe to
-// call multiple times; subsequent calls are no-ops.
-func (s *subscriptionState) markReady() {
-	s.closeOnce.Do(func() { close(s.ready) })
-}
-
-// markFailed flips the state to incomplete and unblocks waiters. They
-// re-check incomplete after the wait and return ErrBootstrapIncomplete
-// rather than incorrectly interpreting a closed ready channel as
-// success.
-func (s *subscriptionState) markFailed() {
-	s.incomplete.Store(true)
-	s.markReady()
+	announcement *pb.OffsetNotify // original announcement available for upgrade or recovery
+	discovery    atomic.Pointer[bootstrapCollector]
+	covered      atomic.Uint64 // peer returns covered by checked acquisition
+	hasHistory   bool          // a holder was installed before a later discovery failure
+	retry        bool          // a failed attempt must be retried even for an ordinary read
+	pending      atomic.Bool   // incomplete coverage, independent of subscription
 }
 
 // NewTestEngine creates a minimal Engine for use in tests outside this package.
@@ -327,6 +266,9 @@ func (e *Engine) MatchKeys(pattern string) []string {
 // nextOffset returns a globally unique (nodeID, seq) Tip for the next effect.
 func (e *Engine) nextOffset() Tip {
 	seq := e.nextOff.Add(1)
+	if seq == 0 {
+		panic("effect sequence overflow")
+	}
 
 	return Tip{uint64(e.nodeID), seq}
 }
@@ -339,86 +281,84 @@ func (e *Engine) GetLock(key string) *sync.Mutex {
 		hash *= 16777619
 	}
 
-	return &e.locks[hash&4095]
+	return &e.locks[hash%uint32(len(e.locks))]
 }
 
-type safetyMap struct {
-	defaultMode SafetyMode
-	rules       []KeyRangeRule
-}
-
-func (sm *safetyMap) modeForKey(key string) SafetyMode {
-	for _, rule := range sm.rules {
-		if keytrie.MatchGlob(key, rule.Pattern) {
-			return rule.Mode
-		}
-	}
-
-	return sm.defaultMode
-}
-
-// newEngine initializes in-memory structures. OpenEngine owns startup/recovery.
-func newEngine(cfg EngineConfig) *Engine {
+func newEngineBase() *Engine {
 	e := &Engine{
-		index:              keytrie.NewCritbit[leafState](),
-		broadcaster:        cfg.Broadcaster,
-		nodeID:             pb.NewNodeID(),
-		clock:              crdt.NewHLC(),
-		rttProvider:        cfg.RTTProvider,
-		serializationState: xsync.NewMap[string, *keySerializationState](),
-		subscriptions:      xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:        xsync.NewMap[keytrie.EffectRef, *pendingTxn](),
-		pendingTxTips:      xsync.NewMap[keytrie.EffectRef, []Tip](),
-		txAbortCounts:      xsync.NewMap[string, *atomic.Int32](),
-		pendingBootstraps:  xsync.NewMap[Tip, *bootstrapCollector](),
-		effectCache:        newVertexPool(),
-		spokenBinds:        clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(8192)),
-		closedFrontiers:    clox.NewCloxCache[uint64, closedFrontier](clox.ConfigFromCapacity(8192)),
-		compressValues:     cfg.CompressValues,
+		index:             keytrie.NewCritbit[leafState](),
+		nodeID:            pb.NewNodeID(),
+		clock:             crdt.NewHLC(),
+		pendingTxns:       xsync.NewMap[keytrie.EffectRef, *pendingTxn](),
+		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
 	}
-	e.configureIndexKeyOwnership()
+	e.index.SetRemovalObserver(e.announceFrontier)
 
-	// Creation refs are seeded at PutSized (one per tipset a vertex occupies) and
-	// released from the detached admission on cold eviction; read
-	// adoption refs are maintained in publishSubdag. No per-transition trie hook
-	// is needed — a superseded tip stays reachable and must keep its ref, so the
-	// only refcount signals are creation, adoption, and whole-key removal.
+	return e
+}
+
+func (e *Engine) announceFrontier(key string, frontier *keytrie.TipSet) {
+	// The index releases its lock before notifying observers. If a
+	// newer publication overtook this one, finish with the current frontier.
+	for !frontier.IsStub() {
+		Hooks.PublishFrontier.Run(func(cb FrontierAction) {
+			cb(e, key, frontier == nil, frontier.Tips()...)
+		})
+
+		current := e.index.ContainsInternal(key)
+		if current == frontier {
+			return
+		}
+
+		frontier = current
+	}
+}
+
+func (e *Engine) configure(cfg EngineConfig) {
+	e.evictionTest.configure(cfg)
+	e.broadcaster = cfg.Broadcaster
+	e.capabilities = slices.Clone(cfg.Capabilities)
+	e.location = slices.Clone(cfg.Location)
+
+	e.compressValues = cfg.CompressValues
+	if e.location == nil {
+		e.location = []string{"earth"}
+	}
 
 	// Resolve the owned-cache budget. Go's collector limit and runtime heap
 	// observations are independent of the cache eviction threshold.
 	var memTarget int64
 	if cfg.MemoryLimitPercent > 0 && cfg.MemoryLimitPercent <= 1.0 {
-		memTarget = int64(float64(clox.GetAvailableMemory()) * cfg.MemoryLimitPercent)
+		memTarget = int64(float64(memsize.GetAvailableMemory()) * cfg.MemoryLimitPercent)
 	} else if cfg.MemoryLimit > 0 {
 		memTarget = cfg.MemoryLimit
 	}
 
 	e.memTarget = memTarget
 	e.configureIndexEviction(memTarget)
-	e.buildVersion = cfg.BuildVersion
-
-	// System keys ("__swytch:*": membership, flush, ...) are commutative
-	// protocol metadata and must never be quorum-gated — a node has to be able
-	// to register itself into a minority partition (you can't reach a majority
-	// until you've joined, and can't join if joining needs a majority). Pin it
-	// as the first rule so first-match-wins makes it an invariant no config can
-	// override; the anchored pattern won't match user keys like "_foo".
-	e.safety.Store(&safetyMap{
-		defaultMode: cfg.DefaultMode,
-		rules:       withSystemKeyException(cfg.KeyRangeRules),
-	})
 
 	if cfg.Broadcaster != nil {
 		e.horizon = newHorizonSet(e)
 	}
-
-	e.retireOwnCuckoo()
-
-	return e
 }
 
 func (e *Engine) NodeID() pb.NodeID {
 	return e.nodeID
+}
+
+// Capabilities returns a copy of the frontend's startup declaration.
+func (e *Engine) Capabilities() []string { return slices.Clone(e.capabilities) }
+
+// Location returns a copy of the ordered fault-domain path supplied at startup.
+func (e *Engine) Location() []string { return slices.Clone(e.location) }
+
+// Region is the first location component. An explicitly empty path is flat.
+func (e *Engine) Region() string {
+	if len(e.location) == 0 {
+		return ""
+	}
+
+	return e.location[0]
 }
 
 // PinKey adds a dynamic do-not-evict hold on key; UnpinKey releases it. The
@@ -443,15 +383,7 @@ func (e *Engine) generateTxnID() string {
 	return fmt.Sprintf("%d:%d:%d", e.nodeID, e.clock.Now().UnixNano(), seq)
 }
 
-// EffectCache returns the engine's deserialized effect cache for use by
-// the fetch handler (serves effects from cache when the log is unavailable).
-func (e *Engine) EffectCache() *VertexPool {
-	return e.effectCache
-}
-
 // AverageK exposes the index's current eviction threshold for telemetry.
-// k now lives on the critbit index (the vertex pool has no eviction policy of
-// its own), so heartbeat stats read it from here rather than the effect cache.
 func (e *Engine) AverageK() float64 {
 	return e.index.EvictK()
 }
@@ -461,29 +393,25 @@ func (e *Engine) EvictStats() keytrie.EvictStats {
 	return e.index.EvictStats()
 }
 
-// ArenaBytes returns the critbit index's slot-array footprint (the trie
-// skeleton), distinct from the vertex pool's effect bytes (EffectCache().Bytes()).
-// Exposed for telemetry so the two memory consumers can be compared directly.
+// ArenaBytes reports the estimated bytes in linked trie nodes. The name
+// is retained for existing telemetry clients.
 func (e *Engine) ArenaBytes() int64 {
 	if e.index == nil {
 		return 0
 	}
 
-	return e.index.ArenaBytes()
+	return e.index.NodeBytes()
 }
 
-// VertexCount returns the number of effects resident in the vertex pool.
-func (e *Engine) VertexCount() int {
-	if e.effectCache == nil {
-		return 0
-	}
-
-	return e.effectCache.EntryCount()
+// VertexCount counts published vertices per projection, including shared binds.
+func (e *Engine) VertexCount() int      { return int(e.vertexCount.Load()) }
+func (e *Engine) ColdEvictions() uint64 { return e.coldEvictions.Load() }
+func (e *Engine) Reclaimed() uint64     { return e.reclaimed.Load() }
+func (e *Engine) DAGStats() (uint64, uint64, uint64) {
+	return e.hits.Load(), e.misses.Load(), e.reclaimed.Load()
 }
 
-// MemoryTarget returns the byte budget the governor holds the vertex pool
-// under (0 = unbounded, no --maxmemory configured). The pool is byte-bounded
-// rather than slot-bounded, so this is its capacity for heartbeat telemetry.
+// MemoryTarget returns the configured resident byte budget (zero means unbounded).
 func (e *Engine) MemoryTarget() int64 {
 	return e.memTarget
 }
@@ -492,10 +420,10 @@ func (e *Engine) MemoryTarget() int64 {
 // cluster. Wired into PeerManager.SetPeerLifecycleHooks on the onRemoved hook
 // (which fires only on genuine membership removal, not transient
 // unreachability). Remove its subscriptions even on idle resident keys, whose
-// next compaction or eviction may never happen. Range releases the trie lock
-// between batches and before invoking the callback.
+// next compaction or eviction may never happen.
 func (e *Engine) DropPeer(peer pb.NodeID) {
 	e.removePeerKeyFilter(peer)
+
 	e.index.RangeInternal(func(key string) bool {
 		e.removePeerSubscriber(key, peer)
 
@@ -518,16 +446,13 @@ func (e *Engine) DropPeer(peer pb.NodeID) {
 // surfaces as Elle :incompatible-order on cross-node reads.
 func (e *Engine) SetBroadcaster(b Broadcaster) {
 	e.broadcaster = b
-	e.setStoragePeerSource(b)
 
 	if e.horizon == nil && b != nil {
 		e.horizon = newHorizonSet(e)
 	}
-
-	e.retireOwnCuckoo()
 }
 
-// SetRTTProvider sets the RTT provider for adaptive serialization leader selection.
+// SetRTTProvider supplies heartbeat measurements for subscription routing and peer recovery.
 func (e *Engine) SetRTTProvider(p PeerRTTProvider) {
 	e.rttProvider = p
 }
@@ -555,14 +480,10 @@ const cloudTipsBackstop = 60 * time.Second
 // indistinguishable from data loss.
 var ErrCloudUnavailable = errors.New("cloud unavailable")
 
-// ErrCDNBlobMissing marks a definitive CDN 404, not a transport failure.
-// Closure exhausts that boundary. Reconstruction separately determines whether
-// the absent history is needed to produce a value.
-var ErrCDNBlobMissing = errors.New("cdn blob missing")
-
-// ErrEffectNotFound is a peer's definitive empty fetch response. An unreachable
-// peer must return a transport error instead; closure cannot exhaust that path.
-var ErrEffectNotFound = errors.New("effect not found on peer")
+// ErrEffectNotFound means a lookup returned no effect for the requested ID.
+// A peer fetch reports this only on a definitive empty response. An engine
+// lookup reports it when no provider supplied the record.
+var ErrEffectNotFound = errors.New("effect not found")
 
 // NormalizeCloudTipCandidates reduces Cloud's marker candidates to the
 // maximal tips of the effect DAG. Cloud's tips directory is an index: stale
@@ -584,13 +505,13 @@ func NormalizeCloudTipCandidates(key string, candidates, localRoots []Tip, load 
 }
 
 func normalizeCloudTipCandidates(key string, candidates, localRoots []Tip, load func(Tip) (*pb.Effect, error)) (realTips, superseded []Tip, err error) {
-	return normalizeTipCandidates(key, candidates, localRoots, func(tip Tip) (*pb.Effect, error) {
+	return normalizeTipCandidates(key, candidates, localRoots, func(tip Tip) (*vertex, error) {
 		eff, loadErr := load(tip)
-		if errors.Is(loadErr, ErrCDNBlobMissing) {
-			return nil, nil
+		if eff == nil || loadErr != nil {
+			return nil, loadErr
 		}
 
-		return eff, loadErr
+		return newVertex(eff), nil
 	})
 }
 
@@ -605,16 +526,7 @@ func (e *Engine) hydrateFromCloud(key string) (installed bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), cloudTipsBackstop)
 	defer cancel()
 
-	read := func(ctx context.Context, key string) ([]Tip, []CloudEffect, []Tip, error) {
-		return e.cloudReader.CloudTips(ctx, wireKey(key))
-	}
-	if reader, ok := e.cloudReader.(interface {
-		CloudTipsInternal(context.Context, string) ([]Tip, []CloudEffect, []Tip, error)
-	}); ok {
-		read = reader.CloudTipsInternal
-	}
-
-	tips, sidecar, _, err := read(ctx, key)
+	tips, sidecar, _, err := e.cloudReader.CloudTipsInternal(ctx, key)
 	if err != nil {
 		slog.Warn("cloud read-miss backstop: get tips failed; failing read", "key", key, "error", err)
 
@@ -643,63 +555,217 @@ func (e *Engine) InstallCloudTips(key string, tips []Tip, sidecar []CloudEffect)
 
 // InstallCloudTipsInternal uses a complete trie address.
 func (e *Engine) InstallCloudTipsInternal(key string, tips []Tip, sidecar []CloudEffect) error {
-	// Closure may discover a bind even when the supplied tip is ordinary data.
-	// Preserve its publication ordering with local commits, before the key lock.
-	nodeLock := e.takeNodeLock()
-	defer nodeLock.release()
+	op := newClosureOperation(e)
+	defer op.release()
 
-	for _, ce := range sidecar {
-		if err := e.putIngested(ce.Tip, ce.Eff); err != nil {
+	// Inline records are the initial contribution of the discovery reply.
+	// Compose them through the same filter before staging the final result.
+	if len(sidecar) > 0 {
+		inline := make(Effects, len(sidecar))
+
+		ids := make([]Tip, 0, len(sidecar))
+		for _, ce := range sidecar {
+			if ce.Eff != nil {
+				inline[ce.Tip] = ce.Eff
+				ids = append(ids, ce.Tip)
+			}
+		}
+
+		records := Hooks.applyGetEffects(e, key, false, inline, ids...)
+		if err := e.retainBatch(key, records, op.staged); err != nil {
 			return err
 		}
 	}
 
-	op := newClosureOperation(e, make(map[Tip]error))
-	defer op.release()
-
-	if _, _, err := op.publish(key, tips, true); err != nil {
+	if err := op.installFrontier(key, tips); err != nil {
 		return fmt.Errorf("%w: close cloud frontier for %q: %w", ErrCloudUnavailable, key, err)
 	}
 
 	return nil
 }
 
-// mintVerdict publishes the verdict locally before notifying peers.
-func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Effect) (Tip, error) {
-	e.effectCache.holdAdmission(key)
-	defer e.effectCache.finishPublication(key)
+// InstallStubInternal restores an enumerable subscription from a published
+// inventory entry. Its first user will acquire the actual frontier.
+func (e *Engine) InstallStubInternal(key string) {
+	if _, ok := e.index.InsertInternal(key, nil, keytrie.NewStub()); ok {
+		e.ownFilterAdd(key)
+	}
+}
 
-	data, err := e.effectCache.MarshalEffect(eff)
+// lookupFrontier discovers the published identities without acquiring effects.
+// For a cold key, stub identifies the exact publication we looked up. A
+// concurrent change invalidates the answer, including a provider miss.
+func (e *Engine) lookupFrontier(key string, noReentry bool) (ids, stub *keytrie.TipSet, err error) {
+	for {
+		current := e.index.ContainsInternal(key)
+		if !current.IsStub() {
+			return current, nil, nil
+		}
+
+		tips := Hooks.ApplyGetFrontier(e, key, noReentry)
+		if e.index.ContainsInternal(key) != current {
+			continue
+		}
+
+		if len(tips) == 0 {
+			return nil, nil, fmt.Errorf("frontier %q: %w", key, ErrEffectNotFound)
+		}
+
+		return keytrie.NewTipSet(tips...), current, nil
+	}
+}
+
+// Materialization closes the published identities under the same CAS as
+// arrivals. A restricted provider miss must leave the stub available to retry.
+func (e *Engine) frontier(key string, noReentry bool) (*keytrie.TipSet, error) {
+	for {
+		tips, stub, err := e.lookupFrontier(key, noReentry)
+		if err != nil || stub == nil {
+			return tips, err
+		}
+
+		if !e.index.PinInternal(key) {
+			continue
+		}
+
+		op := newClosureOperation(e)
+		op.noReentry = noReentry
+		op.expectedStub = stub
+		_, _, err = op.run(key, tips.Tips(), true, false)
+		op.release()
+
+		current := e.index.ContainsInternal(key)
+		e.index.UnpinInternal(key)
+
+		if !current.IsStub() {
+			return current, nil
+		}
+
+		if err != nil && current == stub {
+			return nil, err
+		}
+	}
+}
+
+func (op *closureOperation) installFrontier(key string, tips []Tip) error {
+	op.projectionKey = key
+	op.validateArrival = func() error {
+		for _, tip := range tips {
+			if op.vertex(key, tip) != nil {
+				return nil
+			}
+		}
+
+		return ErrEffectNotFound
+	}
+	e := op.engine
+	// Order the actual index change with local publication. A stale
+	// closure loses the CAS and retries discovery without holding nodeMu.
+	op.cas = func(k string, leaf *leafState, old, next *keytrie.TipSet) (*keytrie.TipSet, bool) {
+		lock := e.takeNodeLock()
+		defer lock.release()
+
+		return op.commit(k, leaf, old, next)
+	}
+	_, _, err := op.publish(key, tips, true)
+
+	return err
+}
+
+// mintVerdict publishes the verdict locally before notifying peers.
+func (e *Engine) mintVerdict(key string, currentSet *keytrie.TipSet, eff *pb.Effect, support []EffectRecord) (Tip, error) {
+	leaf := e.beginPublication(key)
+	if _, err := e.frontier(key, false); err != nil {
+		e.endPublication(key, leaf)
+
+		return Tip{}, err
+	}
+
+	data, err := MarshalEffect(eff)
 	if err != nil {
+		e.endPublication(key, leaf)
+
 		return Tip{}, err
 	}
 
 	offset := e.nextOffset()
-	if e.effectCache != nil {
-		if err := e.effectCache.Put(offset, eff); err != nil {
-			return Tip{}, err
-		}
+
+	v, err := e.makeVertex(offset, eff)
+	if err != nil {
+		e.endPublication(key, leaf)
+
+		return Tip{}, err
 	}
 
-	e.updateIndex(key, currentSet, offset)
+	// On a key without a value frontier the verdict itself publishes
+	// the bind as decision evidence. Keep that projection available even
+	// when the other key relinquishes its own reference.
+	for _, r := range support {
+		if leaf.dag.vertex(r.Tip) != nil {
+			continue
+		}
+
+		node, err := e.makeVertex(r.Tip, r.Effect)
+		if err != nil {
+			e.endPublication(key, leaf)
+
+			return Tip{}, err
+		}
+
+		e.attach(leaf, r.Tip, node)
+	}
+
+	e.attach(leaf, offset, v)
+	e.publishLocal(key, offset)
+	Hooks.RunStoreEffects(e, key, append(support, EffectRecord{offset, eff})...)
+	e.observeInGraph(offset, v, false, nil, &leaf.dag)
 	e.fireLocalEffect(offset, eff)
 
 	if e.broadcaster != nil {
 		notify := BuildOffsetNotify(e.nodeID, offset, eff, data, context.Background())
-		if b, ok := e.broadcaster.(VerdictBroadcaster); ok {
-			b.BroadcastVerdict(notify, data)
-		} else {
-			e.broadcaster.BroadcastWithData(notify, data)
-		}
+		e.broadcaster.BroadcastVerdict(notify)
 	}
+
+	e.endPublication(key, leaf)
+	e.reclaimPublished(key)
 
 	return offset, nil
 }
 
-// fireLocalEffect invokes OnLocalEffect for a freshly-minted persisted effect.
+// Direct emissions have no private staging interval.
 func (e *Engine) fireLocalEffect(offset Tip, eff *pb.Effect) {
-	e.observeTemporal(offset, eff, false)
+	e.fireLocalMint(offset, eff)
+	e.fireLocalPublication(offset, eff)
+}
+
+func (e *Engine) fireLocalMint(offset Tip, eff *pb.Effect) {
+	Hooks.OnLocalMint.Run(func(cb func(*Engine, Tip, *pb.Effect)) {
+		cb(e, offset, eff)
+	})
+
+	e.localEffectMu.RLock()
+	defer e.localEffectMu.RUnlock()
+
+	if e.onLocalMint != nil {
+		e.onLocalMint(offset, eff)
+	}
+}
+
+// SetOnLocalMint observes assigned IDs synchronously, including private
+// records which may be rolled back or never published. For diagnostics only.
+// The hook can run under the node lock and must not block or call back into
+// the engine. As with SetOnLocalEffect, replacement waits for active calls.
+func (e *Engine) SetOnLocalMint(hook func(Tip, *pb.Effect)) {
+	e.localEffectMu.Lock()
+	e.onLocalMint = hook
+	e.localEffectMu.Unlock()
+}
+
+func (e *Engine) fireLocalPublication(offset Tip, eff *pb.Effect) {
 	e.recordHistorySent(offset, eff)
+	Hooks.OnLocalEffect.Run(func(cb func(*Engine, Tip, *pb.Effect)) {
+		cb(e, offset, eff)
+	})
 
 	e.localEffectMu.RLock()
 	defer e.localEffectMu.RUnlock()
@@ -709,43 +775,12 @@ func (e *Engine) fireLocalEffect(offset Tip, eff *pb.Effect) {
 	}
 }
 
-// SetOnLocalEffect replaces the local-mint hook. It waits for callbacks already
-// in flight, which gives lifecycle owners a clean boundary before draining or
-// tearing down the hook's resources. Hooks must obey OnLocalEffect's nonblocking,
-// non-reentrant contract, including the node-lock restrictions on bind emission.
+// SetOnLocalEffect replaces the local publication hook. It waits for callbacks
+// already in flight so their resources can be safely drained or torn down.
 func (e *Engine) SetOnLocalEffect(hook func(offset Tip, eff *pb.Effect)) {
 	e.localEffectMu.Lock()
 	e.OnLocalEffect = hook
 	e.localEffectMu.Unlock()
-}
-
-// UpdateSafetyRules atomically replaces the key-range safety configuration.
-func (e *Engine) UpdateSafetyRules(defaultMode SafetyMode, rules []KeyRangeRule) {
-	e.safety.Store(&safetyMap{
-		defaultMode: defaultMode,
-		rules:       withSystemKeyException(rules),
-	})
-}
-
-// withSystemKeyException returns a private copy of rules with the pinned
-// "__swytch:*" UnsafeMode rule prepended. System keys are commutative protocol
-// metadata that must never be quorum-gated, so first-match-wins makes this an
-// invariant no config can override. Copying detaches the running config from
-// the caller's slice, so later mutations can't reach into the live engine.
-func withSystemKeyException(rules []KeyRangeRule) []KeyRangeRule {
-	out := make([]KeyRangeRule, 0, len(rules)+1)
-
-	out = append(out, KeyRangeRule{Pattern: logicalAddress("__swytch:*"), Mode: UnsafeMode})
-	for _, rule := range rules {
-		rule.Pattern = logicalAddress(rule.Pattern)
-		out = append(out, rule)
-	}
-
-	return out
-}
-
-func (e *Engine) modeForKey(key string) SafetyMode {
-	return e.safety.Load().modeForKey(key)
 }
 
 type Tip = keytrie.EffectRef
@@ -780,97 +815,82 @@ func fromPbRefs(refs []*pb.EffectRef) []Tip {
 	return tips
 }
 
-// resolveTipDeps excludes tentative writes from the value base. Observations
-// remain causal dependencies even when their transaction has not bound: seeing
-// a NOOP does not make that transaction committed or its future bind an ancestor.
-func (e *Engine) resolveTipDeps(tips []Tip) []Tip {
-	// Nearly every read is already at a committed frontier. Avoid allocating
-	// the recursive walk's closure, seen set, and output slice until at least
-	// one tip actually needs substitution.
-	needsResolution := false
-
-	for _, tp := range tips {
-		if _, ok := e.pendingTxTips.Load(tp); ok {
-			needsResolution = true
-
-			break
-		}
+// Seed discovery with the decision before it leaves the local horizon.
+// All compacted keys share competition discovery, never value roots.
+func (e *Engine) verdictView(keys []string, snap *pb.SnapshotEffect) *snapshotReadView {
+	if len(keys) == 0 {
+		return nil
 	}
 
-	if !needsResolution {
-		return tips
+	view := newSnapshotReadView(e, context.Background())
+	view.verdicts = make(verdictMap, len(snap.GetTxnVerdicts()))
+
+	view.invisible = make(map[string]bool, len(snap.GetTxnVerdicts()))
+	for id, outcome := range snap.GetTxnVerdicts() {
+		view.verdicts[id] = verdictEntry{verdict: outcome, proven: true}
+		view.invisible[id] = false
+	}
+	// Match the verdict evidence a reader will see on the wire. An open
+	// competition can still produce state without asserting settlement.
+	maps.Insert(view.verdicts, settledSnapshotVerdicts(Tip{}, snap))
+
+	if err := view.discover(keys, view.capture); err != nil {
+		slog.Debug("verdict discovery failed", "error", err)
+
+		return nil
 	}
 
-	seen := make(map[Tip]struct{}, len(tips))
-
-	var resolved []Tip
-
-	changed := false
-
-	var walk func(Tip)
-
-	walk = func(tp Tip) {
-		if _, dup := seen[tp]; dup {
-			return
-		}
-
-		seen[tp] = struct{}{}
-
-		deps, ok := e.pendingTxTips.Load(tp)
-		if !ok {
-			resolved = append(resolved, tp)
-
-			return
-		}
-
-		changed = true
-
-		if len(deps) == 0 {
-			// First write on this key; no committed predecessor exists.
-			// Keep the tx tip — the new emit has nothing else to anchor
-			// on, and reconstruct's tx-skip filtering handles it.
-			resolved = append(resolved, tp)
-
-			return
-		}
-
-		for _, d := range deps {
-			walk(d)
-		}
-	}
-	for _, tp := range tips {
-		walk(tp)
-	}
-
-	if !changed {
-		return tips
-	}
-
-	return resolved
+	return view
 }
 
-// emitSnapshot writes a verdict-carrying SnapshotEffect on `key`, chained
-// via prev_snapshot to the latest existing snapshot tip. Deps are the
-// current tips with pending-tx tips substituted; the index is updated
-// and the effect is broadcast.
-func (e *Engine) emitSnapshot(key string, verdicts map[string]pb.Verdict, evidence *pb.BindEvidence, outstanding ...*pb.SubscriberSet) error {
+func (v *snapshotReadView) materializeVerdict(key string) *pb.ReducedEffect {
+	if v == nil {
+		return nil
+	}
+	// Share frozen visibility decisions, but only decline state for a
+	// reduction that would actually omit an invisible bind.
+	view := *v
+	view.sawInvisible = false
+	e := view.engine
+
+	state, _, err := e.reconstructWithView(key, view.frontiers[key].resolved, "", &view)
+	if err != nil || state == nil || view.sawInvisible {
+		slog.Debug("verdict reconstruction skipped", "key", key, "error", err)
+
+		return nil
+	}
+
+	state.Subscribers = e.snapshotSubscribers(key)
+
+	return state
+}
+
+func (e *Engine) publishVerdict(key string, verdicts map[string]pb.Verdict, outstanding *pb.SubscriberSet, view *snapshotReadView, binds []EffectRecord) error {
 	hlc := timestamppb.New(e.clock.Now())
+	address := []byte(key)
 	eff := &pb.Effect{
-		Key: []byte(wireKey(key)), IKey: []byte(key),
+		Key: keytrie.WireKeyBytes(address), IKey: address,
 		Hlc:            hlc,
 		NodeId:         uint64(e.nodeID),
 		ForkChoiceHash: ComputeForkChoiceHash(e.nodeID, hlc),
 		Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
-			TxnVerdicts: verdicts,
-			Evidence:    evidence,
+			TxnVerdicts:            verdicts,
+			OutstandingSubscribers: outstanding,
 		}},
 	}
 
-	if len(outstanding) != 0 {
-		eff.GetSnapshot().OutstandingSubscribers = outstanding[0]
+	snapshot := eff.GetSnapshot()
+
+	var frontier snapshotFrontier
+	if view != nil {
+		frontier = view.frontiers[key]
+	} else if set, err := e.frontier(key, true); err != nil {
+		return err
+	} else if set != nil {
+		frontier = snapshotFrontier{index: set, resolved: set.Tips()}
 	}
 
-	currentSet := e.index.ContainsInternal(key)
+	currentSet := frontier.index
 	if currentSet != nil {
 		tips := currentSet.Tips()
 		for _, t := range tips {
@@ -885,11 +905,25 @@ func (e *Engine) emitSnapshot(key string, verdicts map[string]pb.Verdict, eviden
 				break
 			}
 		}
-
-		eff.Deps = toPbRefs(e.resolveTipDeps(tips))
 	}
 
-	offset, err := e.mintVerdict(key, currentSet, eff)
+	// A verdict without a local value frontier still follows the binds
+	// it adjudicates. Only materialize state for the captured frontier.
+	if len(frontier.resolved) == 0 {
+		for _, r := range binds {
+			eff.Deps = append(eff.Deps, toPbRef(r.Tip))
+		}
+	} else {
+		binds = nil
+		eff.Deps = toPbRefs(frontier.resolved)
+
+		if view != nil {
+			snapshot.State = view.materializeVerdict(key)
+			snapshot.Collection = snapshot.GetState().GetCollection()
+		}
+	}
+
+	offset, err := e.mintVerdict(key, currentSet, eff, binds)
 	if err != nil {
 		return err
 	}
@@ -903,13 +937,9 @@ func (e *Engine) emitSnapshot(key string, verdicts map[string]pb.Verdict, eviden
 	return nil
 }
 
-// applySnapshotVerdicts promotes every txn named in a SnapshotEffect's
-// verdict map out of horizon. The verdict snapshot is emitted by the
-// originator only after finishing the pending transaction (every subscriber
-// responded, isRealConflict cleared), so its arrival is strictly stronger
-// evidence than the 1×RTT timer that any concurrent competitor has had
-// its chance. MakeVisible is idempotent — txns not in horizon are a
-// no-op, and the timer-driven path remains as a crash fallback.
+// applySnapshotVerdicts ends the horizon wait for each decided bind, even
+// when subscribers are still outstanding. Reconstruction applies the
+// outcomes and reconciles independently issued wins.
 func (e *Engine) applySnapshotVerdicts(eff *pb.Effect) {
 	if e.horizon == nil {
 		return
@@ -925,15 +955,38 @@ func (e *Engine) applySnapshotVerdicts(eff *pb.Effect) {
 	}
 }
 
-// HandleRemote processes a remote effect notification: stores the effect
-// in the log, updates the index, and returns NACKs if deps don't match tips.
+// HandleRemote acquires a remote effect. Ordinary replies advertise surviving
+// frontier tips after closure. Bind replies observe all keys together, while
+// private transaction records arrive in the bind batch.
 //
-// EffectData may be in wire format [4-byte LE keyLen][key][protoData] or
-// raw proto bytes. Both are handled transparently.
+// EffectData carries a length-prefixed key followed by the effect.
 //
-// Returns all NACKs generated (one per diverged key) so the caller can
-// send them synchronously as the ReplicateTo response.
+// The reply carries all divergent projections for this request.
 func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error) {
+	return e.handleRemote(notify, "", nil)
+}
+
+// HandleSubscriptionInternal enrolls a peer through normal ingestion. A
+// successful reply covers the frontier captured after membership took effect.
+// The stream must carry an ordinary subscription for this exact trie address.
+func (e *Engine) HandleSubscriptionInternal(key string, notify *pb.OffsetNotify) (*pb.NackNotify, error) {
+	if key == "" || notify.GetOrigin() == nil || len(notify.GetEffectData()) == 0 {
+		return nil, fmt.Errorf("incomplete subscription request")
+	}
+
+	nacks, err := e.handleRemote(notify, key, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(nacks) == 0 {
+		return &pb.NackNotify{Key: []byte(key), Conflicting: notify.GetOrigin(), NotSubscribed: true}, nil
+	}
+
+	return nacks[0], nil
+}
+
+func (e *Engine) handleRemote(notify *pb.OffsetNotify, handoffKey string, staged vertices) ([]*pb.NackNotify, error) {
 	if notify == nil || notify.GetOrigin() == nil {
 		return nil, nil
 	}
@@ -943,72 +996,57 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 
 		_, handleSpan := tracing.Tracer().Start(remoteCtx, "effects.handle_remote",
 			trace.WithAttributes(
-				attribute.String("effect.key", string(notify.GetKey())),
+				attribute.String("effect.key", tracing.Key(string(notify.GetKey()))),
 				attribute.Int64("effect.offset", int64(notify.GetOrigin().GetOffset())),
 				attribute.Int("effect.node_id", int(notify.GetOrigin().GetNodeId())),
 			))
 		defer handleSpan.End()
 	}
 
-	slog.Debug("HandleRemote: received",
-		"offset", notify.GetOrigin().GetOffset(),
-		"node", notify.GetOrigin().GetNodeId(),
-		"key", notify.GetKey())
-
-	effectData := notify.GetEffectData()
-	if len(effectData) == 0 {
-		// Need to fetch from the originator
-		if e.broadcaster == nil {
-			return nil, nil
-		}
-
-		slog.Debug("HandleRemote: fetching missing effect data", "offset", notify.GetOrigin())
-
-		var err error
-
-		effectData, err = e.broadcaster.FetchFromAny(notify.GetOrigin(), PreferPeers)
-		if err != nil {
-			return nil, err
-		}
+	debug := slog.Default().Enabled(context.Background(), slog.LevelDebug)
+	if debug {
+		slog.Debug("HandleRemote: received",
+			"offset", notify.GetOrigin().GetOffset(),
+			"node", notify.GetOrigin().GetNodeId(),
+			"key", notify.GetKey())
 	}
 
-	// Parse wire format: [4-byte LE keyLen][key][protoData]
-	// If it doesn't look like wire format, treat as raw proto bytes.
-	protoData := effectData
-	if len(effectData) > 4 {
-		keyLen := binary.LittleEndian.Uint32(effectData[:4])
-		if keyLen > 0 && uint32(len(effectData)) >= 4+keyLen {
-			protoData = effectData[4+keyLen:]
-		}
-	}
-
-	// Deserialize to inspect
-	eff := &pb.Effect{}
-	if err := UnmarshalEffect(protoData, eff); err != nil {
+	eff, err := parseWireEffect(notify.GetEffectData())
+	if err != nil {
 		return nil, err
 	}
 
-	// Discovery probes (anti-entropy) are ephemeral wire-only messages —
-	// handle them before fork_choice_hash validation and log storage since
-	// they are never persisted and only need to trigger a NACK response.
+	if transactionRecord(eff) {
+		return nil, fmt.Errorf("transaction record received outside a batch")
+	}
+
+	if handoffKey != "" {
+		sub := eff.GetSubscription()
+		if !emptySubscription(eff) || sub.GetDiscovery() || sub.GetEphemeral() || sub.GetUnsubscribe() ||
+			string(eff.GetIKey()) != handoffKey || !bytes.Equal(eff.GetKey(), notify.GetKey()) ||
+			eff.GetNodeId() != notify.GetOrigin().GetNodeId() || eff.GetNodeId() != sub.GetSubscriberNodeId() || eff.GetNodeId() == uint64(e.nodeID) {
+			return nil, fmt.Errorf("invalid subscription for %q", handoffKey)
+		}
+	}
+
+	// Discovery is a wire-only request. Return the frontier on the request
+	// itself so each holder's response is attributable even for an empty key.
 	if sub := eff.GetSubscription(); sub != nil && sub.GetDiscovery() {
-		key := string(eff.GetIKey())
-		slog.Debug("HandleRemote: discovery probe, sending NACK only",
-			"key", key, "from_node", eff.GetNodeId())
+		key := immutableKeyString(eff.GetIKey())
 
-		if e.broadcaster != nil {
-			initialTips := e.index.ContainsInternal(key)
-
-			var tipOffsets []keytrie.EffectRef
-			if initialTips != nil {
-				tipOffsets = initialTips.Tips()
-			}
-
-			nack := e.buildSubscriptionNack(key, notify.GetOrigin(), tipOffsets)
-			e.broadcaster.SendNack(nack, pb.NodeID(notify.GetOrigin().GetNodeId()))
+		frontier, err := e.frontier(key, true)
+		if err != nil {
+			return nil, err
 		}
 
-		return nil, nil
+		tips := frontier.Tips()
+
+		nack := e.buildSubscriptionNack(key, notify.GetOrigin(), tips)
+		if len(nack.GetTips()) != len(tips) {
+			return nil, ErrBootstrapIncomplete
+		}
+
+		return []*pb.NackNotify{nack}, nil
 	}
 
 	// Ephemeral pub/sub subscription announce — wire-only, never stored.
@@ -1022,6 +1060,10 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	// one source of truth and prevents a malformed payload from claiming
 	// a different subscriber than its own origin.
 	if sub := eff.GetSubscription(); sub != nil && sub.GetEphemeral() {
+		Hooks.OnEphemeralSubscribe.Run(func(cb func(*Engine, uint64, []byte, bool)) {
+			cb(e, notify.GetOrigin().GetNodeId(), eff.GetKey(), sub.GetUnsubscribe())
+		})
+
 		if e.OnEphemeralSubscribe != nil {
 			e.OnEphemeralSubscribe(notify.GetOrigin().GetNodeId(), eff.GetKey(), sub.GetUnsubscribe())
 		}
@@ -1033,6 +1075,10 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	// directly to local subscribers. Never stored, never indexed, never
 	// re-broadcast.
 	if msg := eff.GetPubsubMessage(); msg != nil {
+		Hooks.OnPubSub.Run(func(cb func(*Engine, []byte, []byte)) {
+			cb(e, msg.GetChannel(), msg.GetPayload())
+		})
+
 		if e.OnPubSubMessage != nil {
 			e.OnPubSubMessage(msg.GetChannel(), msg.GetPayload())
 		}
@@ -1058,9 +1104,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 		}
 	}
 
-	// Authority gate: accept the effect only if we already track the
-	// key locally — either subscribed to it, or the index already has
-	// tips (a previous local write installed them).
+	// A published leaf, including a cold one, is our local subscription.
 	//
 	// SubscriptionEffects are exempt and respond with an empty ACK so
 	// ensureSubscribed isn't deadlocked when nobody yet has authority
@@ -1070,16 +1114,16 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	// to peers subscribed to any touched key, so the gate must accept
 	// the bind when authority holds for any key in bind.Keys (not just
 	// eff.Key, the canonical first key).
+	key := immutableKeyString(eff.GetIKey())
+	subscribed := e.isServed(eff.GetIKey())
 	{
-		key := string(eff.GetIKey())
-		_, subscribed := e.subscription(key)
-		authoritative := subscribed || e.index.ContainsInternal(key) != nil
+		authoritative := subscribed
 
 		if !authoritative {
 			if bind := eff.GetTxnBind(); bind != nil {
 				for _, kb := range bind.GetKeys() {
-					kbKey := string(kb.GetKey())
-					if _, sub := e.subscription(kbKey); sub || e.index.ContainsInternal(kbKey) != nil {
+					kbKey := bindKeyString(kb)
+					if e.index.ContainsInternal(kbKey) != nil {
 						authoritative = true
 
 						break
@@ -1090,16 +1134,20 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 
 		if !authoritative {
 			if sub := eff.GetSubscription(); sub != nil {
-				slog.Debug("HandleRemote: empty bootstrap response for no-authority subscription",
-					"key", key, "offset", notify.GetOrigin(), "unsubscribe", sub.GetUnsubscribe())
+				if debug {
+					slog.Debug("HandleRemote: empty bootstrap response for no-authority subscription",
+						"key", key, "offset", notify.GetOrigin(), "unsubscribe", sub.GetUnsubscribe())
+				}
 
 				return nil, nil
 			}
 
-			slog.Debug("HandleRemote: dropping notify for key with no local authority",
-				"key", key, "offset", notify.GetOrigin())
+			if debug {
+				slog.Debug("HandleRemote: dropping notify for key with no local authority",
+					"key", key, "offset", notify.GetOrigin())
+			}
 
-			return []*pb.NackNotify{{Key: eff.GetKey(), NotSubscribed: true}}, nil
+			return []*pb.NackNotify{{Key: eff.GetIKey(), NotSubscribed: true}}, nil
 		}
 	}
 
@@ -1112,76 +1160,49 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 		return nil, fmt.Errorf("fork_choice_hash missing or mismatch for offset %v", notify.GetOrigin())
 	}
 
-	if e.tier != nil {
-		// Eviction may have released ownership while a context or the deferred
-		// reclaim queue still supplies these vertices. In that case the receiver
-		// already has its inputs and need not wait for a disk read.
-		for _, k := range missingCreationKeys(eff, nil, nil) {
-			ls := e.index.LoadDataInternal(k)
-			if ls == nil || !ls.cold.Load() {
-				continue
-			}
+	// Retain the local projection until the membership reply has sampled it.
+	membership := emptySubscription(eff)
 
-			missing := false
+	var leaf *leafState
+	if membership {
+		leaf = e.beginPublication(key)
+		defer e.endPublication(key, leaf)
 
-			for _, id := range e.index.ContainsInternal(k).Tips() {
-				if e.effectCache.getVertex(id) == nil {
-					missing = true
-
-					break
-				}
-			}
-
-			for ref := range keyDeps(k, eff) {
-				if e.effectCache.getVertex(r(ref)) == nil {
-					missing = true
-
-					break
-				}
-			}
-
-			if missing {
-				e.tryHydrate(k)
-			}
+		if _, err := e.frontier(key, true); err != nil {
+			return nil, err
 		}
 	}
 
-	// Cache deserialized effect — owned if we serve its key, reclaimable cache
-	// (no creation ref) if we only need it to read through (e.g. cross-key).
-	if err := e.putIngested(r(notify.GetOrigin()), eff); err != nil {
+	if staged == nil {
+		staged = make(vertices)
+	}
+
+	if err := e.putIngested(r(notify.GetOrigin()), eff, staged); err != nil {
 		return nil, err
 	}
 
 	// Verdict-snapshot arrival ends horizon wait for every txn it adjudicates.
 	e.applySnapshotVerdicts(eff)
 
-	// Track tentative transaction effects. NOOPs carry observations, not
-	// tentative values, and remain consumable before their transaction binds.
-	if eff.GetTxnId() != "" && eff.GetTxnBind() == nil && eff.GetNoop() == nil {
-		slog.Debug("HandleRemote: tracking pending tx tip", "offset", notify.GetOrigin(), "deps", eff.GetDeps())
-		e.pendingTxTips.Store(r(notify.GetOrigin()), fromPbRefs(eff.GetDeps()))
-	}
-
-	// Order the bind's promise, frontier publication and response decision
-	// with local commits. Storing the received envelope above publishes no tips.
-	var nodeLock *nodeLockGuard
+	// Register visibility before installing any projection. Receipt alone
+	// makes no promise: a failed install cannot ACK a bind.
 	if bind := eff.GetTxnBind(); bind != nil {
-		nodeLock = e.takeNodeLock()
-		defer nodeLock.release()
+		if debug {
+			slog.Debug("HandleRemote: processing remote bind", "offset", notify.GetOrigin())
+		}
 
-		slog.Debug("HandleRemote: processing remote bind", "offset", notify.GetOrigin())
 		e.handleRemoteBind(bind, r(notify.GetOrigin()), eff.GetTxnId())
 	}
 
-	key := string(eff.GetIKey())
+	if debug {
+		slog.Debug("HandleRemote: updating index",
+			"key", key, "offset", notify.GetOrigin().GetOffset(),
+			"deps", eff.GetDeps())
+	}
 
-	slog.Debug("HandleRemote: updating index",
-		"key", key, "offset", notify.GetOrigin().GetOffset(),
-		"deps", eff.GetDeps())
+	var nacks []*pb.NackNotify
 
-	initialTips := e.index.ContainsInternal(key)
-
-	_, canonicalIndexable := e.subscription(key)
+	canonicalIndexable := e.isServed(eff.GetIKey())
 
 	indexed := canonicalIndexable
 	if bind := eff.GetTxnBind(); bind != nil {
@@ -1193,19 +1214,48 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 		}
 
 		for _, kb := range bind.GetKeys() {
-			kbKey := string(kb.GetKey())
-			if _, ok := e.subscription(kbKey); ok {
+			kbKey := bindKeyString(kb)
+			if e.index.ContainsInternal(kbKey) != nil {
 				frontiers.add(kbKey, r(notify.GetOrigin()))
 			}
 		}
 
-		if err := e.installBindFrontiers(frontiers); err != nil {
+		if err := e.installBindFrontiers(frontiers, staged); err != nil {
 			return nil, err
 		}
 
 		indexed = len(frontiers) != 0
+	} else if canonicalIndexable && membership {
+		// Subscribe and unsubscribe consume no data tips. Publish exactly as
+		// for a local subscription, without trying to join unrelated history.
+		tip := r(notify.GetOrigin())
+		if e.attach(leaf, tip, staged[tip]) {
+			e.publishLocal(key, tip)
+			Hooks.RunStoreEffects(e, key, EffectRecord{tip, eff})
+		}
 	} else if canonicalIndexable {
-		e.installIngestedTips(key, r(notify.GetOrigin()))
+		incoming := r(notify.GetOrigin())
+
+		live, complete, err := e.installArrivals(key, false, staged, incoming)
+		if !complete {
+			if len(live) == 0 && err != nil {
+				return nil, err
+			}
+
+			slog.Warn("frontier closure incomplete; retaining unresolved tips", "key", key, "error", err)
+		}
+
+		// The sender already has its own effect. Advertise the other
+		// surviving evidence without inferring conflict from missing edges.
+		if eff.GetSubscription() == nil {
+			others := slices.DeleteFunc(live, func(tip Tip) bool { return tip == incoming })
+			if len(others) != 0 {
+				nack := e.buildEnrichedNack(key, notify.GetOrigin(), others)
+				if len(nack.GetTips()) != 0 {
+					nacks = append(nacks, nack)
+				}
+			}
+		}
 	}
 
 	if indexed {
@@ -1213,25 +1263,31 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 		defer e.wakeMemoryGovernor()
 	}
 
-	// Collect NACKs to return synchronously (replaces async SendNack calls).
-	var nacks []*pb.NackNotify
+	var prior []*pendingTxn
 
-	type bindNack struct {
-		key  string
-		tips []Tip
-		nack *pb.NackNotify
-	}
-
-	var bindNacks []bindNack
-
-	// Check if deps match tips → NACK if diverged.
-	// For bind effects, check EACH key's ConsumedTips against that key's
-	// current tips. A bind has no eff.Deps but carries per-key causal bases.
+	// Only decide the response after installing every projection. A local
+	// bind published first is visible here. A later publisher must validate
+	// against the installed frontier, even if it began before this receipt.
 	if bind := eff.GetTxnBind(); bind != nil {
+	recheck:
+		lock := e.takeNodeLock()
+
 		for _, kb := range bind.GetKeys() {
-			kbKey := string(kb.GetKey())
+			kbKey := bindKeyString(kb)
 
 			kbTips := e.index.ContainsInternal(kbKey)
+			if kbTips.IsStub() {
+				lock.release()
+
+				if _, err := e.frontier(kbKey, true); err != nil {
+					return nil, err
+				}
+
+				nacks = nil
+
+				goto recheck
+			}
+
 			if kbTips == nil {
 				continue
 			}
@@ -1250,13 +1306,13 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 			}
 
 			if diverged {
-				slog.Debug("HandleRemote: bind has unknown tips, NACK",
-					"key", kbKey, "consumed_tips", kb.GetConsumedTips(),
-					"new_tip", kb.GetNewTip(),
-					"current_tips", kbTips.Tips())
-				// The sender already owns this bind. Echoing its complete
-				// key list in every key's NACK makes the response quadratic
-				// in transaction size. Preserve all other frontier evidence.
+				if debug {
+					slog.Debug("HandleRemote: bind has unknown tips, NACK",
+						"key", kbKey, "consumed_tips", kb.GetConsumedTips(),
+						"new_tip", kb.GetNewTip(),
+						"current_tips", kbTips.Tips())
+				}
+				// The sender already owns this bind. Return the other tips.
 				tips := make([]Tip, 0, kbTips.Len())
 				for _, tip := range kbTips.Tips() {
 					if tip != r(notify.GetOrigin()) {
@@ -1264,79 +1320,63 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 					}
 				}
 
-				nack := e.nackWithTipDetails(kbKey, notify.GetOrigin(), tips)
-				bindNacks = append(bindNacks, bindNack{kbKey, tips, nack})
-				nacks = append(nacks, nack)
+				nacks = append(nacks, e.buildEnrichedNack(kbKey, notify.GetOrigin(), tips))
 			}
 		}
-	} else if eff.GetSubscription() == nil && initialTips != nil && len(eff.GetDeps()) > 0 {
-		for _, dep := range eff.GetDeps() {
-			if initialTips.Contains(r(dep)) {
-				continue
-			}
 
-			slog.Debug("HandleRemote: deps diverged, NACK",
-				"key", key, "deps", eff.GetDeps(), "tips", initialTips.Tips())
-			postTips := e.index.ContainsInternal(key)
+		prior = e.priorityCandidates()
 
-			var postTipOffsets []Tip
-			if postTips != nil {
-				postTipOffsets = postTips.Tips()
-			}
+		lock.release()
 
-			nacks = append(nacks, e.buildEnrichedNack(key, notify.GetOrigin(), postTipOffsets))
-
-			break
-		}
+		prior = e.priorityPredecessors(prior, r(notify.GetOrigin()), eff)
 	}
 
-	// Subscription bootstrapping: when a remote SubscriptionEffect arrives,
-	// always NACK back with our current tips so the subscriber can fetch state.
-	// Send pre-update tips (excluding the subscription itself).
-	//
-	// Also maintain the in-memory peerSubscribers map so flushTx doesn't
-	// have to re-derive the subscriber set from the DAG (where reconstruct
-	// can return Subscribers-less results for legitimate reasons).
+	// A handoff captures the frontier only after recording the subscriber.
 	if sub := eff.GetSubscription(); sub != nil && eff.GetNodeId() != uint64(e.nodeID) {
-		if sub.GetUnsubscribe() {
-			e.removePeerSubscriber(key, pb.NodeID(eff.GetNodeId()))
-		} else {
-			e.addPeerSubscriber(key, pb.NodeID(eff.GetNodeId()))
-			// The cluster key filter is populated for all inbound effects in a
-			// single block above, before the authority gate — see there.
+		e.applyPeerChange(key, subOp{peer: pb.NodeID(eff.GetNodeId()), unsubscribe: sub.GetUnsubscribe()})
+
+		if debug {
+			slog.Debug("HandleRemote: remote subscription, bootstrap NACK",
+				"key", key, "from_node", eff.GetNodeId(), "unsubscribe", sub.GetUnsubscribe())
 		}
 
-		slog.Debug("HandleRemote: remote subscription, bootstrap NACK",
-			"key", key, "from_node", eff.GetNodeId(), "unsubscribe", sub.GetUnsubscribe())
-
-		var tipOffsets []Tip
-		if initialTips != nil {
-			tipOffsets = initialTips.Tips()
+		if handoffKey != "" {
+			// Include the announcement if it is still live.
+			if !indexed || !slices.Contains(e.PeerSubscribersInternal(key), pb.NodeID(eff.GetNodeId())) {
+				return nil, ErrBootstrapIncomplete
+			}
 		}
 
-		nacks = append(nacks, e.buildSubscriptionNack(key, notify.GetOrigin(), tipOffsets))
+		frontier, err := e.frontier(key, true)
+		if err != nil {
+			return nil, err
+		}
+
+		subscriptionTips := frontier.Tips()
+
+		nack := e.buildSubscriptionNack(key, notify.GetOrigin(), subscriptionTips)
+		if handoffKey != "" && len(nack.GetTips()) != len(subscriptionTips) {
+			return nil, ErrBootstrapIncomplete
+		}
+
+		nacks = append(nacks, nack)
 	}
 
-	var prior []*pendingTxn
-	if eff.GetTxnBind() != nil {
-		prior = e.priorityPredecessors(r(notify.GetOrigin()), eff)
-	}
-	// The bind and its promise are installed. Priority waiting must release
-	// nodeMu so higher-priority binds and their evidence can arrive.
-	nodeLock.release()
+	if len(prior) > 0 {
+		var span trace.Span
+		if tracing.Enabled() {
+			_, span = tracing.Tracer().Start(tracing.ExtractFromBytes(notify.GetTraceContext()), "bind.priority_response", trace.WithAttributes(attribute.Int("prior", len(prior))))
+		}
 
-	// The decision and its tip details are fixed. Causal-chain refs are
-	// prefetch hints derived from those same tips after publication.
-	for _, response := range bindNacks {
-		response.nack.CausalChain = e.collectCausalChain(response.key, response.tips)
-	}
+		nacks = e.finishPriorityResponse(notify.GetOrigin(), nacks, prior)
 
-	nacks = e.finishPriorityResponse(notify.GetOrigin(), nacks, prior)
+		if span != nil {
+			span.End()
+		}
+	}
 
 	// Fire notification callbacks for remote effects
-	if eff.GetTxnId() != "" && eff.GetTxnBind() == nil {
-		// In-progress transactional effect — skip notification until bind
-	} else if bind := eff.GetTxnBind(); bind != nil {
+	if bind := eff.GetTxnBind(); bind != nil {
 		if e.horizon != nil {
 			// Callbacks deferred to MakeVisible
 		} else {
@@ -1344,9 +1384,7 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 			for _, kb := range bind.GetKeys() {
 				e.ownFilterAdd(string(kb.GetKey()))
 
-				if e.OnKeyDataAdded != nil {
-					e.OnKeyDataAdded(string(keytrie.WireKeyBytes(kb.GetKey())))
-				}
+				e.notifyKeyAdded(bindKeyString(kb))
 			}
 		}
 	} else if data := eff.GetData(); data != nil {
@@ -1357,21 +1395,15 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 		case pb.EffectOp_INSERT_OP:
 			e.ownFilterAdd(key)
 
-			if e.OnKeyDataAdded != nil {
-				e.OnKeyDataAdded(wireKey(key))
-			}
+			e.notifyKeyAdded(key)
 		case pb.EffectOp_REMOVE_OP:
 			if len(data.GetId()) == 0 {
-				if e.OnKeyDeleted != nil {
-					e.OnKeyDeleted(wireKey(key))
-				}
+				e.notifyKeyDeleted(key)
 			} else if data.GetCollection() == pb.CollectionKind_ORDERED || data.GetCollection() == pb.CollectionKind_KEYED {
 				// Element remove on ordered/keyed collection — chain-wake
 				e.ownFilterAdd(key)
 
-				if e.OnKeyDataAdded != nil {
-					e.OnKeyDataAdded(wireKey(key))
-				}
+				e.notifyKeyAdded(key)
 			}
 		}
 	}
@@ -1379,109 +1411,94 @@ func (e *Engine) HandleRemote(notify *pb.OffsetNotify) ([]*pb.NackNotify, error)
 	return nacks, nil
 }
 
-// ingestBackfill installs historical evidence without re-entering the bind
-// horizon. The caller separately admits the tips advertised for its key.
-func (e *Engine) ingestBackfill(notify *pb.OffsetNotify) error {
-	if notify == nil || notify.GetOrigin() == nil {
-		return nil
+// receiveFrontiers admits the advertised roots together. Only closure loads
+// dependencies. A snapshot on any key can supply evidence for the batch.
+func (e *Engine) receiveFrontiers(frontiers ingestedFrontiers) (verdictMap, error) {
+	if len(frontiers) == 0 {
+		return nil, nil
 	}
 
-	effectData := notify.GetEffectData()
+	verdicts := make(verdictMap)
 
-	var eff *pb.Effect
+	var err error
 
-	fromCache := false
+	op := newClosureOperation(e)
+	defer op.release()
 
-	if len(effectData) == 0 {
-		// Already resident? Skip the network FetchFromAny — this runs inside
-		// the synchronous NACK-ingest loop that gates commit/abort, and the
-		// effect is immutable so the cached bytes are identical. Frontier
-		// installation below checks ancestry even for cached effects: replay
-		// must not promote an ancestor that an existing descendant covers.
-		if e.effectCache != nil {
-			if cached, ok := e.effectCache.Get(r(notify.GetOrigin())); ok {
-				eff, fromCache = cached, true
-			}
-		}
+	for key, tips := range frontiers {
+		subscribed := e.index.ContainsInternal(key) != nil
+		roots := slices.Collect(maps.Keys(tips))
 
-		if !fromCache {
-			if e.broadcaster == nil {
-				return nil
-			}
-
-			var err error
-
-			effectData, err = e.broadcaster.FetchFromAny(notify.GetOrigin(), PreferPeers)
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	var protoData []byte
-	if !fromCache {
-		protoData = effectData
-		if len(effectData) > 4 {
-			keyLen := binary.LittleEndian.Uint32(effectData[:4])
-			if keyLen > 0 && uint32(len(effectData)) >= 4+keyLen {
-				protoData = effectData[4+keyLen:]
-			}
-		}
-
-		eff = &pb.Effect{}
-		if err := UnmarshalEffect(protoData, eff); err != nil {
-			return err
-		}
-	}
-
-	{
-		key := string(eff.GetIKey())
-		_, subscribed := e.subscription(key)
-
-		authoritative := subscribed || e.index.ContainsInternal(key) != nil
-		if !authoritative {
-			if bind := eff.GetTxnBind(); bind != nil {
-				for _, kb := range bind.GetKeys() {
-					kbKey := string(kb.GetKey())
-					if _, sub := e.subscription(kbKey); sub || e.index.ContainsInternal(kbKey) != nil {
-						authoritative = true
-
-						break
-					}
+		batch := Hooks.ApplyGetEffects(e, key, false, roots...)
+		for tip, eff := range batch {
+			if _, root := tips[tip]; !root && eff != nil {
+				if _, loadErr := e.stageFrontierRoot(key, tip, eff, op.staged); loadErr != nil {
+					slog.Debug("streamed ancestor unavailable", "key", key, "ref", tip, "error", loadErr)
 				}
 			}
 		}
 
-		if !authoritative {
-			return nil
+		for _, tip := range roots {
+			eff, loadErr := e.stageFrontierRoot(key, tip, batch[tip], op.staged)
+			if loadErr != nil {
+				slog.Debug("frontier tip unavailable", "key", key, "ref", tip, "error", loadErr)
+				delete(tips, tip)
+
+				continue
+			}
+
+			if transactionRecord(eff) {
+				delete(tips, tip)
+
+				continue
+			}
+
+			if eff.GetSnapshot() != nil {
+				err = errors.Join(err, e.harvestResponseVerdicts(tip, eff, verdicts))
+			}
+
+			if !subscribed {
+				continue
+			}
+
+			e.applySnapshotVerdicts(eff)
 		}
+
+		if !subscribed || len(tips) == 0 {
+			delete(frontiers, key)
+		}
+	}
+
+	if len(frontiers) > 0 {
+		err = errors.Join(err, op.publishBatch(frontiers, verdicts))
+	}
+
+	return verdicts, err
+}
+
+func (e *Engine) stageFrontierRoot(key string, tip Tip, eff *pb.Effect, staged vertices) (*pb.Effect, error) {
+	if eff == nil {
+		return nil, fmt.Errorf("frontier %v: %w", tip, ErrEffectNotFound)
+	}
+
+	if v := e.vertex(key, tip); v != nil && v.Effect() == eff {
+		staged[tip] = v
+
+		return eff, nil
 	}
 
 	expected := ComputeForkChoiceHash(pb.NodeID(eff.GetNodeId()), eff.GetHlc())
 	if !bytes.Equal(eff.GetForkChoiceHash(), expected) {
-		return fmt.Errorf("fork_choice_hash missing or mismatch for offset %v", notify.GetOrigin())
+		return nil, fmt.Errorf("fork_choice_hash missing or mismatch for offset %v", tip)
 	}
 
-	if !fromCache {
-		if err := e.putIngested(r(notify.GetOrigin()), eff); err != nil {
-			return err
-		}
-	}
+	return eff, e.putIngested(tip, eff, staged)
+}
 
-	// Verdict-snapshot arrival ends horizon wait for every txn it adjudicates.
-	e.applySnapshotVerdicts(eff)
-
-	if eff.GetTxnId() != "" && eff.GetTxnBind() == nil && eff.GetNoop() == nil {
-		e.pendingTxTips.Store(r(notify.GetOrigin()), fromPbRefs(eff.GetDeps()))
-	}
-
-	if bind := eff.GetTxnBind(); bind != nil {
-		for _, kb := range bind.GetKeys() {
-			e.pendingTxTips.Delete(r(kb.GetNewTip()))
-		}
-	}
-
-	return nil
+// Only the bind publishes transactional writes and read observations.
+// Their records can still be fetched and walked as dependencies.
+func transactionRecord(eff *pb.Effect) bool {
+	return eff.GetTxnId() != "" && eff.GetTxnBind() == nil
 }
 
 // handleRemoteBind processes a TransactionalBindEffect received remotely.
@@ -1495,51 +1512,52 @@ func (e *Engine) handleRemoteBind(bind *pb.TransactionalBindEffect, bindOffset T
 		// becomes a retroactive lie.
 		e.horizon.Add(txnID, bindOffset, bind)
 		e.horizon.ScheduleMakeVisible(txnID, horizonFallbackWait)
-	} else {
-		// Standalone: remove bound key tips from pendingTxTips immediately
-		for _, kb := range bind.GetKeys() {
-			e.pendingTxTips.Delete(r(kb.GetNewTip()))
-		}
+	}
+}
+
+// HandleReplicationNacks reconciles ordinary single-key fan-out replies.
+// Targeted binds and blocking subscriptions collect their own responses.
+func (e *Engine) HandleReplicationNacks(sent *pb.OffsetNotify, nacks []*pb.NackNotify) error {
+	eff, err := parseWireEffect(sent.GetEffectData())
+	if err != nil {
+		return fmt.Errorf("decode sent effect: %w", err)
 	}
 
-	// Ignore legacy abort_deps. A tentative tip does not establish a losing
-	// bind; aborting by offset here can contradict fork choice and expose an
-	// aborted transaction during reconstruction. Peer conflict responses decide
-	// published binds, while the node-locked preflight protects unpublished ones.
+	if eff.GetSubscription().GetUnsubscribe() {
+		return nil
+	}
 
-	// Retain each consuming bind, not just a boolean for its shared base.
-	// flushTx must prove those binds are ancestors before reusing that base.
-	if e.spokenBinds != nil {
-		e.spokenBindsMu.Lock()
-		defer e.spokenBindsMu.Unlock()
+	key := immutableKeyString(eff.GetIKey())
+	origin := r(sent.GetOrigin())
+	frontiers := make(ingestedFrontiers)
 
-		for _, kb := range bind.GetKeys() {
-			for _, ct := range kb.GetConsumedTips() {
-				tip := r(ct)
+	for _, nack := range nacks {
+		if !bytes.Equal(nack.GetKey(), eff.GetIKey()) || r(nack.GetConflicting()) != origin {
+			return fmt.Errorf("NACK does not match sent effect %v on %q", origin, key)
+		}
 
-				history, ok := e.spokenBinds.Get(tip, 0)
-				if !ok {
-					history = &spokenBindHistory{}
-				}
+		// The peer reports its post-install frontier. Our own effect may
+		// already have been consumed locally by the time the reply arrives.
+		for _, ref := range nack.GetTips() {
+			if tip := r(ref); tip != origin && tip != (Tip{}) {
+				frontiers.add(key, tip)
+			}
+		}
 
-				history.add(bindOffset)
-				e.spokenBinds.Put(tip, history)
+		for _, detail := range nack.GetTipDetails() {
+			if tip := r(detail.GetRef()); tip != origin && tip != (Tip{}) {
+				frontiers.add(key, tip)
 			}
 		}
 	}
+
+	_, err = e.receiveFrontiers(frontiers)
+
+	return err
 }
 
-// HandleNack processes a NACK from a remote peer.
+// HandleNack ingests a direct reply carrying a canonical trie address.
 func (e *Engine) HandleNack(nack *pb.NackNotify) error {
-	return e.handleNack(nack, nil)
-}
-
-// HandlePeerNack retains the transport sender for solicited discovery evidence.
-func (e *Engine) HandlePeerNack(peer pb.NodeID, nack *pb.NackNotify) error {
-	return e.handleNack(nack, &peer)
-}
-
-func (e *Engine) handleNack(nack *pb.NackNotify, peer *pb.NodeID) error {
 	if nack == nil {
 		return nil
 	}
@@ -1548,30 +1566,10 @@ func (e *Engine) handleNack(nack *pb.NackNotify, peer *pb.NodeID) error {
 		"conflicting_offset", nack.GetConflicting().GetOffset(),
 		"tip_count", len(nack.GetTips()))
 
-	// Forward to bootstrap collector if subscription bootstrapping is in progress
-	if bc, ok := e.pendingBootstraps.Load(r(nack.GetConflicting())); ok {
-		if peer != nil && string(nack.GetKey()) == wireKey(bc.key) {
-			e.storagePeerFrontier(bc.key, *peer, nack)
-		}
+	key := string(nack.GetKey())
 
-		select {
-		case bc.nacks <- nack:
-		default: // channel full, drop
-		}
-	}
-
-	// A pending bind consumes its asynchronous and tracked replies together
-	// after the fan-out finishes, so shared ancestry is ingested once per key.
-	if ptxn, ok := e.pendingTxns.Load(r(nack.GetConflicting())); ok && ptxn.deferNack(nack) {
-		return nil
-	}
-
-	// Asynchronous NACKs carry history, not permission to evaluate a bind.
-	// flushTx collects the tracked responses from every subscriber before
-	// evaluating in priority order. An early NACK cannot abort it here.
-	// Untracked and late NACKs still contribute history immediately; report
-	// ingestion failures to the caller rather than reporting success.
-	if err := e.ingestNackTips(nack); err != nil {
+	groups := []keyNacks{{key: key, details: nack.GetTipDetails()}}
+	if _, err := e.receiveFrontiers(advertisedFrontiers(groups)); err != nil {
 		return fmt.Errorf("ingest NACK for key %q: %w", nack.GetKey(), err)
 	}
 
@@ -1580,26 +1578,15 @@ func (e *Engine) handleNack(nack *pb.NackNotify, peer *pb.NodeID) error {
 
 // buildSubscriptionNack advertises resident history for membership and discovery.
 // These replies do not adjudicate a transaction: bootstrap needs the tips, and
-// asynchronous ingestion (including older peers) needs TipDetails.Ref. Ingestion
+// asynchronous ingestion needs TipDetails.Ref. Ingestion
 // reads classification and dependencies from the fetched effects. Expanding a
 // shared bind here would repeat its entire write set for each subscribed key.
 func (e *Engine) buildSubscriptionNack(key string, conflicting *pb.EffectRef, tips []Tip) *pb.NackNotify {
-	nack := &pb.NackNotify{Key: e.nackWireKey(key, conflicting), Conflicting: conflicting}
-	if e.effectCache == nil {
-		return nack
-	}
+	nack := &pb.NackNotify{Key: []byte(key), Conflicting: conflicting}
 
-	var available *keytrie.TipSet
-
-	// A writer error leaves previously published packages readable.
-	if e.tier != nil {
-		if ls := e.index.LoadDataInternal(key); ls != nil {
-			available = ls.covered.Load()
-		}
-	}
-
+	records := Hooks.ApplyGetEffects(e, key, true, tips...)
 	for _, tip := range tips {
-		if _, ok := e.effectCache.Get(tip); !ok && !available.Contains(tip) {
+		if records[tip] == nil {
 			continue
 		}
 
@@ -1621,477 +1608,75 @@ func (e *Engine) buildSubscriptionNack(key string, conflicting *pb.EffectRef, ti
 // block the receive path with network I/O for every tip in every
 // NACK.
 func (e *Engine) buildEnrichedNack(key string, conflicting *pb.EffectRef, tips []keytrie.EffectRef) *pb.NackNotify {
-	nack := e.nackWithTipDetails(key, conflicting, tips)
-	nack.CausalChain = e.collectCausalChain(key, tips)
-
-	return nack
-}
-
-func (e *Engine) nackWithTipDetails(key string, conflicting *pb.EffectRef, tips []Tip) *pb.NackNotify {
 	nack := &pb.NackNotify{
-		Key:         e.nackWireKey(key, conflicting),
+		Key:         []byte(key),
 		Conflicting: conflicting,
 	}
 
-	if e.effectCache == nil {
-		return nack
-	}
-
+	records := Hooks.ApplyGetEffects(e, key, true, tips...)
 	for _, tp := range tips {
-		eff, ok := e.effectCache.Get(tp)
-		if !ok {
+		eff := records[tp]
+		if eff == nil {
 			continue
 		}
 
 		nack.Tips = append(nack.Tips, toPbRef(tp))
-		nack.TipDetails = append(nack.TipDetails, nackTipDetail(tp, eff))
+		nack.TipDetails = append(nack.TipDetails, nackCandidateDetail(tp, eff))
 	}
 
 	return nack
 }
 
-// nackCandidateDetail is sufficient for local classification. The full key
-// list is outgoing metadata, not an input to local fork choice.
+// Include only evidence used by certification. A shared bind can appear
+// once per key, so its full write set must stay out of these replies.
 func nackCandidateDetail(tp Tip, eff *pb.Effect) *pb.NackTipDetail {
 	detail := &pb.NackTipDetail{
-		Ref:             toPbRef(tp),
-		Hlc:             eff.GetHlc(),
-		IsTransactional: eff.GetTxnId() != "",
-		Deps:            eff.GetDeps(),
+		Ref:    toPbRef(tp),
+		IsData: eff.GetData() != nil,
 	}
-	if data := eff.GetData(); data != nil {
-		detail.IsData = true
-		detail.Collection = data.GetCollection()
-		detail.ElementId = data.GetId()
-		detail.Op = data.GetOp()
-	}
-
 	if bind := eff.GetTxnBind(); bind != nil {
 		detail.IsBind = true
-		detail.BindHlc = bind.GetTxnHlc()
-		detail.BindNodeId = bind.GetOriginatorNodeId()
 		detail.BindForkChoiceHash = ComputeForkChoiceHash(pb.NodeID(bind.GetOriginatorNodeId()), bind.GetTxnHlc())
+	} else if !detail.GetIsData() {
+		detail.Deps = eff.GetDeps()
 	}
 
 	return detail
-}
-
-// nackTipDetail preserves the existing outgoing per-key consumed-tip metadata.
-func nackTipDetail(tp Tip, eff *pb.Effect) *pb.NackTipDetail {
-	detail := nackCandidateDetail(tp, eff)
-	if bind := eff.GetTxnBind(); bind != nil {
-		for _, kb := range bind.GetKeys() {
-			detail.BindConsumedTips = append(detail.BindConsumedTips, &pb.KeyConsumedTips{
-				Key:          bytes.Clone(keytrie.WireKeyBytes(kb.GetKey())),
-				ConsumedTips: kb.GetConsumedTips(),
-			})
-		}
-	}
-
-	return detail
-}
-
-// collectCausalChain walks the local DAG from tips to the LCA snapshot
-// and returns the discovered refs, including missing dependencies. As in
-// dag.bfs, only convergence of the dependency frontier permits a snapshot
-// cutoff; roots and cache misses do not resolve a path. The receiver can
-// bulk-fetch these refs instead of discovering the chain one hop at a time.
-func (e *Engine) collectCausalChain(key string, tips []keytrie.EffectRef) []*pb.EffectRef {
-	if e.effectCache == nil || len(tips) == 0 {
-		return nil
-	}
-
-	var zero Tip
-
-	visited := make(map[Tip]bool, len(tips)*4)
-	queue := make([]Tip, 0, len(tips))
-	snapshots := make([]Tip, 0, len(tips))
-	frontier := make(map[Tip]struct{}, len(tips))
-
-	var chain []*pb.EffectRef
-
-	// Keep subscription refs in the advertised causal history. visitDataDeps
-	// distinguishes those observations from the data ancestry they carry.
-	enqueue := func(tp Tip) *pb.Effect {
-		if tp == zero {
-			return nil
-		}
-
-		eff, ok := e.effectCache.Get(tp)
-		if visited[tp] {
-			return eff
-		}
-
-		visited[tp] = true
-		frontier[tp] = struct{}{}
-		chain = append(chain, toPbRef(tp))
-
-		if !ok {
-			return nil
-		}
-
-		if eff.GetSubscription() != nil {
-			delete(frontier, tp)
-
-			return eff
-		}
-
-		if snap := eff.GetSnapshot(); snap != nil && snap.GetState() != nil {
-			snapshots = append(snapshots, tp)
-		} else {
-			queue = append(queue, tp)
-		}
-
-		return eff
-	}
-
-	for _, tp := range tips {
-		if eff := enqueue(tp); eff.GetSubscription() != nil {
-			visitDataDeps(key, eff, enqueue, false)
-		}
-	}
-
-	for len(queue) > 0 || len(snapshots) > 0 {
-		var cur Tip
-		if len(queue) > 0 {
-			cur, queue = queue[0], queue[1:]
-		} else {
-			cur, snapshots = snapshots[0], snapshots[1:]
-		}
-
-		eff, ok := e.effectCache.Get(cur)
-		if !ok {
-			continue
-		}
-
-		if snap := eff.GetSnapshot(); snap != nil && snap.GetState() != nil && len(frontier) == 1 {
-			break
-		}
-
-		hasDataDeps := visitDataDeps(key, eff, enqueue, false)
-		if hasDataDeps {
-			delete(frontier, cur)
-		}
-	}
-
-	return chain
-}
-
-// ingestNackTips fetches and processes effects referenced in a NACK's
-// tip details so the local DAG catches up with the peer's view.
-//
-// CausalChain prefetch is only a cache warmer. The synchronous per-key walk
-// still discovers dependencies and stops only at a common state snapshot.
-// Failed fetches remain unresolved frontier entries, so they cannot make an
-// unrelated snapshot authoritative merely by exhausting the work queue.
-func (e *Engine) ingestNackTips(nack *pb.NackNotify) error {
-	_, err := e.ingestNackBatch([]*pb.NackNotify{nack})
-
-	return err
-}
-
-func (e *Engine) ingestNackKey(group keyNacks, frontiers ingestedFrontiers, verdicts verdictMap) error {
-	var verdictErr error
-
-	key := group.key
-
-	var zero Tip
-
-	visited := make(map[Tip]bool)
-	queue := make([]Tip, 0, len(group.details))
-	snapshots := make([]Tip, 0, len(group.details))
-	frontier := make(map[Tip]struct{}, len(group.details))
-	nodes := make(map[Tip]*pb.Effect)
-	// Ingest subscription observations normally; only their data ancestry
-	// participates in the snapshot stopping rule.
-	enqueue := func(off Tip) *pb.Effect {
-		if off == zero {
-			return nil
-		}
-
-		if visited[off] {
-			return nodes[off]
-		}
-
-		visited[off] = true
-		frontier[off] = struct{}{}
-
-		notify := &pb.OffsetNotify{
-			Origin: toPbRef(off),
-			Key:    group.wireKey,
-		}
-		if err := e.ingestBackfill(notify); err != nil {
-			slog.Debug("ingestNackTips: handleBackfill failed",
-				"ref", off, "error", err)
-
-			return nil
-		}
-
-		if e.effectCache == nil {
-			return nil
-		}
-
-		eff, ok := e.effectCache.Get(off)
-		if !ok {
-			return nil
-		}
-
-		if eff.GetSnapshot() != nil && verdicts != nil {
-			verdictErr = errors.Join(verdictErr, e.harvestResponseVerdicts(off, eff, verdicts))
-		}
-
-		nodes[off] = eff
-		if eff.GetSubscription() != nil {
-			delete(frontier, off)
-
-			return eff
-		}
-
-		if snap := eff.GetSnapshot(); snap != nil && snap.GetState() != nil {
-			snapshots = append(snapshots, off)
-		} else {
-			queue = append(queue, off)
-		}
-
-		return eff
-	}
-
-	for _, detail := range group.details {
-		if eff := enqueue(r(detail.GetRef())); eff.GetSubscription() != nil {
-			visitDataDeps(key, eff, enqueue, false)
-		}
-	}
-
-	for len(queue) > 0 || len(snapshots) > 0 {
-		var cur Tip
-		if len(queue) > 0 {
-			cur, queue = queue[0], queue[1:]
-		} else {
-			cur, snapshots = snapshots[0], snapshots[1:]
-		}
-
-		eff := nodes[cur]
-		if snap := eff.GetSnapshot(); snap != nil && snap.GetState() != nil && len(frontier) == 1 {
-			break
-		}
-
-		hasDataDeps := visitDataDeps(key, eff, enqueue, false)
-		if hasDataDeps {
-			delete(frontier, cur)
-		}
-	}
-
-	// History was cached without publishing each ancestor as an arrival.
-	// Merge the successfully ingested advertised tips in one transition,
-	// after the walk has supplied the ancestry needed to compare them with
-	// our existing frontier (which may have advanced during recovery).
-	if _, subscribed := e.subscription(key); subscribed {
-		var tips []Tip
-
-		for _, detail := range group.details {
-			tip := r(detail.GetRef())
-			if nodes[tip] != nil {
-				tips = append(tips, tip)
-			}
-		}
-
-		if len(tips) > 0 {
-			frontiers.add(key, tips...)
-		}
-	}
-
-	return verdictErr
-}
-
-// prefetchEffects fetches every listed ref not already resident in parallel
-// and caches the deserialized effects for synchronous ingestion. It installs
-// no tips; ingestion resolves dependencies omitted by a failed prefetch.
-func (e *Engine) prefetchEffects(refs []Tip) {
-	if e.effectCache == nil || len(refs) == 0 {
-		return
-	}
-
-	var pending int
-
-	type fetchResult struct {
-		ref  Tip
-		data []byte
-	}
-
-	results := make(chan fetchResult, len(refs))
-
-	// Bound the fan-out: a causal chain can name thousands of refs, and one
-	// in-flight fetch per ref would dogpile peers/CDN. results is buffered to
-	// len(refs), so a worker never blocks sending and always frees its slot.
-	const prefetchParallelism = 16
-
-	sem := semaphore.NewWeighted(prefetchParallelism)
-
-	for _, off := range refs {
-		if _, ok := e.effectCache.Get(off); ok {
-			continue
-		}
-
-		if err := sem.Acquire(context.Background(), 1); err != nil {
-			// Unreachable with a Background context; stop dispatching rather
-			// than fetch unbounded.
-			slog.Error("prefetchEffects: semaphore acquire failed", "error", err)
-
-			break
-		}
-
-		pending++
-
-		go func(ref *pb.EffectRef) {
-			defer sem.Release(1)
-
-			data, err := e.broadcaster.FetchFromAny(ref, PreferPeers)
-			if err != nil {
-				results <- fetchResult{}
-
-				return
-			}
-
-			results <- fetchResult{ref: r(ref), data: data}
-		}(toPbRef(off))
-	}
-
-	for range pending {
-		res := <-results
-
-		var zero Tip
-		if res.ref == zero || len(res.data) == 0 {
-			continue
-		}
-
-		protoData := res.data
-		if len(res.data) > 4 {
-			keyLen := binary.LittleEndian.Uint32(res.data[:4])
-			if keyLen > 0 && uint32(len(res.data)) >= 4+keyLen {
-				protoData = res.data[4+keyLen:]
-			}
-		}
-
-		eff := &pb.Effect{}
-		if err := UnmarshalEffect(protoData, eff); err != nil {
-			continue
-		}
-
-		if err := e.putIngested(res.ref, eff); err != nil {
-			slog.Error("durability: failed to store fetched effect", "tip", res.ref, "error", err)
-		}
-	}
-}
-
-// onLeafEvicted is the eviction-notify callback the index invokes after its
-// bounded sweep soft-deletes a victim key's leaf (the cold-key teardown). This is
-// the sole refcount-release site for cold eviction: the trie hook was retired
-// (creation refs live at PutSized, adoption refs at publishSubdag), and unlike
-// that hook this callback always carries the key and tips even when the leaf was
-// never read (nil leafState) — the case the diff-based hook could not tell from a
-// supersede. It releases the key's references, then unsubscribes cluster-wide so
-// peers reduce us out of the subscriber set. Future reads re-subscribe and
-// bootstrap fresh. The leaf is already soft-deleted by the sweep.
-// evictedKey is a cold-evicted key queued for deferred creation-ref release; see
-// Engine.releaseItems.
-type evictedKey struct {
-	admission *keyAdmission
-	key       string
-	ls        *leafState
-	ownedKey  bool
 }
 
 func (e *Engine) detachEvictedKey(key string, ls *leafState) bool {
-	if e.closed.Load() {
+	if e.closed.Load() || ls != nil && ls.dag.writers.Load() != 0 {
 		return false
 	}
 
-	admission, ok := e.detachAdmission(key)
-	if !ok {
-		return false
-	}
-
-	key = e.retainKey(key)
-	e.releaseMu.Lock()
-	e.releaseItems = append(e.releaseItems, evictedKey{key: key, ls: ls, ownedKey: true, admission: admission})
-	e.releaseMu.Unlock()
+	e.evictionEpoch.Add(1)
 
 	return true
 }
 
-func (e *Engine) onLeafEvicted(key string, _ []Tip, _ *leafState) {
+func (e *Engine) onLeafEvicted(key string, _ []Tip, ls *leafState) {
+	e.releaseLeafState(ls)
+	e.coldEvictions.Add(1)
+
 	if e.closed.Load() {
 		return
 	}
-	// Count the real cold-key eviction here (once per victim) — the bounded
-	// sweep chose this key under memory pressure. Distinct from the vertex
-	// reclaim churn delete() counts.
-	e.effectCache.recordColdEviction()
-
 	// Async: the unsubscribe broadcast is network I/O and must not run under
 	// the sweep lock. Future reads re-subscribe and bootstrap fresh.
 	go e.broadcastUnsubscribe(key)
 }
 
-// releaseChainRefs releases every refcount a key held once its tips are removed
-// for flush or graph-tier release. The cached subdag's nodes each hold one
-// read-adoption ref (publishSubdag), released first. Then the key's full
-// reachable resident chain is walked from tips, scoped to this key (at a bind
-// follow only the bind's NewTip for this key, else follow deps), decref'ing each
-// visited vertex's creation ref exactly once via a visited set — so a shared bind
-// or diamond dep is released once per key, never per parent. Unlike a read's bfs
-// this walk does NOT stop at a snapshot LCA: it follows a snapshot's own deps so
-// below-snapshot history is released too. The whole key is gone, so releasing
-// below-LCA nodes is unconditionally safe here — no unconverged fork can still
-// need them. decrefChainNode no-ops on absent tips, so a partially-resident
-// chain is safe.
-func (e *Engine) releaseChainRefs(key string, tips []Tip, ls *leafState) {
-	if e.effectCache == nil {
-		return
-	}
-
-	e.releaseLeafState(key, ls)
-
-	visited := make(map[Tip]struct{}, len(tips)*8)
-
-	stack := append([]Tip(nil), tips...)
-	for len(stack) > 0 {
-		t := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-
-		if _, seen := visited[t]; seen {
-			continue
-		}
-
-		visited[t] = struct{}{}
-
-		eff, ok := e.effectCache.decrefChainNode(key, t)
-		if !ok {
-			continue // not resident — nothing below to release
-		}
-
-		for dep := range keyDeps(key, eff) {
-			stack = append(stack, r(dep))
-		}
-	}
-}
-
-func (e *Engine) releaseLeafState(key string, ls *leafState) {
-	// Terminal swap: after this, publishSubdag refuses to install into this
-	// leafState, so no racing read can pin vertices on a leaf whose release
-	// walk has already run. The sentinel also makes a double release (evict +
-	// flush) a no-op.
+func (e *Engine) releaseLeafState(ls *leafState) {
+	// Prevent a concurrent read from republishing on a detached leaf.
 	if ls != nil {
+		e.unchargeDAG(&ls.dag)
+
 		if cs := ls.subdag.Swap(evictedSubdag); cs != nil && cs != evictedSubdag {
 			e.cachedDagBytes.Add(-cs.bytes)
-
-			for _, tip := range cs.topoOrder {
-				e.effectCache.decref(tip)
-			}
 		}
 
 		ls.subMu.Lock()
-		e.setSubscribers(key, ls, nil)
+		e.setSubscribers(ls, nil)
 		ls.subMu.Unlock()
 	}
 }
@@ -2100,16 +1685,41 @@ func (e *Engine) releaseLeafState(key string, ls *leafState) {
 // with a dependency-free membership effect. Peers can process the departure
 // even after the evicted data has been reclaimed.
 func (e *Engine) broadcastUnsubscribe(key string) {
+	if err := e.announceUnsubscribe(key, false); err != nil {
+		slog.Error("broadcast unsubscribe", "error", err)
+	}
+}
+
+// UnsubscribeBeforeLeave relinquishes a key on a departing ephemeral node.
+// The caller must stop using the key and leave the cluster immediately after.
+// The resident graph is discarded with the runtime.
+func (e *Engine) UnsubscribeBeforeLeave(key string) error {
+	for tips := e.index.ContainsInternal(key); tips != nil; tips = e.index.ContainsInternal(key) {
+		ls := e.index.DataInternal(key)
+		if e.index.DetachInternal(key, tips) {
+			e.releaseLeafState(ls)
+			e.evictionEpoch.Add(1)
+
+			break
+		}
+	}
+
+	return e.announceUnsubscribe(key, true)
+}
+
+func (e *Engine) announceUnsubscribe(key string, leaving bool) error {
 	if e.closed.Load() {
-		return
+		return nil
 	}
 
 	if e.broadcaster != nil {
 		hlc := timestamppb.New(e.clock.Now())
 		offset := e.nextOffset()
 
+		address := []byte(key)
+
 		unsub := &pb.Effect{
-			Key: []byte(wireKey(key)), IKey: []byte(key),
+			Key: keytrie.WireKeyBytes(address), IKey: address,
 			Hlc:            hlc,
 			NodeId:         uint64(e.nodeID),
 			ForkChoiceHash: ComputeForkChoiceHash(e.nodeID, hlc),
@@ -2119,50 +1729,52 @@ func (e *Engine) broadcastUnsubscribe(key string) {
 			}},
 		}
 		if data, err := MarshalEffect(unsub); err == nil {
-			// OnLocalEffect's contract is that the vertex is resident and owned
-			// when the hook runs (the cloud outbox increfs it and panics on a
-			// miss). This hand-rolled emit must install like rawEmit does. No
-			// leaf will ever release the creation ref — the key is evicted and
-			// unsubscribed — so it is dropped right after the hook: whoever
-			// increfed there (or nobody) owns the vertex from here.
-			if e.effectCache != nil {
-				if err := e.effectCache.putWithPin(offset, unsub, true, nil, true); err != nil {
-					slog.Error("durability: failed to store unsubscribe", "error", err)
-
-					return
-				}
-			}
-
 			e.fireLocalEffect(offset, unsub)
 
-			if e.effectCache != nil {
-				e.effectCache.decrefChainNode(key, offset)
-				e.effectCache.decref(offset)
+			notify := BuildOffsetNotify(e.nodeID, offset, unsub, data, nil)
+			if leaving {
+				return e.sendBeforeLeave(notify)
 			}
 
-			notify := BuildOffsetNotify(e.nodeID, offset, unsub, data, nil)
-			e.broadcaster.BroadcastWithData(notify, notify.GetEffectData())
+			e.broadcaster.Broadcast(notify)
 		} else {
-			slog.Error("broadcastUnsubscribe: marshal failed", "key", key, "error", err)
+			return fmt.Errorf("marshal unsubscribe: %w", err)
 		}
 	}
 
-	if e.tier != nil {
-		e.scheduleGraph(key, false)
-	}
-
-	slog.Debug("onLeafEvicted: evicted cold key", "key", key)
+	return nil
 }
 
-// Close performs graceful shutdown of the engine and its background components.
-func (e *Engine) Close() error {
-	if e.closed.Swap(true) {
-		return nil
+func (e *Engine) sendBeforeLeave(notify *pb.OffsetNotify) error {
+	// The transport stops immediately after this call. Wait for replies
+	// instead of abandoning unacknowledged departure notifications.
+	peers := e.broadcaster.PeerIDs()
+	errs := make([]error, len(peers))
+
+	var wg sync.WaitGroup
+	for i, peer := range peers {
+		wg.Go(func() { _, errs[i] = e.broadcaster.ReplicateTo(notify, peer) })
 	}
 
-	if e.antiEntropyStop != nil {
-		close(e.antiEntropyStop)
-		e.antiEntropyWg.Wait()
+	wg.Wait()
+
+	return errors.Join(errs...)
+}
+
+// ErrClosed indicates that the engine has stopped accepting work.
+var ErrClosed = errors.New("engine is closed")
+
+// Close performs graceful shutdown of the engine and its background components.
+func (e *Engine) Close() error { return e.CloseWithDisconnect(nil) }
+
+// CloseWithDisconnect drains modules before disconnecting transport.
+func (e *Engine) CloseWithDisconnect(disconnect func()) error {
+	if e.closed.Swap(true) {
+		if disconnect != nil {
+			disconnect()
+		}
+
+		return nil
 	}
 
 	if e.memGovStop != nil {
@@ -2170,299 +1782,46 @@ func (e *Engine) Close() error {
 		e.memGovWg.Wait()
 	}
 
-	if e.spokenBinds != nil {
-		e.spokenBinds.Close()
-	}
+	// A causal caller may already have returned. Let outstanding enrollment
+	// finish publication before closing transport.
+	e.pendingBootstraps.Range(func(_ Tip, b *bootstrapCollector) bool {
+		if b.done != nil {
+			<-b.done
 
-	if e.closedFrontiers != nil {
-		e.closedFrontiers.Close()
-	}
-
-	if e.effectCache != nil && e.effectCache.mirror != nil {
-		e.reclaimUnreferenced()
-
-		return e.effectCache.mirror.Close()
-	}
-
-	if e.tier != nil {
-		if e.tier.store == nil {
-			return e.tier.close()
+			if b.repair != nil {
+				<-b.repair
+			}
 		}
 
-		return errors.Join(e.SyncStorage(), e.tier.close())
+		return true
+	})
+	if e.horizon != nil {
+		e.horizon.close()
+	}
+
+	Hooks.Drain.Run(func(drain func(*Engine)) { drain(e) })
+
+	if disconnect != nil {
+		disconnect()
 	}
 
 	return nil
 }
 
-// ReconvergeAllKeys triggers a debounced background anti-entropy pass
-// to fetch any effects missed during the partition. Multiple calls
-// within the debounce window are coalesced into a single pass.
-// This replaces the previous approach of deleting all subscriptions,
-// which caused a thundering herd of blocking re-bootstraps on the
-// read path and cascading peer timeouts.
-func (e *Engine) ReconvergeAllKeys() {
-	if e.reconvergeTrigger == nil {
-		return
-	}
-	// Non-blocking send — if a trigger is already pending, skip.
-	select {
-	case e.reconvergeTrigger <- struct{}{}:
-	default:
-	}
-}
-
-// StartAntiEntropy launches a background goroutine that periodically
-// exchanges tips with peers and fetches missing effect chains.
-// This ensures effects missed during partitions are eventually discovered
-// without polluting the log with redundant subscription effects.
-// Also starts the reconvergence debounce loop that coalesces peer
-// recovery events into background anti-entropy passes.
-func (e *Engine) StartAntiEntropy(interval time.Duration) {
-	if e.broadcaster == nil {
-		return
-	}
-
-	e.antiEntropyStop = make(chan struct{})
-	e.reconvergeTrigger = make(chan struct{}, 1)
-	e.antiEntropyWg.Add(1)
-	// Periodic anti-entropy disabled: the reconvergence-on-peer-recovery
-	// path handles partition recovery, and normal replication NACKs handle
-	// divergence. The periodic sweep over all keys generates excessive
-	// traffic and contributes to ACK timeout flapping.
-	go e.reconvergeLoop()
-
-	e.startSerializationRelease()
-}
-
-// reconvergeLoop waits for peer recovery triggers, debounces them over
-// a 2-second window, then runs a single anti-entropy pass. This prevents
-// cascading timeouts caused by the old approach of resetting all
-// subscriptions on every peer recovery.
-func (e *Engine) reconvergeLoop() {
-	defer e.antiEntropyWg.Done()
-
-	for {
-		select {
-		case <-e.antiEntropyStop:
-			return
-		case <-e.reconvergeTrigger:
-		}
-
-		// Debounce: wait 2s for additional recovery events to coalesce.
-		debounce := time.NewTimer(2 * time.Second)
-
-		draining := true
-		for draining {
-			select {
-			case <-e.antiEntropyStop:
-				debounce.Stop()
-
-				return
-			case <-e.reconvergeTrigger:
-				// Another peer recovered — restart the debounce window.
-				debounce.Reset(2 * time.Second)
-			case <-debounce.C:
-				draining = false
-			}
-		}
-
-		if e.closed.Load() {
-			return
-		}
-
-		slog.Info("reconverge: running anti-entropy after peer recovery")
-		e.runAntiEntropy()
-	}
-}
-
-// runAntiEntropy picks a random peer, asks for its tips on all keys
-// we know about, and fetches any chains we're missing.
-func (e *Engine) runAntiEntropy() {
-	peers := e.broadcaster.PeerIDs()
-	if len(peers) == 0 {
-		return
-	}
-
-	keys := e.index.KeysInternal()
-	e.subscriptions.Range(func(key string, _ *subscriptionState) bool {
-		if e.index.ContainsInternal(key) == nil {
-			keys = append(keys, key)
-		}
-
-		return true
-	})
-
-	for _, key := range keys {
-		e.probeAndFetchKey(key)
-	}
-}
-
-// probeAndFetchKey sends a subscription probe to all peers for a single key,
-// collects their tips via NACKs, and fetches any missing effect chains.
-// The probe is NOT persisted to the log — it's a lightweight wire-only message.
-func (e *Engine) probeAndFetchKey(key string) {
-	hlc := timestamppb.Now()
-	eff := &pb.Effect{
-		Key: []byte(wireKey(key)), IKey: []byte(key),
-		Hlc:            hlc,
-		NodeId:         uint64(e.nodeID),
-		ForkChoiceHash: ComputeForkChoiceHash(e.nodeID, hlc),
-		Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{
-			SubscriberNodeId: uint64(e.nodeID),
-			Discovery:        true,
-		}},
-	}
-
-	data, err := e.effectCache.MarshalEffect(eff)
-	if err != nil {
-		return
-	}
-
-	// The offset is synthetic because discovery is never persisted, but the
-	// origin node must identify us: the peer routes its NACK reply there.
-	notify := BuildOffsetNotify(e.nodeID, Tip{uint64(e.nodeID), uint64(hlc.GetSeconds())}, eff, data, nil)
-
-	collector := &bootstrapCollector{
-		key:   key,
-		nacks: make(chan *pb.NackNotify, 64),
-	}
-
-	e.pendingBootstraps.Store(r(notify.GetOrigin()), collector)
-	defer e.pendingBootstraps.Delete(r(notify.GetOrigin()))
-
-	var alivePeers []pb.NodeID
-	if e.rttProvider != nil {
-		alivePeers = e.rttProvider.AlivePeerIDs()
-	} else {
-		alivePeers = e.broadcaster.PeerIDs()
-	}
-
-	if len(alivePeers) == 0 {
-		return
-	}
-
-	var (
-		ackCount atomic.Int32
-		wg       sync.WaitGroup
-	)
-	for _, pid := range alivePeers {
-		wg.Add(1)
-		go func(pid pb.NodeID) {
-			defer wg.Done()
-
-			if replies, err := e.broadcaster.ReplicateTo(notify, notify.GetEffectData(), pid); err == nil {
-				for _, reply := range replies {
-					e.storagePeerFrontier(key, pid, reply)
-				}
-
-				ackCount.Add(1)
-			}
-		}(pid)
-	}
-
-	wg.Wait()
-
-	expected := int(ackCount.Load())
-	if expected == 0 {
-		return
-	}
-
-	// Collect tips from NACKs
-	var allTipOffsets []Tip
-
-	nackDeadline := time.After(5 * time.Second)
-
-	received := 0
-	for received < expected {
-		select {
-		case nack := <-collector.nacks:
-			received++
-
-			for _, tp := range nack.GetTips() {
-				allTipOffsets = append(allTipOffsets, r(tp))
-			}
-		case <-nackDeadline:
-			received = expected
-		}
-	}
-
-	if len(allTipOffsets) == 0 {
-		return
-	}
-
-	unique := compactTips(allTipOffsets)
-
-	// Filter out tips we already have locally
-	localTips := e.index.ContainsInternal(key)
-
-	var missing []Tip
-
-	for _, off := range unique {
-		if localTips == nil || !localTips.Contains(off) {
-			missing = append(missing, off)
-		}
-	}
-
-	if len(missing) == 0 {
-		return
-	}
-
-	slog.Debug("anti-entropy: found missing tips", "key", key, "missing", len(missing))
-
-	group := keyNacks{key: key, wireKey: []byte(wireKey(key))}
-	for _, tip := range missing {
-		group.details = append(group.details, &pb.NackTipDetail{Ref: toPbRef(tip)})
-	}
-
-	frontiers := make(ingestedFrontiers)
-
-	verdicts := make(verdictMap)
-	if err := e.ingestNackKey(group, frontiers, verdicts); err != nil {
-		slog.Debug("anti-entropy: tip recovery failed", "key", key, "error", err)
-	}
-
-	e.installIngestedFrontiers(frontiers, verdicts)
-}
-
-// storeWireData parses wire-format bytes and caches the deserialized effect.
+// storeWireData stages a subscription reply. A repeated delivery can reuse
+// the published vertex and its existing temporal observations.
 // Wire format: [4-byte LE keyLen][key][protoData].
-func (e *Engine) storeWireData(offset Tip, wireData []byte) error {
-	if len(wireData) <= 4 {
-		return fmt.Errorf("wire data too short: %d bytes", len(wireData))
-	}
-
-	keyLen := binary.LittleEndian.Uint32(wireData[:4])
-	if keyLen == 0 || uint32(len(wireData)) < 4+keyLen {
-		return fmt.Errorf("invalid wire data format")
-	}
-
-	protoData := wireData[4+keyLen:]
-
-	eff := &pb.Effect{}
-	if err := UnmarshalEffect(protoData, eff); err != nil {
+func (e *Engine) storeWireData(key string, offset Tip, wireData []byte, staged vertices) error {
+	eff, err := parseWireEffect(wireData)
+	if err != nil {
 		return err
 	}
 
-	return e.putIngested(offset, eff)
-}
+	if v := e.vertex(key, offset); v != nil {
+		staged[offset] = v
 
-// incrementAbortCount increments the abort counter for a key and returns
-// true if the serialization threshold has been exceeded.
-func (e *Engine) incrementAbortCount(key string) bool {
-	if !adaptiveSerializationEnabled {
-		return false
+		return nil
 	}
 
-	counter, _ := e.txAbortCounts.LoadOrStore(key, &atomic.Int32{})
-	count := counter.Add(1)
-
-	return int(count) >= DefaultSerializationThreshold
-}
-
-// resetAbortCount resets the abort counter for a key on successful commit.
-func (e *Engine) resetAbortCount(key string) {
-	if counter, ok := e.txAbortCounts.Load(key); ok {
-		counter.Store(0)
-	}
+	return e.putIngested(offset, eff, staged)
 }

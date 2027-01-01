@@ -24,6 +24,7 @@
 package effects
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -95,16 +96,17 @@ func TestIngestionPreservesAssociatedFrontier(t *testing.T) {
 
 			payoutTips := e.index.Contains("payout").Tips()
 			// The middle node writes only winner; its ancestry carries draw.
-			middle := log.putEffect(&pb.Effect{
+			middle := Tip{1, log.nextOff}
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{middle: {
 				Key: []byte("winner"), NodeId: 1, Hlc: sTs(30),
 				Deps: []*pb.EffectRef{toPbRef(bind)},
 				Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("charlie"))},
-			})
+			}})
 			e.installIngestedTips(logicalAddress("winner"), middle)
 
 			if state == "transaction_snapshot" {
 				before := e.index.Contains("payout").Tips()
-				if _, _, err := e.reconstruct(logicalAddress("winner"), e.index.Contains("winner").Tips(), "active", true); err != nil {
+				if _, _, err := e.reconstruct(logicalAddress("winner"), e.index.Contains("winner").Tips(), "active"); err != nil {
 					t.Fatal(err)
 				}
 
@@ -113,8 +115,20 @@ func TestIngestionPreservesAssociatedFrontier(t *testing.T) {
 				}
 			}
 
-			if got, _, _, err := e.GetSnapshot("winner"); err != nil || got == nil || string(got.GetScalar().GetRaw()) != "charlie" {
-				t.Fatalf("winner = %v, %v; want charlie", got, err)
+			winnerState, _, _, readErr := e.GetSnapshot("winner")
+			if state == "missing_branch" {
+				// The missing payout projection may contain competition. Neither read
+				// API can decide the bind from the winner projection alone.
+				if !errors.Is(readErr, errEffectNotResident) || winnerState != nil {
+					t.Fatalf("incomplete single read = %v, %v", winnerState, readErr)
+				}
+
+				batch, batchErr := e.GetSnapshots(t.Context(), []string{"winner"})
+				if !errors.Is(batchErr, errEffectNotResident) || batch != nil {
+					t.Fatalf("incomplete batch = %v, %v", batch, batchErr)
+				}
+			} else if readErr != nil || string(winnerState.GetScalar().GetRaw()) != "charlie" {
+				t.Fatalf("winner = %v, %v; want charlie", winnerState, readErr)
 			}
 
 			if !tipsEqual(payoutTips, e.index.Contains("payout").Tips()) {

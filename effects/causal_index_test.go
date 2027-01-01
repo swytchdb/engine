@@ -31,6 +31,11 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
+// Standalone index tests provide their own graph through the test engine.
+func newCausalIndex(e *Engine, key string) *causalIndex {
+	return &causalIndex{key: key, ids: make(map[Tip]int), load: func(t Tip) (*pb.Effect, error) { return e.getEffect(key, t) }}
+}
+
 func TestCausalIndex_AllSmallDAGs(t *testing.T) {
 	// Enumerate every five-vertex DAG. An independent transitive-closure
 	// oracle checks both reachability and the candidate intervals, including
@@ -38,7 +43,7 @@ func TestCausalIndex_AllSmallDAGs(t *testing.T) {
 	const vertices = 5
 	for edges := range 1 << (vertices * (vertices - 1) / 2) {
 		log := newSnapshotLog()
-		e := &Engine{effectCache: log.effectCache}
+		e := log.engine
 
 		var tips [vertices]Tip
 
@@ -60,7 +65,7 @@ func TestCausalIndex_AllSmallDAGs(t *testing.T) {
 
 			// Decreasing offsets and repeated node IDs must not imply order.
 			tips[i] = Tip{uint64(i%2 + 1), uint64(100 - i*3)}
-			if err := log.effectCache.Put(tips[i], &pb.Effect{
+			if err := log.engine.putFixture(tips[i], &pb.Effect{
 				Key: []byte("k"), IKey: []byte(logicalAddress("k")), NodeId: tips[i][0], Hlc: sTs(int64(i)), Deps: deps,
 				Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("v"))},
 			}); err != nil {
@@ -82,7 +87,7 @@ func TestCausalIndex_AllSmallDAGs(t *testing.T) {
 
 		for range 2 {
 			index := newCausalIndex(e, logicalAddress("k"))
-			before := e.effectCache.hits.Load()
+			before := e.lookupHits()
 			chains := index.candidateChains(selected)
 
 			for i, from := range tips {
@@ -111,7 +116,7 @@ func TestCausalIndex_AllSmallDAGs(t *testing.T) {
 				}
 			}
 
-			if got := e.effectCache.hits.Load() - before; got != vertices {
+			if got := e.lookupHits() - before; got != vertices {
 				t.Fatalf("fetched %d vertices, want exactly %d", got, vertices)
 			}
 
@@ -127,12 +132,12 @@ func TestCausalIndex_IncompleteOrCyclicHistory(t *testing.T) {
 			e := newSnapshotEngine(log)
 
 			first, second := Tip{1, 100}, Tip{1, 200}
-			if err := log.effectCache.Put(first, &pb.Effect{IKey: []byte(logicalAddress("")), Deps: []*pb.EffectRef{toPbRef(second)}}); err != nil {
+			if err := log.engine.putFixture(first, &pb.Effect{IKey: []byte(logicalAddress("k")), Deps: []*pb.EffectRef{toPbRef(second)}}); err != nil {
 				t.Fatal(err)
 			}
 
 			if cycle {
-				if err := log.effectCache.Put(second, &pb.Effect{IKey: []byte(logicalAddress("")), Deps: []*pb.EffectRef{toPbRef(first)}}); err != nil {
+				if err := log.engine.putFixture(second, &pb.Effect{IKey: []byte(logicalAddress("k")), Deps: []*pb.EffectRef{toPbRef(first)}}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -161,8 +166,8 @@ func TestCausalIndex_ExtendsForConflictReporting(t *testing.T) {
 	index := newCausalIndex(e, logicalAddress("winner"))
 	tips := []Tip{a, b}
 	chains := index.candidateChains(tips)
-	// Reporting may discover a head from another key after candidate indexing.
-	head := closureBind(log, "later", 3, []string{"elsewhere"}, map[string]Tip{"elsewhere": a})
+	// A later head on this projection can extend the existing index.
+	head := closureBind(log, "later", 3, []string{"winner"}, map[string]Tip{"winner": a})
 	if !index.reaches(head, a) || index.reaches(a, head) || index.reaches(head, b) {
 		t.Fatal("late reporting head has incorrect ancestry")
 	}
@@ -213,7 +218,11 @@ func TestLosersOnKey_SequentialHistoryPreservesLostVerdicts(t *testing.T) {
 		"0": {verdict: pb.Verdict_LOST},
 		"1": {verdict: pb.Verdict_WON},
 	}} {
-		losers, walked := e.losersOnKeyAt(logicalAddress("winner"), []Tip{tip}, nil, verdicts, nil, true)
+		losers, walked, choiceErr := e.losersOnKeyAt(logicalAddress("winner"), []Tip{tip}, nil, verdicts, nil, true)
+		if choiceErr != nil {
+			t.Fatal(choiceErr)
+		}
+
 		if walked != 256 {
 			t.Fatalf("walked %d effects, want 256", walked)
 		}
@@ -249,7 +258,11 @@ func BenchmarkLosersOnKeySequentialHistory(b *testing.B) {
 			b.ResetTimer()
 
 			for b.Loop() {
-				losers, _ := e.losersOnKeyAt(logicalAddress("winner"), []Tip{tip}, nil, nil, nil, false)
+				losers, _, choiceErr := e.losersOnKeyAt(logicalAddress("winner"), []Tip{tip}, nil, nil, nil, false)
+				if choiceErr != nil {
+					b.Fatal(choiceErr)
+				}
+
 				if len(losers) != 0 {
 					b.Fatal(losers)
 				}

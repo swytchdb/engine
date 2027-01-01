@@ -15,9 +15,11 @@ range scans seek directly into the sorted entries. In an internal page,
 each separator’s payload is its right child address.
 
 The engine’s `LEXICAL` rule orders unique IDs by unsigned byte comparison.
-Point operations observe their key, including an absent key. Scans observe
-their half-open interval up to the last returned key when a limit is reached.
-Splits, borrows, merges, and separator changes protect the affected pages.
+When the transaction enables read observations, V2 point reads observe their
+key, including an absent key. Scans observe their half-open interval up to the
+last returned key when a limit is reached. Disabling read observations skips
+these predicates. Entry mutations still protect the affected key, and splits,
+borrows, merges, and separator changes still protect the affected pages.
 
 A v2 separator is an inclusive lower bound for its right child. Deleting the
 key that supplied a separator leaves that routing boundary valid. A leaf can
@@ -100,7 +102,10 @@ establish ordinary exact-key subscriptions. Subscribing to the descriptor does
 not subscribe to other keys in the graph or to future nodes. Parent and sibling
 links are available in node state; lookup and scan start at the root.
 
-Reading shared ancestors and the descriptor adds them to transaction read sets.
+V2 reads the descriptor and routing pages causally. Leaf predicates and
+structural edits enter the transaction at the frontier read for each page.
+Initialization also certifies the descriptor. V1 includes shared ancestors and
+the descriptor in its transaction read set.
 Binds coordinate with the subscribers of their participating keys.
 
 ## Validation

@@ -28,31 +28,43 @@ import (
 	"unsafe"
 )
 
-// PinInternal adds a dynamic do-not-evict hold on key's live leaf, reporting whether
-// one was taken (false: no live leaf — nothing to protect). Taken under the
-// reap read lock, writer discipline: chunk compaction copies leaf fields under
-// the write lock, so a hold can never land on a husk the copy already left.
+// PinInternal and eviction compete for the same leaf. Testing pins before
+// detach alone would let a reader take a hold after eviction saw zero.
 func (c *Critbit[T]) PinInternal(key string) bool {
-	c.reapMu.RLock()
-	defer c.reapMu.RUnlock()
-
 	leaf := c.liveLeaf(key)
 	if leaf == nil {
 		return false
 	}
 
-	leaf.pins.Add(1)
-	// partner of EvictBatch's post-claim pins re-check: if the sweep
-	// claimed this leaf between our liveness check and the Add, exactly one of
-	// us observes the other — undo so the hold is never stranded on an evicted
-	// leaf (a ghost promotion would resurrect it as a permanent pin).
-	if leaf.isDeleted() {
-		leaf.pins.Add(-1)
+	for {
+		n := leaf.pins.Load()
+		if n == evicting {
+			// This particular detach may be vetoed. Wait for its result
+			// before deciding whether the key is absent.
+			c.mutationMu.RLock()
+			defer c.mutationMu.RUnlock()
 
-		return false
+			leaf = c.liveLeaf(key)
+			if leaf == nil {
+				return false
+			}
+
+			leaf.pins.Add(1)
+
+			return true
+		}
+
+		if leaf.pins.CompareAndSwap(n, n+1) {
+			// Eviction may have finished between lookup and CAS.
+			if leaf.isDeleted() {
+				leaf.pins.Add(-1)
+
+				return false
+			}
+
+			return true
+		}
 	}
-
-	return true
 }
 
 // UnpinInternal releases one dynamic hold on key's live leaf. A missing or deleted
@@ -61,9 +73,6 @@ func (c *Critbit[T]) PinInternal(key string) bool {
 // unpin without a matching pin: a protocol bug that would let the sweep evict
 // a key another holder still protects, so it panics like a refcount underflow.
 func (c *Critbit[T]) UnpinInternal(key string) bool {
-	c.reapMu.RLock()
-	defer c.reapMu.RUnlock()
-
 	leaf := c.liveLeaf(key)
 	if leaf == nil {
 		return false
@@ -76,36 +85,56 @@ func (c *Critbit[T]) UnpinInternal(key string) bool {
 	return true
 }
 
-// ContainsInternal checks if a raw trie key exists and returns its TipSet.
-// Returns nil if the key doesn't exist or is deleted.
+// ContainsInternal returns a raw key's published tip set, or nil if absent.
 func (c *Critbit[T]) ContainsInternal(key string) *TipSet {
-	c.reapMu.RLock()
-	defer c.reapMu.RUnlock()
+	if leaf := c.lookup(key); leaf != nil {
+		return leaf.tips.Load()
+	}
 
-	leaf := c.liveLeaf(key)
+	return nil
+}
+
+// DataInternal reads a payload without requiring a published frontier or
+// recording an access. Detaching a leaf cannot invalidate a returned pointer.
+func (c *Critbit[T]) DataInternal(key string) *T {
+	if leaf := c.lookup(key); leaf != nil {
+		return leaf.data.Load()
+	}
+
+	return nil
+}
+
+// DiscardDataInternal releases a payload when its first publication was
+// abandoned. The caller must own the unused payload.
+func (c *Critbit[T]) DiscardDataInternal(key string, data *T) {
+	c.mutationMu.Lock()
+	defer c.mutationMu.Unlock()
+
+	leaf := c.lookup(key)
+	if data != nil && leaf != nil && leaf.isDeleted() && leaf.data.CompareAndSwap(data, nil) {
+		c.extraBytes.Add(-payloadBytes(data))
+
+		if leaf.freq.Load() >= 0 {
+			c.unlinkLeaf(leaf)
+		}
+	}
+}
+
+// LoadDataInternal reads the payload of a published key and records an access.
+func (c *Critbit[T]) LoadDataInternal(key string) *T {
+	leaf := c.lookup(key)
 	if leaf == nil {
 		return nil
 	}
 
-	return leaf.tips.Load()
-}
-
-// LoadDataInternal returns the existing leaf payload without installing one. Like
-// ContainsInternal, it holds the structural read lock until it has copied the payload
-// pointer. The returned payload remains valid after the leaf is retired.
-// A successful lookup records the access for eviction policy.
-func (c *Critbit[T]) LoadDataInternal(key string) *T {
-	c.reapMu.RLock()
-	defer c.reapMu.RUnlock()
-
-	leaf := c.liveLeaf(key)
-	if leaf == nil {
+	data := leaf.data.Load()
+	if leaf.isDeleted() {
 		return nil
 	}
 
 	c.bumpAccess(leaf)
 
-	return leaf.data.Load()
+	return data
 }
 
 // bumpAccess records an access to leaf: it raises the frequency counter
@@ -168,26 +197,36 @@ func (c *Critbit[T]) bumpAccess(leaf *critNode[T]) {
 // last-access stamp, which is the signal the eviction policy learns from. The
 // read path (reconstruct) calls this on every read, hit or miss.
 //
-// The install CAS runs under the reap read-lock like every other leaf-field
-// mutation: compaction (write lock) relocates leaves, and a CAS landing on a
-// relocated husk would be silently lost.
+// Only installation needs to exclude unlink. Recheck the leaf on that path.
 func (c *Critbit[T]) LoadOrStoreDataInternal(key string, def *T) (*T, bool) {
-	c.reapMu.RLock()
-	defer c.reapMu.RUnlock()
+	leaf := c.lookup(key)
+	if leaf == nil {
+		return nil, false
+	}
 
-	leaf := c.liveLeaf(key)
+	cur := leaf.data.Load()
+	if leaf.isDeleted() {
+		return nil, false
+	}
+
+	if cur != nil {
+		c.bumpAccess(leaf)
+
+		return cur, true
+	}
+
+	c.mutationMu.RLock()
+	defer c.mutationMu.RUnlock()
+
+	leaf = c.liveLeaf(key)
 	if leaf == nil {
 		return nil, false
 	}
 
 	c.bumpAccess(leaf)
 
-	if cur := leaf.data.Load(); cur != nil {
-		return cur, true
-	}
-
 	if leaf.data.CompareAndSwap(nil, def) {
-		c.leafArena.addExtra(leaf.chunkIdx, payloadBytes(def))
+		c.extraBytes.Add(payloadBytes(def))
 
 		return def, false
 	}

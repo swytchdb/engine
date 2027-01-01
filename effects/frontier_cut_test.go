@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -11,14 +34,19 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// Both the ancestry stream and the single-record fallback use load.
+// A successful stream costs one call. An unresolved boundary costs one
+// attempt via each path, even when publication has to retry.
 type cutBroadcaster struct {
 	mockBroadcaster
 
 	load func(Tip) ([]byte, error)
 }
 
-func (b *cutBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
-	return b.load(r(ref))
+func (b *cutBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
+	data, err := b.load(r(ref))
+
+	return map[Tip][]byte{r(ref): data}, err
 }
 
 func residentCutEffect(tip Tip, deps ...Tip) *pb.Effect {
@@ -38,6 +66,26 @@ func cutEffect(tip Tip, deps ...Tip) *pb.Effect {
 
 func putCutEffects(t *testing.T, e *Engine, effects map[Tip]*pb.Effect) {
 	t.Helper()
+	storeCutEffects(t, effects, e.putFixture)
+}
+
+// Receipt of an advertised branch makes its records available without
+// granting creation ownership to a projection before publication.
+func receiveCutEffects(t *testing.T, e *Engine, effects map[Tip]*pb.Effect) {
+	t.Helper()
+
+	records := make(Effects)
+
+	storeCutEffects(t, effects, func(tip Tip, eff *pb.Effect) error {
+		records[tip] = eff
+
+		return nil
+	})
+	supplyRecords(t, e, records)
+}
+
+func storeCutEffects(t *testing.T, effects map[Tip]*pb.Effect, put func(Tip, *pb.Effect) error) {
+	t.Helper()
 
 	for tip, eff := range effects {
 		resident := proto.Clone(eff).(*pb.Effect)
@@ -45,7 +93,7 @@ func putCutEffects(t *testing.T, e *Engine, effects map[Tip]*pb.Effect) {
 			t.Fatal(err)
 		}
 
-		if err := e.effectCache.Put(tip, resident); err != nil {
+		if err := put(tip, resident); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -64,7 +112,7 @@ func TestFrontierCutDominanceStillResolvesBoundary(t *testing.T) {
 	old, middle, newest, gone := Tip{7, 1}, Tip{8, 1}, Tip{9, 1}, Tip{6, 1}
 
 	transport := errors.New("peer unavailable")
-	for _, failure := range []error{ErrEffectNotFound, ErrCDNBlobMissing, transport} {
+	for _, failure := range []error{ErrEffectNotFound, errTestProviderMiss, transport} {
 		for _, tips := range [][]Tip{{old, newest, middle}, {newest, middle, old}} {
 			e := newSnapshotEngine(nil)
 			putCutEffects(t, e, map[Tip]*pb.Effect{
@@ -81,12 +129,12 @@ func TestFrontierCutDominanceStillResolvesBoundary(t *testing.T) {
 
 				return nil, failure
 			}}
-			got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), tips, make(map[Tip]error))
+			got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), tips)
 			_ = e.Close()
 
 			requireCutTips(t, got, []Tip{newest})
 
-			if complete != (failure != transport) || errors.Is(err, transport) != (failure == transport) {
+			if complete || !errors.Is(err, ErrEffectNotFound) {
 				t.Fatalf("boundary %v: complete=%t error=%v", failure, complete, err)
 			}
 
@@ -94,6 +142,60 @@ func TestFrontierCutDominanceStillResolvesBoundary(t *testing.T) {
 				t.Fatalf("new history boundary %v fetched %d times", failure, loads)
 			}
 		}
+	}
+}
+
+func TestFrontierCutDependencyOrderUsesForkChoice(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reverse=%t", reverse), func(t *testing.T) {
+			e := newSnapshotEngine(nil)
+			defer func() { _ = e.Close() }()
+
+			missing, old, middle, root := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}, Tip{7, 4}
+			left, right, merged := Tip{7, 5}, Tip{8, 4}, Tip{7, 7}
+			snapshot := cutEffect(root, middle)
+			snapshot.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
+				State: &pb.ReducedEffect{Scalar: scalarInsertRaw([]byte("base"))},
+			}}
+			other := cutEffect(right, middle)
+			other.ForkChoiceHash = []byte{0}
+
+			deps := []Tip{left, right}
+			if reverse {
+				slices.Reverse(deps)
+			}
+
+			putCutEffects(t, e, map[Tip]*pb.Effect{
+				old: cutEffect(old, missing), middle: cutEffect(middle, old),
+				root: snapshot, left: cutEffect(left, root), right: other,
+				merged: cutEffect(merged, deps...),
+			})
+			// The right branch bypasses this marked snapshot. Its older
+			// predecessor remains available so the test checks order only.
+			e.vertex(logicalAddress("k"), root).MarkRoot()
+
+			var fetched []Tip
+
+			e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
+				fetched = append(fetched, tip)
+				if tip != missing {
+					t.Fatalf("unexpected fetch %v", tip)
+				}
+
+				return wireEffect(cutEffect(missing)), nil
+			}}
+
+			got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{merged})
+			if err != nil || !complete {
+				t.Fatalf("closure incomplete: frontier=%v error=%v", got, err)
+			}
+
+			requireCutTips(t, got, []Tip{merged})
+
+			if !slices.Equal(fetched, []Tip{missing}) {
+				t.Fatalf("dependency traversal ignored fork choice: fetched=%v", fetched)
+			}
+		})
 	}
 }
 
@@ -135,7 +237,7 @@ func TestFrontierCutSingleTipLoadsRequiredHistory(t *testing.T) {
 			requireFrontier(t, e, Tip{7, 3})
 
 			for _, tip := range []Tip{{7, 1}, {7, 2}} {
-				if _, resident := e.effectCache.Get(tip); !resident || loads[tip] != 1 {
+				if _, resident := e.residentEffect(tip); !resident || loads[tip] != 1 {
 					t.Fatalf("after ingestion: dependency %v resident=%t loads=%d", tip, resident, loads[tip])
 				}
 			}
@@ -146,7 +248,7 @@ func TestFrontierCutSingleTipLoadsRequiredHistory(t *testing.T) {
 				return nil, ErrEffectNotFound
 			}}
 
-			state, _, err := e.reconstruct(logicalAddress("k"), []Tip{{7, 3}}, "", false)
+			state, _, err := e.reconstruct(logicalAddress("k"), []Tip{{7, 3}}, "")
 			if err != nil || state.GetScalar().GetIntVal() != 3 {
 				t.Fatalf("reconstruction: state=%v error=%v", state, err)
 			}
@@ -167,13 +269,13 @@ func TestFrontierCutDiscoversUnrelatedRemoteHistories(t *testing.T) {
 	e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 		fetched[tip]++
 		if tip[1] == 0 {
-			return nil, ErrEffectNotFound
+			return wireEffect(cutEffect(tip)), nil
 		}
 
 		return wireEffect(cutEffect(tip, Tip{tip[0], tip[1] - 1})), nil
 	}}
 
-	got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{b, a}, make(map[Tip]error))
+	got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{b, a})
 	requireCutTips(t, got, []Tip{a, b})
 
 	if !complete || err != nil {
@@ -182,8 +284,9 @@ func TestFrontierCutDiscoversUnrelatedRemoteHistories(t *testing.T) {
 
 	for _, node := range []uint64{7, 8} {
 		for id := range uint64(3) {
-			if got := fetched[Tip{node, id}]; got != 1 {
-				t.Fatalf("boundary %v fetched %d times, want once", Tip{node, id}, got)
+			want := 1
+			if got := fetched[Tip{node, id}]; got != want {
+				t.Fatalf("boundary %v fetched %d times, want %d", Tip{node, id}, got, want)
 			}
 		}
 	}
@@ -198,17 +301,25 @@ func TestFrontierCutResidentPhasePrecedesRemoteLoads(t *testing.T) {
 		a: cutEffect(a, x), x: cutEffect(x, Tip{7, 1}),
 		b: cutEffect(b, y), y: cutEffect(y, Tip{8, 1}),
 	})
+
+	op := newClosureOperation(e)
+	defer op.release()
+
+	_, edges := countClosureWork(op)
 	e.broadcaster = &cutBroadcaster{load: func(Tip) ([]byte, error) {
 		for dep, parent := range map[Tip]Tip{x: a, y: b} {
-			v := e.effectCache.getVertex(dep)
-			if got, ok := v.firstParent(logicalAddress("k"), e.effectCache.admissionEpoch(logicalAddress("k"))); !ok || got != parent {
+			if edges[[2]Tip{parent, dep}] == 0 {
 				t.Fatalf("remote load began before resident edge %v -> %v was visited", parent, dep)
 			}
 		}
 
 		return nil, ErrEffectNotFound
 	}}
-	e.installIngestedTips(logicalAddress("k"), a, b)
+
+	if _, _, err := op.publish(logicalAddress("k"), []Tip{a, b}, false); !errors.Is(err, ErrEffectNotFound) {
+		t.Fatal(err)
+	}
+
 	requireFrontier(t, e, a, b)
 }
 
@@ -242,7 +353,7 @@ func TestFrontierCutDownwardEncounterDiscoversEstablishedCut(t *testing.T) {
 
 	// Reconcile the supplied unknown region. Reaching X downward discovers
 	// the previously established tip through its resident reverse chain.
-	got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{incoming, separate}, make(map[Tip]error))
+	got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{incoming, separate})
 	requireCutTips(t, got, []Tip{incoming, separate})
 
 	if !complete || err != nil || loads != 1 {
@@ -250,7 +361,7 @@ func TestFrontierCutDownwardEncounterDiscoversEstablishedCut(t *testing.T) {
 	}
 }
 
-func TestFrontierCutReclaimedParentIsAnEstablishedJoin(t *testing.T) {
+func TestFrontierCutReclaimedParentWithoutBoundary(t *testing.T) {
 	e := newSnapshotEngine(nil)
 	defer func() { _ = e.Close() }()
 
@@ -260,20 +371,18 @@ func TestFrontierCutReclaimedParentIsAnEstablishedJoin(t *testing.T) {
 		separate: cutEffect(separate),
 	})
 	e.installIngestedTips(logicalAddress("k"), old, separate)
-	putCutEffects(t, e, map[Tip]*pb.Effect{current: cutEffect(current, old)})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{current: cutEffect(current, old)})
 	e.installIngestedTips(logicalAddress("k"), current)
 	requireFrontier(t, e, current, separate)
 
 	// Retire payloads from the established region while X survives. Its
 	// reverse link remains evidence; it does not own the retired parent.
 	for _, tip := range []Tip{middle, old} {
-		e.effectCache.decref(tip)
+		e.detach(logicalAddress("k"), tip)
 	}
 
-	e.effectCache.drainReclaim()
-
 	incoming := Tip{8, 1}
-	putCutEffects(t, e, map[Tip]*pb.Effect{incoming: cutEffect(incoming, x)})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{incoming: cutEffect(incoming, x)})
 	e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 		if tip != old {
 			t.Fatalf("reverse navigation fetched reclaimed parent %v", tip)
@@ -282,11 +391,11 @@ func TestFrontierCutReclaimedParentIsAnEstablishedJoin(t *testing.T) {
 		return nil, ErrEffectNotFound
 	}}
 
-	got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{incoming, current, separate}, make(map[Tip]error))
+	got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{incoming, current, separate})
 	requireCutTips(t, got, []Tip{incoming, current, separate})
 
-	if !complete || err != nil {
-		t.Fatalf("reclaimed join treated as unresolved: complete=%t error=%v", complete, err)
+	if complete || !errors.Is(err, ErrEffectNotFound) {
+		t.Fatalf("no root was established: complete=%t error=%v", complete, err)
 	}
 }
 
@@ -316,12 +425,11 @@ func TestFrontierCutSharedBindNavigationStaysOnItsKey(t *testing.T) {
 			e.installIngestedTips(logicalAddress("k"), kTip, separate)
 
 			if reclaim {
-				e.effectCache.decref(otherTip)
-				e.effectCache.drainReclaim()
+				e.detach(logicalAddress("other"), otherTip)
 			}
 
 			incoming := Tip{11, 1}
-			putCutEffects(t, e, map[Tip]*pb.Effect{incoming: cutEffect(incoming, bind)})
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{incoming: cutEffect(incoming, bind)})
 			e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 				t.Fatalf("key-scoped resident closure unexpectedly fetched %v", tip)
 
@@ -369,9 +477,9 @@ func TestFrontierCutSnapshotLabelsPreserveDirectedClosure(t *testing.T) {
 	}
 }
 
-func TestFrontierCutAbsenceClosesBoundaryButTransportDoesNot(t *testing.T) {
+func TestFrontierCutProviderMissDoesNotCloseBoundary(t *testing.T) {
 	transport := errors.New("peer unavailable")
-	for _, failure := range []error{ErrEffectNotFound, ErrCDNBlobMissing, transport} {
+	for _, failure := range []error{ErrEffectNotFound, errTestProviderMiss, transport} {
 		t.Run(failure.Error(), func(t *testing.T) {
 			e := newSnapshotEngine(nil)
 			defer func() { _ = e.Close() }()
@@ -385,19 +493,19 @@ func TestFrontierCutAbsenceClosesBoundaryButTransportDoesNot(t *testing.T) {
 			e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 				loads[tip]++
 				if tip == shared {
-					return nil, ErrCDNBlobMissing
+					return nil, errTestProviderMiss
 				}
 
 				return nil, failure
 			}}
-			got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{a, b}, make(map[Tip]error))
+			got, complete, err := e.closeIngestedFrontier(logicalAddress("k"), []Tip{a, b})
 			requireCutTips(t, got, []Tip{a, b})
 
-			if complete != (failure != transport) || errors.Is(err, transport) != (failure == transport) {
+			if complete || !errors.Is(err, ErrEffectNotFound) {
 				t.Fatalf("complete=%t error=%v for %v", complete, err, failure)
 			}
 
-			if errors.Is(err, ErrCDNBlobMissing) || loads[shared] != 1 || loads[other] != 1 {
+			if errors.Is(err, errTestProviderMiss) || loads[shared] != 1 || loads[other] != 1 {
 				t.Fatalf("boundary outcomes not preserved: error=%v loads=%v", err, loads)
 			}
 		})
@@ -434,7 +542,7 @@ func TestFrontierCutRetryResolvesUnavailableConnection(t *testing.T) {
 	requireFrontier(t, e, b)
 
 	if calls != 2 {
-		t.Fatalf("loads=%d, want one in each closure attempt", calls)
+		t.Fatalf("loads=%d, want one miss and one retry", calls)
 	}
 }
 
@@ -444,8 +552,9 @@ func TestFrontierCutPublicationRetryIncludesConcurrentTip(t *testing.T) {
 
 	old, gap, incoming, concurrent := Tip{7, 1}, Tip{8, 1}, Tip{8, 2}, Tip{9, 1}
 	putCutEffects(t, e, map[Tip]*pb.Effect{
-		old: cutEffect(old), incoming: cutEffect(incoming, gap), concurrent: cutEffect(concurrent),
+		old: cutEffect(old), concurrent: cutEffect(concurrent),
 	})
+	receiveCutEffects(t, e, map[Tip]*pb.Effect{incoming: cutEffect(incoming, gap)})
 	e.installIngestedTips(logicalAddress("k"), old)
 
 	loads := 0
@@ -502,13 +611,13 @@ func TestFrontierCutSharedHistoryWorkRemainsLinear(t *testing.T) {
 			t.Fatalf("unexpected fetch %v", tip)
 		}
 
-		return nil, ErrEffectNotFound
+		return wireEffect(cutEffect(tip)), nil
 	}}
 	for attempt := range 3 {
-		before, _, _ := e.effectCache.Stats()
+		before, _, _ := e.DAGStats()
 		e.installIngestedTips(logicalAddress("k"), a, b)
 		requireFrontier(t, e, a, b)
-		after, _, _ := e.effectCache.Stats()
+		after, _, _ := e.DAGStats()
 		// A repeated closure sees established reverse links throughout the
 		// chain. Following each one to the tip would make work quadratic.
 		limit := uint64(30 * length)
@@ -560,9 +669,10 @@ func TestFrontierCutIngestionMatchesReachability(t *testing.T) {
 
 		for _, reverseFork := range []bool{false, true} {
 			e := newSnapshotEngine(nil)
+			arrival := make(vertices)
 
 			for i, tip := range tips {
-				eff := cutEffect(tip, deps[i]...)
+				eff := residentCutEffect(tip, deps[i]...)
 
 				fork := i
 				if reverseFork {
@@ -570,6 +680,14 @@ func TestFrontierCutIngestionMatchesReachability(t *testing.T) {
 				}
 
 				eff.ForkChoiceHash = []byte{byte(fork)}
+				if i == 4 {
+					if err := e.putIngested(tip, eff, arrival); err != nil {
+						t.Fatal(err)
+					}
+
+					continue
+				}
+
 				putCutEffects(t, e, map[Tip]*pb.Effect{tip: eff})
 			}
 
@@ -577,7 +695,9 @@ func TestFrontierCutIngestionMatchesReachability(t *testing.T) {
 
 			for phase, candidates := range [][]int{{0, 2}, {0, 2, 4}} {
 				if phase == 1 {
-					e.installIngestedTips(logicalAddress("k"), tips[4])
+					if _, _, err := e.installArrivals(logicalAddress("k"), true, arrival, tips[4]); err != nil {
+						t.Fatal(err)
+					}
 				}
 
 				var want []Tip
@@ -603,5 +723,92 @@ func TestFrontierCutIngestionMatchesReachability(t *testing.T) {
 
 			_ = e.Close()
 		}
+	}
+}
+
+func TestFrontierCutReclaimedWhileOpening(t *testing.T) {
+	transport := errors.New("peer unavailable")
+	for _, tc := range []struct {
+		name  string
+		reply error
+	}{
+		{"available", nil},
+		{"exhausted", ErrEffectNotFound},
+		{"unavailable", transport},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newSnapshotEngine(nil)
+			defer func() { _ = e.Close() }()
+
+			key := logicalAddress("k")
+			base, middle, current, separate := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}, Tip{9, 1}
+
+			preSubscribe(e, "k")
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{
+				base: cutEffect(base), current: cutEffect(current, base),
+			})
+			e.installIngestedTips(key, current)
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{
+				separate: cutEffect(separate, middle),
+			})
+
+			op := newClosureOperation(e)
+			defer op.release()
+
+			reclaimed := false
+			op.observe = func(tip Tip, ref *pb.EffectRef) {
+				if tip != separate || ref != nil || reclaimed {
+					return
+				}
+				// Only the new branch needs middle. No other DAG holds it.
+				if e.fixtureVertex(middle) != nil {
+					t.Fatal("middle still resident")
+				}
+
+				reclaimed = true
+			}
+			loads := 0
+			e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
+				loads++
+				if tip != middle || loads > 2 {
+					t.Fatalf("unexpected fetch %v (attempt %d)", tip, loads)
+				}
+
+				if tc.reply != nil {
+					return nil, tc.reply
+				}
+
+				return wireEffect(cutEffect(middle, base)), nil
+			}}
+
+			live, complete, err := op.publish(key, []Tip{separate}, true)
+
+			const want = 1
+
+			if !reclaimed || loads != want {
+				t.Fatalf("reclaimed=%v fetches=%d", reclaimed, loads)
+			}
+
+			if tc.reply != nil {
+				if complete || !errors.Is(err, ErrEffectNotFound) {
+					t.Fatalf("complete=%v err=%v", complete, err)
+				}
+
+				requireFrontier(t, e, current)
+
+				return
+			}
+
+			if !complete || err != nil {
+				t.Fatalf("complete=%v err=%v", complete, err)
+			}
+
+			requireCutTips(t, live, []Tip{current, separate})
+			requireFrontier(t, e, current, separate)
+
+			if _, ok := e.residentEffect(middle); ok != (tc.reply == nil) {
+				t.Fatalf("middle resident=%v", ok)
+			}
+		})
 	}
 }

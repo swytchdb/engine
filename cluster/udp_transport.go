@@ -29,24 +29,25 @@ import (
 	"log/slog"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
+	"github.com/swytchdb/engine/effects"
 	"google.golang.org/protobuf/proto"
 )
 
 // PacketHandler dispatches parsed inbound packets to the appropriate handler.
 type PacketHandler interface {
 	HandleClockTick(peerID NodeId, tick *ClockTick)
-	HandleNotify(peerID NodeId, requestID uint64, notify *pb.OffsetNotify)
-	HandleNotifyACK(peerID NodeId, requestID uint64, status byte, credits uint32)
-	HandleNotifyACKWithData(peerID NodeId, requestID uint64, status byte, credits uint32, fullPacket []byte)
-	HandleNackNotify(peerID NodeId, nack *pb.NackNotify)
-	HandleKeyFilter(peerID NodeId, version uint64, filter []byte)
+	HandleNotify(peerID NodeId, requestID uint64, notify *pb.OffsetNotify, done func())
+	HandleTransactionNotify(peer NodeId, request uint64, notify *pb.OffsetNotify, receive effects.TransactionReceiver)
+	HandleNotifyACK(peerID NodeId, requestID uint64, status byte)
+	HandleNotifyACKWithData(peerID NodeId, requestID uint64, status byte, fullPacket []byte)
+	HandleBloomFilter(peerID NodeId, version uint64, filter []byte)
 }
 
 // Notify plaintext layout:
 // [1:type][8:requestID LE][proto-marshaled OffsetNotify]
 const (
 	notifyHeaderSize    = 1 + 8 // 9 bytes before protobuf payload
-	notifyACKHeaderSize = 1 + 8 + 8 + 1 + 4
+	notifyACKHeaderSize = 1 + 8 + 8 + 1
 )
 
 // --- Packet marshaling/parsing helpers ---
@@ -97,46 +98,44 @@ func parseNotifyPacket(data []byte) (requestID uint64, notify *pb.OffsetNotify, 
 }
 
 // MarshalNotifyACKPacket builds a notify ACK plaintext body:
-// [1:type][8:nodeID LE][8:requestID LE][1:status][4:credits LE]
-func MarshalNotifyACKPacket(nodeID NodeId, requestID uint64, status byte, credits uint32) []byte {
+// [1:type][8:nodeID LE][8:requestID LE][1:status]
+func MarshalNotifyACKPacket(nodeID NodeId, requestID uint64, status byte) []byte {
 	buf := make([]byte, notifyACKHeaderSize)
-	writeNotifyACKHeader(buf, nodeID, requestID, status, credits)
+	writeNotifyACKHeader(buf, nodeID, requestID, status)
 
 	return buf
 }
 
-func writeNotifyACKHeader(buf []byte, nodeID NodeId, requestID uint64, status byte, credits uint32) {
+func writeNotifyACKHeader(buf []byte, nodeID NodeId, requestID uint64, status byte) {
 	buf[0] = PacketTypeNotifyACK
 	binary.LittleEndian.PutUint64(buf[1:9], uint64(nodeID))
 	binary.LittleEndian.PutUint64(buf[9:17], requestID)
 	buf[17] = status
-	binary.LittleEndian.PutUint32(buf[18:22], credits)
 }
 
 // parseNotifyACKPacket parses the plaintext body of a NotifyACK packet.
-func parseNotifyACKPacket(data []byte) (peerID NodeId, requestID uint64, status byte, credits uint32, err error) {
+func parseNotifyACKPacket(data []byte) (peerID NodeId, requestID uint64, status byte, err error) {
 	if len(data) < notifyACKHeaderSize {
-		return 0, 0, 0, 0, fmt.Errorf("notify ACK packet too short: %d", len(data))
+		return 0, 0, 0, fmt.Errorf("notify ACK packet too short: %d", len(data))
 	}
 
 	peerID = NodeId(binary.LittleEndian.Uint64(data[1:9]))
 	requestID = binary.LittleEndian.Uint64(data[9:17])
 	status = data[17]
-	credits = binary.LittleEndian.Uint32(data[18:22])
 
-	return peerID, requestID, status, credits, nil
+	return peerID, requestID, status, nil
 }
 
 // MarshalNotifyNACKPacket builds a NotifyACK with status=0x01 and embedded NACKs:
-// [1:0x04][8:nodeID LE][8:requestID LE][1:0x01][4:credits LE][4:nack_count LE][for each: [4:len LE][proto NackNotify]]
-func MarshalNotifyNACKPacket(nodeID NodeId, requestID uint64, nacks []*pb.NackNotify, credits uint32) []byte {
+// [1:0x04][8:nodeID LE][8:requestID LE][1:0x01][4:nack_count LE][for each: [4:len LE][proto NackNotify]]
+func MarshalNotifyNACKPacket(nodeID NodeId, requestID uint64, nacks []*pb.NackNotify) []byte {
 	size := notifyACKHeaderSize + 4
 	for _, nack := range nacks {
 		size += 4 + proto.Size(nack)
 	}
 
 	buf := make([]byte, notifyACKHeaderSize+4, size)
-	writeNotifyACKHeader(buf, nodeID, requestID, 0x01, credits)
+	writeNotifyACKHeader(buf, nodeID, requestID, 0x01)
 
 	var count uint32
 
@@ -164,7 +163,7 @@ func MarshalNotifyNACKPacket(nodeID NodeId, requestID uint64, nacks []*pb.NackNo
 	return buf
 }
 
-// parseNotifyNACKPayload parses the NACK payload after the 22-byte ACK header.
+// parseNotifyNACKPayload parses the NACK payload after the ACK header.
 // Input is the bytes AFTER the header: [4:nack_count LE][for each: [4:len LE][proto]]
 func parseNotifyNACKPayload(data []byte) ([]*pb.NackNotify, error) {
 	if len(data) < 4 {
@@ -199,48 +198,20 @@ func parseNotifyNACKPayload(data []byte) ([]*pb.NackNotify, error) {
 	return nacks, nil
 }
 
-// MarshalKeyFilterPacket builds a key-filter plaintext body:
-// [1:type][8:version LE][marshaled CuckooChain]
-// Sent to a peer at connection establishment so it learns which keys we hold;
-// until it arrives, the peer treats us as holding everything.
-func MarshalKeyFilterPacket(version uint64, filter []byte) []byte {
+// MarshalBloomFilterPacket builds [1:type][8:version LE][marshaled BloomChain].
+func MarshalBloomFilterPacket(version uint64, filter []byte) []byte {
 	buf := make([]byte, 1+8+len(filter))
-	buf[0] = PacketTypeKeyFilter
+	buf[0] = PacketTypeBloomFilter
 	binary.LittleEndian.PutUint64(buf[1:9], version)
 	copy(buf[9:], filter)
 
 	return buf
 }
 
-// MarshalBloomFilterPacket builds a Bloom key-filter plaintext body, laid out
-// as a key-filter packet: [1:type][8:version LE][marshaled BloomChain]
-func MarshalBloomFilterPacket(version uint64, filter []byte) []byte {
-	buf := MarshalKeyFilterPacket(version, filter)
-	buf[0] = PacketTypeBloomFilter
-
-	return buf
-}
-
-// parseKeyFilterPacket parses the plaintext body of a key-filter or Bloom
-// key-filter packet.
 func parseKeyFilterPacket(data []byte) (version uint64, filter []byte, err error) {
 	if len(data) < 9 {
 		return 0, nil, fmt.Errorf("key filter packet too short: %d", len(data))
 	}
 
 	return binary.LittleEndian.Uint64(data[1:9]), data[9:], nil
-}
-
-// MarshalNackPacket builds a NACK plaintext body:
-// [1:type][proto-marshaled NackNotify]
-func MarshalNackPacket(nack *pb.NackNotify) ([]byte, error) {
-	buf := make([]byte, 1, 1+proto.Size(nack))
-	buf[0] = PacketTypeNack
-
-	buf, err := proto.MarshalOptions{}.MarshalAppend(buf, nack)
-	if err != nil {
-		return nil, fmt.Errorf("marshal NackNotify: %w", err)
-	}
-
-	return buf, nil
 }

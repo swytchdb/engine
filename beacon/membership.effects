@@ -1,0 +1,10 @@
+// Decimal node ID -> immutable member record key.
+type Membership {
+    members: map<string, string>
+}
+
+type Member {
+    addr: string
+    capabilities: list<string>
+    location: list<string>
+}

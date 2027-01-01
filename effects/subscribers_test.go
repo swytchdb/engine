@@ -39,7 +39,7 @@ type bootstrapReplyBroadcaster struct {
 	started sync.WaitGroup
 }
 
-func (b *bootstrapReplyBroadcaster) ReplicateTo(_ *pb.OffsetNotify, _ []byte, peer pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *bootstrapReplyBroadcaster) SubscribeAncestry(key string, _ *pb.OffsetNotify, peer pb.NodeID, _ bool, _ func(Tip) bool, _ func(Tip, []byte, bool) error) (*pb.NackNotify, error) {
 	// All requests must start before any completes, exercising independent
 	// result slots and ensuring bootstrap still probes peers concurrently.
 	b.started.Done()
@@ -47,20 +47,25 @@ func (b *bootstrapReplyBroadcaster) ReplicateTo(_ *pb.OffsetNotify, _ []byte, pe
 
 	switch peer {
 	case 2:
-		return nil, nil // ACK without state
+		return &pb.NackNotify{Key: []byte(key), NotSubscribed: true}, nil
 	case 3:
-		return []*pb.NackNotify{
-			{Tips: []*pb.EffectRef{{NodeId: 3, Offset: 10}}},
-			{Tips: []*pb.EffectRef{{NodeId: 3, Offset: 11}}},
-		}, nil
+		return &pb.NackNotify{Key: []byte(key), Tips: toPbRefs([]Tip{{3, 10}, {3, 11}})}, nil
 	default:
-		return []*pb.NackNotify{{Tips: []*pb.EffectRef{{NodeId: 4, Offset: 12}}}}, errors.New("unreachable")
+		return &pb.NackNotify{Key: []byte(key), Tips: toPbRefs([]Tip{{4, 12}})}, errors.New("unreachable")
 	}
 }
 
-func TestCollectPeerTipsCountsACKsAndDiscardsFailedReplies(t *testing.T) {
+func TestCollectSubscriptionReportsMissingPeersAndDiscardsFailedReplies(t *testing.T) {
 	e := newHorizonTestEngine()
 	e.index.Insert("key", nil, keytrie.NewTipSet())
+
+	key := logicalAddress("key")
+
+	for _, tip := range []Tip{{3, 10}, {3, 11}, {4, 12}} {
+		if err := e.putFixture(tip, residentScalarSet("key", "value")); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	b := &bootstrapReplyBroadcaster{}
 	e.broadcaster = b
@@ -69,13 +74,137 @@ func TestCollectPeerTipsCountsACKsAndDiscardsFailedReplies(t *testing.T) {
 	for range 2 {
 		b.started.Add(len(peers))
 
-		tips, acknowledged := e.collectPeerTips(logicalAddress("key"), &pb.OffsetNotify{}, peers, []Tip{{1, 1}})
-		if acknowledged != 2 || !slices.Equal(tips, []Tip{{1, 1}, {3, 10}, {3, 11}}) {
-			t.Fatalf("unexpected replies: %d acknowledged, tips %v", acknowledged, tips)
+		round := subscriptionRound{discovery: &bootstrapCollector{causal: make(chan struct{})}, history: subscriptionHistory{key: key}}
+		e.collectSubscription(key, &pb.OffsetNotify{}, peers, &round)
+
+		if !slices.Equal(round.missing, []pb.NodeID{4}) || len(round.checked) != 2 || !round.checked[Tip{3, 10}] || !round.checked[Tip{3, 11}] {
+			t.Fatalf("unexpected replies: missing %v, checked %v", round.missing, round.checked)
 		}
 
 		if got := e.PeerSubscribers("key"); !slices.Equal(got, []pb.NodeID{3}) {
 			t.Fatalf("only successful NACKs establish subscribers: %v", got)
 		}
+	}
+}
+
+// During the WordPress outage the only holder of the sequence was offline.
+// The other reachable member cannot speak for that holder.
+type sequenceBootstrapPeers struct {
+	selectiveBroadcaster
+
+	offline bool
+}
+
+func (b *sequenceBootstrapPeers) SubscribeAncestry(key string, _ *pb.OffsetNotify, peer pb.NodeID, _ bool, _ func(Tip) bool, _ func(Tip, []byte, bool) error) (*pb.NackNotify, error) {
+	if peer == 7 {
+		if b.offline {
+			return nil, errors.New("unreachable")
+		}
+
+		return &pb.NackNotify{Key: []byte(key), Tips: toPbRefs([]Tip{{7, 100}})}, nil
+	}
+
+	return &pb.NackNotify{Key: []byte(key), NotSubscribed: len(b.nackTips) == 0, Tips: b.nackTips}, nil
+}
+
+func TestBootstrapMissingSequenceHolder(t *testing.T) {
+	const key = "sequence"
+
+	for _, other := range []string{"empty", "has history"} {
+		t.Run(other, func(t *testing.T) {
+			tip, data := makeReachableEffect(t, key, 100)
+			b := &sequenceBootstrapPeers{offline: true}
+			b.peerIDs = []pb.NodeID{7, 8}
+			b.allRegionPeersReachable = true
+			b.fetchable = map[Tip][]byte{tip: data}
+
+			if other == "has history" {
+				older, record := makeReachableEffect(t, key, 90)
+				b.fetchable[older] = record
+				b.nackTips = toPbRefs([]Tip{older})
+			}
+
+			e, err := OpenEngine(t.Context(), EngineConfig{DataDir: t.TempDir(), NodeID: 42, Broadcaster: b})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			defer func() {
+				if err := e.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+
+			addr := logicalAddress(key)
+			holder := newTestEngine(nil)
+			holder.ownFilterAdd(addr)
+			filter, version := holder.OwnBloomFilterSnapshot()
+			e.CachePeerBloomFilter(7, filter, version)
+
+			if !e.clusterMaybeHasKey(addr) {
+				t.Fatal("holder missing from routing information")
+			}
+
+			if err := e.ensureSubscribedBlocking(addr); !errors.Is(err, ErrBootstrapIncomplete) {
+				t.Fatalf("bootstrap without possible holder: %v", err)
+			}
+
+			b.offline = false
+
+			if err := e.ensureSubscribedBlocking(addr); err != nil {
+				t.Fatal(err)
+			}
+
+			if !slices.Contains(publishedTips(t, e, key).Tips(), tip) {
+				t.Fatal("missing recovered holder's tip")
+			}
+		})
+	}
+}
+
+func TestSubscriptionHistoryAndEnrollment(t *testing.T) {
+	key, tip := logicalAddress("k"), Tip{7, 1}
+	for _, tc := range []struct {
+		name      string
+		history   bool
+		missing   []pb.NodeID
+		wantErr   error
+		wantRetry []Tip
+	}{
+		{"complete", true, nil, nil, nil},
+		{"missing enrollment", true, []pb.NodeID{8}, ErrBootstrapIncomplete, nil},
+		{"missing history", false, nil, ErrBootstrapIncomplete, []Tip{tip}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(restoreStorageHooks)
+
+			e := newEngineBase()
+			preSubscribe(e, "k")
+
+			var requests int
+
+			provideTestEffects(1, func(engine *Engine, address string, id Tip, current *pb.Effect) *pb.Effect {
+				if engine != e || address != key || id != tip {
+					t.Fatalf("unexpected request %p %q %v", engine, address, id)
+				}
+
+				requests++
+
+				if tc.history {
+					return residentCutEffect(id)
+				}
+
+				return current
+			})
+
+			round := subscriptionRound{missing: tc.missing, history: subscriptionHistory{key: key}}
+
+			installed := round.install(e, key, []Tip{tip})
+
+			retry, err := round.finish(e, key)
+			if requests != 1 || installed != tc.history || !errors.Is(err, tc.wantErr) || !slices.Equal(retry, tc.wantRetry) {
+				t.Fatalf("requests=%d installed=%t retry=%v err=%v", requests, installed, retry, err)
+			}
+		})
 	}
 }

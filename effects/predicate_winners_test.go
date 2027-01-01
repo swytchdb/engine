@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -20,19 +43,26 @@ type winnerTestLink struct {
 	deliver chan struct{}
 }
 
-func (l *winnerTestLink) BroadcastWithData(n *pb.OffsetNotify, _ []byte) {
+func (l *winnerTestLink) BroadcastVerdict(n *pb.OffsetNotify) { l.Broadcast(n) }
+
+func (l *winnerTestLink) Broadcast(n *pb.OffsetNotify) {
 	if _, err := l.peer.HandleRemote(n); err != nil {
 		l.t.Errorf("receive broadcast: %v", err)
 	}
 }
 
-func (l *winnerTestLink) ReplicateMarshalled(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
+func (l *winnerTestLink) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
+	n, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	if l.sent != nil {
 		close(l.sent)
 		<-l.deliver
 	}
 
-	return l.peer.HandleRemote(n)
+	return l.peer.HandleTransaction(n, batchReceiver(records, nil))
 }
 
 func pendingRowInsert(t *testing.T, e *Engine, row, value string) (*Context, string) {
@@ -102,8 +132,8 @@ func requireRowWinner(t *testing.T, e *Engine, id string) Tip {
 			continue
 		}
 
-		proof, err := e.proofVerdicts(tip, eff)
-		if err != nil {
+		proof := make(verdictMap)
+		if err := e.harvestProofVerdicts(tip, eff, proof); err != nil {
 			t.Fatal(err)
 		}
 
@@ -111,7 +141,7 @@ func requireRowWinner(t *testing.T, e *Engine, id string) Tip {
 			continue
 		}
 
-		for _, ref := range eff.GetSnapshot().GetEvidence().GetBinds() {
+		for _, ref := range eff.GetDeps() {
 			bind, err := e.getEffect(logicalAddress("rows"), r(ref))
 			if err != nil {
 				t.Fatal(err)
@@ -155,7 +185,7 @@ func TestPredicateLocalWinners(t *testing.T) {
 
 				engines := make([]*Engine, 0, count)
 				for range count {
-					e := NewEngine(EngineConfig{DefaultMode: SafeMode})
+					e := NewEngine(EngineConfig{})
 					defer func() {
 						if err := e.Close(); err != nil {
 							t.Error(err)
@@ -334,13 +364,6 @@ func TestPredicateLocalWinners(t *testing.T) {
 					if _, overlap := want[tc.external]; overlap {
 						if !errors.Is(err, ErrTxnAborted) {
 							t.Errorf("overlapping remote conditional insert: %v", err)
-						}
-					} else if tc.schedule == "stale" {
-						// TODO: Revisit this expectation if spoken-bind admission becomes
-						// predicate-aware. The stale writer omits the local winners' binds
-						// from its ancestry, so it aborts even though its row is disjoint.
-						if !errors.Is(err, ErrTxnAborted) {
-							t.Errorf("stale disjoint remote insert: got %v, want ErrTxnAborted", err)
 						}
 					} else if err != nil {
 						t.Errorf("remote conditional insert: %v", err)

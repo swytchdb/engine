@@ -25,7 +25,10 @@ package beacon
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -39,22 +42,37 @@ type Config struct {
 	JoinAddr      string    // DNS name to resolve for peer discovery (empty = solo)
 	ClusterPort   int       // QUIC listen port for cluster traffic
 	AdvertiseAddr string    // host:port this node advertises (empty = auto-detect)
-	NodeID        pb.NodeID // ephemeral node ID
+	NodeID        pb.NodeID // stable for a durable data directory
 	Passphrase    string    // shared mTLS passphrase
+
+	// Nil fields inherit the local engine's startup declaration.
+	Capabilities []string // free-form frontend names
+	Location     []string // ordered from region to the most specific domain
 
 	// Cloud, when set, replaces DNS peer discovery: candidate addresses come
 	// from the cloud's membership roster instead of resolving JoinAddr.
 	Cloud *cluster.CloudSync
 }
 
+type membershipPeers interface {
+	HealthTable() *cluster.PeerHealthTable
+	PeerIDs() []cluster.NodeId
+	WaitForAnyPeer(context.Context) error
+	WaitForInitialConnections(context.Context) error
+	ReplicateTo(*pb.OffsetNotify, cluster.NodeId) ([]*pb.NackNotify, error)
+	UpdateTopology(*cluster.ClusterConfig)
+}
+
 // Beacon manages cluster discovery and dynamic membership via effects.
 type Beacon struct {
-	cfg    Config
-	engine *effects.Engine
-	pm     *cluster.PeerManager
+	participant *participant
+	cfg         Config
+	engine      *effects.Engine
+	pm          membershipPeers
 
-	members       map[uint64]string
-	expectedPeers int // DNS-discovered non-self candidate count, set during bootstrap
+	projection    []Participant         // last facts published by the topology observer
+	members       map[uint64]MemberInfo // last complete routing table
+	expectedPeers int                   // DNS-discovered non-self candidate count, set during bootstrap
 	mu            sync.RWMutex
 
 	// topoRefresh coalesces "membership key changed" signals. Capacity 1: a
@@ -77,24 +95,33 @@ type Beacon struct {
 
 	selfRegistered bool
 	stopOnce       sync.Once
-	safety         *safetyWatcher
+	stopErr        error
 }
 
 // New creates a beacon. Call Start to begin discovery and membership.
-func New(cfg Config, engine *effects.Engine, pm *cluster.PeerManager) *Beacon {
+func New(cfg Config, engine *effects.Engine, pm membershipPeers) *Beacon {
+	if cfg.Capabilities == nil {
+		cfg.Capabilities = engine.Capabilities()
+	} else {
+		cfg.Capabilities = slices.Clone(cfg.Capabilities)
+	}
+
+	if cfg.Location == nil {
+		cfg.Location = engine.Location()
+	} else {
+		cfg.Location = slices.Clone(cfg.Location)
+	}
+
 	b := &Beacon{
 		cfg:          cfg,
 		engine:       engine,
 		pm:           pm,
 		topoRefresh:  make(chan struct{}, 1),
 		removeSignal: make(chan struct{}, 1),
-		safety:       newSafetyWatcher(engine),
 	}
-	// Both projections observe index changes, including snapshots and backfill.
+	// Observe index changes, including snapshots and backfill.
 	// Callbacks only signal: reconstruction here would reenter the engine.
 	engine.SetOnKeyChanged(func(key string) {
-		b.safety.notify(key)
-
 		if key == MembershipKey {
 			b.NotifyMembershipChanged()
 		}
@@ -163,9 +190,13 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 		}
 	}
 
-	// Phase 2: Register self in membership. Local emit — fast.
-	if err := b.registerSelf(); err != nil {
-		return err
+	// A returning member must observe an explicit removal instead of
+	// overwriting it with a new registration before the roster exchange.
+	resume := b.participant != nil && b.participant.Registered
+	if !resume {
+		if err := b.registerSelf(); err != nil {
+			return err
+		}
 	}
 
 	// Phase 3: Exchange membership and attempt each discovered peer before
@@ -174,12 +205,51 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 		return err
 	}
 
-	// Phase 4: Reactive topology projection. The membership key is a normal
-	// key; the connection table is just a projection of it, rebuilt whenever
-	// the index changes (signalled via SetOnKeyChanged → NotifyMembershipChanged).
-	// No polling, and crucially no write-back: we never re-register to "fix" a
-	// stale read — a stale read is a coherence problem to solve in the engine,
-	// not paper over here.
+	if resume {
+		b.mu.RLock()
+		self, ok := b.members[uint64(b.cfg.NodeID)]
+		b.mu.RUnlock()
+
+		if !ok {
+			return fmt.Errorf("durable member %d absent from exchanged membership", b.cfg.NodeID)
+		}
+
+		if self.Addr != b.cfg.AdvertiseAddr || !slices.Equal(self.Capabilities, b.cfg.Capabilities) ||
+			!slices.Equal(self.Location, b.cfg.Location) {
+			if err := b.registerSelf(); err != nil {
+				return err
+			}
+
+			// The join projected the previous record. Expose the replacement
+			// to Members callers before a blocking startup returns.
+			if err := b.projectJoinMembership(b.ctx); err != nil {
+				return err
+			}
+		}
+
+		b.selfRegistered = true
+	}
+
+	if b.participant != nil {
+		b.participant.Registered = true
+	}
+
+	// Replacing temporary peer IDs during join can reconnect the transport.
+	if b.expectedPeers > 0 {
+		waitCtx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
+		err := b.pm.WaitForAnyPeer(waitCtx)
+
+		cancel()
+
+		if err != nil {
+			return fmt.Errorf("wait for post-bootstrap peer: %w", err)
+		}
+
+		b.publishReachability()
+	}
+
+	// Phase 4: Maintain the connection table from ordinary membership reads.
+	// An absent local entry must never cause automatic re-registration.
 	b.wg.Go(b.topologyLoop)
 
 	// Draining only after convergence leaves bootstrap the sole membership
@@ -187,6 +257,12 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 	// is missed meanwhile: New wires the handler, and removeQ holds the burst.
 	if b.cfg.Cloud != nil {
 		b.wg.Go(b.memberRemoveLoop)
+	}
+
+	completeBootstrap(b.engine)
+
+	if err := context.Cause(b.ctx); err != nil {
+		return err
 	}
 
 	slog.Info("beacon started",
@@ -199,11 +275,18 @@ func (b *Beacon) Start(ctx context.Context) (err error) {
 	return nil
 }
 
-// Stop sends a REMOVE_OP for this node and stops background loops.
+// Stop disconnects a durable member. Ephemeral membership ends with the process.
 func (b *Beacon) Stop() {
+	if err := b.stop(false); err != nil {
+		slog.Error("beacon departure failed", "error", err)
+	}
+}
+
+func (b *Beacon) stop(leave bool) error {
 	b.stopOnce.Do(func() {
-		b.safety.stop()
-		b.unregisterSelf()
+		if b.participant == nil || !b.participant.Registered {
+			b.stopErr = b.unregisterSelf(leave && b.participant == nil)
+		}
 
 		if b.cancel != nil {
 			b.cancel()
@@ -213,6 +296,8 @@ func (b *Beacon) Stop() {
 
 		slog.Info("beacon stopped", "node_id", b.cfg.NodeID)
 	})
+
+	return b.stopErr
 }
 
 // waitForSymmetricPeers blocks until at least one peer is alive+symmetric
@@ -249,19 +334,12 @@ func (b *Beacon) registerSelf() error {
 		return nil
 	}
 
-	ctx := b.engine.NewContext()
-	if err := ctx.Emit(buildMemberInsert(uint64(b.cfg.NodeID), b.cfg.AdvertiseAddr)); err != nil {
-		return err
-	}
+	member := NewMember()
+	member.Capabilities().Append(b.cfg.Capabilities...)
+	member.Location().Append(b.cfg.Location...)
+	member.SetAddr(b.cfg.AdvertiseAddr)
 
-	if err := ctx.Emit(&pb.Effect{
-		Key:  []byte(MembershipKey),
-		Kind: &pb.Effect_Meta{Meta: &pb.MetaEffect{TypeTag: pb.ValueType_TYPE_HASH}},
-	}); err != nil {
-		return err
-	}
-
-	if err := ctx.Flush(); err != nil {
+	if err := b.publishMember(uint64(b.cfg.NodeID), member); err != nil {
 		return err
 	}
 
@@ -270,28 +348,22 @@ func (b *Beacon) registerSelf() error {
 	return nil
 }
 
-// unregisterSelf removes this node's membership entry after a successful
-// registration. Stop's sync.Once makes this shared normal-shutdown and
-// failed-start rollback path one-shot.
-func (b *Beacon) unregisterSelf() {
-	if !b.selfRegistered {
-		return
+// An explicit departure can precede completion of a returning member's join.
+func (b *Beacon) unregisterSelf(wait bool) error {
+	if !b.selfRegistered && (b.participant == nil || !b.participant.Registered) {
+		return nil
 	}
 
 	// A failure here means peers keep our entry and redial us until an operator
 	// intervenes, so it must be loud.
-	ctx := b.engine.NewContext()
-	if err := ctx.Emit(buildMemberRemove(uint64(b.cfg.NodeID))); err != nil {
-		slog.Error("beacon: departure remove emit failed", "node_id", b.cfg.NodeID, "error", err)
+	changes := NewMembership()
+	changes.Members().Remove(strconv.FormatUint(uint64(b.cfg.NodeID), 10))
 
-		return
-	}
-
-	if err := ctx.Flush(); err != nil {
-		slog.Error("beacon: departure remove flush failed", "node_id", b.cfg.NodeID, "error", err)
-
-		return
+	if err := b.publish(MembershipKey, changes, nil, wait); err != nil {
+		return err
 	}
 
 	b.selfRegistered = false
+
+	return nil
 }

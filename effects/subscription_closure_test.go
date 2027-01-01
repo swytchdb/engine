@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -68,8 +91,8 @@ func TestSubscriptionReceiptRecoversOnlyItsKey(t *testing.T) {
 
 	// Bootstrap/read recovery still needs cross-key evidence for this open
 	// competition; receipt of membership must not certify that closure.
-	_, complete, err := e.closeIngestedFrontier(logicalAddress("a"), []Tip{arrival}, make(map[Tip]error))
-	if complete || !errors.Is(err, transport) || otherLoads == 0 {
+	_, complete, err := e.closeIngestedFrontier(logicalAddress("a"), []Tip{arrival})
+	if complete || !errors.Is(err, ErrEffectNotFound) || otherLoads == 0 {
 		t.Fatalf("open bind bypassed recovery: complete=%t err=%v other loads=%d", complete, err, otherLoads)
 	}
 }
@@ -79,7 +102,7 @@ func TestSubscriptionNackDoesNotExpandBind(t *testing.T) {
 		for _, discovery := range []bool{false, true} {
 			t.Run(fmt.Sprintf("keys=%d/discovery=%t", width, discovery), func(t *testing.T) {
 				e, key, owner := completedClosureFixture(t, width)
-				snapshot, _ := e.effectCache.Get(owner)
+				snapshot, _ := e.residentEffect(owner)
 				bind := r(snapshot.GetDeps()[0])
 				e.updateIndex(key, nil, bind)
 
@@ -90,9 +113,7 @@ func TestSubscriptionNackDoesNotExpandBind(t *testing.T) {
 				eff := &pb.Effect{
 					Key: []byte(wireKey(key)), NodeId: arrival[0], Hlc: sTs(77),
 					ForkChoiceHash: ComputeForkChoiceHash(pb.NodeID(arrival[0]), sTs(77)),
-					// This dependency differs from the receiver's initial tip.
-					// Membership must still produce only one bootstrap reply.
-					Deps: toPbRefs([]Tip{owner}),
+					// An independent announcement leaves the bind on the frontier.
 					Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{
 						SubscriberNodeId: arrival[0], Discovery: discovery,
 					}},
@@ -108,19 +129,25 @@ func TestSubscriptionNackDoesNotExpandBind(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				nacks = append(nacks, bc.sentNacks...)
 				if len(nacks) != 1 {
 					t.Fatalf("expected one reply, got %d", len(nacks))
 				}
 
 				nack := nacks[0]
-				if len(nack.GetTips()) != 1 || r(nack.GetTips()[0]) != bind {
-					t.Fatalf("lost advertised bind: %v", nack.GetTips())
+
+				want := []Tip{bind}
+				if !discovery {
+					want = append(want, arrival)
 				}
 
-				if len(nack.GetTipDetails()) != 1 || r(nack.GetTipDetails()[0].GetRef()) != bind {
-					t.Fatalf("lost asynchronous ingestion reference: %v", nack.GetTipDetails())
+				requireCutTips(t, appendRefs(nil, nack.GetTips()), want)
+
+				var details []Tip
+				for _, detail := range nack.GetTipDetails() {
+					details = append(details, r(detail.GetRef()))
 				}
+
+				requireCutTips(t, details, want)
 
 				// The wire reply needs one key and its frontier references,
 				// regardless of the number of keys in the advertised bind.
@@ -158,12 +185,12 @@ func TestSubscriptionNackReferencesRecoverHistory(t *testing.T) {
 	receiver := newTxnTestEngine(&cutBroadcaster{load: func(tip Tip) ([]byte, error) {
 		loads++
 
-		eff, ok := source.effectCache.Get(tip)
+		eff, ok := source.residentEffect(tip)
 		if !ok {
 			return nil, ErrEffectNotFound
 		}
 
-		data, err := source.effectCache.MarshalEffect(eff)
+		data, err := source.MarshalEffect(eff)
 		if err != nil {
 			return nil, err
 		}
@@ -186,5 +213,61 @@ func TestSubscriptionNackReferencesRecoverHistory(t *testing.T) {
 	value, _, _, err := receiver.GetSnapshot("wanted")
 	if err != nil || string(value.GetScalar().GetRaw()) != "txn-1" || loads == 0 {
 		t.Fatalf("reference-only history: value=%v error=%v loads=%d", value, err, loads)
+	}
+}
+
+func TestMembershipReceiptPreservesTipsWithoutFetchingHistory(t *testing.T) {
+	for _, leave := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unsubscribe=%t", leave), func(t *testing.T) {
+			e := newSnapshotEngine(nil)
+			defer func() { _ = e.Close() }()
+
+			preSubscribe(e, "k")
+
+			if leave {
+				e.addPeerSubscriber(logicalAddress("k"), 77)
+			}
+
+			data, prior, arrival := Tip{1, 2}, Tip{1, 1}, Tip{77, 1}
+			putCutEffects(t, e, map[Tip]*pb.Effect{data: cutEffect(data, prior)})
+			e.updateIndex(logicalAddress("k"), nil, data)
+
+			loads := 0
+			e.broadcaster = &cutBroadcaster{load: func(tip Tip) ([]byte, error) {
+				loads++
+
+				return wireEffect(cutEffect(prior)), nil
+			}}
+			eff := &pb.Effect{
+				Key: []byte("k"), NodeId: 77, Hlc: sTs(77), ForkChoiceHash: ComputeForkChoiceHash(77, sTs(77)),
+				Kind: &pb.Effect_Subscription{Subscription: &pb.SubscriptionEffect{SubscriberNodeId: 77, Unsubscribe: leave}},
+			}
+
+			payload, err := MarshalEffect(eff)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			nacks, err := e.HandleRemote(BuildOffsetNotify(77, arrival, eff, payload, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if loads != 0 {
+				t.Errorf("membership fetched history %d times", loads)
+			}
+
+			requireCutTips(t, e.index.Contains("k").Tips(), []Tip{data, arrival})
+
+			if len(nacks) != 1 {
+				t.Fatalf("expected one membership reply, got %v", nacks)
+			}
+
+			requireCutTips(t, appendRefs(nil, nacks[0].GetTips()), []Tip{data, arrival})
+
+			if peers := e.PeerSubscribers("k"); (!leave && (len(peers) != 1 || peers[0] != 77)) || (leave && len(peers) != 0) {
+				t.Fatalf("unexpected peers %v", peers)
+			}
+		})
 	}
 }

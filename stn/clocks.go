@@ -30,11 +30,16 @@ import (
 )
 
 // Sample is a serialized reading in one node incarnation's elapsed-clock
-// domain. Tick is in nanoseconds. Domain must change when the clock restarts.
+// domain. Tick is in nanoseconds. The (Domain, Epoch) pair identifies one clock lifetime.
 type Sample struct {
 	Domain uint64
+	Epoch  uint64
 	Tick   int64
 }
+
+type clockDomain struct{ node, epoch uint64 }
+
+func (s Sample) domain() clockDomain { return clockDomain{s.Domain, s.Epoch} }
 
 type clockAnchor struct {
 	vertex int
@@ -56,7 +61,7 @@ type clockAnchor struct {
 // evidence snapshot. Before returns a new version only for stronger evidence.
 type Clocks struct {
 	network *Network
-	anchors map[uint64]clockAnchor
+	anchors map[clockDomain]clockAnchor
 	ppm     int64
 }
 
@@ -74,11 +79,11 @@ func NewClocks(rateErrorPPM int64) (*Clocks, error) {
 		return nil, err
 	}
 
-	return &Clocks{network: n, anchors: make(map[uint64]clockAnchor), ppm: rateErrorPPM}, nil
+	return &Clocks{network: n, anchors: make(map[clockDomain]clockAnchor), ppm: rateErrorPPM}, nil
 }
 
 func (c *Clocks) anchor(s Sample) (clockAnchor, error) {
-	if a, ok := c.anchors[s.Domain]; ok {
+	if a, ok := c.anchors[s.domain()]; ok {
 		return a, nil
 	}
 
@@ -88,7 +93,7 @@ func (c *Clocks) anchor(s Sample) (clockAnchor, error) {
 	}
 
 	a := clockAnchor{vertex: v, tick: s.Tick}
-	c.anchors[s.Domain] = a
+	c.anchors[s.domain()] = a
 
 	return a, nil
 }
@@ -96,7 +101,7 @@ func (c *Clocks) anchor(s Sample) (clockAnchor, error) {
 // Before incorporates an actual causal observation. The receiver and all its
 // previous versions remain unchanged, including on inconsistent input.
 func (c *Clocks) Before(p, e Sample) (*Clocks, error) {
-	if p.Domain == e.Domain {
+	if p.domain() == e.domain() {
 		if p.Tick > e.Tick {
 			return c, ErrInconsistent
 		}
@@ -104,8 +109,8 @@ func (c *Clocks) Before(p, e Sample) (*Clocks, error) {
 		return c, nil
 	}
 
-	pa, pok := c.anchors[p.Domain]
-	ea, eok := c.anchors[e.Domain]
+	pa, pok := c.anchors[p.domain()]
+	ea, eok := c.anchors[e.domain()]
 
 	if !pok {
 		pa.tick = p.Tick
@@ -171,13 +176,13 @@ func (c *Clocks) Before(p, e Sample) (*Clocks, error) {
 // Difference bounds T(b)-T(a). An unbounded side is returned as +/-Infinity.
 // No snapshot membership policy is implied by an interval crossing zero.
 func (c *Clocks) Difference(a, b Sample) (lower, upper int64, err error) {
-	if a.Domain == b.Domain {
+	if a.domain() == b.domain() {
 		return c.elapsed(b.Tick, a.Tick)
 	}
 
-	aa, aok := c.anchors[a.Domain]
+	aa, aok := c.anchors[a.domain()]
 
-	ba, bok := c.anchors[b.Domain]
+	ba, bok := c.anchors[b.domain()]
 	if !aok || !bok {
 		return -Infinity, Infinity, nil
 	}

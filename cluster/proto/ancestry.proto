@@ -10,6 +10,13 @@ import "cluster/proto/replication.proto";
 message AncestryRequest {
   bytes key = 1; // complete trie address; may contain arbitrary binary bytes
   EffectRef root = 2;
+  // Instead of naming a root, enroll the subscriber and capture the resulting
+  // frontier. Only the selected provider sends records after the reply.
+  OffsetNotify subscription = 3;
+  bool include_history = 4;
+  // Optional transfer cut for a follow-up root request. Never a history
+  // boundary: the requester still checks all dependencies locally.
+  repeated EffectRef acquired = 5;
 }
 
 // One effect or peer-local missing boundary. A clean transfer ends with done;
@@ -21,4 +28,7 @@ message AncestryResponse {
   string error = 4;
   // History beyond this vertex has been culled, regardless of its effect deps.
   bool is_root = 5;
+  // First frame of a subscription stream. NotSubscribed explicitly reports
+  // that this peer has no authority for the key. A final done is still required.
+  NackNotify subscription = 6;
 }

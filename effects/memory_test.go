@@ -91,7 +91,7 @@ func TestMemoryPacing(t *testing.T) {
 
 func TestMemoryPacingAfterPublication(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+		e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 		stopMemoryGovernorForTest(e)
 
 		t.Cleanup(func() {
@@ -142,7 +142,7 @@ func TestMemoryPacingAfterPublication(t *testing.T) {
 }
 
 func TestMemoryEvictionStopsWithoutGC(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 	stopMemoryGovernorForTest(e)
 
 	t.Cleanup(func() {
@@ -190,7 +190,7 @@ func TestMemoryEvictionStopsWithoutGC(t *testing.T) {
 		t.Fatal("writers still paced after logical reclamation without GC")
 	}
 
-	keys, victims := e.KeyCount(), e.effectCache.ColdEvictions()
+	keys, victims := e.KeyCount(), e.ColdEvictions()
 	if keys == 0 || victims == 0 {
 		t.Fatalf("wanted a partial eviction, keys=%d victims=%d", keys, victims)
 	}
@@ -199,7 +199,7 @@ func TestMemoryEvictionStopsWithoutGC(t *testing.T) {
 		e.evictToTarget(target)
 	}
 
-	if e.KeyCount() != keys || e.effectCache.ColdEvictions() != victims {
+	if e.KeyCount() != keys || e.ColdEvictions() != victims {
 		t.Fatal("repeated eviction after accounting already met the target")
 	}
 
@@ -226,7 +226,7 @@ func TestMemoryRuntimeFootprintDoesNotBlockWrites(t *testing.T) {
 		debug.SetGCPercent(previousGC)
 	})
 
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode, MemoryLimit: 32 << 20})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules(), MemoryLimit: 32 << 20})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -235,9 +235,11 @@ func TestMemoryRuntimeFootprintDoesNotBlockWrites(t *testing.T) {
 	})
 
 	marker := Tip{123456789, 1}
-	if err := e.effectCache.PutSizedCache(marker, &pb.Effect{IKey: []byte(logicalAddress("reclaim-marker")), Key: []byte("reclaim-marker")}, 0); err != nil {
+	if err := e.putFixture(marker, &pb.Effect{IKey: []byte(logicalAddress("reclaim-marker")), Key: []byte("reclaim-marker")}); err != nil {
 		t.Fatal(err)
 	}
+
+	e.dropFixtureDAG(logicalAddress("reclaim-marker"), nil)
 	// Retain unrelated Go memory above the engine target, with a higher
 	// explicit Go limit. This reproduces alpha's mismatched runtime/cache
 	// thresholds without relying on collection or scavenging to unblock writes.
@@ -249,18 +251,8 @@ func TestMemoryRuntimeFootprintDoesNotBlockWrites(t *testing.T) {
 	runtime.GC()
 	e.wakeMemoryGovernor()
 
-	deadline := time.Now().Add(2 * time.Second)
-
-	for {
-		if _, present := e.effectCache.m.Load(marker); !present {
-			break
-		}
-
-		if time.Now().After(deadline) {
-			t.Fatal("governor did not run its reclamation pass")
-		}
-
-		time.Sleep(time.Millisecond)
+	if e.HasProjection(logicalAddress("reclaim-marker"), marker) {
+		t.Fatal("eviction retained marker")
 	}
 	// Join the completed pass to exclude a race with its final observations.
 	// The private fixture fits the cache budget, so no further eviction is due.
@@ -307,7 +299,7 @@ func TestMemoryRuntimeFootprintDoesNotBlockWrites(t *testing.T) {
 	}
 
 	after := e.MemoryStats()
-	if after.GCCycles != before.GCCycles || after.UnderPressure || e.effectCache.ColdEvictions() != 0 {
+	if after.GCCycles != before.GCCycles || after.UnderPressure || e.ColdEvictions() != 0 {
 		t.Fatalf("runtime footprint affected collection/eviction: before=%+v after=%+v", before, after)
 	}
 
@@ -316,7 +308,7 @@ func TestMemoryRuntimeFootprintDoesNotBlockWrites(t *testing.T) {
 	e.cacheTarget = after.ResidentBytes - 128<<10
 
 	reclaimed := e.evictToTarget(e.cacheTarget)
-	if reclaimed.ResidentBytes > e.cacheTarget || e.effectCache.ColdEvictions() == 0 || e.KeyCount() == 0 {
+	if reclaimed.ResidentBytes > e.cacheTarget || e.ColdEvictions() == 0 || e.KeyCount() == 0 {
 		t.Fatal("fixture did not perform a partial capacity eviction")
 	}
 
@@ -362,25 +354,22 @@ func TestMemoryConcurrentPublicationAndEviction(t *testing.T) {
 		key := fmt.Sprintf("race:%d", round)
 
 		id := Tip{7, uint64(round + 1)}
-		if err := e.effectCache.Put(id, &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key)}); err != nil {
+		if err := e.putFixture(id, &pb.Effect{IKey: []byte(logicalAddress(key)), Key: []byte(key)}); err != nil {
 			t.Fatal(err)
 		}
 
-		view, _ := e.effectCache.Get(id)
-		ls := &leafState{}
-		d := &dag{topoOrder: []Tip{id}, nodes: map[Tip]*pb.Effect{id: view}}
+		ls := e.index.DataInternal(logicalAddress(key))
+		d := &dag{topoOrder: []Tip{id}, nodes: map[Tip]*vertex{id: e.fixtureVertex(id)}}
 
 		var wg sync.WaitGroup
 		for range 8 {
 			wg.Go(func() { e.publishSubdag(ls, d, []Tip{id}) })
 		}
 
-		wg.Go(func() { e.releaseChainRefs(logicalAddress(key), []Tip{id}, ls) })
+		wg.Go(func() { e.dropFixtureDAG(logicalAddress(key), ls) })
 		wg.Wait()
-		e.releaseChainRefs(logicalAddress(key), []Tip{id}, ls)
-		e.reclaimUnreferenced()
 
-		if e.cachedDagBytes.Load() != 0 || e.effectCache.vertexBytes.Load() != 0 {
+		if e.cachedDagBytes.Load() != 0 || e.vertexBytes.Load() != 0 {
 			t.Fatal("racing publication/eviction leaked accounting")
 		}
 	}
@@ -405,8 +394,8 @@ func TestMemorySubscribersReleasedOnce(t *testing.T) {
 	}
 
 	ls := e.index.LoadData("key")
-	e.releaseChainRefs(logicalAddress("key"), nil, ls)
-	e.releaseChainRefs(logicalAddress("key"), nil, ls)
+	e.dropFixtureDAG(logicalAddress("key"), ls)
+	e.dropFixtureDAG(logicalAddress("key"), ls)
 	e.addPeerSubscriber(logicalAddress("key"), 2)
 
 	if e.subscriberBytes.Load() != 0 {
@@ -472,7 +461,7 @@ func TestMemoryDoesNotEvictBelowConfiguredBudget(t *testing.T) {
 
 	const budget = int64(32 << 20)
 
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode, MemoryLimit: budget})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules(), MemoryLimit: budget})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -505,7 +494,7 @@ func TestMemoryDoesNotEvictBelowConfiguredBudget(t *testing.T) {
 	keys := e.KeyCount()
 	e.evictToTarget(e.cacheTarget)
 
-	if e.KeyCount() != keys || e.effectCache.ColdEvictions() != 0 {
+	if e.KeyCount() != keys || e.ColdEvictions() != 0 {
 		t.Fatalf("evicted below configured budget: owned=%d target=%d", before.ResidentBytes, budget)
 	}
 
@@ -523,38 +512,21 @@ func TestMemoryDoesNotEvictBelowConfiguredBudget(t *testing.T) {
 	}
 
 	after := e.evictToTarget(e.cacheTarget)
-	if after.ResidentBytes > budget || e.effectCache.ColdEvictions() == 0 {
+	if after.ResidentBytes > budget || e.ColdEvictions() == 0 {
 		t.Fatalf("did not evict actual overage: owned=%d target=%d", after.ResidentBytes, budget)
 	}
 }
 
 func TestMemoryRecoveryPreservesConfiguredCacheBudget(t *testing.T) {
-	previous := debug.SetMemoryLimit(-1)
-
-	t.Cleanup(func() { debug.SetMemoryLimit(previous) })
-
-	e := newEngine(EngineConfig{MemoryLimit: 512 << 20})
-
-	_, cancel := context.WithCancelCause(context.Background())
-	defer cancel(nil)
-
-	e.recovery.Store(&recoveryRun{cancel: cancel})
-	e.startMemoryGovernor(e.memTarget)
-	t.Cleanup(func() {
-		if err := e.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-
-	budget := e.cacheTarget
-	close(e.memGovStop)
-	e.memGovWg.Wait()
-	e.memGovStop = nil
-	e.recovery.Store(nil)
+	const budget = 512 << 20
 
 	restoreScratch := make([]byte, 4<<20)
 
-	e.startMemoryGovernor(e.memTarget)
+	e, err := OpenEngine(t.Context(), EngineConfig{DataDir: t.TempDir(), MemoryLimit: budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestEngine(t, e)
 
 	if e.cacheTarget != budget {
 		t.Fatal("restore scratch changed the configured cache budget")

@@ -108,10 +108,11 @@ func TestLosersOnKeyAt_SharedRootFork(t *testing.T) {
 				log := newSnapshotLog()
 				e := newSnapshotEngine(log)
 				addBind := func(txn string, hash byte, consumed ...Tip) Tip {
-					data := log.putEffect(&pb.Effect{
-						Key: []byte("k"), NodeId: 1, Hlc: sTs(100), TxnId: txn,
-						Deps: toPbRefs(consumed), Kind: &pb.Effect_Noop{Noop: &pb.NoopEffect{}},
-					})
+					// Two NOOP readers coexist. Use conflicting writes for the fork.
+					write := scalarSet("k", txn)
+					write.NodeId, write.Hlc, write.TxnId = 1, sTs(100), txn
+					write.Deps = toPbRefs(consumed)
+					data := log.putEffect(write)
 
 					return log.putEffect(&pb.Effect{
 						Key: []byte("k"), NodeId: 1, Hlc: sTs(100), TxnId: txn, ForkChoiceHash: []byte{hash},
@@ -150,7 +151,11 @@ func TestLosersOnKeyAt_SharedRootFork(t *testing.T) {
 					}
 				}
 
-				losers, _ := e.losersOnKeyAt(logicalAddress("k"), tips, nil, nil, nil, false)
+				losers, _, choiceErr := e.losersOnKeyAt(logicalAddress("k"), tips, nil, nil, nil, false)
+				if choiceErr != nil {
+					t.Fatal(choiceErr)
+				}
+
 				if _, found := losers["loser"]; !found {
 					t.Fatalf("concurrent sibling escaped fork choice: %v", losers)
 				}

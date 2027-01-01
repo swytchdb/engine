@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -48,15 +71,14 @@ func TestGraphBackfillDoesNotAcquireOtherKeys(t *testing.T) {
 				}
 
 				owner := log.putEffect(&pb.Effect{Key: []byte("animals"), NodeId: 1, Hlc: sTs(101), Deps: toPbRefs([]Tip{bind}), Kind: &pb.Effect_Snapshot{Snapshot: snap}})
-				bindEffect, _ := e.effectCache.Get(bind)
+				bindEffect, _ := e.residentEffect(bind)
 				bindWire := wireEffect(bindEffect)
 
 				if !resident {
-					e.effectCache.decrefChainNode(key, bind)
-					e.effectCache.decrefChainNode(other, bind)
-					e.reclaimUnreferenced()
+					e.detach(key, bind)
+					e.detach(other, bind)
 
-					if _, ok := e.effectCache.Get(bind); ok {
+					if _, ok := e.residentEffect(bind); ok {
 						t.Fatal("fixture retained bind")
 					}
 				}
@@ -78,7 +100,7 @@ func TestGraphBackfillDoesNotAcquireOtherKeys(t *testing.T) {
 					return nil, ErrEffectNotFound
 				}}
 
-				verdicts, err := e.ingestNackBatch([]*pb.NackNotify{{Key: []byte("animals"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(owner)}}}})
+				verdicts, err := e.receiveFrontiers(advertisedFrontiers(groupNacks([]*pb.NackNotify{{Key: []byte(logicalAddress("animals")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(owner)}}}})))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -92,7 +114,7 @@ func TestGraphBackfillDoesNotAcquireOtherKeys(t *testing.T) {
 				}
 
 				if tc.adjudicated {
-					if _, ok := e.effectCache.Get(bind); !ok {
+					if _, ok := e.residentEffect(bind); !ok {
 						t.Fatal("recovery did not install the bind")
 					}
 

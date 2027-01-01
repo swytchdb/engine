@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -25,7 +48,7 @@ func convergenceFixture(t testing.TB, history int) (*Engine, Tip, Tip, Tip, Tip)
 			eff.Deps = toPbRefs([]Tip{prev})
 		}
 
-		if err := e.effectCache.Put(tip, eff); err != nil {
+		if err := e.putFixture(tip, eff); err != nil {
 			t.Fatal(err)
 		}
 
@@ -33,7 +56,7 @@ func convergenceFixture(t testing.TB, history int) (*Engine, Tip, Tip, Tip, Tip)
 	}
 
 	snapshot := Tip{42, uint64(history + 1)}
-	if err := e.effectCache.Put(snapshot, &pb.Effect{
+	if err := e.putFixture(snapshot, &pb.Effect{
 		Key: []byte("key"), IKey: []byte(logicalAddress("key")), Deps: toPbRefs([]Tip{prev}),
 		Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}},
 	}); err != nil {
@@ -50,7 +73,7 @@ func convergenceFixture(t testing.TB, history int) (*Engine, Tip, Tip, Tip, Tip)
 			eff.Deps = toPbRefs([]Tip{left, right, left})
 		}
 
-		if err := e.effectCache.Put(tip, eff); err != nil {
+		if err := e.putFixture(tip, eff); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -76,10 +99,10 @@ func TestTopoCollectStopsAtConvergedSnapshot(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					original := slices.Clone(tc.tips)
 					d := newDag(e, logicalAddress("key"), "")
-					d.nodes = make(map[Tip]*pb.Effect)
-					before, _, _ := e.effectCache.Stats()
+					d.nodes = make(map[Tip]*vertex)
+					before, _, _ := e.DAGStats()
 					paths, err := d.topoCollect(tc.tips)
-					after, _, _ := e.effectCache.Stats()
+					after, _, _ := e.DAGStats()
 
 					if err != nil {
 						t.Fatal(err)
@@ -111,7 +134,7 @@ func BenchmarkTopoCollectConvergedSnapshot(b *testing.B) {
 			for b.Loop() {
 				d := newDag(e, logicalAddress("key"), "")
 
-				d.nodes = make(map[Tip]*pb.Effect)
+				d.nodes = make(map[Tip]*vertex)
 				if _, err := d.topoCollect([]Tip{left, right, left}); err != nil {
 					b.Fatal(err)
 				}

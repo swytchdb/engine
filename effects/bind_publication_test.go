@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -20,19 +43,28 @@ type bindPublicationBroadcaster struct {
 	bindSent chan struct{}
 }
 
-func (b *bindPublicationBroadcaster) ReplicateTo(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *bindPublicationBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify, _ pb.NodeID, history bool, have func(Tip) bool, receive func(Tip, []byte, bool) error) (*pb.NackNotify, error) {
+	return subscribeTestPeer(b.peer, key, n, history, have, receive)
+}
+
+func (b *bindPublicationBroadcaster) ReplicateTo(n *pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
 	return b.peer.HandleRemote(n)
 }
 
-func (b *bindPublicationBroadcaster) ReplicateMarshalled(n *pb.OffsetNotify, _ []byte, _ pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *bindPublicationBroadcaster) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, _ pb.NodeID) ([]*pb.NackNotify, error) {
+	n, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	b.bindSent <- struct{}{}
 
-	return b.peer.HandleRemote(n)
+	return b.peer.HandleTransaction(n, batchReceiver(records, nil))
 }
 
-func (b *bindPublicationBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
-	if eff, ok := b.peer.effectCache.Get(r(ref)); ok {
-		return wireEffect(eff), nil
+func (b *bindPublicationBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
+	if eff, ok := b.peer.residentEffect(r(ref)); ok {
+		return map[Tip][]byte{r(ref): wireEffect(eff)}, nil
 	}
 
 	return nil, fmt.Errorf("missing effect %v", ref)
@@ -53,7 +85,7 @@ func TestBindPublicationSerializesIncomingResponse(t *testing.T) {
 		links[i].allRegionPeersReachable = true
 		engines[i] = newTxnTestEngine(links[i])
 		engines[i].nodeID = pb.NodeID(i + 1)
-		engines[i].UpdateSafetyRules(SafeMode, nil)
+		SetTestPolicy(engines[i], true)
 		engines[i].horizon = newHorizonSet(engines[i])
 	}
 
@@ -91,7 +123,7 @@ func TestBindPublicationSerializesIncomingResponse(t *testing.T) {
 		done[i] = make(chan error, 1)
 
 		t.Cleanup(func() { resume(i) })
-		e.SetOnLocalEffect(func(_ Tip, eff *pb.Effect) {
+		e.SetOnLocalMint(func(_ Tip, eff *pb.Effect) {
 			if eff.GetTxnBind() != nil {
 				paused[i] <- eff
 
@@ -169,5 +201,133 @@ func TestBindPublicationSerializesIncomingResponse(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+}
+
+// Hold the actual ancestry transfer open. The remote node has made no
+// promise yet. A local writer may publish and must then appear in the NACK.
+func TestIncomingDiscoveryAllowsLocalPublication(t *testing.T) {
+	e := newTxnTestEngine(nil)
+	defer func() { _ = e.Close() }()
+
+	preSubscribe(e, "k", "other")
+
+	missing, remote := Tip{7, 1}, Tip{7, 2}
+	op := scalarSet("k", "remote")
+	op.TxnId = "remote"
+	incoming := remoteWriteBind(remote, missing, nil)
+	started, release := make(chan struct{}), make(chan struct{})
+
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+
+	defer restoreStorageHooks()
+
+	provideTestEffects(1, func(_ *Engine, key string, tip Tip, current *pb.Effect) *pb.Effect {
+		if current != nil {
+			return current
+		}
+
+		if key != logicalAddress("k") || tip != missing {
+			t.Errorf("unexpected request %q %v", key, tip)
+
+			return nil
+		}
+
+		close(started)
+		<-release
+
+		return op
+	})
+
+	done := make(chan error, 1)
+
+	var responses []*pb.NackNotify
+
+	go func() {
+		var err error
+
+		responses, err = e.HandleRemote(&pb.OffsetNotify{Key: incoming.GetKey(), Origin: toPbRef(remote), EffectData: wireEffect(incoming)})
+		done <- err
+	}()
+
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("response before fetch: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing fetch")
+	}
+
+	var local Tip
+
+	e.SetOnLocalMint(func(tip Tip, eff *pb.Effect) {
+		if eff.GetTxnBind() != nil {
+			local = tip
+		}
+	})
+
+	committed := make(chan error, 1)
+
+	go func() {
+		tx := e.NewContext()
+		tx.BeginTx()
+
+		for _, key := range []string{"k", "other"} {
+			if err := tx.Emit(scalarSet(key, "local")); err != nil {
+				committed <- err
+
+				return
+			}
+		}
+
+		committed <- tx.Flush()
+	}()
+
+	select {
+	case err := <-committed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("discovery blocked local publication")
+	}
+
+	resume()
+
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	for _, n := range responses {
+		// A committed local bind may already be wrapped in a verdict snapshot.
+		if refsContain(n.GetTips(), local) {
+			return
+		}
+
+		for _, detail := range n.GetTipDetails() {
+			if refsContain(detail.GetDeps(), local) {
+				return
+			}
+		}
+	}
+
+	t.Fatalf("reply omitted competing local bind %v: %v", local, responses)
+}
+
+func remoteWriteBind(ref, write Tip, consumed []Tip) *pb.Effect {
+	node := pb.NodeID(ref[0])
+	clock := sTs(int64(ref[1]))
+	bind := &pb.TransactionalBindEffect{
+		OriginatorNodeId: ref[0], TxnHlc: clock,
+		Keys: []*pb.TransactionalBindEffect_KeyBind{
+			{Key: []byte("k"), NewTip: toPbRef(write), ConsumedTips: toPbRefs(consumed)},
+		},
+	}
+
+	return &pb.Effect{
+		Key: []byte("k"), NodeId: ref[0], Hlc: clock, TxnId: "remote",
+		ForkChoiceHash: ComputeForkChoiceHash(node, clock), Deps: toPbRefs([]Tip{write}),
+		Kind: &pb.Effect_TxnBind{TxnBind: bind},
 	}
 }

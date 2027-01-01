@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package beacon
 
 import (
@@ -11,7 +34,8 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
-	"google.golang.org/protobuf/proto"
+	"github.com/swytchdb/engine/keytrie"
+	"github.com/swytchdb/engine/modules/policy"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -58,20 +82,28 @@ func testMembershipSnapshotUpdatesTopology(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 
-	state = proto.Clone(state).(*pb.ReducedEffect)
-
 	const peer = pb.NodeID(42)
 
-	state.NetAdds[string(nodeIDBytes(uint64(peer)))] = &pb.ReducedElement{
-		Data: buildMemberInsert(uint64(peer), "127.0.0.1:1").GetData(),
+	const key = "__swytch:member:42-initial"
+
+	if err := rt.Beacon.publish(key, NewMember().SetAddr("127.0.0.1:1"), nil, false); err != nil {
+		t.Fatal(err)
 	}
+
+	members, err := MembershipFromSnap(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	members.Members().Set("42", key)
+
 	stamp := timestamppb.Now()
 
 	eff := &pb.Effect{
 		Key: []byte(MembershipKey), NodeId: uint64(peer), Hlc: stamp,
 		ForkChoiceHash: effects.ComputeForkChoiceHash(peer, stamp),
 		Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
-			Collection: pb.CollectionKind_KEYED, State: state,
+			State: members.Snapshot(),
 		}},
 	}
 	for _, tip := range tips {
@@ -87,12 +119,10 @@ func testMembershipSnapshotUpdatesTopology(t *testing.T, path string) {
 	if path == "backfill" {
 		// Model a fetched snapshot already cached before NACK ingestion.
 		// Cache presence alone must not update the topology projection.
-		if err := rt.Engine.EffectCache().Put(offset, eff); err != nil {
-			t.Fatal(err)
-		}
+		effects.Hooks.RunStoreEffects(rt.Engine, keytrie.LogicalAddress(MembershipKey), effects.EffectRecord{Tip: offset, Effect: eff})
 
 		if err := rt.Engine.HandleNack(&pb.NackNotify{
-			Key: eff.GetKey(), TipDetails: []*pb.NackTipDetail{{
+			Key: keytrie.LogicalAddressBytes(eff.GetKey()), TipDetails: []*pb.NackTipDetail{{
 				Ref: &pb.EffectRef{NodeId: offset[0], Offset: offset[1]},
 			}},
 		}); err != nil {
@@ -114,8 +144,8 @@ func testMembershipSnapshotUpdatesTopology(t *testing.T, path string) {
 	}
 
 	// Membership and policy observers share the index-change hook.
-	emitSafetyTest(t, rt.Engine, effects.ClusterSafetyKey, "", "unsafe", false)
-	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"ordinary": effects.UnsafeMode})
+	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "unsafe")
+	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"ordinary": policy.UnsafeMode})
 }
 
 func TestMembershipObservationDoesNotCompact(t *testing.T) {
@@ -129,21 +159,21 @@ func TestMembershipObservationDoesNotCompact(t *testing.T) {
 
 	const address = "127.0.0.1:7380"
 
+	b := New(Config{NodeID: e.NodeID(), AdvertiseAddr: address}, e, nil)
 	for range 20 {
-		ctx := e.NewContext()
-		if err := ctx.Emit(buildMemberInsert(uint64(e.NodeID()), address)); err != nil {
-			t.Fatal(err)
-		}
-
-		if err := ctx.Flush(); err != nil {
+		if err := b.publishMember(uint64(e.NodeID()), NewMember().SetAddr(address)); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	b := New(Config{NodeID: e.NodeID(), AdvertiseAddr: address}, e, nil)
 	// The unchanged projection needs no PeerManager. A long uncompacted
 	// history still must not make observation emit more membership effects.
-	b.members = map[uint64]string{uint64(e.NodeID()): address}
+	var err error
+
+	b.members, _, err = b.readMembership()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var minted atomic.Int32
 

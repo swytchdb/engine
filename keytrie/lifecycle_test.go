@@ -28,31 +28,15 @@ import (
 	"testing"
 )
 
-func TestReapQueueAllocatedOnlyForDeletion(t *testing.T) {
-	c := NewCritbit[struct{}]()
-
-	t.Cleanup(func() { closeTestTrie(t, c) })
-	c.reapRunning.Store(true) // inspect the queue before maintenance consumes it
+func TestDeleteUnlinksRootImmediately(t *testing.T) {
+	c := NewCritbit[int]()
+	defer closeTestTrie(t, c)
 
 	tips := NewTipSet(tip(1))
 	c.Insert("key", nil, tips)
 
-	if c.reapQueue.Load() != nil {
-		t.Fatal("inserting a live key allocated the deletion queue")
-	}
-
-	if !c.Delete("key", tips) || c.reapQueue.Load() == nil {
-		t.Fatal("deletion did not publish its pending unlink")
-	}
-
-	if c.drainReap() != 1 || c.root.Load() != nil {
-		t.Fatal("pending deletion was not unlinked")
-	}
-
-	closeTestTrie(t, c)
-
-	if c.reapQueue.Load() != nil {
-		t.Fatal("close retained the deletion queue")
+	if !c.Delete("key", tips) || c.root.Load() != nil {
+		t.Fatal("single leaf remained linked after deletion")
 	}
 }
 
@@ -72,10 +56,6 @@ func TestDeleteCallbackCanClose(t *testing.T) {
 	if !c.Delete("key", tips) || !c.Closed() {
 		t.Fatal("deletion callback did not close the trie")
 	}
-
-	if c.reapQueue.Load() != nil {
-		t.Fatal("deletion queued work after the callback closed the trie")
-	}
 }
 
 func TestDeleteAndSnapshotConcurrentInsert(t *testing.T) {
@@ -89,7 +69,6 @@ func TestDeleteAndSnapshotConcurrentInsert(t *testing.T) {
 			c := NewCritbit[struct{}]()
 
 			t.Cleanup(func() { closeTestTrie(t, c) })
-			c.reapRunning.Store(true) // keep completed deletions linked for revival
 
 			for i := range 10000 {
 				base, replacement := NewTipSet(tip(1)), NewTipSet(tip(2))
@@ -138,8 +117,8 @@ func TestDeleteAndSnapshotConcurrentInsert(t *testing.T) {
 					t.Fatalf("iteration %d: tips = %p, want %p", i, got, wantTips)
 				}
 
-				if live, dead := c.Size(), c.deletedCount.Load(); live != wantSize || dead != 1-wantSize {
-					t.Fatalf("iteration %d: live=%d deleted=%d, want live=%d deleted=%d", i, live, dead, wantSize, 1-wantSize)
+				if live, linked := c.Size(), c.leaves.Load(); live != wantSize || linked != wantSize {
+					t.Fatalf("iteration %d: live=%d linked=%d, want %d", i, live, linked, wantSize)
 				}
 			}
 		})
@@ -150,7 +129,6 @@ func TestEvictionConcurrentInsert(t *testing.T) {
 	c := NewCritbit[struct{}]()
 
 	t.Cleanup(func() { closeTestTrie(t, c) })
-	c.reapRunning.Store(true)
 	c.SetEvictHooks(func(string) bool { return true }, nil, nil)
 
 	for i := range 10000 {
@@ -158,8 +136,8 @@ func TestEvictionConcurrentInsert(t *testing.T) {
 		c.Insert("key", c.Contains("key"), base)
 
 		var (
-			inserted bool
-			wg       sync.WaitGroup
+			inserted, evicted bool
+			wg                sync.WaitGroup
 		)
 
 		start := make(chan struct{})
@@ -167,7 +145,7 @@ func TestEvictionConcurrentInsert(t *testing.T) {
 		wg.Go(func() {
 			<-start
 
-			c.EvictBounded()
+			evicted = c.EvictBounded()
 		})
 		wg.Go(func() {
 			<-start
@@ -183,15 +161,21 @@ func TestEvictionConcurrentInsert(t *testing.T) {
 		var wantTips *TipSet
 
 		if inserted {
+			if !evicted {
+				t.Fatal("insert replaced a live key without eviction")
+			}
+
 			wantSize, wantTips = 1, replacement
+		} else if !evicted {
+			wantSize, wantTips = 1, base
 		}
 
 		if got := c.Contains("key"); got != wantTips {
 			t.Fatalf("iteration %d: tips = %p, want %p", i, got, wantTips)
 		}
 
-		if live, ghosts, dead := c.Size(), c.ghostCount.Load(), c.deletedCount.Load(); live != wantSize || ghosts != 1-wantSize || dead != 0 {
-			t.Fatalf("iteration %d: live=%d ghosts=%d deleted=%d, want live=%d ghosts=%d deleted=0", i, live, ghosts, dead, wantSize, 1-wantSize)
+		if live, ghosts := c.Size(), c.ghostCount.Load(); live != wantSize || ghosts != 1-wantSize || c.leaves.Load() != 1 {
+			t.Fatalf("iteration %d: live=%d ghosts=%d, want live=%d ghosts=%d", i, live, ghosts, wantSize, 1-wantSize)
 		}
 	}
 }

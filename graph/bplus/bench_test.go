@@ -1,16 +1,37 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package bplus
 
 import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"os"
 	"testing"
 
 	"github.com/swytchdb/engine/keytrie"
 
 	"github.com/swytchdb/engine/effects"
-	"github.com/swytchdb/engine/internal/compatversion"
 )
 
 func benchmarkKey(i int) []byte {
@@ -106,26 +127,13 @@ func BenchmarkBPlusRead(b *testing.B) {
 func benchmarkReadFixture(t testing.TB, entries int, build string) (*effects.Engine, *Tree, [][]byte, []byte) {
 	t.Helper()
 
-	version := os.Getenv("BPLUS_SCALE_VERSION")
-	if version != "" && compatversion.Normalize(version) == "" {
-		t.Fatal("invalid BPLUS_SCALE_VERSION")
-	}
-
-	e := effects.NewEngine(effects.EngineConfig{DefaultMode: effects.SafeMode, BuildVersion: version})
+	e := effects.NewEngine(effects.EngineConfig{})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
 			t.Error(err)
 		}
 	})
-
-	if version != "" {
-		if e.MinimumVersion() != compatversion.Normalize(version) {
-			t.Fatal("unexpected fixture version")
-		}
-
-		fmt.Fprintf(os.Stderr, "BPLUS_VERSION minimum=%s\n", e.MinimumVersion())
-	}
 
 	c := e.NewContext()
 

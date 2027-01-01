@@ -25,6 +25,7 @@ package cluster
 
 import (
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -98,7 +99,7 @@ func TestPeerManagerFetch(t *testing.T) {
 		[]LogReader{lr, lr},
 	)
 
-	data, err := pms[1].Fetch(&pb.EffectRef{NodeId: 0, Offset: 1000})
+	data, err := pms[1].FetchFromAnyForKey("", &pb.EffectRef{NodeId: 0, Offset: 1000})
 	if err != nil {
 		t.Fatalf("fetch failed: %v", err)
 	}
@@ -130,9 +131,61 @@ func TestPeerManagerFetchUnavailablePeer(t *testing.T) {
 	}
 	defer pm.Stop()
 
-	_, fetchErr := pm.Fetch(&pb.EffectRef{NodeId: 99, Offset: 2})
+	_, fetchErr := pm.FetchFromAnyForKey("", &pb.EffectRef{NodeId: 99, Offset: 2})
 	if fetchErr != ErrPeerUnavailable {
 		t.Fatalf("expected ErrPeerUnavailable, got %v", fetchErr)
+	}
+}
+
+func TestLocationDeterminesReplicationRegion(t *testing.T) {
+	cfg := &ClusterConfig{
+		NodeID: 1, TLSPassphrase: t.Name(),
+		Nodes: []NodeConfig{
+			{ID: 1, Address: "127.0.0.1:0", Region: "old-local", Location: []string{"eu", "fin"}, Capabilities: []string{"fuse"}},
+			{ID: 2, Address: "invalid-address", Region: "old-remote", Location: []string{"eu", "nl"}, Capabilities: []string{"redis"}},
+		},
+	}
+
+	pm, err := NewPeerManager(cfg, &recordingHandler{}, &mockLogReader{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reuse the caller's config for the next declaration.
+	cfg.Nodes[1].Location[0] = "us"
+	cfg.Nodes[1].Capabilities[0] = "mysql"
+
+	if err := pm.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(pm.Stop)
+
+	peer := pm.peers[2]
+	if !peer.IsSameRegion() || pm.AllRegionPeersReachable() || pm.InMajorityPartition() {
+		t.Fatal("unreachable EU peer must count toward local replication and majority")
+	}
+
+	if got := pm.config.Peers()[0]; !slices.Equal(got.Capabilities, []string{"redis"}) || !slices.Equal(got.Location, []string{"eu", "nl"}) {
+		t.Fatalf("caller changed the active declaration: %+v", got)
+	}
+
+	// A topology refresh can include an obsolete copy of our own declaration.
+	cfg.Nodes[0].Location[0] = "us"
+	cfg.Nodes[0].Capabilities[0] = "mysql"
+	pm.UpdateTopology(cfg)
+
+	if self := pm.config.Self(); self.Region != "eu" || !slices.Equal(self.Location, []string{"eu", "fin"}) ||
+		!slices.Equal(self.Capabilities, []string{"fuse"}) {
+		t.Fatalf("refresh changed local startup declaration: %+v", self)
+	}
+
+	if pm.peers[2] != peer || peer.IsSameRegion() || !pm.AllRegionPeersReachable() || !pm.InMajorityPartition() {
+		t.Fatal("new region must change local replication and majority without replacing the connection")
+	}
+
+	if got := pm.config.Peers()[0]; !slices.Equal(got.Capabilities, []string{"mysql"}) || !slices.Equal(got.Location, []string{"us", "nl"}) {
+		t.Fatalf("stale peer declaration: %+v", got)
 	}
 }
 

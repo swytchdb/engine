@@ -31,6 +31,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -61,6 +62,50 @@ func TestNackPriorityEvidenceAcrossKeys(t *testing.T) {
 	}
 	bt := log.putEffect(b)
 	early := e.buildEnrichedNack(logicalAddress("ab"), toPbRef(a.bindOffset), []Tip{bt})
+
+	t.Run("unavailable predecessor frontier", func(t *testing.T) {
+		Hooks.Reset()
+
+		defer restoreStorageHooks()
+
+		responder := newSnapshotEngine(nil)
+		defer closeTestEngine(t, responder)
+		// Flush releases publication holds before waking responders. Both
+		// projections can now be cold, after the original NACK was built.
+		ab, bc := logicalAddress("ab"), logicalAddress("bc")
+		responder.InstallStubInternal(ab)
+		responder.InstallStubInternal(bc)
+		prior := &pendingTxn{keys: []pendingTxnKey{{key: ab}, {key: bc}}, resolved: make(chan struct{})}
+		close(prior.resolved)
+
+		var requested []string
+
+		Hooks.GetFrontier.Add(1, func(engine *Engine, k string, local bool, _ []Tip) []Tip {
+			if engine != responder || !local {
+				t.Fatalf("unexpected lookup %q local=%v", k, local)
+			}
+
+			requested = append(requested, k)
+
+			return nil
+		})
+
+		nacks := responder.finishPriorityResponse(toPbRef(a.bindOffset), []*pb.NackNotify{early}, []*pendingTxn{prior})
+		if !slices.Equal(requested, []string{ab, bc}) || !slices.Contains(nacks, early) {
+			t.Fatalf("lookups %q, nacks %v", requested, nacks)
+		}
+
+		groups := groupNacks(nacks)
+
+		known, err := e.receiveFrontiers(advertisedFrontiers(groups))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := e.evaluateNacksWithVerdicts(a, groups, known); !errors.Is(err, ErrTxnAmbiguous) {
+			t.Fatalf("unresolved priority returned %v", err)
+		}
+	})
 	// Knowing B's hash does not establish a loss for A.
 	if _, err := e.evaluateNacks(a, []*pb.NackNotify{early}); !errors.Is(err, ErrTxnAmbiguous) {
 		t.Fatalf("unresolved B: got %v, want ambiguous", err)
@@ -84,12 +129,16 @@ func TestNackPriorityEvidenceAcrossKeys(t *testing.T) {
 		}
 	}
 
-	if _, ok := e.subscriptions.Load(logicalAddress("bc")); ok {
+	if _, ok := e.subscription(logicalAddress("bc")); ok {
 		t.Fatal("evaluating forwarded evidence subscribed A to C's key")
 	}
 }
 
 func TestBindResponseWaitsForPriorityEvidence(t *testing.T) {
+	synctest.Test(t, checkBindResponseWaitsForPriorityEvidence)
+}
+
+func checkBindResponseWaitsForPriorityEvidence(t *testing.T) {
 	log := newSnapshotLog()
 	e := newSnapshotEngine(log)
 	base := log.putEffect(scalarSet("ab", "base"))
@@ -113,7 +162,6 @@ func TestBindResponseWaitsForPriorityEvidence(t *testing.T) {
 	ref := Tip{uint64(node), 700}
 
 	e.pendingTxns.Store(b.bindOffset, b)
-	e.subscriptions.Store(logicalAddress("ab"), &subscriptionState{})
 	e.updateIndex(logicalAddress("ab"), nil, base)
 
 	wire, err := MarshalEffect(incoming)
@@ -125,21 +173,16 @@ func TestBindResponseWaitsForPriorityEvidence(t *testing.T) {
 	errs := make(chan error, 1)
 
 	go func() {
-		nacks, err := e.HandleRemote(&pb.OffsetNotify{Key: []byte("ab"), Origin: toPbRef(ref), EffectData: wire})
+		nacks, err := e.HandleRemote(BuildOffsetNotify(node, ref, incoming, wire, nil))
 		result <- nacks
 
 		errs <- err
 	}()
 
-	deadline := time.After(time.Second)
+	synctest.Wait()
 
-	for !e.index.Contains("ab").Contains(ref) {
-		select {
-		case <-deadline:
-			t.Fatal("bind was not installed before waiting")
-		default:
-			time.Sleep(time.Millisecond)
-		}
+	if !e.index.Contains("ab").Contains(ref) {
+		t.Fatal("bind was not installed before waiting")
 	}
 
 	select {
@@ -147,22 +190,21 @@ func TestBindResponseWaitsForPriorityEvidence(t *testing.T) {
 		t.Fatal("response preceded B's evaluation")
 	default:
 	}
+
 	// A new arrival/publication must remain possible while B waits for C.
-	unlocked := make(chan struct{})
-
-	go func() { lock := e.takeNodeLock(); lock.release(); close(unlocked) }()
-
-	select {
-	case <-unlocked:
-	case <-time.After(time.Second):
+	if !e.nodeMu.TryLock() {
 		t.Fatal("priority wait held nodeMu")
 	}
+	e.nodeMu.Unlock()
 
-	b.finish(txnStateAborted)
+	// The responder already captured B. Removing B from the registry
+	// must not release that responder before the evidence is ready.
+	e.pendingTxns.Delete(b.bindOffset)
+	synctest.Wait()
 
 	select {
 	case <-result:
-		t.Fatal("local finish is not evidence publication")
+		t.Fatal("response preceded publication of B's evidence")
 	default:
 	}
 
@@ -171,6 +213,7 @@ func TestBindResponseWaitsForPriorityEvidence(t *testing.T) {
 	}}})
 	b.responses = []*pb.NackNotify{e.buildEnrichedNack(logicalAddress("bc"), toPbRef(b.bindOffset), []Tip{proof})}
 	close(b.resolved)
+	synctest.Wait()
 
 	select {
 	case nacks := <-result:
@@ -181,7 +224,7 @@ func TestBindResponseWaitsForPriorityEvidence(t *testing.T) {
 		found := false
 
 		for _, n := range nacks {
-			if string(n.GetKey()) == "bc" {
+			if string(n.GetKey()) == logicalAddress("bc") && slices.Contains(appendRefs(nil, n.GetTips()), proof) {
 				found = true
 			}
 		}
@@ -189,7 +232,7 @@ func TestBindResponseWaitsForPriorityEvidence(t *testing.T) {
 		if !found {
 			t.Fatal("B did not forward C's evidence on the unrelated key")
 		}
-	case <-time.After(time.Second):
+	default:
 		t.Fatal("response did not resume after evidence publication")
 	}
 }
@@ -210,11 +253,17 @@ type priorityTestBroadcaster struct {
 	node pb.NodeID
 }
 
-func (b *priorityTestBroadcaster) BroadcastWithData(*pb.OffsetNotify, []byte) {}
-func (b *priorityTestBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
-	if e := b.net.engines[pb.NodeID(ref.GetNodeId())]; e != nil {
-		if eff, ok := e.effectCache.Get(r(ref)); ok {
-			data, err := e.effectCache.MarshalEffect(eff)
+func (b *priorityTestBroadcaster) Broadcast(*pb.OffsetNotify) {}
+func (b *priorityTestBroadcaster) FetchAncestryForKey(key string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
+	// C can publish a verdict on ab before B's bind arrives. The base of
+	// ab is available from A and B even though its author (99) is gone.
+	for id, e := range b.net.engines {
+		if id == b.node {
+			continue
+		}
+
+		if eff := Hooks.ApplyGetEffects(e, key, true, r(ref))[r(ref)]; eff != nil {
+			data, err := e.MarshalEffect(eff)
 			if err != nil {
 				return nil, err
 			}
@@ -224,14 +273,19 @@ func (b *priorityTestBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) (
 			copy(wire[4:], eff.GetKey())
 			copy(wire[4+len(eff.GetKey()):], data)
 
-			return wire, nil
+			return map[Tip][]byte{r(ref): wire}, nil
 		}
 	}
 
 	return nil, fmt.Errorf("missing effect %v", ref)
 }
 
-func (b *priorityTestBroadcaster) ReplicateMarshalled(n *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
+func (b *priorityTestBroadcaster) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	n, decodeErr := decodeTestBind(body)
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+
 	b.net.mu.Lock()
 
 	b.net.published[b.node] = r(n.GetOrigin())
@@ -267,7 +321,7 @@ func (b *priorityTestBroadcaster) ReplicateMarshalled(n *pb.OffsetNotify, _ []by
 		}
 	}
 
-	return b.net.engines[target].HandleRemote(n)
+	return b.net.engines[target].HandleTransaction(n, batchReceiver(records, nil))
 }
 
 func TestPriorityChainCommitsDisjointEnds(t *testing.T) {
@@ -299,15 +353,11 @@ func TestPriorityChainCommitsDisjointEnds(t *testing.T) {
 				base[1] = 2
 			}
 
-			if err := e.effectCache.Put(base, residentScalarSet(key, "base")); err != nil {
+			if err := e.putFixture(base, residentScalarSet(key, "base")); err != nil {
 				t.Fatal(err)
 			}
 
 			e.updateIndex(logicalAddress(key), nil, base)
-
-			state := &subscriptionState{ready: make(chan struct{})}
-			state.markReady()
-			e.subscriptions.Store(logicalAddress(key), state)
 
 			for _, peer := range nodes {
 				if peer != id && slices.Contains(keys[peer], key) {
@@ -358,7 +408,7 @@ func TestPriorityChainCommitsDisjointEnds(t *testing.T) {
 		}
 	}
 
-	if _, subscribed := net.engines[aID].subscriptions.Load(logicalAddress("bc")); subscribed {
+	if _, subscribed := net.engines[aID].subscription(logicalAddress("bc")); subscribed {
 		t.Fatal("A subscribed to C's key")
 	}
 }
@@ -446,14 +496,18 @@ func TestPriorityReconstructionRetainsPerKeyVerdicts(t *testing.T) {
 
 	walks := make(map[string]*bindWalk)
 
-	anchors, verdicts, err := e.bindKeyClosureFrom([]string{"k"}, func(string) ([]Tip, error) {
+	anchors, verdicts, err := e.bindKeyClosureFrom([]string{logicalAddress("k")}, func(string) ([]Tip, error) {
 		return []Tip{loser}, nil
-	}, true, walks)
+	}, walks)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	lost, _ := e.losersOnKeysAt(anchors, func(string) []Tip { return []Tip{snap} }, verdicts, nil, false, walks, nil)
+	lost, _, choiceErr := e.losersOnKeysAt(anchors, func(string) []Tip { return []Tip{snap} }, verdicts, nil, false, walks, make(vertices), nil)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	if _, ok := lost["loser"]; !ok {
 		t.Fatal("per-key cached loss disappeared from the combined result")
 	}

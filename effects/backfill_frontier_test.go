@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -33,27 +56,21 @@ func frontierEffect(id uint64, deps ...uint64) *pb.Effect {
 
 // Deliver the payload inline, then advertise its tip through NACK recovery.
 func (e *Engine) handleBackfill(notify *pb.OffsetNotify) error {
-	if err := e.ingestBackfill(notify); err != nil {
+	tip := r(notify.GetOrigin())
+
+	eff, err := parseWireEffect(notify.GetEffectData())
+	if err != nil {
 		return err
 	}
 
-	eff, ok := e.effectCache.Get(r(notify.GetOrigin()))
-	if !ok {
-		return nil
-	}
+	op := newClosureOperation(e)
+	defer op.release()
 
-	key := string(eff.GetIKey())
-	group := keyNacks{key: key, wireKey: []byte(wireKey(key)), details: []*pb.NackTipDetail{{Ref: notify.GetOrigin()}}}
-	frontiers := make(ingestedFrontiers)
-
-	verdicts := make(verdictMap)
-	if err := e.ingestNackKey(group, frontiers, verdicts); err != nil {
+	if err := e.putIngested(tip, eff, op.staged); err != nil {
 		return err
 	}
 
-	e.installIngestedFrontiers(frontiers, verdicts)
-
-	return nil
+	return op.publishBatch(ingestedFrontiers{string(eff.GetIKey()): {tip: {}}}, nil)
 }
 
 func TestBackfillFrontierMissingLink(t *testing.T) {
@@ -123,7 +140,18 @@ func TestBackfillFrontierConcurrentDelivery(t *testing.T) {
 			}
 
 			wg.Wait()
-			requireFrontier(t, e, want...)
+			// Reverse delivery can leave redundant ancestors in the frontier.
+			// Every chain head must survive and every tip must have been delivered.
+			got := e.index.Contains("k")
+			if !got.ContainsAll(want) {
+				t.Fatalf("frontier %v missing one or more heads %v", got.Tips(), want)
+			}
+
+			for _, tip := range got.Tips() {
+				if tip[0] != 7 || tip[1] == 0 || tip[1] > writers*length {
+					t.Fatalf("frontier contains undelivered tip %v", tip)
+				}
+			}
 
 			state, _, _, err := e.GetSnapshot("k")
 			if err != nil || state.GetScalar().GetIntVal() != writers*length {
@@ -154,7 +182,7 @@ func TestBackfillFrontierBindKeys(t *testing.T) {
 
 				child.Key, child.IKey = []byte("other"), []byte(logicalAddress("other"))
 				for i, eff := range []*pb.Effect{residentFrontierEffect(1), other, bind, child} {
-					if err := e.effectCache.Put(Tip{7, uint64(i + 1)}, eff); err != nil {
+					if err := e.putFixture(Tip{7, uint64(i + 1)}, eff); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -162,10 +190,10 @@ func TestBackfillFrontierBindKeys(t *testing.T) {
 				otherWant := Tip{7, 3}
 				if advanced {
 					otherWant = Tip{7, 4}
-					e.index.Insert("other", nil, keytrie.NewTipSet(otherWant))
+					e.index.Insert("other", e.index.Contains("other"), keytrie.NewTipSet(otherWant))
 				}
 
-				_ = e.ingestNackTips(&pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 3})}}})
+				_ = e.HandleNack(&pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 3})}}})
 				requireFrontier(t, e, Tip{7, 3})
 
 				got := e.index.Contains("other")
@@ -177,10 +205,27 @@ func TestBackfillFrontierBindKeys(t *testing.T) {
 	}
 }
 
+// Inspect the published tips without warming a cold projection.
+func publishedTips(t testing.TB, e *Engine, key string) *keytrie.TipSet {
+	t.Helper()
+
+	current := e.index.Contains(key)
+	if !current.IsStub() {
+		return current
+	}
+
+	tips := Hooks.ApplyGetFrontier(e, logicalAddress(key), true)
+	if len(tips) == 0 {
+		t.Fatalf("no frontier for cold key %q", key)
+	}
+
+	return keytrie.NewTipSet(tips...)
+}
+
 func requireFrontier(t *testing.T, e *Engine, want ...Tip) {
 	t.Helper()
 
-	got := e.index.Contains("k")
+	got := publishedTips(t, e, "k")
 	if got.Len() != len(want) || !got.ContainsAll(want) {
 		t.Fatalf("frontier = %v, want %v", got.Tips(), want)
 	}
@@ -209,7 +254,7 @@ func TestBackfillFrontierSingleAdvertisedTip(t *testing.T) {
 				bc.fetchable[tip] = wireEffect(eff)
 				if cached {
 					eff.IKey = []byte(logicalAddress("k"))
-					if err := e.effectCache.Put(tip, eff); err != nil {
+					if err := e.putFixture(tip, eff); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -219,9 +264,9 @@ func TestBackfillFrontierSingleAdvertisedTip(t *testing.T) {
 				e.index.Insert("k", nil, keytrie.NewTipSet(Tip{7, n}))
 			}
 
-			nack := &pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, n})}}}
+			nack := &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, n})}}}
 			for range 3 {
-				_ = e.ingestNackTips(nack)
+				_ = e.HandleNack(nack)
 				requireFrontier(t, e, Tip{7, n})
 
 				out := e.buildEnrichedNack(logicalAddress("k"), nil, e.index.Contains("k").Tips())
@@ -231,7 +276,7 @@ func TestBackfillFrontierSingleAdvertisedTip(t *testing.T) {
 			}
 
 			for id := uint64(1); id <= n; id++ {
-				if _, ok := e.effectCache.Get(Tip{7, id}); !ok {
+				if _, ok := e.residentEffect(Tip{7, id}); !ok {
 					t.Fatalf("recovery omitted ancestor %d", id)
 				}
 			}

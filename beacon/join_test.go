@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package beacon
 
 import (
@@ -44,14 +67,14 @@ func TestStartWaitsForMembershipReadRecovery(t *testing.T) {
 
 func TestStartMembershipReadRetryExpires(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		b, _ := membershipWithMissingDependency(t)
+		b, probe := membershipWithMissingDependency(t)
 		defer b.Stop()
 
 		start := time.Now()
 
 		err := b.Start(t.Context())
-		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, errMembershipFetch) {
-			t.Fatalf("expected retry deadline and last fetch error, got %v", err)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errMembershipFetch) || len(probe.failed) == 0 {
+			t.Fatalf("expected retry deadline after missing membership history, got %v", err)
 		}
 
 		if elapsed := time.Since(start); elapsed != 30*time.Second {
@@ -93,10 +116,10 @@ type delayedMembershipFetch struct {
 	effects.Broadcaster
 }
 
-func (p delayedMembershipFetch) FetchFromAny(ref *pb.EffectRef, hint effects.FetchHint) ([]byte, error) {
+func (p delayedMembershipFetch) FetchAncestryForKey(key string, ref *pb.EffectRef, acquired ...effects.Tip) (map[effects.Tip][]byte, error) {
 	time.Sleep(31 * time.Second)
 
-	return p.Broadcaster.FetchFromAny(ref, hint)
+	return p.Broadcaster.FetchAncestryForKey(key, ref, acquired...)
 }
 
 func TestStartRejectsMembershipReadAfterDeadline(t *testing.T) {
@@ -125,10 +148,13 @@ func TestJoinExchangesCachedMembershipAndAttemptsDiscoveredPeers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	start := func(id pb.NodeID) (*effects.Engine, *cluster.PeerManager) {
+	start := func(dataDir string) (*effects.Engine, *cluster.PeerManager) {
 		t.Helper()
 
-		e := effects.NewEngine(effects.EngineConfig{NodeID: id})
+		e, err := effects.OpenEngine(ctx, effects.EngineConfig{DataDir: dataDir})
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		t.Cleanup(func() {
 			if err := e.Close(); err != nil {
@@ -139,7 +165,7 @@ func TestJoinExchangesCachedMembershipAndAttemptsDiscoveredPeers(t *testing.T) {
 		pm, err := cluster.NewPeerManager(&cluster.ClusterConfig{
 			NodeID: e.NodeID(), TLSPassphrase: t.Name(),
 			Nodes: []cluster.NodeConfig{{ID: e.NodeID(), Address: "127.0.0.1:0"}},
-		}, cluster.NewEngineEffectHandler(e), cluster.NewEngineLogReader(e.EffectCache()))
+		}, cluster.NewEngineEffectHandler(e), cluster.NewEngineLogReader(e))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -159,8 +185,10 @@ func TestJoinExchangesCachedMembershipAndAttemptsDiscoveredPeers(t *testing.T) {
 		return e, pm
 	}
 
-	seed, seedPeers := start(100)
-	reader, readerPeers := start(200)
+	// The joiner disconnects first. The durable seed must retain enough
+	// history to close without fetching dependencies from the departed node.
+	seed, seedPeers := start(t.TempDir())
+	reader, readerPeers := start("")
 
 	// Give the reader an old roster containing the seed. This is already
 	// enough to satisfy the old count-based gate, but says nothing about
@@ -185,12 +213,7 @@ func TestJoinExchangesCachedMembershipAndAttemptsDiscoveredPeers(t *testing.T) {
 
 	// The seed learns a member after that cached view. Its address fails
 	// dialing immediately; join must attempt it, not require it to be online.
-	write := seed.NewContext()
-	if err := write.Emit(buildMemberInsert(300, "invalid-address")); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := write.Flush(); err != nil {
+	if err := seedBeacon.publishMember(300, NewMember().SetAddr("invalid-address")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -219,12 +242,18 @@ func TestJoinExchangesCachedMembershipAndAttemptsDiscoveredPeers(t *testing.T) {
 
 	// The exchange is bidirectional: the seed must receive our registration
 	// before join returns, even though registration's normal broadcast is async.
-	state, _, err := seed.NewReadOnlyContext().GetSnapshot(MembershipKey)
+	if roster := testRoster(t, seed); len(roster) != 3 {
+		t.Fatalf("seed did not learn joining member: %v", roster)
+	}
+
+	// The seed still has only the joiner's inbound connection. It needs the
+	// member record to learn the address at which it can dial back.
+	members, _, err := seedBeacon.readMembership()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if len(parseMembership(state)) != 3 {
-		t.Fatalf("seed did not learn joining member: %v", parseMembership(state))
+	if got := members[uint64(reader.NodeID())].Addr; got != readerPeers.ListenAddr() {
+		t.Fatalf("seed learned joiner address %q, want %q", got, readerPeers.ListenAddr())
 	}
 }

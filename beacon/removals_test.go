@@ -1,8 +1,30 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package beacon
 
 import (
 	"maps"
-	"slices"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
@@ -20,47 +42,48 @@ func TestQueuedRemovalsSkipAbsentAndInvalidMembers(t *testing.T) {
 				}
 			})
 
-			ctx := e.NewContext()
-			for id, addr := range map[uint64]string{0: "invalid", 1: "remove", 2: "keep", 3: ""} {
-				if err := ctx.Emit(buildMemberInsert(id, addr)); err != nil {
+			b := New(Config{}, e, nil)
+			if err := b.publishMember(2, NewMember().SetAddr("keep")); err != nil {
+				t.Fatal(err)
+			}
+
+			changes := NewMembership()
+			changes.Members().Set("0", "invalid").Set("3", "")
+
+			if err := b.publish(MembershipKey, changes, nil, false); err != nil {
+				t.Fatal(err)
+			}
+
+			before := testRoster(t, e)
+
+			for _, id := range []uint64{1, 4} {
+				if err := b.publishMember(id, NewMember().SetAddr("remove")); err != nil {
 					t.Fatal(err)
 				}
 			}
 
-			if err := ctx.Flush(); err != nil {
-				t.Fatal(err)
-			}
+			removed := 0
 
-			var removed []uint64
-
-			e.SetOnLocalEffect(func(_ effects.Tip, eff *pb.Effect) {
+			e.SetOnLocalMint(func(_ effects.Tip, eff *pb.Effect) {
 				if eff.GetData().GetOp() == pb.EffectOp_REMOVE_OP {
-					removed = append(removed, nodeIDFromBytes(eff.GetData().GetId()))
+					removed++
 				}
 			})
 
-			b := New(Config{}, e, nil)
-
 			for range 2 {
-				// An absent entry before a present one exercises in-place filtering.
-				for _, id := range []uint64{99, 1, 0, 3} {
+				for _, id := range []uint64{99, 1, 0, 3, 4} {
 					b.removeMember(id)
 				}
 
 				b.applyQueuedRemovals()
 			}
 
-			if !slices.Equal(removed, []uint64{1}) {
-				t.Fatalf("removed %v, want only member 1 once", removed)
+			if removed != 2 {
+				t.Fatalf("got %d removals, want one per present member", removed)
 			}
 
-			snapshot, _, err := e.NewReadOnlyContext().GetSnapshot(MembershipKey)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			if got := parseMembership(snapshot); !maps.Equal(got, map[uint64]string{2: "keep"}) {
-				t.Fatalf("remaining membership = %v", got)
+			if got := testRoster(t, e); !maps.Equal(got, before) {
+				t.Fatalf("remaining membership = %v, want %v", got, before)
 			}
 		})
 	}
@@ -75,7 +98,7 @@ func TestQueuedRemovalsEmptyRoster(t *testing.T) {
 		}
 	})
 
-	e.SetOnLocalEffect(func(_ effects.Tip, _ *pb.Effect) {
+	e.SetOnLocalMint(func(_ effects.Tip, _ *pb.Effect) {
 		t.Error("removal from an empty roster emitted an effect")
 	})
 

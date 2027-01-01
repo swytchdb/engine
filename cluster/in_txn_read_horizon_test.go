@@ -24,7 +24,7 @@
 package cluster
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -34,6 +34,8 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/modules/policy"
+	"google.golang.org/protobuf/proto"
 )
 
 // gatedPairedBus is a two-node in-process replication shim that wires two
@@ -59,14 +61,9 @@ import (
 type gatedPairedBus struct {
 	mu       sync.Mutex
 	engines  map[pb.NodeID]*effects.Engine
-	hold     map[pb.NodeID]bool           // hold snapshot deliveries to this peer
-	heldSnap map[pb.NodeID][]heldSnapshot // buffered (notify, data) per target
+	hold     map[pb.NodeID]bool               // hold snapshot deliveries to this peer
+	heldSnap map[pb.NodeID][]*pb.OffsetNotify // buffered notifications per target
 	t        *testing.T
-}
-
-type heldSnapshot struct {
-	notify *pb.OffsetNotify
-	data   []byte
 }
 
 func newGatedPairedBus(t *testing.T) *gatedPairedBus {
@@ -75,7 +72,7 @@ func newGatedPairedBus(t *testing.T) *gatedPairedBus {
 	return &gatedPairedBus{
 		engines:  make(map[pb.NodeID]*effects.Engine),
 		hold:     make(map[pb.NodeID]bool),
-		heldSnap: make(map[pb.NodeID][]heldSnapshot),
+		heldSnap: make(map[pb.NodeID][]*pb.OffsetNotify),
 		t:        t,
 	}
 }
@@ -109,7 +106,7 @@ func (b *gatedPairedBus) releaseHeldSnapshots(target pb.NodeID) {
 	}
 
 	for _, h := range held {
-		if _, err := dest.HandleRemote(h.notify); err != nil {
+		if _, err := dest.HandleRemote(h); err != nil {
 			slog.Warn("gatedPairedBus: HandleRemote on released snapshot failed",
 				"target", target, "error", err)
 		}
@@ -119,7 +116,7 @@ func (b *gatedPairedBus) releaseHeldSnapshots(target pb.NodeID) {
 // deliver routes a notify to `target`. Snapshot effects with a non-empty
 // TxnVerdicts map are subject to the hold gate; everything else goes
 // straight through.
-func (b *gatedPairedBus) deliver(target pb.NodeID, notify *pb.OffsetNotify, wireData []byte) ([]*pb.NackNotify, error) {
+func (b *gatedPairedBus) deliver(target pb.NodeID, notify *pb.OffsetNotify) ([]*pb.NackNotify, error) {
 	b.mu.Lock()
 
 	dest, ok := b.engines[target]
@@ -133,7 +130,7 @@ func (b *gatedPairedBus) deliver(target pb.NodeID, notify *pb.OffsetNotify, wire
 	// peek into the wire payload — notify.EffectData carries the
 	// [4-byte LE keyLen][key][protoData] tuple BuildOffsetNotify produced.
 	if shouldHold(notify, b.hold[target]) {
-		b.heldSnap[target] = append(b.heldSnap[target], heldSnapshot{notify: notify, data: wireData})
+		b.heldSnap[target] = append(b.heldSnap[target], notify)
 		slog.Debug("gatedPairedBus: holding snapshot delivery",
 			"target", target, "origin", notify.GetOrigin())
 		b.mu.Unlock()
@@ -202,84 +199,80 @@ func newGatedBroadcaster(bus *gatedPairedBus, self, peer pb.NodeID) *gatedBroadc
 }
 
 func (g *gatedBroadcaster) Broadcast(notify *pb.OffsetNotify) {
-	_, _ = g.bus.deliver(g.peer, notify, notify.GetEffectData())
+	_, _ = g.bus.deliver(g.peer, notify)
 }
 
-func (g *gatedBroadcaster) BroadcastWithData(notify *pb.OffsetNotify, _ []byte) {
-	// Notify already embeds EffectData via BuildOffsetNotify; the
-	// explicit data argument is the unwrapped proto bytes (a duplicate
-	// the peer can reconstruct from notify.EffectData). Routing through
-	// the wire-format payload keeps the receive path identical to the
-	// production transport.
-	_, _ = g.bus.deliver(g.peer, notify, notify.GetEffectData())
+func (g *gatedBroadcaster) BroadcastVerdict(notify *pb.OffsetNotify) {
+	g.Broadcast(notify)
 }
 
-func (g *gatedBroadcaster) Replicate(notify *pb.OffsetNotify, _ []byte) error {
-	_, err := g.bus.deliver(g.peer, notify, notify.GetEffectData())
+func (g *gatedBroadcaster) ReplicateAsync(notify *pb.OffsetNotify) func() error {
+	_, err := g.bus.deliver(g.peer, notify)
 
-	return err
+	return func() error { return err }
 }
 
-func (g *gatedBroadcaster) ReplicateMarshalled(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	return g.ReplicateTo(notify, notify.GetEffectData(), target)
+func (g *gatedBroadcaster) ReplicateTo(notify *pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	return g.bus.deliver(target, notify)
 }
 
-func (g *gatedBroadcaster) ReplicateTo(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	return g.bus.deliver(target, notify, notify.GetEffectData())
-}
-
-func (g *gatedBroadcaster) SendNack(_ *pb.NackNotify, _ pb.NodeID) {
-	// No-op: the in-process bus delivers NACKs synchronously as the
-	// ReplicateTo return value. An async SendNack path isn't exercised
-	// here.
-}
-
-func (g *gatedBroadcaster) FetchFromAny(ref *pb.EffectRef, _ effects.FetchHint) ([]byte, error) {
+func (g *gatedBroadcaster) destination(id pb.NodeID) *effects.Engine {
 	g.bus.mu.Lock()
-	peer, ok := g.bus.engines[g.peer]
-	g.bus.mu.Unlock()
+	defer g.bus.mu.Unlock()
 
-	if !ok {
-		return nil, fmt.Errorf("gatedBroadcaster: peer %v not registered", g.peer)
-	}
+	return g.bus.engines[id]
+}
 
-	cache := peer.EffectCache()
-	if cache == nil {
-		return nil, fmt.Errorf("gatedBroadcaster: peer %v has no effect cache", g.peer)
-	}
-
-	eff, ok := cache.Get(effects.Tip{ref.GetNodeId(), ref.GetOffset()})
-	if !ok {
-		return nil, fmt.Errorf("gatedBroadcaster: peer %v missing effect %+v", g.peer, ref)
-	}
-
-	data, err := effects.MarshalEffect(eff)
-	if err != nil {
+func (g *gatedBroadcaster) ReplicateTransaction(body []byte, records []*pb.OffsetNotify, target pb.NodeID) ([]*pb.NackNotify, error) {
+	n := new(pb.OffsetNotify)
+	if err := proto.Unmarshal(body, n); err != nil {
 		return nil, err
 	}
-	// Wire format: [4-byte LE keyLen][key][protoData]
-	keyBytes := eff.GetKey()
-	wire := make([]byte, 4+len(keyBytes)+len(data))
-	wire[0] = byte(len(keyBytes))
-	wire[1] = byte(len(keyBytes) >> 8)
-	wire[2] = byte(len(keyBytes) >> 16)
-	wire[3] = byte(len(keyBytes) >> 24)
-	copy(wire[4:4+len(keyBytes)], keyBytes)
-	copy(wire[4+len(keyBytes):], data)
 
-	return wire, nil
+	return g.destination(target).HandleTransaction(n, func(accept func(*pb.FetchResponse) error) error {
+		for _, record := range records {
+			if err := accept(&pb.FetchResponse{Ref: record.GetOrigin(), EffectData: record.GetEffectData()}); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
 }
 
-func (g *gatedBroadcaster) Fetch(ref *pb.EffectRef) ([]byte, error) {
-	return g.FetchFromAny(ref, effects.PreferPeers)
+func (g *gatedBroadcaster) FetchAncestryForKey(key string, ref *pb.EffectRef, acquired ...effects.Tip) (map[effects.Tip][]byte, error) {
+	data, err := NewEngineLogReader(g.destination(g.peer)).ReadEffectForKey(key, ref)
+
+	return map[effects.Tip][]byte{{ref.GetNodeId(), ref.GetOffset()}: data}, err
+}
+
+func (g *gatedBroadcaster) SubscribeAncestry(key string, n *pb.OffsetNotify, peer NodeId, history bool, have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error) (*pb.NackNotify, error) {
+	dest := g.destination(peer)
+
+	var reply *pb.NackNotify
+
+	req := &pb.AncestryRequest{Key: []byte(key), Subscription: n, IncludeHistory: history}
+	err := serveAncestry(req, NewEngineLogReader(dest), NewEngineEffectHandler(dest), func(r *pb.AncestryResponse) error {
+		if r.GetSubscription() != nil {
+			reply = r.GetSubscription()
+
+			return nil
+		}
+
+		tip := effects.Tip{r.GetRef().GetNodeId(), r.GetRef().GetOffset()}
+		if have(tip) && !r.GetIsRoot() {
+			return nil
+		}
+
+		return receive(tip, r.GetEffectData(), r.GetIsRoot())
+	})
+
+	return reply, err
 }
 
 func (g *gatedBroadcaster) PeerIDs() []pb.NodeID          { return g.peers }
 func (g *gatedBroadcaster) AllRegionPeersReachable() bool { return true }
 func (g *gatedBroadcaster) InMajorityPartition() bool     { return true }
-func (g *gatedBroadcaster) ForwardTransaction(_ context.Context, _ pb.NodeID, _ *pb.ForwardedTransaction) (*pb.ForwardedResponse, error) {
-	return nil, fmt.Errorf("gatedBroadcaster: ForwardTransaction not implemented")
-}
 
 // ---------- the test ----------
 
@@ -306,21 +299,6 @@ func extractOrderedIDs(r *pb.ReducedEffect) []string {
 	return ids
 }
 
-// isPrefix reports whether `prefix` is a prefix (element-wise) of `full`.
-func isPrefix(prefix, full []string) bool {
-	if len(prefix) > len(full) {
-		return false
-	}
-
-	for i, s := range prefix {
-		if full[i] != s {
-			return false
-		}
-	}
-
-	return true
-}
-
 func orderedTailInsert(id string, value []byte) *pb.DataEffect {
 	return &pb.DataEffect{
 		Op:         pb.EffectOp_INSERT_OP,
@@ -332,56 +310,21 @@ func orderedTailInsert(id string, value []byte) *pb.DataEffect {
 	}
 }
 
-// TestInTxnReadObservesInconsistentSnapshotAcrossHorizon reproduces the
-// :incompatible-order hypothesis from Jepsen run 26373595271. The bug is
-// observer-side: a Context.GetSnapshot called inside an in-flight txn
-// returns a value that excludes an in-ancestry bind sitting in HorizonSet
-// (invisible), and that value reaches the client. After horizon promotion,
-// a fresh read on the same node includes the previously-skipped bind,
-// producing two reads on the same key that are not prefix-comparable.
-//
-// Scenario (mirrors the Jepsen el-0 anchor: 107, 211, 553):
-//
-//  1. Engines A (writer of XA) and B (writer of XB) are wired via a
-//     gated in-process bus. Both subscribe to key K. A baseline element
-//     "base" is committed first so K has tips on both nodes.
-//
-//  2. A starts a txn that appends element XA and flushes. The bind is
-//     replicated to B; B's handleRemoteBind installs it in HorizonSet
-//     (invisible) and schedules MakeVisible for 5s (crash fallback). A
-//     receives an empty NACK list back, commits, and emits a verdict
-//     snapshot via BroadcastWithData. The bus HOLDS the verdict snapshot
-//     so it never reaches B during the test window — A's bind therefore
-//     stays invisible on B.
-//
-//  3. On B, a local Context txn begins. B's GetSnapshot on K reconstructs
-//     from K's tips; XA's bind is reached on the walk but skipped as
-//     invisible. The reduced state contains "base" and B's own XB only.
-//     This is the in-bind read whose value the test captures.
-//
-//  4. B flushes its txn. (A is the only peer, so the bind broadcasts to
-//     A and round-trips back; the post-txn engine state on B has both
-//     B's bind tip and XA's bind in horizon — still invisible.)
-//
-//  5. The bus releases A's verdict snapshot to B. applySnapshotVerdicts
-//     fires HorizonSet.MakeVisible for A's txn. XA becomes visible.
-//
-//  6. A fresh GetSnapshot on B reconstructs K. XA's bind is now visible
-//     and contributes "XA" to the ordered state. The fresh read returns
-//     [base, XA, XB] (the exact order depends on fork-choice hash on
-//     base, but the SET of IDs grows from {base, XB} to {base, XA, XB}).
-//
-//  7. Assertion: the two reads on K must be prefix-comparable. The
-//     in-bind read returned {base, XB}; the post-promotion read returned
-//     {base, XA, XB}. As lists, the in-bind read is not a prefix of the
-//     post-promotion read because XB sits where XA sits in the longer
-//     list — Elle's :incompatible-order anomaly.
-//
-// Failure mode: the assertion fires because the in-bind read returned a
-// list whose last element (XB) is NOT the last element of the
-// post-promotion read. The fix surface is for in-txn reads to wait for
-// in-ancestry HorizonSet binds to resolve before returning a value.
+// Replay the held verdict from Jepsen run 26373595271. A commits before
+// B starts. Only the ordered case delivers A's verdict before B reads.
 func TestInTxnReadObservesInconsistentSnapshotAcrossHorizon(t *testing.T) {
+	if testing.Verbose() {
+		previous := slog.SetLogLoggerLevel(slog.LevelDebug)
+
+		t.Cleanup(func() { slog.SetLogLoggerLevel(previous) })
+	}
+
+	for _, mode := range []string{"read-read", "write-read", "read-write", "disjoint", "ordered", "original"} {
+		t.Run(mode, func(t *testing.T) { replayHorizon(t, mode) })
+	}
+}
+
+func replayHorizon(t *testing.T, mode string) {
 	const (
 		key    = "el-0"
 		idBase = "base"
@@ -393,10 +336,10 @@ func TestInTxnReadObservesInconsistentSnapshotAcrossHorizon(t *testing.T) {
 
 	// Both engines get a real broadcaster, which auto-inits horizon.
 	engA := effects.NewEngine(effects.EngineConfig{
-		NodeID: 1001, DefaultMode: effects.UnsafeMode, // skip majority-partition gating
+		NodeID: 1001, Modules: []any{policy.Config{DefaultMode: policy.UnsafeMode}}, // skip majority-partition gating
 	})
 	engB := effects.NewEngine(effects.EngineConfig{
-		NodeID: 1002, DefaultMode: effects.UnsafeMode,
+		NodeID: 1002, Modules: []any{policy.Config{DefaultMode: policy.UnsafeMode}},
 	})
 
 	// Hook SetBroadcaster so the engines learn about each other via the
@@ -429,7 +372,7 @@ func TestInTxnReadObservesInconsistentSnapshotAcrossHorizon(t *testing.T) {
 
 	// Wait briefly for the baseline broadcast to settle on B (B was the
 	// peer in A's broadcaster but A's flush is non-transactional, so the
-	// data effect went through BroadcastWithData which is synchronous in
+	// data effect went through Broadcast which is synchronous in
 	// our bus).
 	var baseIDs []string
 
@@ -463,11 +406,39 @@ func TestInTxnReadObservesInconsistentSnapshotAcrossHorizon(t *testing.T) {
 	ctxA2 := engA.NewContext()
 	ctxA2.BeginTx()
 
-	if err := ctxA2.Emit(&pb.Effect{
-		Key:  []byte(key),
-		Kind: &pb.Effect_Data{Data: orderedTailInsert(idA, []byte("v_XA"))},
-	}); err != nil {
-		t.Fatalf("A txn emit: %v", err)
+	predicateWrite := func(c *effects.Context, row int64) {
+		t.Helper()
+
+		value := &pb.TypedValue{Kind: pb.TypedValue_INT, IntVal: row}
+		if err := c.Emit(&pb.Effect{Key: []byte(key), Kind: &pb.Effect_Observation{Observation: &pb.ObservationEffect{
+			Predicate: &pb.Predicate{Kind: pb.Predicate_CMP, Col: 0, Op: pb.PredicateCmpOp_CMP_EQ, Literal: value},
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := c.Emit(&pb.Effect{Key: []byte(key), Kind: &pb.Effect_RowWrite{RowWrite: &pb.RowWriteEffect{
+			Kind: pb.RowWriteEffect_INSERT, Columns: []*pb.TypedValue{value},
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{idBase}
+
+	switch mode {
+	case "read-read", "read-write":
+		if _, _, err := ctxA2.GetSnapshot(key); err != nil {
+			t.Fatal(err)
+		}
+	case "disjoint":
+		predicateWrite(ctxA2, 1)
+	default:
+		if err := ctxA2.Emit(&pb.Effect{
+			Key: []byte(key), Kind: &pb.Effect_Data{Data: orderedTailInsert(idA, []byte("v_XA"))},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		want = append(want, idA)
 	}
 
 	if err := ctxA2.Flush(); err != nil {
@@ -478,87 +449,100 @@ func TestInTxnReadObservesInconsistentSnapshotAcrossHorizon(t *testing.T) {
 	// in the bus's heldSnap for B. A's bind is in B's HorizonSet,
 	// invisible. The 5s horizon-fallback timer hasn't fired yet.
 
-	// Sanity: B's index has tips on K but A's bind contribution is
-	// invisible. We read GetSnapshot just to log the visible content.
-	preTxR, preTxTips, _, _ := engB.GetSnapshot(key)
-	t.Logf("B's view of %s after A's txn (A's bind held in horizon): ids=%v tips=%v",
-		key, extractOrderedIDs(preTxR), preTxTips)
+	bus.mu.Lock()
+	held := len(bus.heldSnap[engB.NodeID()])
+	bus.mu.Unlock()
 
-	// Step 3-4: B runs its own txn. Under the fix, the in-bind read on K
-	// walks the DAG, sees A's bind invisible in HorizonSet, and blocks on
-	// the waiter mutex. Release A's held verdict snapshot from a goroutine
-	// so HandleRemote → applySnapshotVerdicts → HorizonSet.MakeVisible
-	// fires while B's read is blocked. The read then restarts reconstruct
-	// with A's bind visible and includes XA in the result.
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		bus.releaseHeldSnapshots(engB.NodeID())
-	}()
+	if held == 0 {
+		t.Fatal("expected A's verdict to be held")
+	}
 
 	ctxB := engB.NewContext()
+
 	ctxB.BeginTx()
+	defer ctxB.Abort()
 
-	if err := ctxB.Emit(&pb.Effect{
-		Key:  []byte(key),
-		Kind: &pb.Effect_Data{Data: orderedTailInsert(idB, []byte("v_XB"))},
-	}); err != nil {
-		t.Fatalf("B txn emit: %v", err)
-	}
+	if mode == "disjoint" {
+		predicateWrite(ctxB, 2)
+	} else {
+		observed := []string{idBase}
 
-	inBindReduced, _, err := ctxB.GetSnapshot(key)
-	if err != nil {
-		t.Fatalf("B in-bind GetSnapshot: %v", err)
-	}
+		if mode == "ordered" {
+			bus.releaseHeldSnapshots(engB.NodeID())
 
-	inBindIDs := extractOrderedIDs(inBindReduced)
-	t.Logf("B in-bind read of %s returned ordered IDs: %v", key, inBindIDs)
-
-	// Flush B's txn. The bind broadcasts to A through the bus.
-	flushBErr := ctxB.Flush()
-	t.Logf("B flush result: %v", flushBErr)
-
-	// Give the engine a moment to process the snapshot arrival and
-	// evict the cache so the next GetSnapshot reconstructs.
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		r, _, _, err := engB.GetSnapshot(key)
-		if err == nil {
-			ids := extractOrderedIDs(r)
-
-			containsXA := slices.Contains(ids, idA)
-			if containsXA {
-				break
-			}
+			observed = want
 		}
 
-		time.Sleep(20 * time.Millisecond)
+		before, tips, err := ctxB.GetSnapshot(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got := extractOrderedIDs(before); !slices.Equal(got, observed) {
+			t.Fatalf("B read %v, want %v", got, observed)
+		}
+
+		t.Logf("B observed %v at %v", extractOrderedIDs(before), tips)
+
+		if mode == "original" || mode == "read-write" || mode == "ordered" {
+			if err := ctxB.Emit(&pb.Effect{
+				Key: []byte(key), Kind: &pb.Effect_Data{Data: orderedTailInsert(idB, []byte("v_XB"))},
+			}, tips); err != nil {
+				t.Fatal(err)
+			}
+
+			pending, _, err := ctxB.GetSnapshot(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got := extractOrderedIDs(pending); !slices.Equal(got, append(observed, idB)) {
+				t.Fatalf("B read after append = %v", got)
+			}
+
+			if mode == "ordered" {
+				want = append(want, idB)
+			}
+		}
 	}
 
-	// Step 6: post-promotion read on B.
-	postReduced, _, _, err := engB.GetSnapshot(key)
-	if err != nil {
-		t.Fatalf("B post-promotion GetSnapshot: %v", err)
+	// B already responded to A. An incompatible bind must never be
+	// published, even if a later NACK would make B abort.
+	published := false
+
+	engB.SetOnLocalEffect(func(_ effects.Tip, eff *pb.Effect) {
+		if eff.GetTxnBind() != nil {
+			published = true
+		}
+	})
+
+	err := ctxB.Flush()
+
+	engB.SetOnLocalEffect(nil)
+	t.Logf("B published bind: %t", published)
+	t.Logf("B flush result: %v", err)
+	bus.releaseHeldSnapshots(engB.NodeID())
+
+	if mode == "original" || mode == "write-read" || mode == "read-write" {
+		if published {
+			t.Error("B published a competing bind after responding to A")
+		}
+
+		if !errors.Is(err, effects.ErrTxnAborted) {
+			t.Fatalf("expected B to abort, got %v", err)
+		}
+	} else if err != nil {
+		t.Fatalf("expected B to commit, got %v", err)
 	}
 
-	postIDs := extractOrderedIDs(postReduced)
-	t.Logf("B post-promotion read of %s returned ordered IDs: %v", key, postIDs)
+	for _, peer := range []*effects.Engine{engA, engB} {
+		result, _, _, readErr := peer.GetSnapshot(key)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
 
-	// Step 7: the two reads must be prefix-comparable. With the bug, the
-	// in-bind read returned [base, XB] (XA was skipped) and the
-	// post-promotion read returns [base, XA, XB] — XA was slotted in
-	// before XB by topo order, so [base, XB] is NOT a prefix of
-	// [base, XA, XB]. This is exactly the :incompatible-order anomaly
-	// in the Jepsen run.
-	if isPrefix(inBindIDs, postIDs) || isPrefix(postIDs, inBindIDs) {
-		t.Logf("reads were prefix-comparable: in-bind=%v post=%v", inBindIDs, postIDs)
-
-		return
+		if got := extractOrderedIDs(result); !slices.Equal(got, want) {
+			t.Errorf("node %d final list %v, want %v given B's read and flush result %v", peer.NodeID(), got, want, err)
+		}
 	}
-
-	t.Fatalf(":incompatible-order: B's in-bind read %v is not a prefix of the post-promotion read %v (and vice versa). "+
-		"The in-bind read excluded XA because A's bind sat in HorizonSet (invisible) on B during the read; "+
-		"the post-promotion reconstruct included XA after the verdict snapshot fired MakeVisible. "+
-		"The fix surface: in-txn reads must wait for in-ancestry HorizonSet binds to resolve before returning. "+
-		"This mirrors the Jepsen run 26373595271 :r el-0 [107 553] vs [107 211] anomaly recorded in /tmp/26373595271/latest/results.edn.",
-		inBindIDs, postIDs)
 }

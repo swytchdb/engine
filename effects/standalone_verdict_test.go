@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -8,21 +31,21 @@ import (
 )
 
 // bindAtTip follows a verdict snapshot to the committed bind it retains.
-func bindAtTip(t *testing.T, e *Engine, tip Tip) *pb.Effect {
+func bindAtTip(t *testing.T, e *Engine, key string, tip Tip) *pb.Effect {
 	t.Helper()
 
-	eff, err := e.getEffect("", tip)
+	eff, err := e.getEffect(key, tip)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if snap := eff.GetSnapshot(); snap != nil {
-		refs := snap.GetEvidence().GetBinds()
+	if eff.GetSnapshot() != nil {
+		refs := eff.GetDeps()
 		if len(refs) != 1 {
 			t.Fatalf("expected one committed bind at %v, got %v", tip, refs)
 		}
 
-		eff, err = e.getEffect("", r(refs[0]))
+		eff, err = e.getEffect(key, r(refs[0]))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -71,7 +94,7 @@ func TestFlushTx_StandaloneEmitsVerdictSnapshots(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				if e.pendingTxns.Size() != 0 || e.pendingTxTips.Size() != 0 {
+				if e.pendingTxns.Size() != 0 {
 					t.Fatal("commit left pending transaction state")
 				}
 
@@ -91,13 +114,15 @@ func TestFlushTx_StandaloneEmitsVerdictSnapshots(t *testing.T) {
 						t.Fatalf("%s: missing WON verdict for %s: %v", key, txnID, snap)
 					}
 
-					if len(snap.GetEvidence().GetBinds()) != 1 {
-						t.Fatalf("%s: missing bind evidence: %v", key, snap)
+					if snap.GetEvidence() != nil || len(eff.GetDeps()) != 1 || bindAtTip(t, e, logicalAddress(key), tips[0]).GetTxnId() != txnID {
+						t.Fatalf("%s: expected one committed bind dependency at %v", key, tips[0])
 					}
 
-					verdicts, err := e.proofVerdicts(tips[0], eff)
+					verdicts := make(verdictMap)
+
+					err = e.harvestProofVerdicts(tips[0], eff, verdicts)
 					if err != nil || !verdicts[txnID].proven || verdicts[txnID].verdict != pb.Verdict_WON {
-						t.Fatalf("%s: cannot recompute verdict: %v, %v", key, verdicts, err)
+						t.Fatalf("%s: cannot read verdict: %v, %v", key, verdicts, err)
 					}
 
 					got, _, _, err := e.GetSnapshot(key)

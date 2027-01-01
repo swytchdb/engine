@@ -49,7 +49,9 @@ type fakeCloudReader struct {
 // engine's free-miss gate would otherwise skip for a filter-negative key.
 func (f *fakeCloudReader) MayHold(string) bool { return true }
 
-func (f *fakeCloudReader) CloudTips(_ context.Context, key string) ([]Tip, []CloudEffect, []Tip, error) {
+func (f *fakeCloudReader) CloudTipsInternal(_ context.Context, address string) ([]Tip, []CloudEffect, []Tip, error) {
+	key := wireKey(address)
+
 	f.calls++
 	if f.err != nil {
 		return nil, nil, nil, f.err
@@ -273,17 +275,15 @@ type partialHoleBroadcaster struct {
 	fetchable map[Tip][]byte
 }
 
-func (b *partialHoleBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *partialHoleBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
 	if data, ok := b.fetchable[Tip{ref.GetNodeId(), ref.GetOffset()}]; ok {
-		return data, nil
+		return map[Tip][]byte{r(ref): data}, nil
 	}
 
-	return nil, fmt.Errorf("cdn fetch %v: %w", r(ref), ErrCDNBlobMissing)
+	return nil, fmt.Errorf("cdn fetch %v: %w", r(ref), errTestProviderMiss)
 }
 
-// A missing sibling remains part of the installed frontier. Reconstruction
-// fails rather than returning only the available portion of the value.
-func TestReadMissDoesNotServeReadableSubset(t *testing.T) {
+func TestReadMissSkipsUnreachableAdvertisedTip(t *testing.T) {
 	const key = "evicted"
 
 	reachable, wire := makeReachableEffect(t, key, 1)
@@ -304,26 +304,17 @@ func TestReadMissDoesNotServeReadableSubset(t *testing.T) {
 
 	for range 2 {
 		result, _, err := ctx.GetSnapshot(key)
-		if !errors.Is(err, errEffectNotResident) || !errors.Is(err, ErrCDNBlobMissing) || result != nil {
-			t.Fatalf("read must report required missing history, got result=%v err=%v", result, err)
+		if err != nil || string(result.GetScalar().GetRaw()) != "v" {
+			t.Fatalf("snapshot = %v, err = %v", result, err)
 		}
 	}
 
-	if fake.calls != 1 {
-		t.Fatalf("expected one Cloud consult, got %d", fake.calls)
-	}
-
-	if len(fake.pending) != 0 {
-		t.Fatalf("ingestion classified history for reconstruction: %v", fake.pending)
-	}
-
-	if !e.index.Contains(key).ContainsAll([]Tip{reachable, holed}) {
-		t.Fatalf("cloud closure lost a branch: %v", e.index.Contains(key).Tips())
+	if tips := e.index.Contains(key); !tips.Contains(reachable) || tips.Contains(holed) {
+		t.Fatalf("unexpected frontier %v", tips.Tips())
 	}
 }
 
-// Definitive absence completes closure, but cannot turn an unavailable
-// frontier into a free miss. Subsequent reads retry through reconstruction.
+// Unavailable history is not a negative answer. Subsequent reads retry discovery.
 func TestReadMissAbsentFrontierFailsReconstruction(t *testing.T) {
 	const key = "evicted"
 
@@ -340,17 +331,17 @@ func TestReadMissAbsentFrontierFailsReconstruction(t *testing.T) {
 
 	ctx := e.NewReadOnlyContext()
 	for i := range 2 {
-		if _, _, err := ctx.GetSnapshot(key); !errors.Is(err, errEffectNotResident) || !errors.Is(err, ErrCDNBlobMissing) {
+		if _, _, err := ctx.GetSnapshot(key); !errors.Is(err, ErrEffectNotFound) || errors.Is(err, errTestProviderMiss) {
 			t.Fatalf("read %d: want missing reconstruction dependency, got %v", i+1, err)
 		}
 	}
 
-	if fake.calls != 1 {
-		t.Fatalf("expected one Cloud consult (frontier is already installed), got %d", fake.calls)
+	if fake.calls != 2 {
+		t.Fatalf("expected retry after failed discovery, got %d calls", fake.calls)
 	}
 
 	if len(fake.pending) != 0 {
-		t.Fatalf("definitive absence must exhaust closure, got pending=%v", fake.pending)
+		t.Fatalf("engine took over provider compensation, got pending=%v", fake.pending)
 	}
 }
 
@@ -373,7 +364,7 @@ func TestReadMissNoCloudFreeMisses(t *testing.T) {
 		t.Fatal("expected a free-miss with no Cloud configured")
 	}
 
-	if _, ok := e.subscriptions.Load(logicalAddress("never-written")); ok {
+	if _, ok := e.subscription(logicalAddress("never-written")); ok {
 		t.Fatal("a free miss must not record a subscription")
 	}
 

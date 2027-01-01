@@ -27,9 +27,6 @@ import (
 	"runtime/debug"
 	"strings"
 	"testing"
-	"unsafe"
-
-	"github.com/swytchdb/engine/memsize"
 )
 
 func TestMemoryMaintenanceQueuesCannotCausePrimaryEviction(t *testing.T) {
@@ -41,7 +38,7 @@ func TestMemoryMaintenanceQueuesCannotCausePrimaryEviction(t *testing.T) {
 	// primary budget. A small value and its indexes still fit in 1 MiB.
 	const budget = int64(1 << 20)
 
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode, MemoryLimit: budget})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules(), MemoryLimit: budget})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -71,49 +68,12 @@ func TestMemoryMaintenanceQueuesCannotCausePrimaryEviction(t *testing.T) {
 
 	e.evictToTarget(budget)
 
-	if e.KeyCount() != 1 || e.effectCache.ColdEvictions() != 0 {
+	if e.KeyCount() != 1 || e.ColdEvictions() != 0 {
 		t.Fatal("maintenance queues caused primary eviction")
 	}
 
 	result, _, _, err := e.GetSnapshot("small-primary")
 	if err != nil || string(result.GetScalar().GetRaw()) != value {
 		t.Fatalf("cached value changed: %v", err)
-	}
-}
-
-func TestMemoryReleaseBufferCapacityExcludedButOwnedStateCharged(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
-
-	t.Cleanup(func() {
-		if err := e.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-
-	before := e.residentMemory()
-	e.releaseItems = make([]evictedKey, 0, 1<<16)
-	e.releaseSpare = make([]evictedKey, 0, 1<<16)
-
-	if after := e.residentMemory(); after.ResidentBytes != before.ResidentBytes {
-		t.Fatalf("empty maintenance buffers changed primary occupancy: before=%+v after=%+v", before, after)
-	}
-
-	key := e.retainKey("queued-primary")
-	ls := &leafState{}
-	e.releaseItems = append(e.releaseItems, evictedKey{key: key, ls: ls, ownedKey: true})
-
-	want := memsize.Alloc(int64(unsafe.Sizeof(*ls)))
-	if got := e.residentMemory().DeferredBytes; got != want {
-		t.Fatalf("deferred primary state charge=%d want=%d", got, want)
-	}
-
-	e.drainPendingReleases()
-
-	if got := e.residentMemory().DeferredBytes; got != 0 {
-		t.Fatalf("drained maintenance buffers retained primary charge: %d", got)
-	}
-
-	if len(e.keyOwners) != 0 {
-		t.Fatal("draining retained ownership of the key")
 	}
 }

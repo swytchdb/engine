@@ -24,9 +24,10 @@
 package cluster
 
 import (
-	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
@@ -39,7 +40,22 @@ import (
 // transport (redis, sql, future ones) builds a PeerManager the same
 // way.
 type EngineEffectHandler struct {
-	engine *effects.Engine
+	// A notification admitted before shutdown can still publish after its key
+	// has been checkpointed. Drain admitted handlers together, leaving fetch
+	// streams independent so this participant can still serve history.
+	ingress sync.RWMutex
+	stopped bool
+	engine  *effects.Engine
+}
+
+// Filter only the candidates for this operation. The engine's subscriber
+// set and the transport's membership snapshot retain their original contents.
+func filterSubscribers(handler EffectHandler, key string, peers []NodeId) []NodeId {
+	if h, ok := handler.(*EngineEffectHandler); ok && h.engine != nil {
+		return effects.Hooks.ApplyFilterSubscribers(h.engine, key, peers)
+	}
+
+	return peers
 }
 
 // NewEngineEffectHandler wraps the given engine so it satisfies the
@@ -48,18 +64,48 @@ func NewEngineEffectHandler(engine *effects.Engine) *EngineEffectHandler {
 	return &EngineEffectHandler{engine: engine}
 }
 
-func (h *EngineEffectHandler) ConstrainHistoryProgress(peer NodeId, my, your uint64) (uint64, uint64) {
-	if h.engine == nil {
-		return 0, 0
+// Quiesce stops new replication obligations and drains admitted handlers.
+func (h *EngineEffectHandler) Quiesce() {
+	h.ingress.Lock()
+	h.stopped = true
+	h.ingress.Unlock()
+}
+
+// Only Quiesce takes the write side. Reject new work as soon as the
+// drain starts, without queueing notification handlers behind shutdown.
+func (h *EngineEffectHandler) accept() bool {
+	if !h.ingress.TryRLock() {
+		return false
 	}
 
-	return h.engine.ConstrainHistoryProgress(peer, my, your)
+	if h.stopped {
+		h.ingress.RUnlock()
+
+		return false
+	}
+
+	return true
+}
+
+var errQuiesced = errors.New("replication quiesced")
+
+func (h *EngineEffectHandler) ConstrainHistoryProgress(peer NodeId, my, your uint64, echo effects.HistoryTick) (uint64, uint64, effects.HistoryTick) {
+	if h.engine == nil {
+		return 0, 0, effects.HistoryTick{}
+	}
+
+	return h.engine.ConstrainHistoryProgress(peer, my, your, echo)
 }
 
 // HandleOffsetNotify delegates to the engine's HandleRemote. The
 // engine handles log storage, keytrie update, cache invalidation, NACK
 // generation, and notification callbacks.
 func (h *EngineEffectHandler) HandleOffsetNotify(notify *pb.OffsetNotify) ([]*pb.NackNotify, error) {
+	if !h.accept() {
+		return nil, errQuiesced
+	}
+	defer h.ingress.RUnlock()
+
 	if h.engine == nil {
 		return nil, nil
 	}
@@ -77,79 +123,70 @@ func (h *EngineEffectHandler) HandleOffsetNotify(notify *pb.OffsetNotify) ([]*pb
 	return nacks, nil
 }
 
-func (h *EngineEffectHandler) HandlePeerNack(peer NodeId, nack *pb.NackNotify) error {
-	if h.engine != nil {
-		return h.engine.HandlePeerNack(peer, nack)
+// HandleSubscriptionInternal participates in the same shutdown drain as
+// notifications. The caller streams the reply outside the ingress lock.
+func (h *EngineEffectHandler) HandleSubscriptionInternal(key string, notify *pb.OffsetNotify) (*pb.NackNotify, error) {
+	if !h.accept() {
+		return nil, errQuiesced
+	}
+	defer h.ingress.RUnlock()
+
+	if h.engine == nil {
+		return nil, fmt.Errorf("subscription engine unavailable")
 	}
 
-	return nil
+	return h.engine.HandleSubscriptionInternal(key, notify)
 }
 
-// HandleNack forwards NACKs to the engine.
-func (h *EngineEffectHandler) HandleNack(nack *pb.NackNotify) error {
-	if h.engine != nil {
-		return h.engine.HandleNack(nack)
+// HandleReplicationNacks retains the originating request for fan-out replies.
+func (h *EngineEffectHandler) HandleReplicationNacks(sent *pb.OffsetNotify, nacks []*pb.NackNotify) error {
+	if !h.accept() {
+		return errQuiesced
+	}
+	defer h.ingress.RUnlock()
+
+	if h.engine == nil {
+		return nil
 	}
 
-	return nil
+	return h.engine.HandleReplicationNacks(sent, nacks)
 }
 
-// EngineLogReader adapts the engine's effect cache to the LogReader
-// interface. Previously lived in the redis package; shared here.
-//
-// Wire format produced by ReadEffect:
-//
-//	[4 bytes LE keyLen][keyLen bytes of key][proto-marshalled effect]
-//
-// The receiver reconstructs the full log entry including the key,
-// which is stored separately from the effect data in the log.
+// EngineLogReader serves locally retained effects to peers.
 type EngineLogReader struct {
-	effectCache *effects.VertexPool
+	engine *effects.Engine
 }
 
-// NewEngineLogReader wraps an effect pool.
-func NewEngineLogReader(pool *effects.VertexPool) *EngineLogReader {
-	return &EngineLogReader{effectCache: pool}
+// NewEngineLogReader exposes the engine's local-only acquisition path.
+func NewEngineLogReader(engine *effects.Engine) *EngineLogReader {
+	return &EngineLogReader{engine: engine}
 }
 
-// ReadEffect looks the effect up in the cache and returns it in wire
-// format.
-func (r *EngineLogReader) ReadEffect(ref *pb.EffectRef) ([]byte, error) {
-	if r.effectCache == nil {
-		return nil, fmt.Errorf("effect cache not initialized")
+// ReadEffectForKey requests the record through the engine storage filters.
+func (r *EngineLogReader) ReadEffectForKey(address string, ref *pb.EffectRef) ([]byte, error) {
+	if r.engine == nil || address == "" || ref == nil {
+		return nil, effects.ErrEffectNotFound
 	}
 
-	key := effects.Tip{ref.GetNodeId(), ref.GetOffset()}
+	tip := effects.Tip{ref.GetNodeId(), ref.GetOffset()}
 
-	eff, ok := r.effectCache.Get(key)
-	if !ok {
-		return nil, fmt.Errorf("effect not found at %v", ref)
+	eff := effects.Hooks.ApplyGetEffects(r.engine, address, true, tip)[tip]
+	if eff == nil {
+		return nil, fmt.Errorf("%w at %v", effects.ErrEffectNotFound, ref)
 	}
 
-	return MarshalEffectWire(eff, r.effectCache)
+	return MarshalEffectWire(eff, r.engine)
 }
 
 // MarshalEffectWire serializes an Effect to the peer-fetch wire format:
 // [4 bytes LE keyLen][key][proto-marshalled effect]. Exported so external
 // durability layers (the cloud dataplane's internal store) can produce blobs
 // the engine's fetch path parses directly.
-func MarshalEffectWire(eff *pb.Effect, pools ...*effects.VertexPool) ([]byte, error) {
-	var pool *effects.VertexPool
-	if len(pools) != 0 {
-		pool = pools[0]
+func MarshalEffectWire(eff *pb.Effect, engines ...*effects.Engine) ([]byte, error) {
+	var engine *effects.Engine
+	if len(engines) != 0 {
+		engine = engines[0]
 	}
 
-	protoData, err := pool.MarshalEffect(eff)
-	if err != nil {
-		return nil, err
-	}
-
-	key := eff.GetKey()
-	keyLen := uint32(len(key))
-	buf := make([]byte, 4+len(key)+len(protoData))
-	binary.LittleEndian.PutUint32(buf[:4], keyLen)
-	copy(buf[4:4+keyLen], key)
-	copy(buf[4+keyLen:], protoData)
-
-	return buf, nil
+	return engine.MarshalEffectWire(eff)
 }

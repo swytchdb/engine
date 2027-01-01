@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package graph
 
 import (
@@ -9,6 +32,7 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -344,7 +368,27 @@ func scalarTestEngine(t *testing.T) *effects.Engine {
 	return e
 }
 
-func scalarTestDependsOn(t *testing.T, e *effects.Engine, deps []effects.Tip, want effects.Tip) bool {
+// A transaction's read observations are private until Flush. Capture the
+// actual minted dependencies while the test is reading its snapshots.
+func captureReadDependencies(e *effects.Engine) func(string, effects.Tip) *pb.Effect {
+	var private sync.Map
+
+	e.SetOnLocalMint(func(tip effects.Tip, eff *pb.Effect) {
+		if eff.GetNoop() != nil {
+			private.Store(tip, eff)
+		}
+	})
+
+	return func(key string, tip effects.Tip) *pb.Effect {
+		if eff, ok := private.Load(tip); ok {
+			return eff.(*pb.Effect)
+		}
+
+		return e.GetEffect(key, tip)
+	}
+}
+
+func scalarTestDependsOn(t *testing.T, lookup func(string, effects.Tip) *pb.Effect, key string, deps []effects.Tip, want effects.Tip) bool {
 	t.Helper()
 
 	pending := slices.Clone(deps)
@@ -364,8 +408,8 @@ func scalarTestDependsOn(t *testing.T, e *effects.Engine, deps []effects.Tip, wa
 
 		seen[tip] = true
 
-		eff, ok := e.EffectCache().Get(tip)
-		if !ok {
+		eff := lookup(key, tip)
+		if eff == nil {
 			t.Fatalf("missing dependency %v", tip)
 		}
 
@@ -430,6 +474,8 @@ func TestScalarEmissionsReuseSnapshotTips(t *testing.T) {
 					c.BeginTx()
 				}
 
+				lookup := captureReadDependencies(e)
+
 				stringSnap, stringTips, err := c.GetSnapshot(stringKey)
 				if err != nil {
 					t.Fatal(err)
@@ -476,7 +522,7 @@ func TestScalarEmissionsReuseSnapshotTips(t *testing.T) {
 
 				emitted := make(map[string][]emission)
 
-				e.SetOnLocalEffect(func(tip effects.Tip, eff *pb.Effect) {
+				e.SetOnLocalMint(func(tip effects.Tip, eff *pb.Effect) {
 					if eff.GetData() == nil {
 						return
 					}
@@ -491,7 +537,7 @@ func TestScalarEmissionsReuseSnapshotTips(t *testing.T) {
 					emitted[string(eff.GetKey())] = append(emitted[string(eff.GetKey())], entry)
 					mu.Unlock()
 				})
-				defer e.SetOnLocalEffect(nil)
+				defer e.SetOnLocalMint(nil)
 				// Reuse each key's original tips both within a builder's Emit loop
 				// and across distinct builders. Interleave keys to verify that the
 				// context chains each key independently. Never reuse emitted builders.
@@ -531,7 +577,7 @@ func TestScalarEmissionsReuseSnapshotTips(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				e.SetOnLocalEffect(nil)
+				e.SetOnLocalMint(nil)
 
 				for _, check := range []struct {
 					key   string
@@ -550,7 +596,7 @@ func TestScalarEmissionsReuseSnapshotTips(t *testing.T) {
 					for _, tip := range check.tips {
 						// Transactional reads can insert an observation effect between
 						// the snapshot tips and the first write; ancestry must survive.
-						if !scalarTestDependsOn(t, e, chain[0].deps, tip) {
+						if !scalarTestDependsOn(t, lookup, keytrie.LogicalAddress(check.key), chain[0].deps, tip) {
 							t.Errorf("%q: first emission does not depend on observed tip %v: %v", check.key, tip, chain[0].deps)
 						}
 					}

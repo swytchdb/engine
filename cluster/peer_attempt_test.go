@@ -33,7 +33,7 @@ import (
 func TestWaitForInitialConnectionsAcceptsFailedAttempt(t *testing.T) {
 	// Missing TLS makes a real connection attempt fail immediately. Waiting
 	// for successful connectivity instead would never finish this join.
-	pc := newPeerConn(2, "127.0.0.1:1", "", "", nil, nil)
+	pc := newPeerConn(2, "127.0.0.1:1", nil, nil, nil)
 	pm := &PeerManager{peers: map[NodeId]*PeerConn{2: pc}}
 	pc.Start(t.Context())
 	t.Cleanup(pc.Stop)

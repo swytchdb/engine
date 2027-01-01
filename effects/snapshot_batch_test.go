@@ -131,35 +131,11 @@ func TestSnapshotReadView_ValidatesAssociatedFrontiers(t *testing.T) {
 	}
 	// The requested key stays unchanged; a newly learned competitor on its
 	// associated winner key must nevertheless invalidate the entire view.
-	bob, _ := e.effectCache.Get(e.index.Contains("payout:bob").Tips()[0])
+	bob, _ := e.residentEffect(e.index.Contains("payout:bob").Tips()[0])
 	e.updateIndex(logicalAddress("winner"), nil, r(bob.GetDeps()[0]))
 
 	if v.valid() {
 		t.Fatal("new cross-key competitor did not invalidate view")
-	}
-}
-
-func TestSnapshotReadView_ValidatesVisibility(t *testing.T) {
-	e := newSnapshotEngine(newSnapshotLog())
-	e.horizon = newHorizonSet(e)
-	v := newSnapshotReadView(e, context.Background())
-	bind := &pb.TransactionalBindEffect{Keys: []*pb.TransactionalBindEffect_KeyBind{
-		{Key: []byte("a"), NewTip: toPbRef(Tip{1, 100})},
-	}}
-	e.horizon.Add("pending", Tip{1, 200}, bind)
-
-	if !v.isInvisible("pending") {
-		t.Fatal("pending bind visible")
-	}
-
-	e.horizon.MakeVisible("pending")
-
-	if !v.isInvisible("pending") {
-		t.Fatal("decision changed within captured view")
-	}
-
-	if v.valid() {
-		t.Fatal("horizon completion did not invalidate view")
 	}
 }
 
@@ -276,9 +252,8 @@ func (h *batchInterleaveHandler) Handle(_ context.Context, record slog.Record) e
 
 	if key == logicalAddress("a") {
 		h.reads++
-		// First a read is hydration/preflight. Second is materialization
-		// from the captured view, before b has been materialized.
-		if h.reads == 2 {
+		// Interrupt the first captured view between materializing a and b.
+		if h.reads == 1 {
 			h.afterFirstValue()
 		}
 	}
@@ -322,7 +297,7 @@ func TestGetSnapshots_RetriesEntireBatchOnConcurrentWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if handler.reads < 3 {
+	if handler.reads < 2 {
 		t.Fatal("test did not force a batch retry")
 	}
 

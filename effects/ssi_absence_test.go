@@ -56,13 +56,13 @@ func TestSSIAbsentReadRecordsDependency(t *testing.T) {
 			}
 
 			ck := tx.keys[logicalAddress("x")]
-			if ck == nil || !ck.readOnly {
-				t.Fatalf("absent read must record a read-only dependency, got %+v", ck)
+			if ck == nil {
+				t.Fatal("absent read did not record a dependency")
 			}
 
-			noop, err := e.getEffect("x", ck.lastOffset)
-			if err != nil || noop.GetNoop() == nil || noop.GetTxnId() != tx.txnID {
-				t.Fatalf("expected transactional NOOP: effect=%v err=%v", noop, err)
+			noop, ok := ck.pendingEffect()
+			if !ok || noop.GetNoop() == nil || noop.GetTxnId() != tx.txnID {
+				t.Fatalf("expected transactional NOOP: effect=%v", noop)
 			}
 
 			if !createdBeforeRead && len(noop.GetDeps()) == 0 {
@@ -70,7 +70,7 @@ func TestSSIAbsentReadRecordsDependency(t *testing.T) {
 			}
 
 			for _, dep := range noop.GetDeps() {
-				parent, err := e.getEffect("x", r(dep))
+				parent, err := e.getEffect(logicalAddress("x"), r(dep))
 				if err != nil || parent.GetSubscription() == nil {
 					t.Fatalf("absence read adopted newer data: parent=%v err=%v", parent, err)
 				}

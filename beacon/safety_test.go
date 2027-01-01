@@ -1,18 +1,41 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package beacon
 
 import (
 	"context"
 	"fmt"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/modules/policy"
 )
 
-func emitSafetyTest(t *testing.T, e *effects.Engine, key, field, value string, remove bool) {
+func emitSafetyTest(t *testing.T, e *effects.Engine, key, field, value string) {
 	t.Helper()
 
 	ctx := e.NewContext()
@@ -21,10 +44,6 @@ func emitSafetyTest(t *testing.T, e *effects.Engine, key, field, value string, r
 	if field != "" {
 		data.Collection = pb.CollectionKind_KEYED
 		data.Id = []byte(field)
-	}
-
-	if remove {
-		data.Op = pb.EffectOp_REMOVE_OP
 	}
 
 	if err := ctx.Emit(&pb.Effect{Key: []byte(key), Kind: &pb.Effect_Data{Data: data}}); err != nil {
@@ -36,17 +55,17 @@ func emitSafetyTest(t *testing.T, e *effects.Engine, key, field, value string, r
 	}
 }
 
-func waitSafetyTest(t *testing.T, e *effects.Engine, want map[string]effects.SafetyMode) {
+func waitSafetyTest(t *testing.T, e *effects.Engine, want map[string]policy.SafetyMode) {
 	t.Helper()
 
 	deadline := time.Now().Add(3 * time.Second)
 
 	for {
 		match := true
-		got := make(map[string]effects.SafetyMode, len(want))
+		got := make(map[string]policy.SafetyMode, len(want))
 
 		for key, mode := range want {
-			got[key] = e.SafetyModeForKey(key)
+			got[key] = policy.SafetyModeForKey(e, key)
 			if got[key] != mode {
 				match = false
 			}
@@ -64,97 +83,7 @@ func waitSafetyTest(t *testing.T, e *effects.Engine, want map[string]effects.Saf
 	}
 }
 
-func TestSafetyWatcherLoadsAndTracksOrdinaryEffects(t *testing.T) {
-	e := effects.NewEngine(effects.EngineConfig{})
-
-	t.Cleanup(func() {
-		if err := e.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	emitSafetyTest(t, e, effects.ClusterSafetyKey, "", "unsafe", false)
-	emitSafetyTest(t, e, effects.KeySafetyKey, "sessions::*", "safe", false)
-
-	w := newSafetyWatcher(e)
-	if err := w.start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	defer w.stop()
-
-	waitSafetyTest(t, e, map[string]effects.SafetyMode{"other": effects.UnsafeMode, "sessions::a": effects.SafeMode})
-	emitSafetyTest(t, e, effects.KeySafetyKey, "sessions::a", "unsafe", false)
-	waitSafetyTest(t, e, map[string]effects.SafetyMode{"sessions::a": effects.UnsafeMode, "sessions::b": effects.SafeMode})
-	emitSafetyTest(t, e, effects.KeySafetyKey, "sessions::a", "", true)
-	waitSafetyTest(t, e, map[string]effects.SafetyMode{"sessions::a": effects.SafeMode})
-	emitSafetyTest(t, e, effects.KeySafetyKey, "", "", true)
-	waitSafetyTest(t, e, map[string]effects.SafetyMode{"sessions::a": effects.UnsafeMode})
-	emitSafetyTest(t, e, effects.ClusterSafetyKey, "", "", true)
-	waitSafetyTest(t, e, map[string]effects.SafetyMode{"other": effects.SafeMode, "sessions::a": effects.SafeMode})
-}
-
-func TestSafetyWatcherInvalidConfigurationUsesDefaults(t *testing.T) {
-	for _, tc := range []struct {
-		name, key, field, value string
-	}{
-		{"cluster mode", effects.ClusterSafetyKey, "", "typo"},
-		{"cluster type", effects.ClusterSafetyKey, "mode", "unsafe"},
-		{"override mode", effects.KeySafetyKey, "bad:*", "typo"},
-		{"override type", effects.KeySafetyKey, "", "unsafe"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := effects.NewEngine(effects.EngineConfig{})
-
-			t.Cleanup(func() {
-				if err := e.Close(); err != nil {
-					t.Error(err)
-				}
-			})
-
-			w := newSafetyWatcher(e)
-			emitSafetyTest(t, e, effects.ClusterSafetyKey, "", "unsafe", false)
-			emitSafetyTest(t, e, effects.KeySafetyKey, "sessions::*", "unsafe", false)
-
-			if err := w.refresh(); err != nil {
-				t.Fatal(err)
-			}
-
-			emitSafetyTest(t, e, tc.key, "", "", true)
-			emitSafetyTest(t, e, tc.key, tc.field, tc.value, false)
-
-			if err := w.refresh(); err != nil {
-				t.Fatalf("invalid stored policy should fall back, not fail: %v", err)
-			}
-
-			// Neither a previous policy nor the valid sibling key may leave
-			// application keys unsafe. Internal keys retain their exception.
-			want := map[string]effects.SafetyMode{
-				"other": effects.SafeMode, "sessions::a": effects.SafeMode,
-				"bad:a": effects.SafeMode, effects.ClusterSafetyKey: effects.UnsafeMode,
-				effects.KeySafetyKey: effects.UnsafeMode,
-			}
-			for key, mode := range want {
-				if got := e.SafetyModeForKey(key); got != mode {
-					t.Fatalf("fallback policy for %s = %s, want %s", key, got, mode)
-				}
-			}
-
-			if err := w.start(t.Context()); err != nil {
-				t.Fatalf("invalid stored policy prevented watcher startup: %v", err)
-			}
-			defer w.stop()
-
-			// Repair both keys after startup. The subscription worker must
-			// still be alive and apply the repaired policy.
-			emitSafetyTest(t, e, effects.ClusterSafetyKey, "", "", true)
-			emitSafetyTest(t, e, effects.KeySafetyKey, "", "", true)
-			emitSafetyTest(t, e, effects.ClusterSafetyKey, "", "unsafe", false)
-			emitSafetyTest(t, e, effects.KeySafetyKey, "sessions::*", "safe", false)
-			waitSafetyTest(t, e, map[string]effects.SafetyMode{"other": effects.UnsafeMode, "sessions::a": effects.SafeMode})
-		})
-	}
-}
-
-func TestStandaloneRuntimeWatchesSafetyKeys(t *testing.T) {
+func TestStandaloneRuntimeReadsSafetyKeys(t *testing.T) {
 	rt, err := NewRuntime(t.Context(), RuntimeConfig{})
 	if err != nil {
 		t.Fatal(err)
@@ -165,49 +94,10 @@ func TestStandaloneRuntimeWatchesSafetyKeys(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	emitSafetyTest(t, rt.Engine, effects.ClusterSafetyKey, "", "unsafe", false)
-	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.UnsafeMode})
-	emitSafetyTest(t, rt.Engine, effects.ClusterSafetyKey, "", "typo", false)
-	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.SafeMode})
-	emitSafetyTest(t, rt.Engine, effects.ClusterSafetyKey, "", "unsafe", false)
-	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.UnsafeMode})
-	emitSafetyTest(t, rt.Engine, effects.KeySafetyKey, "sessions::*", "typo", false)
-	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.SafeMode, "sessions::a": effects.SafeMode})
-	emitSafetyTest(t, rt.Engine, effects.KeySafetyKey, "sessions::*", "safe", false)
-	waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.UnsafeMode, "sessions::a": effects.SafeMode})
-}
-
-func TestSafetyWatcherRefreshDoesNotEmitCompaction(t *testing.T) {
-	e := effects.NewEngine(effects.EngineConfig{})
-
-	t.Cleanup(func() {
-		if err := e.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-
-	for range 20 {
-		emitSafetyTest(t, e, effects.ClusterSafetyKey, "", "unsafe", false)
-	}
-
-	w := newSafetyWatcher(e)
-	if err := w.refresh(); err != nil {
-		t.Fatal(err)
-	}
-
-	var minted atomic.Int32
-
-	e.SetOnLocalEffect(func(_ effects.Tip, _ *pb.Effect) { minted.Add(1) })
-
-	for range 20 {
-		if err := w.refresh(); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	if minted.Load() != 0 {
-		t.Fatalf("observation emitted %d effects", minted.Load())
-	}
+	emitSafetyTest(t, rt.Engine, policy.ClusterSafetyKey, "", "unsafe")
+	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode})
+	emitSafetyTest(t, rt.Engine, policy.KeySafetyKey, "sessions::*", "safe")
+	waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.SafeMode})
 }
 
 func TestRuntimeSafetySubscriptionsAndLateJoin(t *testing.T) {
@@ -250,26 +140,26 @@ func TestRuntimeSafetySubscriptionsAndLateJoin(t *testing.T) {
 
 	first, address := start("")
 	second, _ := start(address)
-	// Both policies were absent when these nodes started. Only the watcher
-	// subscribes: do not read the backing keys to make propagation happen.
-	emitSafetyTest(t, second.Engine, effects.ClusterSafetyKey, "", "unsafe", false)
-	emitSafetyTest(t, second.Engine, effects.KeySafetyKey, "sessions::*", "safe", false)
+	// Both policies were absent when these nodes started. Policy establishes the
+	// subscriptions before either configuration value exists.
+	emitSafetyTest(t, second.Engine, policy.ClusterSafetyKey, "", "unsafe")
+	emitSafetyTest(t, second.Engine, policy.KeySafetyKey, "sessions::*", "safe")
 
-	want := map[string]effects.SafetyMode{"other": effects.UnsafeMode, "sessions::a": effects.SafeMode}
+	want := map[string]policy.SafetyMode{"other": policy.UnsafeMode, "sessions::a": policy.SafeMode}
 	waitSafetyTest(t, first.Engine, want)
 	waitSafetyTest(t, second.Engine, want)
 
 	third, _ := start(address)
 	for key, mode := range want {
-		if got := third.Engine.SafetyModeForKey(key); got != mode {
+		if got := policy.SafetyModeForKey(third.Engine, key); got != mode {
 			t.Fatalf("startup policy for %s = %s, want %s", key, got, mode)
 		}
 	}
 
-	emitSafetyTest(t, first.Engine, effects.ClusterSafetyKey, "", "safe", false)
-	emitSafetyTest(t, first.Engine, effects.KeySafetyKey, "sessions::*", "unsafe", false)
+	emitSafetyTest(t, first.Engine, policy.ClusterSafetyKey, "", "safe")
+	emitSafetyTest(t, first.Engine, policy.KeySafetyKey, "sessions::*", "unsafe")
 
 	for _, rt := range []*Runtime{first, second, third} {
-		waitSafetyTest(t, rt.Engine, map[string]effects.SafetyMode{"other": effects.SafeMode, "sessions::a": effects.UnsafeMode})
+		waitSafetyTest(t, rt.Engine, map[string]policy.SafetyMode{"other": policy.SafeMode, "sessions::a": policy.UnsafeMode})
 	}
 }

@@ -70,12 +70,12 @@ func TestNotifyPacketWireCompatibility(t *testing.T) {
 	}
 }
 
-func TestNACKPacketWireCompatibility(t *testing.T) {
+func TestNACKPacketWireFormat(t *testing.T) {
 	for _, count := range []int{0, 1, 16} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			nacks := make([]*pb.NackNotify, count)
-			// Node 7, request 42, NACK status, 9 credits.
-			want := []byte{PacketTypeNotifyACK, 7, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 1, 9, 0, 0, 0}
+			// Node 7, request 42, NACK status.
+			want := []byte{PacketTypeNotifyACK, 7, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 1}
 			want = binary.LittleEndian.AppendUint32(want, uint32(count))
 
 			for i := range nacks {
@@ -92,25 +92,16 @@ func TestNACKPacketWireCompatibility(t *testing.T) {
 
 				want = binary.LittleEndian.AppendUint32(want, uint32(len(body)))
 				want = append(want, body...)
-
-				packet, err := MarshalNackPacket(nacks[i])
-				if err != nil {
-					t.Fatal(err)
-				}
-
-				if packet[0] != PacketTypeNack || !bytes.Equal(packet[1:], body) {
-					t.Fatal("standalone NACK wire format changed")
-				}
 			}
 
-			packet := MarshalNotifyNACKPacket(7, 42, nacks, 9)
+			packet := MarshalNotifyNACKPacket(7, 42, nacks)
 			if !bytes.Equal(packet, want) {
 				t.Fatal("NACK batch wire format changed")
 			}
 
-			peer, request, status, credits, err := parseNotifyACKPacket(packet)
-			if err != nil || peer != 7 || request != 42 || status != 1 || credits != 9 {
-				t.Fatalf("ACK header: peer=%d request=%d status=%d credits=%d error=%v", peer, request, status, credits, err)
+			peer, request, status, err := parseNotifyACKPacket(packet)
+			if err != nil || peer != 7 || request != 42 || status != 1 {
+				t.Fatalf("ACK header: peer=%d request=%d status=%d error=%v", peer, request, status, err)
 			}
 
 			decoded, err := parseNotifyNACKPayload(packet[notifyACKHeaderSize:])

@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -21,8 +44,6 @@ func TestHistoricalReadRetainsLiveCompetition(t *testing.T) {
 			t.Run(fmt.Sprintf("chain=%t/cached=%t", chain, cached), func(t *testing.T) {
 				log := newSnapshotLog()
 				e := newSnapshotEngine(log)
-				preSubscribe(e, "winner")
-				preSubscribe(e, "other")
 
 				root := scalarSet("winner", "base")
 				root.NodeId, root.Hlc = 1, sTs(0)
@@ -92,7 +113,7 @@ func TestHistoricalReadRetainsLiveCompetition(t *testing.T) {
 
 				tips := slices.Concat(v.frontiers[logicalAddress("winner")].resolved, v.anchors[logicalAddress("winner")])
 
-				result, _, err := e.reconstructWithView(logicalAddress("winner"), tips, "reader", true, v)
+				result, _, err := e.reconstructWithView(logicalAddress("winner"), tips, "reader", v)
 				if err != nil || string(result.GetScalar().GetRaw()) != wantValue {
 					t.Fatalf("value=%q error=%v, want %q", result.GetScalar().GetRaw(), err, wantValue)
 				}
@@ -111,11 +132,7 @@ func TestHistoricalMembershipPreservesEquivalentFrozenProof(t *testing.T) {
 
 	bind := closureBind(log, "old", 1, []string{"a", "b"}, nil)
 
-	proof, err := e.bindProof(bind, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	proof := storedBindEvidence(t, log, []Tip{bind})
 	frozenEffect := bindEvidenceSnapshot("a", proof)
 	frozenEffect.GetSnapshot().State = &pb.ReducedEffect{}
 	frozenEffect.Deps = toPbRefs([]Tip{{99, 99}}) // Reclaimed value ancestry.
@@ -125,12 +142,11 @@ func TestHistoricalMembershipPreservesEquivalentFrozenProof(t *testing.T) {
 	liveEffect.Deps = toPbRefs([]Tip{frozen})
 	newer := log.putEffect(liveEffect)
 
-	e.effectCache.releaseEvidence(evidenceTips(proof))
-
-	e.updateIndex(logicalAddress("a"), nil, newer)
+	key := logicalAddress("a")
+	e.updateIndex(key, nil, newer)
 
 	live := newSnapshotReadView(e, context.Background())
-	if err := live.discover([]string{logicalAddress("a")}, live.capture); err != nil {
+	if err := live.discover([]string{key}, live.capture); err != nil {
 		t.Fatal(err)
 	}
 
@@ -138,15 +154,17 @@ func TestHistoricalMembershipPreservesEquivalentFrozenProof(t *testing.T) {
 		t.Fatalf("live fixture must use newer proof: %+v", entry)
 	}
 
-	view, err := e.historicalReadView(context.Background(), []string{logicalAddress("a")}, func(key string) ([]Tip, error) {
-		if key != logicalAddress("a") {
-			t.Fatalf("unexpected value history requested: %s", key)
-		}
+	// A prior write fixed the value frontier before the newer proof arrived.
+	s := e.newTransactionSnapshot()
+	s.writeFrontiers = map[string][]Tip{key: {frozen}}
 
-		return []Tip{frozen}, nil
-	}, live)
-	if err != nil {
+	if err := s.prepare(context.Background(), []string{key}); err != nil {
 		t.Fatal(err)
+	}
+
+	view := s.views[key]
+	if len(view.frontiers) != 1 || !slices.Equal(view.frontiers[key].resolved, []Tip{frozen}) {
+		t.Fatalf("unexpected value history: %v", view.frontiers)
 	}
 
 	if entry := view.verdicts["old"]; !entry.proven || entry.snapshotTip != frozen {
@@ -159,8 +177,8 @@ func TestHistoricalMembershipPreservesEquivalentFrozenProof(t *testing.T) {
 
 	// Exercise ordinary reconstruction at the selected historical frontier.
 	// The state snapshot and its retained proof must not reopen reclaimed data.
-	tips := slices.Concat(view.frontiers[logicalAddress("a")].resolved, view.anchors[logicalAddress("a")])
-	if _, _, err := e.reconstructWithView(logicalAddress("a"), tips, "reader", true, view); err != nil {
+	tips := slices.Concat(view.frontiers[key].resolved, view.anchors[key])
+	if _, _, err := e.reconstructWithView(key, tips, "reader", view); err != nil {
 		t.Fatalf("historical reconstruction reopened reclaimed history: %v", err)
 	}
 }

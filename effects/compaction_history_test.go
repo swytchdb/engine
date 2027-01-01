@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -57,7 +80,7 @@ func TestCompactionPreservesTransactionHistory(t *testing.T) {
 				t.Fatal("read did not emit a compaction snapshot")
 			}
 
-			snapshot, ok := e.effectCache.Get(ck.lastOffset)
+			snapshot, ok := ck.pendingEffect()
 			if !ok || snapshot.GetSnapshot().GetState() == nil {
 				t.Fatal("compaction did not emit a state snapshot")
 			}
@@ -92,25 +115,21 @@ func TestCompactionPreservesTransactionHistory(t *testing.T) {
 				t.Fatalf("live read after compaction: value=%v error=%v", got, err)
 			}
 
-			e.reclaimUnreferenced()
-
 			got, _, err = tx.GetSnapshot("k")
 			if err != nil || string(got.GetScalar().GetRaw()) != "old" {
 				t.Fatalf("transaction history lost after compaction: value=%v error=%v", got, err)
 			}
 
 			tx.Abort()
-			// Ending the transaction only removes its overlay. The following
-			// write forces a new live DAG build rather than a reduced-cache hit.
+			// Ending the transaction removes its overlay. The following
+			// publication can release the protected history.
 			historicalTestWrite(t, e, map[string]string{"k": "later"}, false)
 
 			if _, _, _, err := e.GetSnapshot("k"); err != nil {
 				t.Fatal(err)
 			}
 
-			e.reclaimUnreferenced()
-
-			if _, present := e.effectCache.Get(oldTip); present {
+			if _, present := e.residentEffect(oldTip); present {
 				t.Fatal("history remained pinned after the transaction ended and compaction ran")
 			}
 		})
@@ -177,7 +196,7 @@ func TestCompactionRequiresSubscriberEvidence(t *testing.T) {
 				eff.Hlc = sTs(int64(tip[1]))
 				eff.IKey = []byte(logicalAddress("k"))
 
-				if err := e.effectCache.Put(tip, eff); err != nil {
+				if err := e.putFixture(tip, eff); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -185,29 +204,25 @@ func TestCompactionRequiresSubscriberEvidence(t *testing.T) {
 			e.index.Insert("k", nil, keytrie.NewTipSet(latest))
 			e.addPeerSubscriber(logicalAddress("k"), 2)
 			e.addPeerSubscriber(logicalAddress("k"), 3)
-			d := newDag(e, logicalAddress("k"), "")
 
-			d.compact = true
-			if err := d.prepare([]Tip{latest}); err != nil {
+			if err := e.reclaimHistory(logicalAddress("k")); err != nil {
 				t.Fatal(err)
 			}
 
-			e.reclaimUnreferenced()
-
-			if v := e.effectCache.getVertex(cut); v == nil || v.root() != tc.reclaimOld {
+			if v := e.fixtureVertex(cut); v == nil || v.Root() != tc.reclaimOld {
 				t.Fatalf("retained snapshot root marker does not match reclamation: %v", tc.reclaimOld)
 			}
 
-			if _, present := e.effectCache.Get(old); present == tc.reclaimOld {
+			if _, present := e.residentEffect(old); present == tc.reclaimOld {
 				t.Fatalf("old history present=%t, want reclaimed=%t", present, tc.reclaimOld)
 			}
 
-			if _, present := e.effectCache.Get(latest); !present {
+			if _, present := e.residentEffect(latest); !present {
 				t.Fatal("reclaimed the live LCA snapshot")
 			}
 
 			if len(tc.members) != 0 {
-				if _, present := e.effectCache.Get(cut); !present {
+				if _, present := e.residentEffect(cut); !present {
 					t.Fatal("reclaimed the snapshot needed beneath the peer's witness")
 				}
 			}
@@ -258,7 +273,7 @@ func TestCommitCoversReadRootsBeforeRetiringTransaction(t *testing.T) {
 			t.Fatalf("key %s frontier %v", key, frontier)
 		}
 
-		eff, _ := e.effectCache.Get(frontier[0])
+		eff, _ := e.residentEffect(frontier[0])
 		if verdict, ok := eff.GetSnapshot().GetTxnVerdicts()[txnID]; !ok || verdict != pb.Verdict_WON {
 			t.Fatalf("key %s has no indexed commit verdict for %s", key, txnID)
 		}
@@ -288,7 +303,7 @@ func TestCommitCoversReadRootsBeforeRetiringTransaction(t *testing.T) {
 // A delayed publication can be older than every active transaction but newer
 // in the DAG than the concrete frontier a transaction already selected.
 func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
-	for _, source := range []string{"transaction", "heartbeat", "witness", "frozen-witness"} {
+	for _, source := range []string{"transaction", "heartbeat", "late-subscription", "witness", "frozen-witness"} {
 		t.Run(source, func(t *testing.T) {
 			now := time.Now()
 			b := &historyBroadcaster{}
@@ -354,7 +369,11 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 				}
 
 				e.addPeerSubscriber(key, 2)
-				e.addPeerSubscriber(key, 3)
+				// Beta's transaction began before its first subscription to
+				// the key. Its watermark still protects the earlier value.
+				if source != "late-subscription" {
+					e.addPeerSubscriber(key, 3)
+				}
 			}
 
 			for i, tip := range []Tip{previous, latest} {
@@ -366,7 +385,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 				snap := cutEffect(tip, parent)
 				snap.Hlc = sTs(now.Add(-time.Minute + time.Duration(i)*time.Second).UnixNano())
 				snap.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
-				putCutEffects(t, e, map[Tip]*pb.Effect{tip: snap})
+				receiveCutEffects(t, e, map[Tip]*pb.Effect{tip: snap})
 			}
 
 			e.installIngestedTips(key, latest)
@@ -375,7 +394,7 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			unrelated.BeginTx()
 			defer unrelated.Abort()
 
-			compact := func() {
+			read := func() {
 				t.Helper()
 
 				d := newDag(e, key, "")
@@ -387,12 +406,10 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 				if d.lcaTip != latest {
 					t.Fatalf("retention changed the read LCA to %v", d.lcaTip)
 				}
-
-				e.reclaimUnreferenced()
 			}
-			compact()
+			read()
 
-			if e.effectCache.getVertex(previous).root() {
+			if e.fixtureVertex(previous).Root() {
 				t.Fatal("released below an in-use frontier")
 			}
 
@@ -401,12 +418,12 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			checkSkipped := func(reason string) {
 				t.Helper()
 
-				before, _, _ := e.effectCache.Stats()
+				before, _, _ := e.DAGStats()
 
-				compact()
+				read()
 
-				after, _, _ := e.effectCache.Stats()
-				if after-before >= prefix || e.effectCache.getVertex(previous).root() {
+				after, _, _ := e.DAGStats()
+				if after-before >= prefix || e.fixtureVertex(previous).Root() {
 					t.Fatalf("%s reconsidered the blocked cut: %d loads", reason, after-before)
 				}
 			}
@@ -436,35 +453,41 @@ func TestCompactionProtectsConcreteReadsAndSilentSubscribers(t *testing.T) {
 			next := Tip{42, latest[1] + 1}
 			write := cutEffect(next, latest)
 			write.Hlc = sTs(now.UnixNano())
-			putCutEffects(t, e, map[Tip]*pb.Effect{next: write})
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{next: write})
 			e.installIngestedTips(key, next)
 
-			before, _, _ := e.effectCache.Stats()
+			before, _, _ := e.DAGStats()
 
-			compact()
+			read()
 
-			after, _, _ := e.effectCache.Stats()
+			after, _, _ := e.DAGStats()
 			if after-before >= prefix {
 				t.Fatalf("changed value traversed protected history: %d loads", after-before)
 			}
 
-			if _, ok := e.effectCache.Get(Tip{42, 1}); !ok {
+			if _, ok := e.residentEffect(Tip{42, 1}); !ok {
 				t.Fatal("changed value released protected history")
 			}
 
 			switch source {
 			case "transaction", "frozen-witness":
 				tx.Abort()
-			case "heartbeat":
+			case "heartbeat", "late-subscription":
 				b.progress[1].Heartbeat = now
 			default:
 				b.progress[1].Processed = latest[1]
 			}
 
-			compact()
+			checkSkipped("read after retention ended")
 
-			if !e.effectCache.getVertex(previous).root() {
-				t.Fatal("boundary failed to advance after retention ended")
+			arrival := Tip{42, next[1] + 1}
+			eff := cutEffect(arrival, next)
+			eff.Hlc = sTs(now.Add(time.Second).UnixNano())
+			receiveCutEffects(t, e, map[Tip]*pb.Effect{arrival: eff})
+			e.installIngestedTips(key, arrival)
+
+			if !e.fixtureVertex(previous).Root() {
+				t.Fatal("next publication did not advance the boundary after retention ended")
 			}
 		})
 	}
@@ -482,7 +505,7 @@ func TestCompactionRetainsTwoSnapshots(t *testing.T) {
 		latest:   {Key: []byte("k"), Deps: toPbRefs([]Tip{between}), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}},
 	} {
 		eff.IKey = []byte(logicalAddress("k"))
-		if err := e.effectCache.Put(tip, eff); err != nil {
+		if err := e.putFixture(tip, eff); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -492,21 +515,16 @@ func TestCompactionRetainsTwoSnapshots(t *testing.T) {
 			t.Fatal("failed to install snapshot frontier")
 		}
 
-		d := newDag(e, logicalAddress("k"), "")
-
-		d.compact = true
-		if err := d.prepare([]Tip{current}); err != nil {
+		if err := e.reclaimHistory(logicalAddress("k")); err != nil {
 			t.Fatal(err)
 		}
 
-		e.reclaimUnreferenced()
-
-		if _, present := e.effectCache.Get(old); present != (current == previous) {
+		if _, present := e.residentEffect(old); present != (current == previous) {
 			t.Fatalf("frontier %v: oldest history present=%t", current, present)
 		}
 
 		for _, retained := range []Tip{previous, between, latest} {
-			if _, present := e.effectCache.Get(retained); !present {
+			if _, present := e.residentEffect(retained); !present {
 				t.Fatalf("frontier %v: reclaimed retained snapshot or intervening history %v", current, retained)
 			}
 		}
@@ -533,17 +551,13 @@ func TestCompactionExcludesCrossKeyObservation(t *testing.T) {
 
 	putCutEffects(t, e, nodes)
 	e.index.Insert("k", nil, keytrie.NewTipSet(latest))
-	d := newDag(e, logicalAddress("k"), "")
 
-	d.compact = true
-	if err := d.prepare([]Tip{latest}); err != nil {
+	if err := e.reclaimHistory(logicalAddress("k")); err != nil {
 		t.Fatal(err)
 	}
 
-	e.reclaimUnreferenced()
-
 	for tip := range nodes {
-		if _, present := e.effectCache.Get(tip); present != (tip != folded) {
+		if _, present := e.residentEffect(tip); present != (tip != folded) {
 			t.Fatalf("tip %v resident=%t, only %v should be reclaimed", tip, present, folded)
 		}
 	}
@@ -619,11 +633,9 @@ func TestOrdinaryPendingWriteAcrossCompaction(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-
-		e.reclaimUnreferenced()
 	}
 
-	if _, present := e.effectCache.Get(otherBase); present {
+	if _, present := e.residentEffect(otherBase); present {
 		t.Fatal("pending writer retained unrelated history")
 	}
 
@@ -638,7 +650,7 @@ func TestOrdinaryPendingWriteAcrossCompaction(t *testing.T) {
 }
 
 func TestHistoryOverlaysConstrainEvidenceUntilTransactionEnds(t *testing.T) {
-	b := &historyBroadcaster{progress: []HistoryProgress{{Node: 2, Minted: 22, Processed: 5, Received: 17}}}
+	b := &historyBroadcaster{progress: []HistoryProgress{{Node: 2, Minted: 22, Processed: 5, Received: 17, Observed: HistoryTick{Seq: 11, Wall: 101}}}}
 	b.peerIDs = []pb.NodeID{2}
 
 	e := newTestEngine(b)
@@ -653,28 +665,33 @@ func TestHistoryOverlaysConstrainEvidenceUntilTransactionEnds(t *testing.T) {
 	e.nextOff.Store(9)
 
 	b.progress[0].Received = 22
+	b.progress[0].Observed = HistoryTick{Seq: 14, Wall: 104}
 	newer := e.NewContext()
 
 	newer.BeginTx()
 	defer newer.Abort()
 
-	check := func(wantMy, wantYour uint64) {
+	check := func(wantMy, wantYour uint64, wantEcho HistoryTick) {
 		t.Helper()
 
-		my, your := e.ConstrainHistoryProgress(2, 12, 30)
+		my, your, echo := e.ConstrainHistoryProgress(2, 12, 30, HistoryTick{Seq: 20, Wall: 110})
+		if echo != wantEcho {
+			t.Fatalf("history echo = %v, want %v", echo, wantEcho)
+		}
+
 		if my != wantMy || your != wantYour {
 			t.Fatalf("effective counts=(%d,%d), want=(%d,%d)", my, your, wantMy, wantYour)
 		}
 	}
-	check(7, 17)
+	check(7, 17, HistoryTick{Seq: 11, Wall: 101})
 	older.Abort()
-	check(9, 22)
+	check(9, 22, HistoryTick{Seq: 14, Wall: 104})
 
 	if err := newer.Flush(); err != nil {
 		t.Fatal(err)
 	}
 
-	check(12, 30)
+	check(12, 30, HistoryTick{Seq: 20, Wall: 110})
 
 	if e.historyOverlays != nil {
 		t.Fatal("completed transactions retained their overlays")
@@ -688,7 +705,7 @@ func TestHistoryProgressRetriesIncompleteIngestion(t *testing.T) {
 	defer func() { _ = e.Close() }()
 
 	snapshot, missing := Tip{7, 3}, Tip{8, 2}
-	if err := e.effectCache.Put(snapshot, &pb.Effect{IKey: []byte(logicalAddress("k")), Key: []byte("k"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}}); err != nil {
+	if err := e.putFixture(snapshot, &pb.Effect{IKey: []byte(logicalAddress("k")), Key: []byte("k"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -698,9 +715,12 @@ func TestHistoryProgressRetriesIncompleteIngestion(t *testing.T) {
 		t.Fatal("incomplete ingestion advertised processed history")
 	}
 
-	if err := e.effectCache.Put(missing, &pb.Effect{IKey: []byte(logicalAddress("k")), Key: []byte("k"), Deps: toPbRefs([]Tip{snapshot}), Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("new"))}}); err != nil {
-		t.Fatal(err)
-	}
+	// The provider can now supply the advertised tip. Only closure may
+	// attach it to the key.
+	supplyRecords(t, e, Effects{missing: {
+		IKey: []byte(logicalAddress("k")), Key: []byte("k"), Deps: toPbRefs([]Tip{snapshot}),
+		Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("new"))},
+	}})
 	// Retrying the same arrivals repairs ancestry and advances evidence.
 	e.installIngestedTips(logicalAddress("k"), snapshot, missing)
 
@@ -758,9 +778,8 @@ func TestCompactionAdvancesPastEndedOverlayWhileNewerTransactionLives(t *testing
 	defer newer.Abort()
 
 	compact("new")
-	e.reclaimUnreferenced()
 
-	if _, ok := e.effectCache.Get(oldTip); !ok {
+	if _, ok := e.residentEffect(oldTip); !ok {
 		t.Fatal("oldest transaction lost its history")
 	}
 
@@ -771,13 +790,11 @@ func TestCompactionAdvancesPastEndedOverlayWhileNewerTransactionLives(t *testing
 		t.Fatal(err)
 	}
 
-	e.reclaimUnreferenced()
-
-	if _, ok := e.effectCache.Get(oldTip); ok {
+	if _, ok := e.residentEffect(oldTip); ok {
 		t.Fatal("newer transaction unnecessarily retained history below its snapshot")
 	}
 
-	if _, ok := e.effectCache.Get(boundary); !ok {
+	if _, ok := e.residentEffect(boundary); !ok {
 		t.Fatal("reclamation removed the newer transaction's snapshot boundary")
 	}
 
@@ -800,7 +817,7 @@ func TestCompactionRetainsAncestryForDelayedNotification(t *testing.T) {
 
 		if i == 2 {
 			tip := e.index.Contains("k").Tips()[0]
-			eff, _ := e.effectCache.Get(tip)
+			eff, _ := e.residentEffect(tip)
 
 			data, err := MarshalEffect(eff)
 			if err != nil {
@@ -826,8 +843,6 @@ func TestCompactionRetainsAncestryForDelayedNotification(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.reclaimUnreferenced()
-
 	if _, err := e.HandleRemote(delayed); err != nil {
 		t.Fatal(err)
 	}
@@ -835,6 +850,56 @@ func TestCompactionRetainsAncestryForDelayedNotification(t *testing.T) {
 	got, _, _, err := e.GetSnapshot("k")
 	if err != nil || string(got.GetScalar().GetRaw()) != "7" {
 		t.Fatalf("delayed notification broke compacted state: value=%v error=%v", got, err)
+	}
+}
+
+// A snapshot can release older history only if it covers every surviving
+// branch that still depends on that history.
+func TestCompactionDoesNotMarkBranchOnlySnapshotAsRoot(t *testing.T) {
+	for _, rightThroughRoot := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rightThroughRoot=%t", rightThroughRoot), func(t *testing.T) {
+			e := newTestEngine(nil)
+			defer func() { _ = e.Close() }()
+
+			base, old, middle, snapshot := Tip{7, 1}, Tip{7, 2}, Tip{7, 3}, Tip{7, 4}
+			left, right, merged := Tip{7, 5}, Tip{8, 4}, Tip{7, 7}
+			state := func(tip Tip, deps ...Tip) *pb.Effect {
+				eff := cutEffect(tip, deps...)
+				eff.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
+					State: &pb.ReducedEffect{
+						Collection: pb.CollectionKind_SCALAR,
+						Scalar:     scalarInsertRaw([]byte("value")),
+					},
+				}}
+
+				return eff
+			}
+
+			rightDep := middle
+			if rightThroughRoot {
+				rightDep = snapshot
+			}
+
+			putCutEffects(t, e, map[Tip]*pb.Effect{
+				base: cutEffect(base), old: cutEffect(old, base),
+				middle: cutEffect(middle, old), snapshot: state(snapshot, middle),
+				left: cutEffect(left, snapshot), right: cutEffect(right, rightDep),
+				merged: state(merged, left, right),
+			})
+			e.index.Insert("k", nil, keytrie.NewTipSet(merged))
+
+			if err := e.reclaimHistory(logicalAddress("k")); err != nil {
+				t.Fatal(err)
+			}
+
+			marked := e.fixtureVertex(snapshot).Root()
+
+			_, retained := e.residentEffect(base)
+			if marked != rightThroughRoot || retained == rightThroughRoot {
+				t.Fatalf("snapshot root=%t base retained=%t, right branch through root=%t",
+					marked, retained, rightThroughRoot)
+			}
+		})
 	}
 }
 
@@ -879,41 +944,37 @@ func TestCompactionRetainsCommonSnapshotsDuringRejoin(t *testing.T) {
 				putCutEffects(t, e, nodes)
 				e.index.Insert("k", nil, keytrie.NewTipSet(latest))
 				e.addPeerSubscriber(logicalAddress("k"), 2)
-				d := newDag(e, logicalAddress("k"), "")
 
-				d.compact = true
-				if err := d.prepare([]Tip{latest}); err != nil {
+				if err := e.reclaimHistory(logicalAddress("k")); err != nil {
 					t.Fatal(err)
 				}
-
-				e.reclaimUnreferenced()
 
 				retained := previous
 				if newerWitness {
 					retained = common
 				}
 
-				if v := e.effectCache.getVertex(retained); v == nil || !v.root() {
+				if v := e.fixtureVertex(retained); v == nil || !v.Root() {
 					t.Fatalf("missing retained common boundary %v", retained)
 				}
 
 				for _, tip := range []Tip{common, left, leftSnapshot, right, rightSnapshot, latest} {
-					if _, ok := e.effectCache.Get(tip); !ok {
+					if _, ok := e.residentEffect(tip); !ok {
 						t.Fatalf("reclaimed rejoining history %v", tip)
 					}
 				}
 
 				for _, tip := range []Tip{leftSnapshot, rightSnapshot} {
-					if e.effectCache.getVertex(tip).root() {
+					if e.fixtureVertex(tip).Root() {
 						t.Fatalf("branch snapshot marked as root: %v", tip)
 					}
 				}
 
-				if _, ok := e.effectCache.Get(old); ok {
+				if _, ok := e.residentEffect(old); ok {
 					t.Fatal("eligible history below common boundary was retained")
 				}
 
-				if _, ok := e.effectCache.Get(witness); ok == newerWitness {
+				if _, ok := e.residentEffect(witness); ok == newerWitness {
 					t.Fatalf("subscriber boundary ignored: witness resident=%t", ok)
 				}
 
@@ -921,7 +982,7 @@ func TestCompactionRetainsCommonSnapshotsDuringRejoin(t *testing.T) {
 				delayed := Tip{2, 10}
 				putCutEffects(t, e, map[Tip]*pb.Effect{delayed: cutEffect(delayed, rightSnapshot)})
 
-				state, _, err := e.reconstruct(logicalAddress("k"), []Tip{latest, delayed}, "", false)
+				state, _, err := e.reconstruct(logicalAddress("k"), []Tip{latest, delayed}, "")
 				if err != nil || state.GetScalar().GetIntVal() != 5 {
 					t.Fatalf("rejoining reconstruction=%v error=%v, want 5", state, err)
 				}
@@ -948,7 +1009,7 @@ func BenchmarkReclamationReadRoots(b *testing.B) {
 					snap.Deps = toPbRefs([]Tip{previous})
 				}
 
-				if err := e.effectCache.Put(t, snap); err != nil {
+				if err := e.putFixture(t, snap); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -963,20 +1024,14 @@ func BenchmarkReclamationReadRoots(b *testing.B) {
 			roots := make([]Tip, width)
 			for i := range roots {
 				roots[i] = Tip{42, uint64(3 + i)}
-				if err := e.effectCache.Put(roots[i], residentCutEffect(roots[i], latest)); err != nil {
+				if err := e.putFixture(roots[i], residentCutEffect(roots[i], latest)); err != nil {
 					b.Fatal(err)
 				}
 			}
 
 			e.retainReadTips(&tx.history, key, roots)
-			d := newDag(e, key, "")
-			d.compact = true
-			d.lcaTip = latest
-			snap, _ := e.effectCache.Get(latest)
-			d.nodes = map[Tip]*pb.Effect{latest: snap}
 
-			tips := e.index.ContainsInternal(key).Tips()
-			if err := d.trimAncestorsOfLCA(tips); err != nil {
+			if err := e.reclaimHistory(key); err != nil {
 				b.Fatal(err)
 			}
 
@@ -984,10 +1039,55 @@ func BenchmarkReclamationReadRoots(b *testing.B) {
 			b.ResetTimer()
 
 			for range b.N {
-				if err := d.trimAncestorsOfLCA(tips); err != nil {
+				if err := e.reclaimHistory(key); err != nil {
 					b.Fatal(err)
 				}
 			}
 		})
+	}
+}
+
+// A sequence allocator runs short transactions while the inserting statement
+// retains its older MVCC boundary. A fresh reader must not walk protected
+// history to prove reclamation, even when its value DAG is private.
+func TestHotKeyTransactionsReadWithoutReclamation(t *testing.T) {
+	e := NewEngine(EngineConfig{})
+	defer closeTestEngine(t, e)
+
+	older := e.NewContext()
+
+	older.BeginTx()
+	defer older.Abort()
+
+	const rounds = 256
+	for i := range rounds {
+		c := e.NewContext()
+		c.BeginTx()
+
+		before, _, _ := e.DAGStats()
+
+		value, _, err := c.GetSnapshot("counter")
+		if err != nil || i > 0 && string(value.GetScalar().GetRaw()) != fmt.Sprint(i-1) {
+			t.Fatalf("round %d: %v, %v", i, value, err)
+		}
+
+		if i >= rounds/2 {
+			after, _, _ := e.DAGStats()
+			if after-before >= rounds {
+				t.Fatalf("round %d loaded %d vertices with an unchanged retention boundary", i, after-before)
+			}
+		}
+
+		if err := c.Emit(scalarSet("counter", fmt.Sprint(i))); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := c.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if value, _, err := older.GetSnapshot("counter"); err != nil || value != nil {
+		t.Fatalf("older transaction should see the original absence: %v, %v", value, err)
 	}
 }

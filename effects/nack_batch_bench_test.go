@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -21,21 +44,21 @@ func BenchmarkIngestRepeatedNacks(b *testing.B) {
 					eff.Deps = toPbRefs([]Tip{{7, i - 1}})
 				}
 
-				if err := e.effectCache.Put(Tip{7, i}, eff); err != nil {
+				if err := e.putFixture(Tip{7, i}, eff); err != nil {
 					b.Fatal(err)
 				}
 			}
 
 			nacks := make([]*pb.NackNotify, peers)
 			for i := range nacks {
-				nacks[i] = &pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 128})}}}
+				nacks[i] = &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{7, 128})}}}
 			}
 
 			b.ReportAllocs()
 			b.ResetTimer()
 
 			for range b.N {
-				_, _ = e.ingestNackBatch(nacks)
+				_, _ = e.receiveFrontiers(advertisedFrontiers(groupNacks(nacks)))
 			}
 		})
 	}
@@ -54,11 +77,11 @@ func BenchmarkEvaluateRepeatedNacks(b *testing.B) {
 			}
 
 			ptxn := &pendingTxn{txnID: "local", forkChoiceHash: []byte{0}, keys: []pendingTxnKey{{key: logicalAddress("k")}}}
-			rootEff, _ := e.effectCache.Get(root)
+			rootEff, _ := e.residentEffect(root)
 
 			nacks := make([]*pb.NackNotify, peers)
 			for i := range nacks {
-				nacks[i] = &pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{nackTipDetail(root, rootEff)}}
+				nacks[i] = &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{nackCandidateDetail(root, rootEff)}}
 			}
 
 			b.ReportAllocs()

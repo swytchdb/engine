@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -12,7 +35,7 @@ import (
 func auditEngine(t *testing.T) *Engine {
 	t.Helper()
 
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -182,7 +205,19 @@ func TestBoundaryAuditOrdinaryNoopRouting(t *testing.T) {
 			auditWrite(t, e, logicalAddress("main"), "ordinary scalar, not GRAPH")
 			observed := e.index.ContainsInternal(logicalAddress("main")).Tips()
 			c := e.NewContext()
-			// Model a legacy cross-key dependency; it must not alter subscriber selection.
+			// Only legacy records have an unaddressed cross-key dependency.
+			records := make(Effects)
+
+			for _, t := range observed {
+				e.VisitAncestry("main", t, func(id Tip, eff *pb.Effect, _ bool) bool {
+					records[id] = eff
+
+					return true
+				})
+			}
+
+			supplyRecords(t, e, records)
+
 			if err := c.Emit(addressedValue(addresses[0], "child"), observed); err != nil {
 				t.Fatal(err)
 			}
@@ -205,19 +240,6 @@ func TestBoundaryAuditOrdinaryNoopRouting(t *testing.T) {
 				t.Errorf("ordinary observation excludes its actual subscriber: %v", got)
 			}
 		})
-	}
-}
-
-func TestBoundaryAuditSafetyPolicy(t *testing.T) {
-	e := auditEngine(t)
-	e.UpdateSafetyRules(SafeMode, []KeyRangeRule{{Pattern: "main", Mode: UnsafeMode}})
-
-	if e.modeForKey(logicalAddress("main")) != UnsafeMode {
-		t.Fatal("logical policy control failed")
-	}
-
-	if got := e.modeForKey(keytrie.InternalKey("main", "a")); got != SafeMode {
-		t.Fatalf("distinct internal key inherited main key policy: %v", got)
 	}
 }
 
@@ -274,7 +296,7 @@ func TestBoundaryAuditCompactionValue(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			eff, ok := e.effectCache.Get(e.index.ContainsInternal(key).Tips()[0])
+			eff, ok := e.residentEffect(e.index.ContainsInternal(key).Tips()[0])
 			if !ok || eff.GetSnapshot().GetState() == nil {
 				t.Fatal("compaction did not run")
 			}
@@ -294,29 +316,13 @@ func TestBoundaryAuditNackWireAlias(t *testing.T) {
 	bind := &pb.Effect{Key: []byte(internal), IKey: []byte(internal), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{Keys: []*pb.TransactionalBindEffect_KeyBind{{Key: []byte(application)}, {Key: []byte(internal)}}}}}
 
 	tip := Tip{uint64(e.nodeID), 123456}
-	if err := e.effectCache.Put(tip, bind); err != nil {
+	if err := e.putFixture(tip, bind); err != nil {
 		t.Fatal(err)
 	}
 
 	reply := e.buildEnrichedNack(application, toPbRef(tip), nil)
-	if got := e.nackKey(reply); got != application {
+	if got := string(reply.GetKey()); got != application {
 		t.Fatalf("NACK for application key resolved to different internal key: got=%x want=%x", got, application)
-	}
-}
-
-func TestBoundaryAuditAncestryKeepsAdvertisedOrigin(t *testing.T) {
-	for name, addresses := range auditAddresses() {
-		t.Run(name, func(t *testing.T) {
-			e := auditEngine(t)
-			e.SetBroadcaster(&mockBroadcaster{peerIDs: []pb.NodeID{2, 3, 4, 5}})
-
-			for range 64 {
-				peers := e.ancestryPeers(addresses[0], Tip{5, 1})
-				if len(peers) != 2 || peers[0] != 5 {
-					t.Fatalf("origin excluded from bounded fetch candidates: %v", peers)
-				}
-			}
-		})
 	}
 }
 
@@ -359,7 +365,9 @@ func TestBoundaryAuditBinaryApplicationSubscription(t *testing.T) {
 		}
 	}
 
-	e.dropSubscription(internal)
+	if err := e.UnsubscribeBeforeLeave(internal); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, ok := e.subscription(internal); ok {
 		t.Fatal("internal subscription survived teardown")
@@ -367,5 +375,63 @@ func TestBoundaryAuditBinaryApplicationSubscription(t *testing.T) {
 
 	if _, ok := e.subscription(application); !ok {
 		t.Fatal("internal teardown removed binary application subscription")
+	}
+}
+
+type replicationAddressProbe struct {
+	mockBroadcaster
+
+	keys []string
+	tips []Tip
+}
+
+func (b *replicationAddressProbe) FetchAncestryForKey(key string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
+	b.keys = append(b.keys, key)
+	b.tips = append(b.tips, r(ref))
+
+	return nil, ErrEffectNotFound
+}
+
+func TestReplicationNackUsesSentAddressWithoutResidentOrigin(t *testing.T) {
+	internal := keytrie.InternalKey("main", "a")
+	for _, key := range []string{internal, logicalAddress(internal)} {
+		e := auditEngine(t)
+		if err := e.SubscribeInternal(key); err != nil {
+			t.Fatal(err)
+		}
+
+		b := &replicationAddressProbe{}
+		e.SetBroadcaster(b)
+		// Both graphs have identical wire keys. The sent effect is absent from the pool.
+		origin := Tip{uint64(e.nodeID), 123456}
+		other := Tip{7, 42}
+		eff := addressedValue(key, "value")
+
+		data, err := MarshalEffect(eff)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sent := BuildOffsetNotify(e.nodeID, origin, eff, data, nil)
+
+		reply := &pb.NackNotify{
+			Key: []byte(key), Conflicting: toPbRef(origin),
+			Tips:       toPbRefs([]Tip{origin, other}),
+			TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(origin)}, {Ref: toPbRef(other)}},
+		}
+		if key != internal {
+			wrong := &pb.NackNotify{Key: []byte(internal), Conflicting: toPbRef(origin), Tips: reply.GetTips()}
+			if err := e.HandleReplicationNacks(sent, []*pb.NackNotify{wrong}); err == nil {
+				t.Fatal("accepted a reply for another address")
+			}
+		}
+
+		if err := e.HandleReplicationNacks(sent, []*pb.NackNotify{reply}); err != nil {
+			t.Fatal(err)
+		}
+
+		if !slices.Equal(b.keys, []string{key}) || !slices.Equal(b.tips, []Tip{other}) {
+			t.Fatalf("requested %q %v, want only %q %v", b.keys, b.tips, key, other)
+		}
 	}
 }

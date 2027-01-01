@@ -34,49 +34,52 @@ func TestSweepBudgetIncludesGhosts(t *testing.T) {
 	t.Cleanup(func() { closeTestTrie(t, c) })
 	c.SetEvictHooks(func(string) bool { return true }, nil, func() bool { return true })
 
-	const count = 4096
+	const count = minSweep * 10
 	for i := range count {
-		c.Insert(fmt.Sprintf("ghost-budget:%d", i), nil, NewTipSet(tip(uint64(i+1))))
+		c.Insert(fmt.Sprintf("key:%04d", i), nil, NewTipSet(tip(uint64(i+1))))
 	}
 
-	// Leave one live key beyond the first window. All other occupied slots
-	// are ghosts; they must consume the budget even though they hold no value.
-	liveKey := fmt.Sprintf("ghost-budget:%d", count-1)
-
-	for _, chunk := range c.leafArena.list.Load().chunks {
-		if chunk == nil {
-			continue
-		}
-
-		for i := range chunk.nodes {
-			n := &chunk.nodes[i]
-			if n.key != "" && n.key != LogicalKeyPrefix+liveKey {
-				n.deleted.Store(true)
-				n.freq.Store(-1)
-				c.clearLeaf(n, n.tips.Swap(nil))
-				c.ghostCount.Add(1)
-			}
-		}
+	if got := c.EvictBatch(minSweep); got != minSweep {
+		t.Fatalf("evicted %d keys, want %d", got, minSweep)
 	}
 
-	c.evictMu.Lock()
-	c.reapMu.RLock()
-
+	c.evictHand = ""
 	seen := 0
 
-	c.sweepLeaves(minSweep, func(*critNode[struct{}]) { seen++ })
-	c.reapMu.RUnlock()
-	c.evictMu.Unlock()
+	c.sweepLeaves(minSweep, func(n *critNode[struct{}]) {
+		if n.freq.Load() >= 0 {
+			t.Fatal("ghost window advanced to a live key")
+		}
+
+		seen++
+	})
 
 	if seen != minSweep {
-		t.Fatalf("sweep visited %d occupied leaves, want budget %d", seen, minSweep)
+		t.Fatalf("sweep visited %d leaves, want %d", seen, minSweep)
 	}
 
-	if c.EvictBatch(1) != 1 {
-		t.Fatal("ghost-only window made no progress")
+	c.evictHand = ""
+	if !c.EvictBounded() || c.Size() != count-minSweep {
+		t.Fatal("ghost-only window should reclaim a ghost and leave live keys alone")
+	}
+}
+
+func TestSweepResumesAfterRemovedCursorAndWrapsOnce(t *testing.T) {
+	c := NewCritbit[int]()
+	defer closeTestTrie(t, c)
+
+	for _, key := range []string{"a", "b", "c", "d"} {
+		c.InsertInternal(key, nil, NewTipSet())
 	}
 
-	if c.Contains(liveKey) == nil {
-		t.Fatal("ghost reclaim evicted the unrelated live key")
+	c.sweepLeaves(2, func(*critNode[int]) {})
+	c.DeleteInternal("b", c.ContainsInternal("b"))
+
+	var got string
+
+	c.sweepLeaves(10, func(n *critNode[int]) { got += n.key })
+
+	if got != "cda" {
+		t.Fatalf("sweep after deleting b = %q, want cda", got)
 	}
 }

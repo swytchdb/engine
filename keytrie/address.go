@@ -62,9 +62,9 @@ func InternalKey(key, internal string) string {
 	return address.String()
 }
 
-// splitInternalKey recognizes a complete internal address and returns borrowed
+// SplitInternalKey recognizes a complete internal address and returns borrowed
 // component views. Ordinary application APIs never auto-detect this format.
-func splitInternalKey(address string) (key, internal string, ok bool) {
+func SplitInternalKey(address string) (key, internal string, ok bool) {
 	if !strings.HasPrefix(address, internalKeyPrefix+addressMagic) || !strings.HasSuffix(address, addressMagic) {
 		return "", "", false
 	}
@@ -156,6 +156,11 @@ func internalLogicalKey(address []byte) []byte {
 	}
 
 	return address[start : start+int(length)]
+}
+
+// IsSystemAddress includes internal addresses owned by system keys.
+func IsSystemAddress(address string) bool {
+	return strings.HasPrefix(LogicalKeyString(address), "__swytch:")
 }
 
 // LogicalKeyString is the string view of LogicalKey, retaining the original allocation.

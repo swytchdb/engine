@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -41,11 +64,15 @@ func TestTransactionReadsCreateStateSnapshots(t *testing.T) {
 				tx := e.NewContext()
 				tx.BeginTx()
 
+				beforeRead := snapshots
+
 				if _, _, err := tx.GetSnapshot("key"); err != nil {
 					t.Fatal(err)
 				}
 
-				beforeFlush := snapshots
+				if snapshots != beforeRead {
+					t.Fatal("transactional read published a maintenance snapshot")
+				}
 
 				if err := tx.Emit(scalarSet("key", fmt.Sprint(i))); err != nil {
 					t.Fatal(err)
@@ -53,10 +80,6 @@ func TestTransactionReadsCreateStateSnapshots(t *testing.T) {
 
 				if err := tx.Flush(); err != nil {
 					t.Fatal(err)
-				}
-
-				if snapshots != beforeFlush {
-					t.Fatal("commit reconstructed another state snapshot")
 				}
 			}
 
@@ -68,8 +91,6 @@ func TestTransactionReadsCreateStateSnapshots(t *testing.T) {
 			if err != nil || string(got.GetScalar().GetRaw()) != "19" {
 				t.Fatalf("live value=%v err=%v", got, err)
 			}
-
-			e.reclaimUnreferenced()
 
 			got, _, err = older.GetSnapshot("key")
 			if err != nil || string(got.GetScalar().GetRaw()) != "old" {
@@ -109,27 +130,16 @@ func TestTransactionBuildsOnReadSnapshot(t *testing.T) {
 					t.Fatalf("historical read: value=%v err=%v", value, err)
 				}
 
-				if len(frontier) != 1 {
-					t.Fatalf("read frontier=%v, want one state snapshot", frontier)
+				// Reads preserve the observed frontier. Compaction is carried
+				// by a subsequent verdict, including across savepoint rollback.
+				if !tipsEqual(frontier, oldFrontier) {
+					t.Fatalf("read frontier=%v, want %v", frontier, oldFrontier)
 				}
 
-				if concurrentWrite {
-					if !tipsEqual(frontier, oldFrontier) {
-						t.Fatal("historical read published a snapshot beside newer live data")
-					}
-				} else {
-					snapshot, err := e.getEffect(logicalAddress("key"), frontier[0])
-					if err != nil || snapshot.GetTxnId() != "" || snapshot.GetSnapshot().GetState() == nil {
-						t.Fatalf("read did not publish a committed state snapshot: %v, %v", snapshot, err)
-					}
-
-					if !e.index.Contains("key").Contains(frontier[0]) {
-						t.Fatal("read snapshot was not published before the transaction")
-					}
+				if !concurrentWrite && !tipsEqual(e.index.Contains("key").Tips(), oldFrontier) {
+					t.Fatal("read changed the committed frontier")
 				}
 
-				// The read marker and its committed snapshot remain the transaction's
-				// observed frontier across rollback.
 				tx.RestoreSavepoint(savepoint)
 
 				value, again, err := tx.GetSnapshot("key")
@@ -139,10 +149,10 @@ func TestTransactionBuildsOnReadSnapshot(t *testing.T) {
 
 				pending := tx.keys[logicalAddress("key")]
 
-				observation, err := e.getEffect(logicalAddress("key"), pending.lastOffset)
-				if err != nil || !tipsEqual(pending.initialTips.Tips(), frontier) ||
+				observation, ok := pending.pendingEffect()
+				if !ok || !tipsEqual(pending.initialTips.Tips(), frontier) ||
 					!tipsEqual(fromPbRefs(observation.GetDeps()), frontier) {
-					t.Fatalf("transaction did not build on the read snapshot: %v, %v", observation, err)
+					t.Fatalf("transaction did not build on the read snapshot: %v", observation)
 				}
 
 				if err := tx.Emit(scalarSet("key", "mine")); err != nil {

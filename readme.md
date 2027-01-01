@@ -266,19 +266,13 @@ read in one context and write in another, how would the second one know what you
 
 ### What happens if it fails?
 
-- `ErrBootstrapIncomplete` means we're missing part of the key's history and couldn't fetch it from a peer. The engine
-  keeps trying in the background. You can retry `Emit` once the history is available.
+- `ErrBootstrapIncomplete` means we're missing part of the key's history. Retry once the history is available.
 - `ErrTxnAborted` means the transaction lost fork-choice or ran into a conflict. Get a fresh context and retry the
   **whole transaction**, including the reads. Whatever you based your decision on may have changed.
-- `ErrRegionPartitioned` means a peer in the same region is unreachable and the key is in `SafeMode`. Retry when
-  connectivity is restored.
+- If you get `ErrRegionPartitioned`, retry when connectivity is restored.
 
 `Watch`, `BeginTx`, `CheckWatches`, `TakeSavepoint` and `Abort` all live on the context. When transactions compete for
 the same causal base, the engine uses the same deterministic fork-choice to arbitrate between them.
-
-You can configure partition behavior by key pattern with `KeyRangeRules`. `SafeMode` refuses writes when a same-region
-peer is unreachable. `UnsafeMode` allows both sides to keep writing and reconciles the branches on reconnect. Keep that
-in mind before enabling it for the ticket counter.
 
 ### What else can I put in an effect?
 
@@ -332,34 +326,9 @@ return err
 defer rt.Stop()
 ```
 
-Leave `ClusterPassphrase` empty and you get a standalone engine. Otherwise, `NewRuntime` creates the engine and peer
-manager, sets up broadcasting, starts anti-entropy, optionally connects to Swytch Cloud and joins the cluster. `Stop`
-tears it all down in reverse order.
-
-By default, joining happens before you start serving requests. Set `AsyncJoin` and you can start serving as soon as the
-local engine is up. Keep in mind you may be the only node you know about when you accept that first write.
-
-### Where do we store cluster membership?
-
-In the database. If you have Swytch running, you can actually do this.
-
-```bash
-redis-cli HGETALL __swytch:members
-```
-
-`__swytch:members` is a perfectly ordinary `KEYED` collection. The ID is the node ID, the value is its `host:port`, and
-the merge rule is `LAST_WRITE_WINS`. Joining is an `INSERT_OP`. Leaving is a `REMOVE_OP`. The connection table updates
-whenever the key changes.
-
-There's a bit of a chicken and egg problem here. How do you read the membership key if you don't know who to ask for it?
-
-That's what `beacon` handles. A joining node discovers candidates via DNS (`--join` in Swytch) or the cloud roster. It
-waits until it can reach at least one peer and that peer can reach it. It then subscribes to membership updates so it
-gets the peers' current tips **before** registering itself. The join completes once the membership key has converged
-across all the candidates.
-
-A graceful shutdown removes the node. A node that crashes is going to have a hard time telling anyone it left, so its
-entry sticks around until an operator or the cloud cleans it up.
+In this example, leaving `ClusterPassphrase` empty gives you a standalone engine. Otherwise, `NewRuntime` starts the
+engine and peer manager and joins the cluster. By default it waits for the join to complete. Set `AsyncJoin` to
+let the join run in the background.
 
 ### What if I want to wire it up myself?
 
@@ -369,7 +338,7 @@ The two adapters in `cluster/engine_glue.go` are probably what you're looking fo
 eng := effects.NewEngine(cfg)
 
 handler := cluster.NewEngineEffectHandler(eng) // inbound effects → engine
-logReader := cluster.NewEngineLogReader(eng.EffectCache()) // peer fetches → engine's cache
+logReader := cluster.NewEngineLogReader(eng) // peer fetches → engine
 
 pm, err := cluster.NewPeerManager(clusterCfg, handler, logReader)
 if err != nil {

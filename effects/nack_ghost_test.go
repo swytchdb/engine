@@ -35,7 +35,7 @@ import (
 )
 
 // selectiveBroadcaster returns a fixed set of NACK tips from
-// ReplicateTo and selectively serves FetchFromAny based on the
+// SubscribeAncestry and selectively serves FetchFromAnyForKey based on the
 // fetchable map. Used to drive ensureSubscribed through ghost-tip
 // scenarios.
 type selectiveBroadcaster struct {
@@ -45,22 +45,18 @@ type selectiveBroadcaster struct {
 	fetchable map[Tip][]byte // offset → wire bytes; absence = NACK only, not fetchable
 }
 
-func (b *selectiveBroadcaster) ReplicateMarshalled(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
-	return b.ReplicateTo(notify, notify.GetEffectData(), target)
-}
+func (b *selectiveBroadcaster) SubscribeAncestry(key string, _ *pb.OffsetNotify, target pb.NodeID, _ bool, _ func(Tip) bool, _ func(Tip, []byte, bool) error) (*pb.NackNotify, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
-func (b *selectiveBroadcaster) ReplicateTo(notify *pb.OffsetNotify, _ []byte, target pb.NodeID) ([]*pb.NackNotify, error) {
 	b.replicateToPeers = append(b.replicateToPeers, target)
 
-	return []*pb.NackNotify{{
-		Key:  notify.GetKey(),
-		Tips: b.nackTips,
-	}}, nil
+	return &pb.NackNotify{Key: []byte(key), Tips: b.nackTips}, nil
 }
 
-func (b *selectiveBroadcaster) FetchFromAny(ref *pb.EffectRef, _ FetchHint) ([]byte, error) {
+func (b *selectiveBroadcaster) FetchAncestryForKey(_ string, ref *pb.EffectRef, _ ...Tip) (map[Tip][]byte, error) {
 	if data, ok := b.fetchable[Tip{ref.GetNodeId(), ref.GetOffset()}]; ok && data != nil {
-		return data, nil
+		return map[Tip][]byte{r(ref): data}, nil
 	}
 
 	return nil, ErrEffectNotFound
@@ -133,7 +129,7 @@ func TestBuildEnrichedNack_SkipsTipsWithoutLocalBytes(t *testing.T) {
 	}
 
 	tipA := Tip{42, 100}
-	if err := e.effectCache.Put(tipA, effA); err != nil {
+	if err := e.putFixture(tipA, effA); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
@@ -150,7 +146,7 @@ func TestBuildEnrichedNack_SkipsTipsWithoutLocalBytes(t *testing.T) {
 		currentTips = current.Tips()
 	}
 
-	e.index.Insert(key, nil, keytrie.NewTipSet(append(currentTips, tipB)...))
+	e.index.Insert(key, current, keytrie.NewTipSet(append(currentTips, tipB)...))
 
 	// Trigger NACK construction by simulating a remote subscribe
 	// arriving via HandleRemote. The peer's subscribe will route
@@ -180,17 +176,12 @@ func TestBuildEnrichedNack_SkipsTipsWithoutLocalBytes(t *testing.T) {
 
 	// NACK should mention tipA (we have its bytes) but NOT tipB
 	// (ghost — we'd be lying about authority).
-	if len(nack.GetTips()) != 1 {
-		t.Fatalf("expected NACK with exactly 1 tip (the cache-resident one), got %d tips: %v",
-			len(nack.GetTips()), nack.GetTips())
+	if len(nack.GetTips()) != 2 || !refsContain(nack.GetTips(), tipA) || !refsContain(nack.GetTips(), r(notify.GetOrigin())) {
+		t.Fatalf("expected only the data and enrollment, got %v", nack.GetTips())
 	}
 
-	if r(nack.GetTips()[0]) != tipA {
-		t.Fatalf("expected NACK to advertise %v, got %v", tipA, r(nack.GetTips()[0]))
-	}
-
-	if len(nack.GetTipDetails()) != 1 {
-		t.Fatalf("expected 1 TipDetail, got %d", len(nack.GetTipDetails()))
+	if len(nack.GetTipDetails()) != 2 {
+		t.Fatalf("expected 2 TipDetails, got %d", len(nack.GetTipDetails()))
 	}
 }
 
@@ -217,57 +208,45 @@ func TestEnsureSubscribed_InstallsOnlyWalkableTips(t *testing.T) {
 		nackTips:                []*pb.EffectRef{toPbRef(realTip), toPbRef(ghostTip)},
 		fetchable: map[Tip][]byte{
 			realTip: realBytes,
-			// ghostTip intentionally absent — FetchFromAny returns error.
+			// ghostTip intentionally absent — FetchFromAnyForKey returns error.
 		},
 	}
 
 	e := newTestEngine(bc)
+	retainTestRecords(t, e)
 
-	// GetSnapshot drives ensureSubscribed; we just need bootstrap to run.
-	// Use the blocking variant: this test exercises the synchronous tip-walk
-	// install path, which the async-announce shortcut would skip.
-	if err := e.ensureSubscribedBlocking(logicalAddress(key)); err != nil {
-		t.Fatalf("ensureSubscribed returned error on partial reachability: %v", err)
+	address := logicalAddress(key)
+
+	Hooks.ShouldUnsubscribe.Add(1, func(*Engine, string, bool) bool { return false })
+	Hooks.GetFrontier.Add(1, func(*Engine, string, bool, []Tip) []Tip {
+		return []Tip{realTip, ghostTip}
+	})
+
+	if err := e.ensureSubscribedBlocking(address); err != nil {
+		t.Fatal(err)
 	}
 
-	// Reachable tip must be installed.
-	idx := e.index.Contains(key)
-	if idx == nil {
-		t.Fatal("index has no entry for key after bootstrap")
-	}
+	for _, name := range []string{"resident", "evicted"} {
+		t.Run(name, func(t *testing.T) {
+			if name == "evicted" {
+				if _, ok := e.evictResidentData(address, e.index.DataInternal(address)); !ok || !e.index.Contains(key).IsStub() {
+					t.Fatal("expected a cold subscription")
+				}
+			}
 
-	tips := idx.Tips()
-	foundReal := false
+			value, _, _, err := e.GetSnapshot(key)
+			if err != nil || string(value.GetScalar().GetRaw()) != "v" {
+				t.Fatalf("snapshot = %v, err = %v", value, err)
+			}
 
-	for _, tip := range tips {
-		if tip == realTip {
-			foundReal = true
-		}
+			if tips := e.index.Contains(key); !tips.Contains(realTip) || tips.Contains(ghostTip) {
+				t.Fatalf("unexpected frontier %v", tips.Tips())
+			}
 
-		if tip == ghostTip {
-			t.Fatalf("ghost tip %v was installed; expected to be filtered out", ghostTip)
-		}
-	}
-
-	if !foundReal {
-		t.Fatalf("reachable tip %v missing from index; tips: %v", realTip, tips)
-	}
-
-	// Subscription state must be ready (no retryBootstrap goroutine).
-	state, ok := e.subscriptions.Load(logicalAddress(key))
-	if !ok {
-		t.Fatal("no subscription state for key after successful bootstrap")
-	}
-
-	if state.incomplete.Load() {
-		t.Fatal("subscription marked incomplete despite partial bootstrap success")
-	}
-
-	select {
-	case <-state.ready:
-		// expected
-	default:
-		t.Fatal("subscription state.ready channel is not closed")
+			if state, ok := e.subscription(address); !ok || state.pending.Load() {
+				t.Fatal("subscription not ready")
+			}
+		})
 	}
 }
 
@@ -295,7 +274,7 @@ func TestEnsureSubscribed_AllTipsUnreachable_RetriesBootstrap(t *testing.T) {
 
 	e := newTestEngine(bc)
 
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 	defer e.closed.Store(true) // stop retryBootstrap on test exit
 
 	// Blocking variant: exercises the "all tips unreachable → retry" path.
@@ -319,7 +298,7 @@ func TestEnsureSubscribed_AllTipsUnreachable_RetriesBootstrap(t *testing.T) {
 			t.Fatalf("ghost tip %v installed despite unreachable bootstrap", tp)
 		}
 
-		eff, ok := e.effectCache.Get(tp)
+		eff, ok := e.residentEffect(tp)
 		if !ok {
 			t.Fatalf("tip %v not in effectCache", tp)
 		}
@@ -332,30 +311,20 @@ func TestEnsureSubscribed_AllTipsUnreachable_RetriesBootstrap(t *testing.T) {
 	}
 
 	// Subscription state is incomplete with retry in flight.
-	state, ok := e.subscriptions.Load(logicalAddress(key))
+	state, ok := e.subscription(logicalAddress(key))
 	if !ok {
 		t.Fatal("no subscription state after failed bootstrap")
 	}
 
-	if !state.incomplete.Load() {
-		t.Fatal("expected state.incomplete = true after full bootstrap failure")
-	}
-
-	select {
-	case <-state.ready:
-		t.Fatal("state.ready was closed despite full failure")
-	default:
-		// expected
+	if !state.pending.Load() || state.discovery.Load() == nil {
+		t.Fatal("expected an unfinished subscription with repair in flight")
 	}
 }
 
 // TestEnsureSubscribed_Partition_FailsCleanly verifies the partition
 // error path: an ErrRegionPartitioned return must delete the
 // subscription state (so a later call re-bootstraps when the
-// partition resolves) and mark the state failed (so any concurrent
-// waiter that already passed the incomplete-check now re-checks
-// after <-ready and surfaces ErrBootstrapIncomplete instead of
-// interpreting the closed channel as success).
+// partition resolves).
 func TestEnsureSubscribed_Partition_FailsCleanly(t *testing.T) {
 	const key = "membership"
 
@@ -369,15 +338,15 @@ func TestEnsureSubscribed_Partition_FailsCleanly(t *testing.T) {
 	}
 
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 
 	err := e.ensureSubscribed(logicalAddress(key))
 	if !errors.Is(err, ErrRegionPartitioned) {
 		t.Fatalf("expected ErrRegionPartitioned, got %v", err)
 	}
 
-	if _, ok := e.subscriptions.Load(logicalAddress(key)); ok {
-		t.Fatal("subscription state not deleted after partition failure; future calls won't re-bootstrap")
+	if state, ok := e.subscription(logicalAddress(key)); !ok || !state.pending.Load() {
+		t.Fatal("partition dropped the subscription or established coverage")
 	}
 }
 
@@ -405,19 +374,13 @@ func TestEnsureSubscribed_Partition_UnsafeProceeds(t *testing.T) {
 		t.Fatalf("unsafe minority subscribe must not error, got %v", err)
 	}
 
-	state, ok := e.subscriptions.Load(logicalAddress(key))
+	state, ok := e.subscription(logicalAddress(key))
 	if !ok {
 		t.Fatal("subscription state missing after successful unsafe bootstrap")
 	}
 
-	select {
-	case <-state.ready:
-	default:
+	if state.pending.Load() {
 		t.Fatal("subscription state not marked ready")
-	}
-
-	if state.incomplete.Load() {
-		t.Fatal("subscription state should not be incomplete")
 	}
 }
 
@@ -450,16 +413,12 @@ func TestEnsureSubscribed_Unsafe_UnreachablePeersDoNotBlock(t *testing.T) {
 		t.Fatalf("unsafe subscribe must not spin the bootstrap retry loop, took %v", elapsed)
 	}
 
-	if state, ok := e.subscriptions.Load(logicalAddress(key)); !ok || state.incomplete.Load() {
+	if state, ok := e.subscription(logicalAddress(key)); !ok || state.pending.Load() {
 		t.Fatal("subscription state should be present and complete")
 	}
 }
 
-// TestRetryBootstrap_ShutdownUnblocksWaiters asserts that an engine
-// closed mid-retry transitions any parked subscription state to
-// markFailed: waiters unblock and re-check incomplete rather than
-// blocking until process exit.
-func TestRetryBootstrap_ShutdownUnblocksWaiters(t *testing.T) {
+func TestRetryBootstrap_ShutdownDrainsRepair(t *testing.T) {
 	const (
 		key                = "membership"
 		peerNode pb.NodeID = 7
@@ -473,37 +432,26 @@ func TestRetryBootstrap_ShutdownUnblocksWaiters(t *testing.T) {
 	}
 
 	e := newTestEngine(bc)
-	e.safety.Store(&safetyMap{defaultMode: SafeMode})
+	SetTestPolicy(e, true)
 
 	if err := e.ensureSubscribedBlocking(logicalAddress(key)); !errors.Is(err, ErrBootstrapIncomplete) {
 		t.Fatalf("expected ErrBootstrapIncomplete, got %v", err)
 	}
 
-	state, ok := e.subscriptions.Load(logicalAddress(key))
+	state, ok := e.subscription(logicalAddress(key))
 	if !ok {
 		t.Fatal("no subscription state after incomplete bootstrap")
 	}
 
-	// Simulate a waiter that has already passed the incomplete check
-	// and is now parked on <-state.ready. Engine.Close should release
-	// it via markFailed (closes ready + sets incomplete=true).
-	released := make(chan struct{})
-
-	go func() {
-		<-state.ready
-		close(released)
-	}()
-
-	e.closed.Store(true)
-
-	select {
-	case <-released:
-		// expected
-	case <-time.After(2 * time.Second):
-		t.Fatal("waiter did not unblock after engine close; retryBootstrap leak")
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
 	}
 
-	if !state.incomplete.Load() {
-		t.Fatal("state.incomplete should be true after shutdown so re-check returns ErrBootstrapIncomplete")
+	if !state.pending.Load() || state.discovery.Load() != nil || e.pendingBootstraps.Size() != 0 {
+		t.Fatal("shutdown left failed subscription ready or repair in flight")
+	}
+
+	if _, ok := e.subscription(logicalAddress(key)); !ok {
+		t.Fatal("failed acquisition erased the participant's interest")
 	}
 }

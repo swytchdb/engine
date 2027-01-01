@@ -24,6 +24,7 @@
 package cluster
 
 import (
+	"bytes"
 	"errors"
 	"maps"
 	"slices"
@@ -64,7 +65,7 @@ type deferredNotifyTransport struct {
 	enqueue func(NodeId, []byte, func(int, error))
 }
 
-func (t deferredNotifyTransport) enqueueNotify(peer NodeId, packet []byte, written func(int, error)) {
+func (t deferredNotifyTransport) EnqueueNotify(peer NodeId, packet []byte, written func(int, error)) {
 	t.enqueue(peer, packet, written)
 }
 
@@ -85,7 +86,7 @@ func TestReplicateToDeferredWrite(t *testing.T) {
 				done := make(chan error, 1)
 
 				go func() {
-					_, err := r.ReplicateTo(&pb.OffsetNotify{}, nil, 2)
+					_, err := r.ReplicateTo(&pb.OffsetNotify{}, 2)
 					done <- err
 				}()
 
@@ -108,12 +109,12 @@ func TestReplicateToDeferredWrite(t *testing.T) {
 					default:
 					}
 
-					r.HandleNotifyACK(2, id, 0, 0)
+					r.HandleNotifyACK(2, id, 0)
 				case "write failure":
 					written(0, ErrPeerUnavailable)
 					want = ErrPeerUnavailable
 				case "ACK before write failure":
-					r.HandleNotifyACK(2, id, 0, 0)
+					r.HandleNotifyACK(2, id, 0)
 					written(0, ErrPeerUnavailable)
 				}
 
@@ -129,10 +130,105 @@ func (send notificationTransportFunc) Send(peerID NodeId, packet []byte) (int, e
 	return send(peerID, packet)
 }
 
-func (send notificationTransportFunc) SendDirect(peerID NodeId, packet []byte) error {
-	_, err := send(peerID, packet)
+func (send notificationTransportFunc) EnqueueNotify(peer NodeId, packet []byte, written func(int, error)) {
+	written(send(peer, packet))
+}
 
-	return err
+func (notificationTransportFunc) SendTransaction(NodeId, []byte, []*pb.OffsetNotify) error {
+	return ErrPeerUnavailable
+}
+
+func TestReplicatePreservesSharedNotification(t *testing.T) {
+	health := NewPeerHealthTable(ClockConfig{})
+	peer := health.GetOrCreate(2)
+	peer.alive.Store(true)
+	peer.symmetric.Store(true)
+
+	r := NewReplicator(1, "local", health, nil, nil, time.Second)
+	r.AddPeer(2, "local")
+	r.transport = notificationTransportFunc(func(id NodeId, packet []byte) (int, error) {
+		request, message, err := parseNotifyPacket(packet)
+		if err != nil {
+			t.Error(err)
+
+			return 0, err
+		}
+
+		if got := string(message.GetEffectData()); got != "original" {
+			t.Errorf("sent payload %q, want original", got)
+		}
+
+		r.HandleNotifyACK(id, request, 0)
+
+		return len(packet), nil
+	})
+
+	shared := &pb.OffsetNotify{Key: []byte("key"), EffectData: []byte("original")}
+	if err := r.Replicate(shared).Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := string(shared.GetEffectData()); got != "original" {
+		t.Fatalf("replication changed shared payload to %q", got)
+	}
+}
+
+func TestReplicationFanoutRetainsIndependentPackets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		type sent struct {
+			peer   NodeId
+			packet []byte
+		}
+
+		packets := make(chan sent, 3)
+		tx := notificationTransportFunc(func(peer NodeId, packet []byte) (int, error) {
+			packets <- sent{peer, packet}
+
+			return len(packet), nil
+		})
+		health := NewPeerHealthTable(ClockConfig{})
+
+		r := NewReplicator(1, "local", health, tx, nil, time.Second)
+		for _, id := range []NodeId{2, 3} {
+			r.AddPeer(id, "local")
+			peer := health.GetOrCreate(id)
+			peer.alive.Store(true)
+			peer.symmetric.Store(true)
+		}
+
+		r.AddPeer(4, "remote")
+
+		notify := &pb.OffsetNotify{Key: []byte("alice"), EffectData: []byte("original")}
+		future := r.Replicate(notify)
+
+		synctest.Wait()
+
+		if len(packets) != 3 {
+			t.Fatalf("got %d packets, want three peers", len(packets))
+		}
+
+		// Each writer finished, but retries still need the exact original
+		// bytes, including that peer's request ID.
+		for range 3 {
+			got := <-packets
+
+			request, msg, err := parseNotifyPacket(got.packet)
+			if err != nil || request == 0 || !bytes.Equal(msg.GetEffectData(), notify.GetEffectData()) {
+				t.Fatalf("bad packet for peer %d: request %d, err %v", got.peer, request, err)
+			}
+
+			tr, ok := r.tracker.pending.Load(request)
+			if !ok || tr.peerID != got.peer || !bytes.Equal(tr.packetData, got.packet) {
+				t.Fatalf("request %d lost the packet for peer %d", request, got.peer)
+			}
+
+			r.HandleNotifyACK(got.peer, request, 0)
+		}
+
+		if err := future.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestReplicationImmediateResponses(t *testing.T) {
@@ -165,15 +261,15 @@ func TestReplicationImmediateResponses(t *testing.T) {
 
 				// Respond before Send returns and before fan-out setup completes.
 				if peer == 2 || tc.nackAll {
-					nack := MarshalNotifyNACKPacket(peer, request, []*pb.NackNotify{{NotSubscribed: true}}, 0)
-					r.HandleNotifyACKWithData(peer, request, 1, 0, nack)
+					nack := MarshalNotifyNACKPacket(peer, request, []*pb.NackNotify{{NotSubscribed: true}})
+					r.HandleNotifyACKWithData(peer, request, 1, nack)
 				} else {
-					r.HandleNotifyACK(peer, request, 0, 0)
+					r.HandleNotifyACK(peer, request, 0)
 				}
 
 				return len(packet), nil
 			})
-			future := r.Replicate(&pb.OffsetNotify{Key: []byte("key")}, nil)
+			future := r.Replicate(&pb.OffsetNotify{Key: []byte("key")})
 
 			select {
 			case <-future.Done():
@@ -199,19 +295,19 @@ func TestReplicateToImmediateNACK(t *testing.T) {
 			return 0, err
 		}
 
-		if string(notify.GetEffectData()) != "new" {
+		if string(notify.GetEffectData()) != "original" {
 			t.Error("wire payload was not attached")
 		}
 
-		nack := MarshalNotifyNACKPacket(peer, request, []*pb.NackNotify{{NotSubscribed: true}}, 0)
-		r.HandleNotifyACKWithData(peer, request, 1, 0, nack)
+		nack := MarshalNotifyNACKPacket(peer, request, []*pb.NackNotify{{NotSubscribed: true}})
+		r.HandleNotifyACKWithData(peer, request, 1, nack)
 
 		return len(packet), nil
 	})
 
 	notify := &pb.OffsetNotify{EffectData: []byte("original")}
 
-	_, err := r.ReplicateTo(notify, []byte("new"), 2)
+	_, err := r.ReplicateTo(notify, 2)
 	if !errors.Is(err, ErrAllPeersNotSubscribed) {
 		t.Fatalf("error = %v", err)
 	}
@@ -233,7 +329,7 @@ func TestReplicateToAfterStop(t *testing.T) {
 		done := make(chan error, 1)
 
 		go func() {
-			_, err := r.ReplicateTo(&pb.OffsetNotify{Key: []byte("key")}, nil, 2)
+			_, err := r.ReplicateTo(&pb.OffsetNotify{Key: []byte("key")}, 2)
 			done <- err
 		}()
 
@@ -305,7 +401,7 @@ func TestReplicateToShutdownPreservesClaimedResponse(t *testing.T) {
 				done := make(chan result, 1)
 
 				go func() {
-					nacks, err := r.ReplicateTo(&pb.OffsetNotify{Key: []byte("key")}, nil, 2)
+					nacks, err := r.ReplicateTo(&pb.OffsetNotify{Key: []byte("key")}, 2)
 					done <- result{nacks: nacks, err: err}
 				}()
 

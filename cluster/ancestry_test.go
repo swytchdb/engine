@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package cluster
 
 import (
@@ -14,24 +37,39 @@ import (
 	"github.com/swytchdb/engine/keytrie"
 )
 
+// Exercise the wire protocol directly, including requests from older peers.
+func ancestryOverConn(ctx context.Context, conn *quic.Conn, key string, root effects.Tip,
+	have func(effects.Tip) bool, receive func(effects.Tip, []byte, bool) error,
+) error {
+	req := &pb.AncestryRequest{Key: []byte(key), Root: &pb.EffectRef{NodeId: root[0], Offset: root[1]}}
+
+	_, err := exchangeAncestry(ctx, conn, req, have, receive)
+
+	return err
+}
+
 type countedAncestryReader struct {
 	*EngineLogReader
 
 	calls atomic.Int32
 }
 
-func (r *countedAncestryReader) ReadAncestry(key string, root effects.Tip, send func(*pb.AncestryResponse) error) error {
+func (r *countedAncestryReader) ReadFrontier(key string, roots, acquired []effects.Tip, send func(*pb.AncestryResponse) error) error {
 	r.calls.Add(1)
 
-	return r.EngineLogReader.ReadAncestry(key, root, send)
+	return r.EngineLogReader.ReadFrontier(key, roots, acquired, send)
 }
 
 func ancestryTestEngine(t *testing.T) *effects.Engine {
 	t.Helper()
 
-	e := effects.NewEngine(effects.EngineConfig{NodeID: 42})
+	e := effects.NewEngine(effects.EngineConfig{})
 
-	t.Cleanup(func() { _ = e.Close() })
+	t.Cleanup(func() {
+		if err := e.Close(); err != nil {
+			t.Errorf("close engine: %v", err)
+		}
+	})
 
 	return e
 }
@@ -48,8 +86,27 @@ func ancestryTestEffect(offset uint64) *pb.Effect {
 	return eff
 }
 
-func TestAncestryTransferHolderFallbackStreamingAndAbsence(t *testing.T) {
+// The peer can serve local provider records even without an indexed frontier.
+func offerPeerRecords(t *testing.T, e *effects.Engine, records effects.Effects) {
+	t.Helper()
+	effects.Hooks.GetEffects.Add(0, func(engine *effects.Engine, key string, local bool, current effects.Effects, ids ...effects.Tip) effects.Effects {
+		if engine == e && local && key == keytrie.LogicalAddress("k") {
+			for _, id := range ids {
+				if records[id] != nil {
+					current[id] = records[id]
+				}
+			}
+		}
+
+		return current
+	})
+	t.Cleanup(func() { records = nil; e = nil })
+}
+
+func TestAncestryStreamingAndAbsence(t *testing.T) {
 	empty, holder := ancestryTestEngine(t), ancestryTestEngine(t)
+
+	records := make(effects.Effects)
 
 	for i := uint64(1); i <= 130; i++ {
 		eff := ancestryTestEffect(i)
@@ -61,16 +118,16 @@ func TestAncestryTransferHolderFallbackStreamingAndAbsence(t *testing.T) {
 			eff.Kind = &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{State: &pb.ReducedEffect{}}}
 		}
 
-		if err := holder.EffectCache().Put(effects.Tip{42, i}, eff); err != nil {
-			t.Fatal(err)
-		}
+		records[effects.Tip{42, i}] = eff
 	}
 
+	offerPeerRecords(t, holder, records)
+
 	readers := []*countedAncestryReader{
-		{EngineLogReader: NewEngineLogReader(empty.EffectCache())},
-		{EngineLogReader: NewEngineLogReader(empty.EffectCache())},
-		{EngineLogReader: NewEngineLogReader(holder.EffectCache())},
-		{EngineLogReader: NewEngineLogReader(holder.EffectCache())},
+		{EngineLogReader: NewEngineLogReader(empty)},
+		{EngineLogReader: NewEngineLogReader(empty)},
+		{EngineLogReader: NewEngineLogReader(holder)},
+		{EngineLogReader: NewEngineLogReader(holder)},
 	}
 	pms := startNNodeCluster(t, []EffectHandler{&recordingHandler{}, &recordingHandler{}, &recordingHandler{}, &recordingHandler{}},
 		[]LogReader{readers[0], readers[1], readers[2], readers[3]})
@@ -90,12 +147,15 @@ func TestAncestryTransferHolderFallbackStreamingAndAbsence(t *testing.T) {
 
 		return nil
 	}
-	// First holder misses; the next serves multiple generations, crossing a
-	// snapshot. The unrelated fourth node must never be queried.
-	for _, root := range []uint64{130} {
-		if err := pms[0].FetchAncestry(keytrie.LogicalAddress("k"), effects.Tip{42, root}, []pb.NodeID{1, 2}, have, receive); err != nil {
-			t.Fatal(err)
-		}
+	key := keytrie.LogicalAddress("k")
+
+	root := effects.Tip{42, 130}
+	if err := ancestryOverConn(t.Context(), pms[0].ancestryConn(1), key, root, have, receive); !errors.Is(err, effects.ErrEffectNotFound) {
+		t.Fatal(err)
+	}
+
+	if err := ancestryOverConn(t.Context(), pms[0].ancestryConn(2), key, root, have, receive); err != nil {
+		t.Fatal(err)
 	}
 
 	if len(local) != 130 || readers[1].calls.Load() != 1 || readers[2].calls.Load() != 1 || readers[3].calls.Load() != 0 {
@@ -110,7 +170,7 @@ func TestAncestryTransferHolderFallbackStreamingAndAbsence(t *testing.T) {
 	clear(local)
 	local[effects.Tip{42, 125}] = true
 
-	if err := pms[0].FetchAncestry(keytrie.LogicalAddress("k"), effects.Tip{42, 130}, []pb.NodeID{2}, have, receive); err != nil {
+	if err := ancestryOverConn(t.Context(), pms[0].ancestryConn(2), key, root, have, receive); err != nil {
 		t.Fatal(err)
 	}
 
@@ -119,16 +179,8 @@ func TestAncestryTransferHolderFallbackStreamingAndAbsence(t *testing.T) {
 	}
 
 	missing := effects.Tip{42, 999}
-	if err := pms[0].FetchAncestry(keytrie.LogicalAddress("k"), missing, []pb.NodeID{1, 2}, have, receive); !errors.Is(err, effects.ErrEffectNotFound) {
+	if err := ancestryOverConn(t.Context(), pms[0].ancestryConn(2), key, missing, have, receive); !errors.Is(err, effects.ErrEffectNotFound) {
 		t.Fatal(err)
-	}
-	// A missing response cannot hide an unavailable holder, including when
-	// the CDN also responds with a missing-blob error.
-	pms[0].SetCDNFetcher(&recordingCDN{err: effects.ErrCDNBlobMissing})
-
-	err := pms[0].FetchAncestry(keytrie.LogicalAddress("k"), missing, []pb.NodeID{99, 1}, have, receive)
-	if err == nil || errors.Is(err, effects.ErrEffectNotFound) || errors.Is(err, effects.ErrCDNBlobMissing) {
-		t.Fatalf("unavailable holder masked: %v", err)
 	}
 }
 
@@ -142,13 +194,11 @@ func TestAncestryResidentReaderScopesBindAndReportsBoundary(t *testing.T) {
 			{Key: []byte(keytrie.LogicalAddress("other")), NewTip: &pb.EffectRef{NodeId: 42, Offset: 50}},
 		},
 	}}}
-	if err := e.EffectCache().Put(root, bind); err != nil {
-		t.Fatal(err)
-	}
+	offerPeerRecords(t, e, effects.Effects{root: bind})
 
 	var records []*pb.AncestryResponse
 
-	err := NewEngineLogReader(e.EffectCache()).ReadAncestry(keytrie.LogicalAddress("k"), root, func(r *pb.AncestryResponse) error {
+	err := NewEngineLogReader(e).ReadFrontier(keytrie.LogicalAddress("k"), []effects.Tip{root}, nil, func(r *pb.AncestryResponse) error {
 		records = append(records, r)
 
 		return nil
@@ -164,7 +214,7 @@ func TestAncestryResidentReaderScopesBindAndReportsBoundary(t *testing.T) {
 
 func TestAncestryStreamCancellationAndTruncation(t *testing.T) {
 	tls := generateTestTLSConfig(t)
-	tls.NextProtos = []string{"swytch-cluster"}
+	tls.NextProtos = []string{clusterALPN}
 
 	listener, err := quic.ListenAddr("127.0.0.1:0", tls, clusterQUICConfig())
 	if err != nil {

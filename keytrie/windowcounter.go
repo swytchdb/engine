@@ -50,7 +50,7 @@ type windowCounter struct {
 }
 
 // add increments the shard selected by p, the accessing leaf's address. Bits 6+
-// vary per arena-allocated leaf (stride > one cache line), so >>6 spreads
+// vary per heap-allocated leaf (stride > one cache line), so >>6 spreads
 // adjacent leaves across shards.
 func (w *windowCounter) add(p unsafe.Pointer, delta uint64) {
 	w.shards[(uintptr(p)>>6)&(windowShards-1)].v.Add(delta)

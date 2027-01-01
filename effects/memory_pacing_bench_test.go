@@ -43,7 +43,7 @@ func BenchmarkMemorySustainedWrites(b *testing.B) {
 	for iteration := 0; iteration < b.N; iteration++ {
 		b.StopTimer()
 
-		e := NewEngine(EngineConfig{DefaultMode: UnsafeMode, MemoryLimit: 64 << 20})
+		e := NewEngine(EngineConfig{Modules: TestPermissiveModules(), MemoryLimit: 64 << 20})
 		value := strings.Repeat("v", 64<<10)
 
 		var (

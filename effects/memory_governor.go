@@ -49,8 +49,7 @@ func (e *Engine) configureIndexEviction(targetBytes int64) {
 	}
 }
 
-// startMemoryGovernor reclaims released vertices for every engine and evicts
-// owned capacity only when a memory budget is configured.
+// Evict cold keys only when a memory budget is configured.
 // Go handles collection/scavenging independently of cache policy.
 func (e *Engine) startMemoryGovernor(targetBytes int64) {
 	// The Go limit belongs to the operator and covers more than owned cache
@@ -62,18 +61,15 @@ func (e *Engine) startMemoryGovernor(targetBytes int64) {
 	}
 
 	e.cacheTarget = targetBytes
+	if targetBytes <= 0 {
+		return
+	}
+
 	e.memWake = make(chan struct{}, 1)
 	e.memGovStop = make(chan struct{})
 
 	e.memGovWg.Add(1)
 	go e.memoryGovernorLoop()
-
-	if e.tier != nil {
-		e.tier.policy.wake = make(chan struct{}, 1)
-		stop := e.memGovStop
-		e.memGovWg.Go(func() { e.monitorStorageRedundancy(stop) })
-		e.memGovWg.Go(func() { e.protectStoredGraphs(stop) })
-	}
 }
 
 func (e *Engine) memoryGovernorLoop() {
@@ -109,39 +105,18 @@ func (e *Engine) memoryGovernorLoop() {
 		case <-ticker.C:
 		}
 
-		if r := e.recovery.Load(); r != nil {
-			r.checkMemory(e.cacheTarget)
-
-			continue
-		}
-
-		if e.cacheTarget > 0 {
-			e.evictToTarget(e.cacheTarget)
-		} else {
-			e.reclaimUnreferenced()
-		}
+		e.evictToTarget(e.cacheTarget)
 	}
 }
 
-// evictToTarget uses ownership/capacity accounting only. Each bounded batch
-// drains deferred releases before measuring again; GC timing cannot repeat a
-// deficit that logical reclamation has already satisfied.
+// Remeasure the budget after each bounded eviction batch.
 func (e *Engine) evictToTarget(target int64) MemoryStats {
-	// Apply pacing before draining: producers can otherwise keep an expensive
-	// reclaim pass busy while continuing to add owned state unchecked.
-	e.setMemoryPressure(e.residentMemory().ResidentBytes > target)
-	e.reclaimUnreferenced()
-
 	s := e.residentMemory()
 
 	e.setMemoryPressure(s.ResidentBytes > target)
 	defer e.evictBudget.Store(0)
 
 	if s.ResidentBytes <= target {
-		if e.tier != nil {
-			e.tier.noEvictionSince = time.Time{}
-		}
-
 		return s
 	}
 
@@ -163,7 +138,6 @@ func (e *Engine) evictToTarget(target int64) MemoryStats {
 
 		remaining -= int(drained)
 
-		e.reclaimUnreferenced()
 		s = e.residentMemory()
 		e.setMemoryPressure(s.ResidentBytes > target)
 	}
@@ -234,16 +208,8 @@ func (e *Engine) backpressure(ctx context.Context) {
 //
 // Stops early when the budget is exhausted (at/under target) or when a sweep finds
 // nothing evictable (all pinned / empty window this pass); the persistent clock
-// hand means the next call resumes elsewhere in the arena.
+// hand means the next call resumes elsewhere in the trie.
 func (e *Engine) drainEvictBudget(maxKeys int) {
-	if r := e.recovery.Load(); r != nil {
-		if e.evictBudget.Load() > 0 {
-			r.cancel(errRecoveryMemory)
-		}
-
-		return
-	}
-
 	for maxKeys > 0 {
 		b := e.evictBudget.Load()
 		if b <= 0 {
@@ -252,25 +218,7 @@ func (e *Engine) drainEvictBudget(maxKeys int) {
 
 		want := int(min(b, int64(maxKeys), evictBatchSize))
 
-		var n int
-		if e.tier != nil {
-			n = e.index.EvictDataBatch(want, e.evictGraph)
-		}
-		// Give a healthy writer time to make a sampled key evictable.
-		// Under sustained pressure a stalled or absent tier must give way to
-		// ordinary whole-key eviction, including when inventory alone is too large.
-		if e.tier != nil {
-			if n > 0 {
-				e.tier.noEvictionSince = time.Time{}
-			} else if e.tier.noEvictionSince.IsZero() {
-				e.tier.noEvictionSince = time.Now()
-			}
-		}
-
-		if n == 0 && (e.tier == nil || e.tier.store.Err() != nil || time.Since(e.tier.noEvictionSince) > time.Second) {
-			n = e.index.EvictBatch(want)
-		}
-
+		n := e.index.EvictBatchInternal(want, e.evictResidentData)
 		if n == 0 {
 			return // nothing evictable right now; leave the budget for next time
 		}
@@ -278,76 +226,56 @@ func (e *Engine) drainEvictBudget(maxKeys int) {
 		e.evictBudget.Add(-int64(n))
 		maxKeys -= n
 	}
-	// The caller drains deferred chain walks and reclaim candidates before
-	// deciding whether another batch is needed.
 }
 
-// ReleaseQueueDepth returns the number of cold-evicted keys whose deferred
-// ref-release walk has not yet run. Each pending entry pins its key's cached
-// subdag and resident effect chain, so a persistently deep queue means the
-// governor's reclaim pass is falling behind eviction and live heap will read
-// high for memory eviction can't actually free yet.
-func (e *Engine) ReleaseQueueDepth() int {
-	e.releaseMu.Lock()
-	n := len(e.releaseItems)
-	e.releaseMu.Unlock()
+// Only whole-key eviction relinquishes subscription responsibility.
+func (e *Engine) evictResidentData(key string, ls *leafState) (keep, released bool) {
+	if Hooks.ApplyShouldUnsubscribe(e, key) {
+		return false, false
+	}
 
-	return n
+	if ls == nil || e.closed.Load() || !ls.dag.mu.TryLock() {
+		return true, false
+	}
+	defer ls.dag.mu.Unlock()
+
+	if ls.dag.writers.Load() != 0 {
+		return true, false
+	}
+
+	if !e.releaseResidencyLocked(key, ls) {
+		return true, false
+	}
+
+	e.coldEvictions.Add(1)
+
+	return true, true
 }
 
-// drainPendingReleases drops the refs in each detached admission. Single-consumer:
-// only reclaimUnreferenced (on the governor goroutine) calls it. It swaps the
-// buffer out under the lock (entries enqueued during the walks land in the
-// spare and are drained next call), then zeroes every processed slot before
-// reusing the buffer — an evictedKey's leafState pins the key's whole cached
-// subdag → effect → payload chain, so a drained-but-unzeroed slot would keep
-// gigabytes of evicted state GC-reachable.
-func (e *Engine) drainPendingReleases() {
-	e.releaseMu.Lock()
-	batch := e.releaseItems
-	e.releaseItems = e.releaseSpare[:0]
-	e.releaseMu.Unlock()
-
-	if len(batch) == 0 {
-		e.releaseSpare = batch
-
-		return
+// The caller holds dag.mu. Old readers keep their own references. The leaf
+// remains live, so a later read may cache a freshly prepared DAG.
+func (e *Engine) releaseResidencyLocked(key string, ls *leafState) bool {
+	previous := e.index.EvictFrontierInternal(key, ls)
+	if previous == nil {
+		return false
+	}
+	// A batch read can finish preparing a cache entry after an earlier
+	// eviction. Release that entry even if the leaf is already cold.
+	cached := ls.subdag.Swap(nil)
+	if cached != nil {
+		e.cachedDagBytes.Add(-cached.bytes)
 	}
 
-	for _, ek := range batch {
-		e.releaseLeafState(ek.key, ek.ls)
-		e.effectCache.releaseAdmission(ek.key, ek.admission)
-
-		if ek.ownedKey {
-			e.releaseKey(ek.key)
-		}
+	d := &ls.dag
+	if d.node == nil && len(d.more) == 0 {
+		return previous.Len() != 0 || cached != nil
 	}
 
-	clear(batch)
-	e.releaseSpare = batch[:0]
-}
+	e.unchargeDAGLocked(d)
+	d.dagMembers = dagMembers{}
+	d.bytes, d.capacity, d.snapshots = 0, 0, 0
 
-// reclaimUnreferenced releases the detached admissions for keys
-// cold-evicted since the last call, then frees every pool vertex now at refcount
-// zero by draining the candidate queue — no full-map scan. A vertex held by no
-// tipset that reaches it and no cached subdag that adopted it is a released
-// chain node, a reclaimable cache fetch, or a true orphan, and safe to free
-// (getEffect re-fetches on the rare miss); every path to refs==0 enqueued it
-// (decref, decrefChainNode, born-at-zero PutSizedCache), so the queue is the
-// complete set of reclaimable vertices.
-//
-// Like drainReclaim it is single-consumer: the governor owns this operation.
-// Close may drain after joining the governor; tests drain only without one.
-func (e *Engine) reclaimUnreferenced() {
-	if e.effectCache == nil {
-		return
-	}
+	e.evictionEpoch.Add(1)
 
-	e.drainPendingReleases()
-
-	total := e.effectCache.drainReclaim()
-	if total > 0 {
-		slog.Debug("vertex pool: reclaimed unreferenced effects",
-			"vertex_overhead_bytes", total, "pool_resident_bytes", e.effectCache.Bytes())
-	}
+	return true
 }

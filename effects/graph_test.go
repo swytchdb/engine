@@ -136,7 +136,7 @@ func TestGraphDescriptorConcurrentBranchesAndSnapshot(t *testing.T) {
 		branches = append(branches, log.putEffect(entry))
 	}
 
-	state, _, err := e.reconstruct(logicalAddress("graph"), branches, "", false)
+	state, _, err := e.reconstruct(logicalAddress("graph"), branches, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestGraphDescriptorConcurrentBranchesAndSnapshot(t *testing.T) {
 		t.Fatal("concurrent metadata edits lost an entry point")
 	}
 
-	reversed, _, err := e.reconstruct(logicalAddress("graph"), []Tip{branches[1], branches[0]}, "", false)
+	reversed, _, err := e.reconstruct(logicalAddress("graph"), []Tip{branches[1], branches[0]}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func TestGraphDescriptorConcurrentBranchesAndSnapshot(t *testing.T) {
 	}
 
 	for _, key := range []string{"absent-node/peer-a", "absent-node/peer-b"} {
-		if _, subscribed := e.subscriptions.Load(logicalAddress(key)); subscribed || e.index.Contains(key) != nil {
+		if _, subscribed := e.subscription(logicalAddress(key)); subscribed || e.index.Contains(key) != nil {
 			t.Fatalf("graph reconstruction subscribed to referenced node %q", key)
 		}
 	}
@@ -203,7 +203,7 @@ func TestGraphDescriptorConcurrentBranchesAndSnapshot(t *testing.T) {
 	update := virt(makeDataEffect(31, keyedInsertRaw("custom", []byte("metadata"))), "custom_metadata")
 	update.Key, update.Deps = []byte("graph"), toPbRefs([]Tip{snapshotTip})
 
-	updated, _, err := fresh.reconstruct(logicalAddress("graph"), []Tip{freshLog.putEffect(update)}, "", false)
+	updated, _, err := fresh.reconstruct(logicalAddress("graph"), []Tip{freshLog.putEffect(update)}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestGraphDescriptorConcurrentBranchesAndSnapshot(t *testing.T) {
 }
 
 func TestGraphDescriptorEngineReads(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {

@@ -64,10 +64,9 @@ func TestStartCancellationAfterRegistrationRollsBackMembership(t *testing.T) {
 
 	selfOps := make(chan pb.EffectOp, 2)
 
-	engine.SetOnLocalEffect(func(_ effects.Tip, eff *pb.Effect) {
+	engine.SetOnLocalMint(func(_ effects.Tip, eff *pb.Effect) {
 		data := eff.GetData()
-		if string(eff.GetKey()) != MembershipKey || data == nil ||
-			nodeIDFromBytes(data.GetId()) != uint64(nodeID) {
+		if string(eff.GetKey()) != MembershipKey || data == nil {
 			return
 		}
 
@@ -110,13 +109,8 @@ func TestStartCancellationAfterRegistrationRollsBackMembership(t *testing.T) {
 		}
 	}
 
-	snapshot, _, err := engine.NewReadOnlyContext().GetSnapshot(MembershipKey)
-	if err != nil {
-		t.Fatalf("read membership after failed Start: %v", err)
-	}
-
-	if addr, present := parseMembership(snapshot)[uint64(nodeID)]; present {
-		t.Fatalf("failed Start left self registered at %s", addr)
+	if key, present := testRoster(t, engine)["42"]; present {
+		t.Fatalf("failed Start left self registered at %s", key)
 	}
 
 	// Runtime assigns the beacon before an asynchronous Start completes. A

@@ -1,47 +1,34 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
 	"context"
-	"sync"
 	"testing"
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
-
-func TestPendingTxnConcurrentDecision(t *testing.T) {
-	for range 100 {
-		txn := &pendingTxn{done: make(chan struct{})}
-		start := make(chan struct{})
-		winners := make(chan uint32, 3)
-
-		var wg sync.WaitGroup
-		for _, state := range []uint32{txnStateCommitted, txnStateAborted, txnStateAmbiguous} {
-			wg.Go(func() {
-				<-start
-
-				if txn.finish(state) {
-					winners <- state
-				}
-			})
-		}
-
-		close(start)
-		wg.Wait()
-
-		if len(winners) != 1 {
-			t.Fatalf("got %d terminal decisions", len(winners))
-		}
-
-		select {
-		case <-txn.done:
-			if got, want := txn.state.Load(), <-winners; got != want {
-				t.Fatalf("published state %d differs from winning decision %d", got, want)
-			}
-		default:
-			t.Fatal("terminal decision did not wake waiters")
-		}
-	}
-}
 
 func TestSnapshotReadViewCapturedAbsence(t *testing.T) {
 	e := newSnapshotEngine(newSnapshotLog())
@@ -81,8 +68,8 @@ func TestNackBindDecision(t *testing.T) {
 			e := newTxnTestEngine(nil)
 			tip := Tip{2, 1}
 
-			eff := &pb.Effect{IKey: []byte(logicalAddress("")), TxnId: tt.txn, ForkChoiceHash: []byte{tt.hash}, Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{}}}
-			if err := e.effectCache.Put(tip, eff); err != nil {
+			eff := &pb.Effect{IKey: []byte(logicalAddress("key")), TxnId: tt.txn, ForkChoiceHash: []byte{tt.hash}, Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{}}}
+			if err := e.putFixture(tip, eff); err != nil {
 				t.Fatal(err)
 			}
 

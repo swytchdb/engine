@@ -35,6 +35,7 @@ import (
 	"github.com/swytchdb/engine/cluster"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
 )
 
 // joinMembership attempts a membership exchange with every known peer before
@@ -105,14 +106,14 @@ func (b *Beacon) projectJoinMembership(ctx context.Context) error {
 			return fmt.Errorf("initial membership projection: %w", errors.Join(err, lastErr))
 		}
 
-		snapshot, _, err := b.engine.NewReadOnlyContext().GetSnapshot(MembershipKey)
+		members, _, err := b.readMembership()
 		// A read that completes after the deadline must not open the gate.
 		if ctx.Err() != nil {
 			return fmt.Errorf("initial membership projection: %w", errors.Join(ctx.Err(), err, lastErr))
 		}
 
 		if err == nil {
-			b.syncMembership(snapshot)
+			b.syncMembership(members)
 
 			return nil
 		}
@@ -146,12 +147,12 @@ func (b *Beacon) exchangeMembership(ctx context.Context, peers []cluster.NodeId)
 	notifies := make([]*pb.OffsetNotify, 0, len(tips))
 
 	for _, tip := range tips {
-		eff, ok := b.engine.EffectCache().Get(tip)
-		if !ok {
+		eff := b.engine.GetEffect(keytrie.LogicalAddress(MembershipKey), tip)
+		if eff == nil {
 			return fmt.Errorf("membership tip %v unavailable", tip)
 		}
 
-		wire, err := b.engine.EffectCache().MarshalEffect(eff)
+		wire, err := b.engine.MarshalEffect(eff)
 		if err != nil {
 			return err
 		}
@@ -179,7 +180,7 @@ func (b *Beacon) exchangeMembership(ctx context.Context, peers []cluster.NodeId)
 					break
 				}
 
-				nacks, err := b.pm.ReplicateTo(notify, notify.GetEffectData(), peer)
+				nacks, err := b.pm.ReplicateTo(notify, peer)
 
 				res.nacks = append(res.nacks, nacks...)
 				if err != nil {

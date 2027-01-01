@@ -24,6 +24,7 @@
 package effects
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -31,6 +32,87 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
+
+func TestConflictReportUnavailableSibling(t *testing.T) {
+	Hooks.Reset()
+
+	defer restoreStorageHooks()
+
+	e, log, binds := conflictLottery(t, "alice", "bob")
+	defer closeTestEngine(t, e)
+
+	key, sibling := logicalAddress("winner"), logicalAddress("payout:alice")
+	tips := e.index.ContainsInternal(key).Tips()
+	saved := e.index.ContainsInternal(sibling).Tips()
+	walks := make(map[string]*bindWalk)
+	acquired := make(vertices)
+
+	anchors, verdicts, err := e.bindKeyClosure(key, tips, walks, nil, acquired)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Discovery succeeded. Evict one participant before checking whether
+	// newer dependencies have resolved the conflict report.
+	Hooks.ShouldUnsubscribe.Add(1, func(*Engine, string, bool) bool { return false })
+
+	if _, released := e.evictResidentData(sibling, e.index.DataInternal(sibling)); !released {
+		t.Fatal("could not evict the sibling")
+	}
+
+	var available []Tip
+
+	lookups := 0
+
+	Hooks.GetFrontier.Add(1, func(_ *Engine, k string, _ bool, _ []Tip) []Tip {
+		if k != sibling {
+			t.Fatal(k)
+		}
+
+		lookups++
+
+		return available
+	})
+
+	nodes := walks[key].nodes
+	if _, err := e.unresolvedConflictTip(key, binds["alice"], tips, nodes, nodes.ancestry(key), walks, acquired); !errors.Is(err, ErrEffectNotFound) {
+		t.Fatalf("unavailable sibling classified as resolved: %v", err)
+	}
+
+	lookups = 0
+
+	lost, _, err := e.losersOnKeysAt(anchors, func(k string) []Tip {
+		return walks[k].frontier
+	}, verdicts, nil, true, walks, acquired, nil)
+	if _, ok := lost["bob"]; err != nil || len(lost) != 1 || !ok || lookups == 0 {
+		t.Fatalf("lost=%v lookups=%d err=%v", lost, lookups, err)
+	}
+
+	if e.index.Contains(conflictDocumentPrefix+"alice") != nil || e.index.Contains(conflictDocumentPrefix+"bob") != nil {
+		t.Fatal("reported without checking the sibling")
+	}
+	// A fresh read still needs the sibling for discovery.
+	if _, _, _, err := e.GetSnapshot("winner"); !errors.Is(err, ErrEffectNotFound) {
+		t.Fatalf("missing required frontier: %v", err)
+	}
+
+	available = saved
+
+	provideTestEffects(1, func(_ *Engine, k string, tip Tip, current *pb.Effect) *pb.Effect {
+		if k == sibling && current == nil && log.entries[tip] != nil {
+			return decodeFixture(t, log.entries[tip])
+		}
+
+		return current
+	})
+
+	if _, _, _, err := e.GetSnapshot("winner"); err != nil {
+		t.Fatal(err)
+	}
+
+	conflictDocument(t, e, "alice")
+	conflictDocument(t, e, "bob")
+}
 
 func TestConflictEffects_ManyWonTipsPreserveAdjudication(t *testing.T) {
 	names := make([]string, 16)
@@ -40,7 +122,12 @@ func TestConflictEffects_ManyWonTipsPreserveAdjudication(t *testing.T) {
 
 	e, _, _ := conflictLottery(t, names...)
 	tips := e.index.Contains("winner").Tips()
-	want, _ := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, false)
+
+	want, _, choiceErr := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, false)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	documents := make(map[string]int)
 	indexes := make(map[string]int)
 
@@ -63,7 +150,11 @@ func TestConflictEffects_ManyWonTipsPreserveAdjudication(t *testing.T) {
 		}
 	})
 
-	got, _ := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
+	got, _, choiceErr := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
+	if choiceErr != nil {
+		t.Fatal(choiceErr)
+	}
+
 	if len(want) != len(names)-1 || !maps.Equal(got, want) {
 		t.Fatalf("reporting changed adjudication: got %v, want %v", got, want)
 	}
@@ -76,7 +167,9 @@ func TestConflictEffects_ManyWonTipsPreserveAdjudication(t *testing.T) {
 
 	before := maps.Clone(indexes)
 
-	e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
+	if _, _, err := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true); err != nil {
+		t.Fatal(err)
+	}
 
 	if !maps.Equal(before, indexes) {
 		t.Fatal("existing documents did not suppress repeat notifications")
@@ -92,25 +185,28 @@ func TestConflictEffects_BatchRetriesMissingHistory(t *testing.T) {
 	addConflictLottery(e, log, "charlie", 3, nil)
 	tips := e.index.Contains("winner").Tips()
 
-	e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
+	if _, _, err := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true); err == nil {
+		t.Fatal("expected incomplete competition to fail")
+	}
 
 	if e.index.Contains(conflictDocumentPrefix+"alice") != nil {
 		t.Fatal("incomplete evidence created a document gate")
 	}
 
-	for _, txn := range []string{"bob", "charlie"} {
-		conflictDocument(t, e, txn)
-	}
-
-	if err := log.effectCache.Put(missing, &pb.Effect{
+	if err := log.engine.putFixture(missing, &pb.Effect{
 		Key: []byte("winner"), IKey: []byte(logicalAddress("winner")), NodeId: 1, Hlc: sTs(1),
 		Kind: &pb.Effect_Data{Data: scalarInsertRaw([]byte("undecided"))},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
-	conflictDocument(t, e, "alice")
+	if _, _, err := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, txn := range []string{"alice", "bob", "charlie"} {
+		conflictDocument(t, e, txn)
+	}
 }
 
 func BenchmarkConflictEffectsReportedWonTips(b *testing.B) {
@@ -124,12 +220,17 @@ func BenchmarkConflictEffectsReportedWonTips(b *testing.B) {
 			}
 
 			tips := e.index.Contains("winner").Tips()
-			e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
+			if _, _, err := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true); err != nil {
+				b.Fatal(err)
+			}
+
 			b.ReportAllocs()
 			b.ResetTimer()
 
 			for range b.N {
-				e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true)
+				if _, _, err := e.losersOnKeyAt(logicalAddress("winner"), tips, nil, nil, nil, true); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

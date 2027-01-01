@@ -23,38 +23,31 @@
 
 package effects
 
-import (
-	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/keytrie"
-)
+import pb "github.com/swytchdb/engine/cluster/proto"
 
-// SafetyMode determines write behavior during network partitions.
-type SafetyMode int
-
-const (
-	SafeMode   SafetyMode = iota // blocks writes when quorum is unreachable
-	UnsafeMode                   // allows writes during partitions, forming branches
-)
-
-// KeyRangeRule maps a key pattern to a safety mode.
-type KeyRangeRule struct {
-	Pattern string
-	Mode    SafetyMode
+// StoredLocation is a persistence provider's startup observation when the
+// configured location changed. Visit supplies retained trie addresses.
+type StoredLocation struct {
+	Location []string
+	Visit    func(func(string) error) error
 }
 
 // EngineConfig holds configuration for creating an Engine.
 type EngineConfig struct {
-	// BuildVersion identifies the application in standalone mode. Empty means
-	// unknown and retains compatibility evidence. Clustered engines use their
-	// broadcaster's MinimumVersion, including its local node.
-	BuildVersion string
-	// DataDir enables a disk tier for retained per-key history. Empty keeps memory-only behavior.
-	DataDir       string
-	NodeID        pb.NodeID
-	Broadcaster   Broadcaster     // nil for standalone
-	RTTProvider   PeerRTTProvider // nil disables RTT-based leader selection
-	DefaultMode   SafetyMode
-	KeyRangeRules []KeyRangeRule
+	// Modules holds module-specific configuration values for ModInit.
+	// The engine does not retain them after startup.
+	Modules []any
+
+	// DataDir is available to registered modules during startup.
+	DataDir string
+	// NodeID defaults to a fresh identity. Startup filters may replace it.
+	NodeID pb.NodeID
+	// Capabilities are opaque names supplied by the frontend.
+	Capabilities []string
+	// Location is the startup path from region to the most specific domain.
+	// A nil path defaults to ["earth"].
+	Location    []string
+	Broadcaster Broadcaster // nil for standalone
 	// MemoryLimit is the owned resident cache budget (0 = unbounded). It does
 	// not change GOMEMLIMIT; configure that separately with headroom for runtime
 	// memory and transient allocations outside the owned cache.
@@ -68,15 +61,4 @@ type EngineConfig struct {
 	// DAG per byte. Write-side only: the per-effect compression flag drives
 	// reading, so nodes with different settings share one DAG.
 	CompressValues bool
-}
-
-// ModeForKey returns the safety mode for a key. First matching rule wins.
-func (c *EngineConfig) ModeForKey(key string) SafetyMode {
-	for _, rule := range c.KeyRangeRules {
-		if keytrie.MatchGlob(key, rule.Pattern) {
-			return rule.Mode
-		}
-	}
-
-	return c.DefaultMode
 }

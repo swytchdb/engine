@@ -163,7 +163,7 @@ func (t *fakeTransport) PeerIDs() []NodeId {
 	return append([]NodeId(nil), t.peers...)
 }
 
-func (t *fakeTransport) SendOneWayTo(notify *pb.OffsetNotify, _ []byte, peerID NodeId) error {
+func (t *fakeTransport) SendOneWayTo(notify *pb.OffsetNotify, peerID NodeId) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 

@@ -24,7 +24,6 @@
 package effects
 
 import (
-	"bytes"
 	"strings"
 	"testing"
 
@@ -41,8 +40,8 @@ func addressedValue(address, value string) *pb.Effect {
 }
 
 func TestInternalAddressTransport(t *testing.T) {
-	sender := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
-	receiver := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	sender := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
+	receiver := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := sender.Close(); err != nil {
@@ -110,7 +109,7 @@ func TestInternalAddressTransport(t *testing.T) {
 		t.Fatalf("application scan exposed graph node: %q", got)
 	}
 
-	uninterested := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	uninterested := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := uninterested.Close(); err != nil {
@@ -128,9 +127,9 @@ func TestInternalAddressTransport(t *testing.T) {
 	}
 }
 
-func TestApplicationAddressAndLegacyTransport(t *testing.T) {
+func TestApplicationAddressWithImplicitAndExplicitKey(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
-		e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+		e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 		t.Cleanup(func() {
 			if err := e.Close(); err != nil {
@@ -167,7 +166,7 @@ func TestApplicationAddressAndLegacyTransport(t *testing.T) {
 	}
 }
 
-func TestLogicalBindWireCompatibility(t *testing.T) {
+func TestLogicalBindWireAddresses(t *testing.T) {
 	effect := &pb.Effect{Key: []byte("a"), IKey: []byte(logicalAddress("a")), Kind: &pb.Effect_TxnBind{TxnBind: &pb.TransactionalBindEffect{Keys: []*pb.TransactionalBindEffect_KeyBind{
 		{Key: []byte(logicalAddress("a"))}, {Key: []byte(logicalAddress("\x00b"))},
 	}}}}
@@ -177,13 +176,13 @@ func TestLogicalBindWireCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	old := new(pb.Effect)
-	if err := proto.Unmarshal(encoded, old); err != nil {
+	wire := new(pb.Effect)
+	if err := proto.Unmarshal(encoded, wire); err != nil {
 		t.Fatal(err)
 	}
 
-	if len(old.GetIKey()) != 0 || !bytes.Equal(old.GetTxnBind().GetKeys()[0].GetKey(), []byte("a")) || !bytes.Equal(old.GetTxnBind().GetKeys()[1].GetKey(), []byte("\x00b")) {
-		t.Fatalf("logical bind changed wire key identities: %v", old)
+	if !proto.Equal(wire, effect) {
+		t.Fatalf("logical bind lost its trie addresses: %v", wire)
 	}
 
 	decoded := new(pb.Effect)
@@ -197,7 +196,7 @@ func TestLogicalBindWireCompatibility(t *testing.T) {
 }
 
 func TestGraphAddressMixedTransactionAndCompaction(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -283,7 +282,7 @@ func TestInternalAddressDurability(t *testing.T) {
 // Internal leaves share their owner's admission authority, but dropping one
 // leaf cannot remove the subscription that keeps its siblings current.
 func TestInternalAddressUnsubscribePreservesOwner(t *testing.T) {
-	e := NewEngine(EngineConfig{DefaultMode: UnsafeMode})
+	e := NewEngine(EngineConfig{Modules: TestPermissiveModules()})
 
 	t.Cleanup(func() {
 		if err := e.Close(); err != nil {
@@ -304,9 +303,11 @@ func TestInternalAddressUnsubscribePreservesOwner(t *testing.T) {
 		t.Fatalf("node unsubscribe removed owner peer: %v", got)
 	}
 
-	e.dropSubscription(address)
+	if err := e.UnsubscribeBeforeLeave(address); err != nil {
+		t.Fatal(err)
+	}
 
-	if _, ok := e.subscriptions.Load(logicalAddress("animals")); !ok {
+	if _, ok := e.subscription(logicalAddress("animals")); !ok {
 		t.Fatal("node eviction removed owner subscription")
 	}
 

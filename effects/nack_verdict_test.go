@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
@@ -17,7 +40,7 @@ func TestNackVerdictsPrecedeCandidateAncestry(t *testing.T) {
 		skip    bool
 	}{
 		{"lost", pb.Verdict_LOST, false, true},
-		{"closed-win", pb.Verdict_WON, true, true},
+		{"closed-win", pb.Verdict_WON, true, false},
 		{"open-win", pb.Verdict_WON, false, false},
 		{"unresolved", pb.Verdict_VERDICT_UNSPECIFIED, false, false},
 	} {
@@ -27,7 +50,7 @@ func TestNackVerdictsPrecedeCandidateAncestry(t *testing.T) {
 					log := newSnapshotLog()
 					e := newSnapshotEngine(log)
 					base := log.putEffect(scalarSet("k", "base"))
-					ours := newTestPendingTxn(pendingTxnKey{key: logicalAddress("k"), newTip: base, collection: pb.CollectionKind_SCALAR})
+					ours := newTestPendingTxn(pendingTxnKey{key: logicalAddress("k"), newTip: base})
 					ours.txnID = "ours"
 					ours.bindOffset = log.putEffect(&pb.Effect{
 						Key: []byte("k"), TxnId: "ours", Deps: toPbRefs([]Tip{base}),
@@ -90,17 +113,14 @@ func TestNackVerdictsPrecedeCandidateAncestry(t *testing.T) {
 							t.Fatalf("adjudicated candidate reopened: defeated=%v err=%v fetches=%d", defeated, err, loads)
 						}
 
-						if !slices.Contains(ours.proofSources, owner) {
+						if _, ok := ours.proofSources[owner]; !ok {
 							t.Fatal("reused verdict lost its legacy evidence source")
 						}
 					} else {
-						want := ErrTxnAborted
-						if tc.outcome == pb.Verdict_VERDICT_UNSPECIFIED {
-							want = ErrTxnAmbiguous
-						}
-
-						if !errors.Is(err, want) || loads == 0 {
-							t.Fatalf("unsettled competitor skipped: err=%v want=%v fetches=%d", err, want, loads)
+						// Even a settled win cannot establish whether the missing path conflicts with us.
+						want := ErrTxnAmbiguous
+						if !errors.Is(err, want) || loads != 0 {
+							t.Fatalf("missing ancestry should be ambiguous without fetching: err=%v want=%v fetches=%d", err, want, loads)
 						}
 					}
 				})
@@ -124,7 +144,7 @@ func TestNackVerdictForCurrentTransaction(t *testing.T) {
 				}
 
 				responses := make([]*pb.NackNotify, 1, 1+len(outcomes))
-				responses[0] = &pb.NackNotify{Key: []byte("k"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{99, 1}), IsBind: true}}}
+				responses[0] = &pb.NackNotify{Key: []byte(logicalAddress("k")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(Tip{99, 1}), IsBind: true}}}
 
 				for _, outcome := range outcomes {
 					owner := log.putEffect(&pb.Effect{Key: []byte("evidence"), Kind: &pb.Effect_Snapshot{Snapshot: &pb.SnapshotEffect{
@@ -147,6 +167,11 @@ func TestNackVerdictForCurrentTransaction(t *testing.T) {
 				want := ErrTxnAborted
 				if contradict {
 					want = ErrTxnAmbiguous
+				} else {
+					var detail *TxnAbortError
+					if !errors.As(err, &detail) || detail.Reason != "recorded_loss" || detail.TxnID != "ours" || detail.CompetingTxn != "" {
+						t.Fatalf("missing recorded loss details: %v", err)
+					}
 				}
 
 				if !errors.Is(err, want) {
@@ -170,7 +195,7 @@ func TestNackAdjudicatedReplayKeepsOtherFrontiers(t *testing.T) {
 				}
 
 				owner := Tip{99, 2}
-				if err := e.effectCache.Put(owner, &pb.Effect{IKey: []byte(logicalAddress("evidence")), Key: []byte("evidence"), Kind: &pb.Effect_Snapshot{Snapshot: snap}}); err != nil {
+				if err := e.putFixture(owner, &pb.Effect{IKey: []byte(logicalAddress("evidence")), Key: []byte("evidence"), Kind: &pb.Effect_Snapshot{Snapshot: snap}}); err != nil {
 					t.Fatal(err)
 				}
 
@@ -181,14 +206,14 @@ func TestNackAdjudicatedReplayKeepsOtherFrontiers(t *testing.T) {
 				}}
 
 				responses := []*pb.NackNotify{
-					{Key: []byte("a"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(binds[0]), IsBind: true}}},
-					{Key: []byte("evidence"), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(owner)}}},
+					{Key: []byte(logicalAddress("a")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(binds[0]), IsBind: true}}},
+					{Key: []byte(logicalAddress("evidence")), TipDetails: []*pb.NackTipDetail{{Ref: toPbRef(owner)}}},
 				}
 				if reverse {
 					slices.Reverse(responses)
 				}
 
-				verdicts, err := e.ingestNackBatch(responses)
+				verdicts, err := e.receiveFrontiers(advertisedFrontiers(groupNacks(responses)))
 				if err != nil || !verdicts.adjudicated("txn-0") {
 					t.Fatalf("response verdict was lost during closure: %v, %v", verdicts, err)
 				}
@@ -205,12 +230,12 @@ func TestNackAdjudicatedReplayKeepsOtherFrontiers(t *testing.T) {
 
 func TestClosureLostBindDoesNotReopenOtherKeys(t *testing.T) {
 	e, key, owner := completedClosureFixture(t, 2)
-	snapshot, _ := e.effectCache.Get(owner)
+	snapshot, _ := e.residentEffect(owner)
 	// The winner may still be open, but this bind's loss is already known.
 	snapshot.GetSnapshot().TxnVerdicts["txn-0"] = pb.Verdict_LOST
 	snapshot.GetSnapshot().OutstandingSubscribers = &pb.SubscriberSet{NodeIds: []uint64{9}}
 
-	op := newClosureOperation(e, make(map[Tip]error))
+	op := newClosureOperation(e)
 	defer op.release()
 
 	_, complete, err := op.run(key, []Tip{owner}, false, false)

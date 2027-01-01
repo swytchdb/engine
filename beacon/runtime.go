@@ -31,9 +31,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/swytchdb/engine/beacon/events"
 	"github.com/swytchdb/engine/cluster"
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/modules/cloud"
+	_ "github.com/swytchdb/engine/modules/cloxcache"
+	_ "github.com/swytchdb/engine/modules/graphstore"
+	_ "github.com/swytchdb/engine/modules/policy"
 )
 
 // RuntimeConfig describes what a swytch process needs to join a
@@ -45,6 +50,8 @@ import (
 type RuntimeConfig struct {
 	// DataDir enables the engine's disk tier for retained causal history.
 	DataDir string
+	// ForceStart allows recovery after an unclean shutdown.
+	ForceStart bool
 	// MemoryLimit caps effects-engine memory at a fixed byte count.
 	// Mutually exclusive with MemoryLimitPercent — set one or the
 	// other. Forwarded to effects.EngineConfig.
@@ -89,36 +96,27 @@ type RuntimeConfig struct {
 	// peers. Empty triggers auto-detection via DetectAdvertiseAddr.
 	AdvertiseAddr string
 
-	// AsyncJoin makes NewRuntime return as soon as the local engine and
-	// peer manager (QUIC listener) are up, running the beacon's blocking
-	// join — DNS discovery, symmetric-peer wait, membership convergence —
-	// in a background goroutine instead of before returning. The node
-	// serves immediately in solo mode and converges with peers as they
-	// become reachable.
-	//
-	// This trades the default's join-before-serve guarantee for
-	// availability: a caller that accepts writes before the background
-	// join completes may commit solo and replicate late. Enable it only
-	// where that is acceptable — e.g. the Caddy TLS-storage module, whose
-	// writes are LWW cert state, and whose Provision must return promptly
-	// so it does not stall the whole server's startup (and time out under
-	// systemd) when a peer is unreachable. Transports that must not serve
-	// against a synthetic topology (SQL/redis serializable paths) leave it
-	// false.
+	// Capabilities are frontend-defined names advertised by this member.
+	Capabilities []string
+	// Location is the ordered fault-domain path. Its first component is the
+	// replication region. Nil defaults to ["earth"].
+	Location []string
+
+	// AsyncJoin returns once the listener is up. Application replication
+	// remains gated during membership bootstrap and policy acquisition.
 	AsyncJoin bool
 
 	// Embedder durability seams, installed before the beacon starts so no emit
 	// or remote arrival races their wiring. They are how an embedder brings its
 	// own durable store (e.g. the cloud dataplane's internal S3): OnLocalEffect
-	// sees every persisted local mint, CloudReader answers read-misses with a
-	// tip frontier, CDNFetcher joins the blob-fetch race, and OnKeyDataAdded
+	// sees locally published heads, CloudReader answers read-misses with a
+	// tip frontier, and OnKeyDataAdded
 	// wakes data consumers. Membership uses the separate index-change observer.
 	// Mutually exclusive with ConnectionSecret, which wires Swytch
 	// Cloud through these same seams internally. All optional.
 	OnLocalEffect  func(offset effects.Tip, eff *pb.Effect)
 	OnKeyDataAdded func(key string)
 	CloudReader    effects.CloudReader
-	CDNFetcher     cluster.CDNFetcher
 
 	// Logger — optional, defaults to slog.Default().
 	Logger *slog.Logger
@@ -128,24 +126,22 @@ type RuntimeConfig struct {
 // Fields are exported so transport code can wire additional
 // notifications onto the engine (e.g. redis subscription callbacks).
 type Runtime struct {
+	participant *participant
+	ingress     *cluster.EngineEffectHandler
 	Engine      *effects.Engine
 	PeerManager *cluster.PeerManager
 	Beacon      *Beacon
 	CloudSync   *cluster.CloudSync
 
-	// joinCancel/joinWG track an in-flight AsyncJoin goroutine so Stop can
-	// cancel it and wait for it to return before tearing down the peer
-	// manager and engine it touches. Both are zero-valued (nil / empty)
-	// when AsyncJoin is false, making Stop's drain a no-op.
+	// Stop cancels startup and drains a background join before closing the engine.
 	joinCancel context.CancelFunc
 	joinWG     sync.WaitGroup
-	safety     *safetyWatcher // standalone runtime has no membership beacon
 }
 
 // NewRuntime builds and starts the engine. If cfg.ClusterPassphrase
 // is empty the returned Runtime is single-node: just the engine,
 // ready to serve local reads/writes. If it's set, the method
-// additionally stands up the PeerManager, wires anti-entropy, and
+// additionally starts the PeerManager, supplies peer health to the engine, and
 // starts the beacon for DNS-based peer discovery.
 //
 // Callers should Stop the Runtime on shutdown. Transport code that
@@ -158,31 +154,15 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		log = slog.Default()
 	}
 
-	engine, err := effects.OpenEngine(ctx, effects.EngineConfig{
-		BuildVersion:       cluster.Version,
+	engineCfg := effects.EngineConfig{
 		DataDir:            cfg.DataDir,
 		NodeID:             pb.NewNodeID(),
-		DefaultMode:        effects.SafeMode,
+		Capabilities:       cfg.Capabilities,
+		Location:           cfg.Location,
 		MemoryLimit:        cfg.MemoryLimit,
 		MemoryLimitPercent: cfg.MemoryLimitPercent,
 		CompressValues:     cfg.CompressValues,
-	})
-	if err != nil {
-		return nil, err
 	}
-
-	log.Info("effects engine initialized", "node_id", engine.NodeID())
-
-	// Startup transfers each resource to rt as it is acquired. Failed startup
-	// uses the same teardown order as normal shutdown, including safety watchers.
-	rt := &Runtime{Engine: engine}
-
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, rt.Stop())
-		}
-	}()
-
 	// The connection secret is derive-and-drop: everything needed later comes
 	// from these two derivations, and no config copy retains the master.
 	passphrase := cfg.ClusterPassphrase
@@ -191,19 +171,64 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 			return nil, fmt.Errorf("ConnectionSecret is exclusive with ClusterPassphrase: the mTLS passphrase derives from the secret")
 		}
 
-		if cfg.OnLocalEffect != nil || cfg.CloudReader != nil || cfg.CDNFetcher != nil {
+		if cfg.OnLocalEffect != nil || cfg.CloudReader != nil {
 			return nil, fmt.Errorf("ConnectionSecret is exclusive with the embedder durability seams")
 		}
 
 		passphrase = cluster.DeriveClusterPassphrase(cfg.ConnectionSecret)
 
-		rt.CloudSync, err = cluster.NewCloudSync(engine, cfg.ConnectionSecret)
-		if err != nil {
-			return nil, err
-		}
-
+		engineCfg.Modules = []any{cloud.Config{ConnectionSecret: cfg.ConnectionSecret, Version: cluster.Version}}
 		cfg.ConnectionSecret = ""
 	}
+
+	if passphrase != "" && cfg.ClusterPort == 0 {
+		return nil, fmt.Errorf("cluster mode requires a non-zero ClusterPort")
+	}
+
+	member, err := openParticipant(cfg.DataDir, cfg.ForceStart)
+	if err != nil {
+		return nil, err
+	}
+
+	joinCtx, abort := context.WithCancelCause(ctx)
+	cancel := func() { abort(nil) }
+
+	defer func() {
+		if err != nil {
+			cancel()
+		}
+	}()
+
+	startup := &events.Startup{Context: joinCtx, Abort: abort}
+	engineCfg.Modules = append(engineCfg.Modules, startup)
+	engine, err := effects.OpenEngine(ctx, engineCfg)
+	engineCfg.Modules = nil
+
+	if err != nil {
+		if member != nil {
+			err = errors.Join(err, member.lock.Close())
+		}
+
+		return nil, err
+	}
+
+	if member != nil {
+		if err := member.join(engine, startup); err != nil {
+			return nil, errors.Join(err, engine.Close(), member.lock.Close())
+		}
+	}
+
+	log.Info("effects engine initialized", "node_id", engine.NodeID())
+
+	// Startup transfers each resource to rt as it is acquired. Failed startup
+	// uses the same teardown order as normal shutdown, including module drain.
+	rt := &Runtime{Engine: engine, CloudSync: cloud.ForEngine(engine), participant: member, joinCancel: cancel}
+
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, rt.Stop())
+		}
+	}()
 
 	// Embedder seams go in before anything can emit or arrive, so their
 	// installation can never race a live goroutine.
@@ -221,19 +246,18 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 
 	// Single-node mode: done.
 	if passphrase == "" {
-		rt.safety = newSafetyWatcher(engine)
-		if err := rt.safety.start(ctx); err != nil {
+		Hooks.ProvideFullTopology.Run(func(f func(*effects.Engine, []Participant)) {
+			f(engine, []Participant{{NodeID: engine.NodeID(), Location: engine.Location(), Connected: true}})
+		})
+		completeBootstrap(engine)
+
+		if err := context.Cause(joinCtx); err != nil {
 			return nil, err
 		}
 
 		log.Debug("no cluster passphrase, running single-node")
-		log.Info(fmt.Sprintf("operating in effect mode v%d", engine.EffectMode()))
 
 		return rt, nil
-	}
-
-	if cfg.ClusterPort == 0 {
-		return nil, fmt.Errorf("cluster mode requires a non-zero ClusterPort")
 	}
 
 	// Figure out what address we tell peers to dial us on. Auto-detect
@@ -256,14 +280,19 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		NodeID: engine.NodeID(),
 		Nodes: []cluster.NodeConfig{
 			{
-				ID:      engine.NodeID(),
-				Address: advertise,
+				ID:           engine.NodeID(),
+				Address:      advertise,
+				Region:       engine.Region(),
+				Capabilities: engine.Capabilities(),
+				Location:     engine.Location(),
 			},
 		},
 		TLSPassphrase: passphrase,
 	}
 
-	pm, err := cluster.NewPeerManager(peerCfg, cluster.NewEngineEffectHandler(engine), cluster.NewEngineLogReader(engine.EffectCache()))
+	rt.ingress = cluster.NewEngineEffectHandler(engine)
+
+	pm, err := cluster.NewPeerManager(peerCfg, rt.ingress, cluster.NewEngineLogReader(engine))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create peer manager: %w", err)
 	}
@@ -276,38 +305,16 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 
 	engine.SetBroadcaster(pm)
 
-	if err := pm.Start(ctx); err != nil {
+	// The caller can cancel startup. Runtime.Stop keeps transport available
+	// for outstanding acquisitions and cancels it after modules drain.
+	if err := pm.Start(context.WithoutCancel(ctx)); err != nil {
 		return nil, fmt.Errorf("failed to start peer manager: %w", err)
 	}
 
-	if rt.CloudSync != nil {
-		if err := rt.CloudSync.Start(); err != nil {
-			return nil, err
-		}
-		// Recursive dep fetches now race the CDN against peers, so effects no
-		// live peer holds are recoverable from cloud durability.
-		pm.SetCDNFetcher(rt.CloudSync)
-		// Read-miss backstop: a key evicted from every live peer may still live
-		// in Cloud. The engine asks Cloud for its frontier and rehydrates before
-		// treating the read as a miss (tiered storage).
-		engine.SetCloudReader(rt.CloudSync)
-	}
-
-	if cfg.CDNFetcher != nil {
-		pm.SetCDNFetcher(cfg.CDNFetcher)
-	}
-
-	// When a peer rejoins, all subscribed keys need a fresh bootstrap.
-	// Engine also uses the peer-health RTT data to pick serialization
-	// mode, so wire that alongside.
+	// Acquisition consults the heartbeat table on demand after interruptions.
 	if ht := pm.HealthTable(); ht != nil {
-		ht.OnPeerRecovered = func(peerID cluster.NodeId) {
-			engine.ReconvergeAllKeys()
-		}
 		engine.SetRTTProvider(ht)
 	}
-
-	engine.StartAntiEntropy(3 * time.Second)
 
 	// Beacon: peer discovery (DNS or cloud) + dynamic membership.
 	b := New(Config{
@@ -318,102 +325,101 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 		Passphrase:    passphrase,
 		Cloud:         rt.CloudSync,
 	}, engine, pm)
+	b.participant = member
 	rt.Beacon = b
 
+	start := func() error {
+		if err := b.Start(joinCtx); err != nil {
+			return fmt.Errorf("failed to start beacon: %w", err)
+		}
+
+		log.Info("cluster runtime ready", "node_id", engine.NodeID(), "cluster_port", cfg.ClusterPort, "advertise", advertise, "join", cfg.JoinAddr)
+
+		return nil
+	}
 	if cfg.AsyncJoin {
-		// Local engine + QUIC listener are already up; run the blocking
-		// join in the background so callers (e.g. Caddy's Provision) return
-		// promptly and serve solo until peers converge. joinCtx lets Stop
-		// abort an in-flight join; joinWG lets it wait for the goroutine to
-		// return before closing the peer manager / engine the join uses.
-		joinCtx, joinCancel := context.WithCancel(ctx)
-		rt.joinCancel = joinCancel
 		rt.joinWG.Go(func() {
-			if err := b.Start(joinCtx); err != nil {
-				log.Warn("cluster join did not complete; serving solo, will converge in background", "error", err)
-
-				return
-			}
-
-			if err := b.startSafety(joinCtx); err != nil {
-				log.Warn("post-bootstrap safety configuration failed", "error", err)
+			if err := start(); err != nil {
+				abort(err)
+				log.Warn("cluster join did not complete", "error", err)
 			}
 		})
-	} else {
-		if err := b.Start(ctx); err != nil {
-			return nil, fmt.Errorf("failed to start beacon: %w", err)
-		}
-
-		if err := b.startSafety(ctx); err != nil {
-			return nil, err
-		}
+	} else if err := start(); err != nil {
+		return nil, err
 	}
-
-	log.Info("cluster runtime ready",
-		"node_id", engine.NodeID(),
-		"cluster_port", cfg.ClusterPort,
-		"advertise", advertise,
-		"join", cfg.JoinAddr,
-	)
-	log.Info(fmt.Sprintf("operating in effect mode v%d", engine.EffectMode()))
 
 	return rt, nil
 }
 
-// Stop tears down the beacon, cloud sync, peer manager, and engine in the
-// order that avoids use-after-close races (beacon before PM because beacon
-// calls into PM; beacon before cloud sync so the departure REMOVE effect can
-// still reach the upload outbox; PM before engine because broadcast close
-// paths reference the engine).
-func (r *Runtime) Stop() error {
+// Stop drains admitted replication and engine modules before disconnecting
+// transport, then checkpoints the participant if it retains its identity.
+func (r *Runtime) Stop() error { return r.stop(false) }
+
+// Leave permanently relinquishes membership and closes this runtime. A retired
+// data directory cannot be reopened as a member. Use Stop for a restart.
+func (r *Runtime) Leave() error { return r.stop(true) }
+
+func (r *Runtime) stop(leave bool) error {
+	started := time.Now()
+
+	var departure error
 	// Drain an in-flight AsyncJoin first: b.Start touches the peer manager
-	// and engine, so it must fully return before we tear those down. No-op
-	// when AsyncJoin was false (joinCancel nil, joinWG empty).
+	// and engine, so it must fully return before we tear those down.
 	if r.joinCancel != nil {
 		r.joinCancel()
 	}
 
 	r.joinWG.Wait()
 
-	if r.safety != nil {
-		r.safety.stop()
-	}
-
 	if r.Beacon != nil {
-		r.Beacon.Stop()
+		departure = r.Beacon.stop(leave)
+		// A failed join may already have run Beacon's one-time cleanup.
+		// The runtime still owns permanent departure of a durable member.
+		if leave && departure == nil && r.participant != nil && r.participant.Registered {
+			departure = r.Beacon.unregisterSelf(false)
+		}
+
 		r.Beacon = nil
 	}
 
-	if r.CloudSync != nil {
-		r.CloudSync.Stop()
+	disconnect := func() {
 		r.CloudSync = nil
-	}
 
-	if r.PeerManager != nil {
-		r.PeerManager.Stop()
-		r.PeerManager = nil
+		if r.PeerManager != nil {
+			r.PeerManager.Stop()
+			r.PeerManager = nil
+		}
 	}
-
 	if r.Engine == nil {
-		return nil
+		disconnect()
+
+		return departure
 	}
 
-	err := r.Engine.Close()
+	if leave && departure == nil && r.participant != nil {
+		departure = r.participant.retire()
+	}
+
+	id := r.Engine.NodeID()
+	if r.ingress != nil {
+		r.ingress.Quiesce()
+		slog.Info("replication quiesced", "node_id", id, "leave", leave, "elapsed", time.Since(started), "error", departure)
+	}
+
+	err := r.Engine.CloseWithDisconnect(disconnect)
+	if r.participant != nil {
+		err = r.participant.close(r.Engine, errors.Join(err, departure))
+		r.participant = nil
+		departure = nil
+
+		slog.Info("durable shutdown finished", "node_id", id, "elapsed", time.Since(started), "ok", err == nil)
+	}
+
 	r.Engine = nil
 
 	if err != nil {
-		return fmt.Errorf("close engine: %w", err)
+		return errors.Join(departure, fmt.Errorf("close engine: %w", err))
 	}
 
-	return nil
-}
-
-// SetForwardHandler wires the transport's ForwardHandler into the
-// peer manager so serialization-mode forwarding can dispatch
-// cross-node commands back into the transport for execution. Safe to
-// call on a single-node Runtime — a no-op in that case.
-func (r *Runtime) SetForwardHandler(h cluster.ForwardHandler) {
-	if r.PeerManager != nil {
-		r.PeerManager.SetForwardHandler(h)
-	}
+	return departure
 }

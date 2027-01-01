@@ -35,47 +35,15 @@ import (
 // parity asymmetry that produced the G1a / dirty-update in Jepsen run
 // 27070432424 (element 31947, key el-1).
 //
-// The invariant under test: for a committing transaction, the bind's
-// ConsumedTips on a key must name the SAME post-substitution causal base
-// that the emitted data effect's Deps on that key name. A committed txn
-// must never list in its ConsumedTips a tip that its own Deps refused to
-// depend on.
-//
-// In Context.Emit (context.go ~565) the emitted data effect's Deps go
-// through resolveTipDeps — a foreign IN-FLIGHT tx-marked tip is replaced
-// by its pre-tx committed base. But initialTips is stored RAW (the live
-// index tips), and the bind's ConsumedTips is built raw from initialTips
-// (context.go ~986). So when a foreign in-flight tx tip is present in the
-// captured tip set, Deps EXCLUDE it (substituted to base) while
-// ConsumedTips INCLUDE it. That asymmetry is the leak: a committed txn's
-// ConsumedTips can name another (possibly-aborting) txn's in-progress
-// effect — exactly how A:491 / 31947 (an in-flight effect of a txn that
-// later aborted) became part of committed bind B:527's el-1 ConsumedTips.
-//
-// Models these (timestamp, node, event) triples from ANALYSIS.md:
-//
-//	(18:59:09.382483, .92/A, Emit el-1 append value 31947 -> A:491, tx:true)   = foreign in-flight tx tip
-//	(18:59:09.383360, .217/B, HandleRemote ingests A:491 as a live tip)         = foreign tip live in B's index + pendingTxTips
-//	(18:59:09.410815, .217/B, Emit competing BIND anchor B:527, tx:true)        = the committing txn whose ConsumedTips we inspect
-//	(B:527 el-1 ConsumedTips = [B:522, A:491])                                   = raw initialTips, includes the foreign in-flight tip
-//
-// Here node 42 plays B (.217, the committing originator). Tip{7,100} plays
-// B's own committed base (B:522). Tip{8,200} plays the FOREIGN in-flight
-// tx tip A:491 (the failed op-801 append carrying 31947).
+// A:491 arrived before its bind and ultimately aborted. B:527 must name
+// the same committed base on el-1 in its emitted data and in its bind.
 func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 	const key = "el-1"
 
 	bc := &mockBroadcaster{}
 	e := newTestEngine(bc)
 
-	// Subscribe locally to el-1 so HandleRemote treats this node as
-	// authoritative and indexes the foreign in-flight effect (the inbound
-	// authority gate, effect.go ~875, only indexes for subscribed keys).
-	// markReady so flushTx's ensureSubscribed sees a completed bootstrap
-	// and doesn't block waiting on the ready channel.
-	subState := &subscriptionState{ready: make(chan struct{})}
-	subState.markReady()
-	e.subscriptions.Store(logicalAddress(key), subState)
+	preSubscribe(e, key)
 
 	base := Tip{7, 100}    // committed base on el-1 (plays B:522)
 	foreign := Tip{8, 200} // foreign in-flight tx tip on el-1 (plays A:491 / 31947)
@@ -94,18 +62,13 @@ func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 			Value:      &pb.DataEffect_Raw{Raw: []byte("base")},
 		}},
 	}
-	if err := e.effectCache.Put(base, baseEff); err != nil {
+	if err := e.putFixture(base, baseEff); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
-	e.index.Insert(key, nil, keytrie.NewTipSet(base))
+	e.index.Insert(key, e.index.Contains(key), keytrie.NewTipSet(base))
 
-	// (2) Foreign IN-FLIGHT tx-marked effect on el-1: TxnId set, NO bind,
-	// deps = [base]. Ingest via HandleRemote so it becomes a live index tip
-	// AND lands in pendingTxTips (effect.go ~856-858). This is the
-	// asymmetric "started before the other committed" case — the foreign
-	// txn's data write before its bind anchor (which, in the run, never
-	// committed).
+	// The foreign batch holds a private record while the local writer commits.
 	foreignEff := &pb.Effect{
 		Key:            []byte(key),
 		Hlc:            sTs(200),
@@ -121,36 +84,12 @@ func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 		}},
 	}
 
-	foreignData, err := MarshalEffect(foreignEff)
-	if err != nil {
-		t.Fatalf("MarshalEffect(foreign): %v", err)
+	defer pinTestRecord(t, e, foreign, foreignEff)()
+
+	if idx := e.index.Contains(key); idx.Len() != 1 || !idx.Contains(base) {
+		t.Fatalf("unbound record changed the published base: %v", idx.Tips())
 	}
 
-	foreignNotify := BuildOffsetNotify(
-		pb.NodeID(foreign[0]), foreign, foreignEff, foreignData, nil,
-	)
-	if _, err := e.HandleRemote(foreignNotify); err != nil {
-		t.Fatalf("HandleRemote(foreign in-flight tip): %v", err)
-	}
-
-	// Verify the foreign tip is BOTH a live index tip AND in pendingTxTips.
-	idxTips := e.index.Contains(key)
-	if idxTips == nil {
-		t.Fatal("el-1 has no index tips after ingesting foreign in-flight effect")
-	}
-
-	if !idxTips.Contains(foreign) {
-		t.Fatalf("foreign in-flight tip %v is not a live index tip; tips=%v", foreign, idxTips.Tips())
-	}
-
-	if _, ok := e.pendingTxTips.Load(foreign); !ok {
-		t.Fatalf("foreign in-flight tip %v not registered in pendingTxTips", foreign)
-	}
-
-	// (4) Run a real committing transaction on el-1 with NO subscribers, so
-	// flushTx takes the immediate-commit fast path (no NACK, no abort). At
-	// Emit time the live index tips are {base, foreign}; Emit captures them
-	// RAW into initialTips and runs resolveTipDeps for eff.Deps.
 	ctx := e.NewContext()
 	ctx.BeginTx()
 
@@ -175,7 +114,7 @@ func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 	)
 
 	for _, off := range committedTips.Tips() {
-		eff := bindAtTip(t, e, off)
+		eff := bindAtTip(t, e, logicalAddress(key), off)
 
 		if b := eff.GetTxnBind(); b != nil && eff.GetTxnId() == txnID {
 			bindEff = eff
@@ -185,7 +124,7 @@ func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 					continue
 				}
 
-				if d, ok := e.effectCache.Get(r(kb.GetNewTip())); ok {
+				if d, ok := e.residentEffect(r(kb.GetNewTip())); ok {
 					dataEff = d
 				}
 			}
@@ -219,15 +158,9 @@ func TestBindConsumedTipsMatchEmittedDeps(t *testing.T) {
 	t.Logf("base (committed)          = %v", base)
 	t.Logf("foreign (in-flight tx)    = %v", foreign)
 
-	// (5) PARITY ASSERTION: the bind's ConsumedTips on el-1 must equal the
-	// data effect's resolved Deps on el-1. Both should be the SUBSTITUTED
-	// committed base {base}, NOT the foreign in-flight tip.
-	if !sameTipSet(depSet, consumedSet) {
-		t.Fatalf("deps/ConsumedTips disagree on %s: Deps=%v but ConsumedTips=%v; "+
-			"expected parity (both the substituted committed base %v, not the "+
-			"foreign in-flight tip %v). A committed txn must never name in its "+
-			"ConsumedTips a tip its own Deps refused to depend on.",
-			key, sortedTips(depSet), sortedTips(consumedSet), base, foreign)
+	if !sameTipSet(depSet, consumedSet) || len(depSet) != 1 || !depSet[base] {
+		t.Fatalf("expected base %v on %s, got Deps=%v and ConsumedTips=%v",
+			base, key, sortedTips(depSet), sortedTips(consumedSet))
 	}
 
 	// Belt-and-suspenders: the foreign in-flight tip must not appear in

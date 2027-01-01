@@ -25,15 +25,9 @@ package effects
 
 import (
 	"sort"
-	"sync/atomic"
 	"testing"
-	"time"
 
-	"github.com/puzpuzpuz/xsync/v4"
-	clox "github.com/swytchdb/engine/cache"
 	pb "github.com/swytchdb/engine/cluster/proto"
-	"github.com/swytchdb/engine/crdt"
-	"github.com/swytchdb/engine/keytrie"
 )
 
 // TestReconstructIncludesDescendantBindWithInvisibleAncestor reproduces the
@@ -86,7 +80,8 @@ import (
 // refusing to include bindB (because its ancestor isn't yet visible).
 func TestReconstructIncludesDescendantBindWithInvisibleAncestor(t *testing.T) {
 	log := newSnapshotLog()
-	e := newSnapshotEngineWithHorizon(log)
+	e := newSnapshotEngine(log)
+	e.horizon = newHorizonSet(e)
 
 	const key = "el-4"
 
@@ -197,7 +192,7 @@ func TestReconstructIncludesDescendantBindWithInvisibleAncestor(t *testing.T) {
 	// Read K with tip=bindB — corresponds to row 12.502999Z reconstruct on
 	// 10.0.0.85 reading el-4 at the moment writer-69 is visible but
 	// writer-66 still isn't.
-	result, _, err := e.reconstruct(logicalAddress(key), []Tip{bindB}, "", false)
+	result, _, err := e.reconstruct(logicalAddress(key), []Tip{bindB}, "")
 	if err != nil {
 		t.Fatalf("reconstruct error: %v", err)
 	}
@@ -255,41 +250,4 @@ func bindA_pbBind(key string, consumed []Tip, newTip Tip) *pb.TransactionalBindE
 			NewTip:       toPbRef(newTip),
 		}},
 	}
-}
-
-// newSnapshotEngineWithHorizon mirrors newSnapshotEngine but also attaches a
-// HorizonSet (using fake timers so visibility decisions are explicit, not
-// timer-driven).
-func newSnapshotEngineWithHorizon(log *snapshotLog) *Engine {
-	var ec *VertexPool
-	if log != nil {
-		ec = log.effectCache
-	} else {
-		ec = newVertexPool()
-	}
-
-	e := &Engine{
-		index:             keytrie.NewCritbit[leafState](),
-		effectCache:       ec,
-		nodeID:            1,
-		clock:             crdt.NewHLC(),
-		subscriptions:     xsync.NewMap[string, *subscriptionState](),
-		pendingTxns:       xsync.NewMap[Tip, *pendingTxn](),
-		pendingTxTips:     xsync.NewMap[Tip, []Tip](),
-		txAbortCounts:     xsync.NewMap[string, *atomic.Int32](),
-		pendingBootstraps: xsync.NewMap[Tip, *bootstrapCollector](),
-		spokenBinds:       clox.NewCloxCache[Tip, *spokenBindHistory](clox.ConfigFromCapacity(256)),
-	}
-	e.safety.Store(&safetyMap{defaultMode: UnsafeMode})
-	e.horizon = newHorizonSet(e)
-	// Replace timer creation with a no-op so invisible binds stay invisible
-	// for the duration of the test (no fire from time.AfterFunc).
-	e.horizon.afterFunc = func(d time.Duration, f func()) *time.Timer {
-		_ = f
-		_ = d
-
-		return time.NewTimer(time.Hour)
-	}
-
-	return e
 }

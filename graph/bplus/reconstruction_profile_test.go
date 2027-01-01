@@ -1,3 +1,26 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package bplus
 
 import (
@@ -96,7 +119,9 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 
 				seen[tip] = true
 
-				eff, ok := e.EffectCache().Get(tip)
+				eff := e.GetEffect(key, tip)
+
+				ok := eff != nil
 				if !ok {
 					counts["missing"]++
 
@@ -159,7 +184,7 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 			rows = append(rows, map[string]any{"index": i, "role": role, "counts": counts, "reported_chain_length": chain})
 		}
 
-		return map[string]any{"addresses": len(addresses), "keys": rows, "resident_pool_entries": e.EffectCache().EntryCount()}
+		return map[string]any{"addresses": len(addresses), "keys": rows, "resident_pool_entries": e.VertexCount()}
 	}
 	query := func(kind string) map[string]any {
 		const requests = 256
@@ -169,7 +194,7 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 
-		h0, m0, _ := e.EffectCache().Stats()
+		h0, m0, _ := e.DAGStats()
 		samples := make([]int64, 0, requests)
 		observed := map[int]int{}
 
@@ -209,19 +234,19 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 		}
 
 		elapsed := time.Since(start)
-		h1, m1, _ := e.EffectCache().Stats()
+		h1, m1, _ := e.DAGStats()
 
 		runtime.ReadMemStats(&after)
 		slices.Sort(samples)
 
 		return map[string]any{"kind": kind, "requests": requests, "elapsed_ns": elapsed.Nanoseconds(), "p50_ns": samples[127], "p95_ns": samples[242], "allocated_bytes": after.TotalAlloc - before.TotalAlloc, "allocations": after.Mallocs - before.Mallocs, "vertex_pool_hits": h1 - h0, "vertex_pool_misses": m1 - m0, "observed_addresses": observed}
 	}
-	result := map[string]any{"entries": entries, "build": build, "max_keys": 8, "setup_ns": setup.Nanoseconds(), "minimum_version": e.MinimumVersion(), "before_history": audit()}
+	result := map[string]any{"entries": entries, "build": build, "max_keys": 8, "setup_ns": setup.Nanoseconds(), "before_history": audit()}
 	measure := func() []map[string]any { return []map[string]any{query("Descriptor"), query("Root"), query("Get")} }
 	result["before_queries"] = measure()
 	stateSnapshots, verdictSnapshots := 0, 0
 
-	e.SetOnLocalEffect(func(_ effects.Tip, eff *pb.Effect) {
+	e.SetOnLocalMint(func(_ effects.Tip, eff *pb.Effect) {
 		if s := eff.GetSnapshot(); s != nil {
 			if s.GetState() != nil {
 				stateSnapshots++
@@ -248,7 +273,7 @@ func TestBPlusReconstructionDiagnostic(t *testing.T) {
 		}
 	}
 
-	e.SetOnLocalEffect(nil)
+	e.SetOnLocalMint(nil)
 
 	result["compaction"] = map[string]any{"elapsed_ns": time.Since(compactStart).Nanoseconds(), "state_snapshots_emitted": stateSnapshots, "verdict_snapshots_emitted": verdictSnapshots}
 	verify := e.NewContext()

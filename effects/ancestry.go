@@ -1,50 +1,87 @@
+/*
+ * Copyright 2026 Swytch Labs BV
+ *
+ * This file is part of Swytch.
+ *
+ * Swytch is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
+ *
+ * Swytch is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Swytch. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Additional permissions under GNU AGPL version 3 section 7 apply to
+ * this file. See the NOTICE.md file distributed with this source code
+ * for the current set of additional permissions.
+ */
+
 package effects
 
 import (
-	"fmt"
-	"math/rand/v2"
-	"slices"
-
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
-// AncestryFetcher streams a selected holder's available closure. have skips
-// duplicate payload installation, not traversal. receive installs bytes only;
-// isRoot records a culled history boundary. Otherwise nil bytes report a
-// missing boundary from a completed stream. Replication
-// reconciles further divergence; this is not a cluster-wide absence search.
-type AncestryFetcher interface {
-	FetchAncestry(key string, root Tip, peers []pb.NodeID, have func(Tip) bool, receive func(Tip, []byte, bool) error) error
+// SubscriptionFetcher enrolls a subscriber before capturing a peer's
+// frontier. Only one peer is asked for history. A nil error certifies receipt
+// of the complete response, including an explicit refusal by a non-holder.
+type SubscriptionFetcher interface {
+	SubscribeAncestry(key string, notify *pb.OffsetNotify, peer pb.NodeID, history bool,
+		have func(Tip) bool, receive func(Tip, []byte, bool) error) (*pb.NackNotify, error)
 }
 
-// VisitAncestry visits resident dependencies for a logical key, including
-// missing boundaries.
-// The consumer bounds the transfer by returning false. It never fetches, adds
-// reverse links, publishes a frontier, or interprets snapshot state. Root
-// markers travel with the records; they do not hide resident ancestry.
-func (p *VertexPool) VisitAncestry(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool) {
+// VisitAncestry walks a logical key through the registered providers.
+func (p *Engine) VisitAncestry(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool) {
 	p.VisitAncestryInternal(logicalAddress(key), root, visit)
 }
 
-// VisitAncestryInternal visits resident dependencies for a complete trie address.
-func (p *VertexPool) VisitAncestryInternal(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool) {
-	_ = p.visitAncestry(key, root, visit, nil) // resident-only traversal has no fallible load
+// VisitAncestryInternal accepts a complete trie address.
+func (p *Engine) VisitAncestryInternal(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool) {
+	p.visitFrontier(key, []Tip{root}, nil, visit, false)
 }
 
-// VisitStoredAncestryInternal resolves the first missing boundary locally.
-func (p *VertexPool) VisitStoredAncestryInternal(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool) error {
-	return p.visitAncestry(key, root, visit, p.loadGraph)
+// ServeFrontierInternal answers an incoming peer request. A single-record
+// request stops the visitor after the first result.
+func (p *Engine) ServeFrontierInternal(key string, roots, acquired []Tip, visit func(Tip, *pb.Effect, bool) bool) {
+	p.visitFrontier(key, roots, acquired, visit, true)
 }
 
-func (p *VertexPool) visitAncestry(key string, root Tip, visit func(Tip, *pb.Effect, bool) bool, load func(string) error) error {
-	var err error
+func (p *Engine) visitFrontier(key string, stack, acquired []Tip, visit func(Tip, *pb.Effect, bool) bool, noReentry bool) {
+	// Either the leaf or just its resident vertices can be evicted between
+	// frames. Keep the stream's original references through the last frame.
+	d := p.dagFor(key)
 
-	seen := make(map[Tip]struct{})
+	var members dagMembers
 
-	stack := []Tip{root}
-	for len(stack) > 0 {
-		tip := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
+	if d != nil {
+		d.mu.Lock()
+		members = d.dagMembers
+		d.mu.Unlock()
+	}
+
+	// Process requested branches first. Below a known root we only
+	// enumerate remaining DAG members, without reopening reclaimed history.
+	var below []Tip
+
+	seen := make(map[Tip]struct{}, len(acquired))
+	for _, tip := range acquired {
+		seen[tip] = struct{}{}
+	}
+
+	for len(stack) > 0 || len(below) > 0 {
+		optional := len(stack) == 0
+
+		var tip Tip
+		if optional {
+			tip, below = below[len(below)-1], below[:len(below)-1]
+		} else {
+			tip, stack = stack[len(stack)-1], stack[:len(stack)-1]
+		}
 
 		if _, ok := seen[tip]; ok {
 			continue
@@ -52,161 +89,62 @@ func (p *VertexPool) visitAncestry(key string, root Tip, visit func(Tip, *pb.Eff
 
 		seen[tip] = struct{}{}
 
-		v := p.getVertex(tip)
-		if v == nil && load != nil {
-			err = load(key)
-			load = nil
-			v = p.getVertex(tip)
+		var (
+			v          *vertex
+			eff, local *pb.Effect
+		)
+
+		if d != nil {
+			d.mu.Lock()
+			v = members.vertexLocked(tip)
+			local = members.seedLocked(tip)
+			d.mu.Unlock()
 		}
 
-		if v == nil && err != nil {
-			return err
+		if !optional || v != nil {
+			current := make(Effects, 1)
+			current.seed(p, tip, local)
+			eff = Hooks.getEffects(p, key, noReentry, current, tip)[tip]
 		}
 
-		var eff *pb.Effect
-
-		isRoot := false
-
-		if v != nil {
-			eff = v.eff
-			isRoot = v.root()
-		}
-
-		if !visit(tip, eff, isRoot) {
-			return err
+		root := v != nil && v.Effect() == eff && v.Root()
+		if !visit(tip, eff, root) {
+			return
 		}
 
 		if eff != nil {
 			for ref := range keyDeps(key, eff) {
 				if dep := r(ref); dep != (Tip{}) {
-					stack = append(stack, dep)
+					if optional || root {
+						below = append(below, dep)
+					} else {
+						stack = append(stack, dep)
+					}
 				}
 			}
 		}
 	}
-
-	return err
 }
 
-// ancestryPeers uses existing subscription/filter evidence. Unknown filters
-// remain candidates. Subscription knowledge and the effect's origin override
-// negative filters; filters describe keys, not a complete history inventory.
-func (e *Engine) ancestryPeers(key string, root Tip) []pb.NodeID {
-	peers := slices.Clone(e.broadcaster.PeerIDs())
-
-	var subscribers []pb.NodeID
-
-	if leaf := e.index.LoadDataInternal(key); leaf != nil {
-		leaf.subMu.Lock()
-		subscribers = slices.Clone(leaf.subscribers)
-		leaf.subMu.Unlock()
-	}
-
-	filters := e.peerFilters.Load()
-	if filters != nil {
-		for _, pf := range filters.peers {
-			if pf.counted.Load() {
-				peers = append(peers, pf.nodeID)
-			}
+// receiveAncestry makes an acquired record available to closure. Only a
+// provider's actual history boundary can mark a vertex as a root.
+func (e *Engine) receiveAncestry(key string, tip Tip, data []byte, isRoot bool, staged vertices) error {
+	if len(data) > 0 {
+		if err := e.storeWireData(key, tip, data, staged); err != nil {
+			return err
 		}
 	}
 
-	wk := wireKey(key)
-	h := hashKey(wk)
-
-	slices.Sort(peers)
-	peers = slices.Compact(peers)
-	peers = slices.DeleteFunc(peers, func(peer pb.NodeID) bool {
-		if peer == e.nodeID {
-			return true
+	if isRoot {
+		v := staged[tip]
+		if v == nil {
+			v = e.vertex(key, tip)
 		}
 
-		if uint64(peer) == root[0] || slices.Contains(subscribers, peer) {
-			return false
-		}
-
-		pf := filters.find(peer)
-
-		return pf != nil && pf.hasBulk() && !pf.maybeContains(h, wk)
-	})
-
-	rand.Shuffle(len(peers), func(i, j int) { peers[i], peers[j] = peers[j], peers[i] })
-	// A subscriber may hold no history yet. Keep the advertised effect origin
-	// in the bounded candidate set instead of randomly excluding its source.
-	if i := slices.Index(peers, pb.NodeID(root[0])); i >= 0 {
-		peers[0], peers[i] = peers[i], peers[0]
-	}
-
-	peers = peers[:min(2, len(peers))]
-
-	return peers
-}
-
-func (e *Engine) fetchFrontierAncestry(key string, root Tip) ([]Tip, error) {
-	fetcher, ok := e.broadcaster.(AncestryFetcher)
-	if !ok || key == "" || e.effectCache == nil {
-		_, err := e.getEffect(key, root)
-
-		return nil, err
-	}
-	// Only active requests are retained. The vertex pool owns completed data.
-	// Different roots on this key also join the active transfer, then recheck
-	// residency: the stream may already have delivered their dependency.
-	type result struct {
-		root    Tip
-		missing []Tip
-	}
-	for {
-		if e.effectCache.getVertex(root) != nil {
-			return nil, nil
-		}
-
-		value, err, _ := e.ancestryLoads.Do(key, func() (any, error) {
-			if e.effectCache.getVertex(root) != nil {
-				return result{root: root}, nil
-			}
-
-			var missing []Tip
-
-			err := fetcher.FetchAncestry(key, root, e.ancestryPeers(key, root),
-				func(tip Tip) bool { return e.effectCache.getVertex(tip) != nil }, func(tip Tip, data []byte, isRoot bool) error {
-					if isRoot {
-						if len(data) != 0 {
-							if err := e.storeWireData(tip, data); err != nil {
-								return err
-							}
-						}
-
-						if v := e.effectCache.getVertex(tip); v != nil {
-							v.markRoot()
-						}
-
-						return nil
-					}
-
-					if len(data) == 0 {
-						missing = append(missing, tip)
-
-						return nil
-					}
-
-					return e.storeWireData(tip, data)
-				})
-
-			return result{root: root, missing: missing}, err
-		})
-
-		loaded := value.(result)
-		if loaded.root == root {
-			return loaded.missing, err
-		}
-
-		if slices.Contains(loaded.missing, root) {
-			return loaded.missing, ErrEffectNotFound
-		}
-
-		if e.closed.Load() {
-			return nil, fmt.Errorf("ancestry download: engine closed")
+		if v != nil {
+			v.MarkRoot()
 		}
 	}
+
+	return nil
 }

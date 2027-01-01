@@ -84,7 +84,7 @@ func TestConcurrentRowWritesSharedBase_WeWin(t *testing.T) {
 			Columns: []*pb.TypedValue{{Kind: pb.TypedValue_INT, IntVal: 42}},
 		}},
 	}
-	if err := e.effectCache.Put(theirRWOffset, theirRW); err != nil {
+	if err := e.putFixture(theirRWOffset, theirRW); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
@@ -114,27 +114,18 @@ func TestConcurrentRowWritesSharedBase_WeWin(t *testing.T) {
 			},
 		}},
 	}
-	if err := e.effectCache.Put(theirBindOffset, theirBind); err != nil {
+	if err := e.putFixture(theirBindOffset, theirBind); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
 	bc.replicateToResults = map[pb.NodeID]*pb.NackNotify{
 		99: {
-			Key: []byte("k"),
-			TipDetails: []*pb.NackTipDetail{
-				{
-					Ref:                toPbRef(theirBindOffset),
-					Hlc:                theirBindHLC,
-					IsBind:             true,
-					IsTransactional:    true,
-					BindHlc:            theirBindHLC,
-					BindNodeId:         5,
-					BindForkChoiceHash: theirHash,
-					BindConsumedTips: []*pb.KeyConsumedTips{
-						{Key: []byte("k"), ConsumedTips: sharedBase},
-					},
-				},
-			},
+			Key: []byte(logicalAddress("k")),
+			TipDetails: []*pb.NackTipDetail{{
+				Ref:                toPbRef(theirBindOffset),
+				IsBind:             true,
+				BindForkChoiceHash: theirHash,
+			}},
 		},
 	}
 

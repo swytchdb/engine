@@ -54,11 +54,7 @@ func TestOrderedLookupMatchesSortedKeys(t *testing.T) {
 		c.Insert(key, nil, NewTipSet(tip(1)))
 	}
 
-	// Include present, deleted, and never-inserted boundaries. Deletions stay
-	// linked so both navigation and its live-leaf filtering are exercised.
-	c.reapRunning.Store(true)
-	defer c.reapRunning.Store(false)
-
+	// Include present, deleted, and never-inserted boundaries.
 	var live []string
 
 	boundaries := make([]string, 0, 3*len(keys))

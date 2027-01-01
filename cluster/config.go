@@ -27,6 +27,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -34,9 +35,19 @@ import (
 
 // NodeConfig represents a single node in the cluster.
 type NodeConfig struct {
-	ID      NodeId
-	Address string // QUIC address (host:port)
-	Region  string
+	ID           NodeId
+	Address      string // QUIC address (host:port)
+	Region       string // fallback for callers without a location
+	Capabilities []string
+	Location     []string
+}
+
+func (n NodeConfig) region() string {
+	if len(n.Location) != 0 {
+		return n.Location[0]
+	}
+
+	return n.Region
 }
 
 // ClockConfig tunes the clock tick (heartbeat) subsystem. The zero value
@@ -82,13 +93,27 @@ func (c ClockConfig) withDefaults() ClockConfig {
 
 // ClusterConfig holds the full cluster topology.
 type ClusterConfig struct {
-	// Version is this process's application version. Empty uses cluster.Version.
-	Version            string
 	NodeID             NodeId        // This node's ID
 	Nodes              []NodeConfig  // All nodes including self
 	TLSPassphrase      string        // Shared passphrase for deterministic mTLS CA derivation
 	ReplicationTimeout time.Duration // Max time to wait for replication ACK (default 5s)
 	Clock              ClockConfig   // Clock tick / failure detection tuning
+}
+
+// snapshot owns the startup declarations used by the peer manager. In
+// particular, a caller reusing a slice cannot change a live peer's region.
+func (c *ClusterConfig) snapshot() *ClusterConfig {
+	cfg := *c
+	cfg.Nodes = slices.Clone(c.Nodes)
+
+	for i := range cfg.Nodes {
+		node := &cfg.Nodes[i]
+		node.Region = node.region()
+		node.Location = slices.Clone(node.Location)
+		node.Capabilities = slices.Clone(node.Capabilities)
+	}
+
+	return &cfg
 }
 
 // Peers returns all nodes except self.
@@ -209,7 +234,7 @@ func clusterQUICConfig() *quic.Config {
 type TopologyDiff struct {
 	Added   []NodeConfig // Peers in new but not old
 	Removed []NodeConfig // Peers in old but not new
-	Changed []NodeConfig // Peers whose address changed (contains the new config)
+	Changed []NodeConfig // Peers whose address or region changed
 }
 
 // DiffTopology computes the difference between two cluster configurations.
@@ -225,7 +250,7 @@ func DiffTopology(old, updated *ClusterConfig) TopologyDiff {
 		o, exists := oldPeers[id]
 		if !exists {
 			diff.Added = append(diff.Added, n)
-		} else if o.Address != n.Address || o.Region != n.Region {
+		} else if o.Address != n.Address || o.region() != n.region() {
 			diff.Changed = append(diff.Changed, n)
 		}
 	}

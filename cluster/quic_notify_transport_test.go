@@ -41,12 +41,73 @@ import (
 	pb "github.com/swytchdb/engine/cluster/proto"
 )
 
+type retainingPacketHandler struct {
+	PacketHandler
+
+	notify chan *pb.OffsetNotify
+	nack   []byte
+}
+
+func (h *retainingPacketHandler) HandleNotify(_ NodeId, _ uint64, notify *pb.OffsetNotify, done func()) {
+	h.notify <- notify
+
+	done()
+}
+
+func (h *retainingPacketHandler) HandleNotifyACKWithData(_ NodeId, _ uint64, _ byte, packet []byte) {
+	h.nack = packet
+}
+
+func TestNotifyHandlersOwnDataAfterDispatch(t *testing.T) {
+	h := &retainingPacketHandler{notify: make(chan *pb.OffsetNotify, 1)}
+
+	transport := NewQUICNotifyTransport(1, h, nil, nil)
+	defer transport.Stop()
+
+	slots := make(chan struct{}, 1)
+
+	for _, size := range []int{32, 4096} {
+		data := bytes.Repeat([]byte("x"), size)
+
+		notify, err := MarshalNotifyPacket(uint64(size), &pb.OffsetNotify{Key: []byte("alice"), EffectData: data})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		nack := MarshalNotifyNACKPacket(2, 42, []*pb.NackNotify{{Key: data}})
+
+		var scratch replicationBuffers
+
+		for _, packet := range [][]byte{notify, nack} {
+			header, body := replicationFrame(packet)
+
+			got, err := scratch.readPayload(bytes.NewReader(body), header)
+			if err != nil || !bytes.Equal(got, packet) {
+				t.Fatalf("frame round trip for %d bytes: %v", size, err)
+			}
+
+			transport.dispatchPacket(t.Context(), 2, got, slots)
+			// Force reuse without relying on which buffer sync.Pool returns.
+			clear(got)
+		}
+
+		got := <-h.notify
+		if string(got.GetKey()) != "alice" || !bytes.Equal(got.GetEffectData(), data) {
+			t.Fatal("notification retained the reader's storage")
+		}
+
+		if !bytes.Equal(h.nack, nack) {
+			t.Fatal("NACK retained the reader's storage")
+		}
+	}
+}
+
 func TestNotifyStreams(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
 	tls := generateTestTLSConfig(t)
-	tls.NextProtos = []string{"swytch-cluster"}
+	tls.NextProtos = []string{clusterALPN}
 
 	listener, err := quic.ListenAddr("127.0.0.1:0", tls, clusterQUICConfig())
 	if err != nil {
@@ -76,10 +137,9 @@ func TestNotifyStreams(t *testing.T) {
 		return client, server
 	}
 	client, server := dial()
-	pm := &PeerManager{versions: make(map[NodeId]string)}
+
 	tx := NewQUICNotifyTransport(1, nil, func(NodeId) *quic.Conn { return client }, nil)
 
-	tx.supportsNotifyStreams = pm.supportsNotifyStreams
 	defer tx.Stop()
 
 	send := func(packet []byte) {
@@ -113,17 +173,6 @@ func TestNotifyStreams(t *testing.T) {
 	}
 	request := []byte{PacketTypeNotify, 1}
 
-	for _, version := range []string{"", "1.7.9", "1.8.0-rc.1", "invalid"} {
-		pm.HandleNodeVersion(2, version)
-		send(request)
-
-		got, err := io.ReadAll(accept(wireRaw))
-		if err != nil || !bytes.Equal(got, request) {
-			t.Fatalf("legacy %q: %x, %v", version, got, err)
-		}
-	}
-
-	pm.HandleNodeVersion(2, "1.8.0")
 	send(request)
 
 	s := accept(wireNotifyStream)
@@ -136,7 +185,6 @@ func TestNotifyStreams(t *testing.T) {
 		}
 	}
 	read(s, request)
-	pm.HandleNodeVersion(2, "dev")
 
 	const n = 16
 
@@ -203,7 +251,7 @@ func TestNotifyStreams(t *testing.T) {
 	large[0] = PacketTypeNotify
 	results := make(chan error, notifyWindow+2)
 
-	tx.enqueueNotify(2, large, func(_ int, err error) {
+	tx.EnqueueNotify(2, large, func(_ int, err error) {
 		results <- err
 	})
 
@@ -223,7 +271,7 @@ func TestNotifyStreams(t *testing.T) {
 
 	for range notifyWindow + 1 {
 		go func() {
-			tx.enqueueNotify(2, request, func(_ int, err error) { results <- err })
+			tx.EnqueueNotify(2, request, func(_ int, err error) { results <- err })
 		}()
 	}
 
@@ -276,15 +324,15 @@ func TestDispatchNotifyRequestAfterRestart(t *testing.T) {
 		defer restarted.Stop()
 
 		receiver.transport = notificationTransportFunc(func(peer NodeId, packet []byte) (int, error) {
-			from, request, status, credits, err := parseNotifyACKPacket(packet)
+			from, request, status, err := parseNotifyACKPacket(packet)
 			if err != nil {
 				return 0, err
 			}
 
 			if peer == newID {
-				restarted.HandleNotifyACK(from, request, status, credits)
+				restarted.HandleNotifyACK(from, request, status)
 			} else {
-				old.HandleNotifyACK(from, request, status, credits)
+				old.HandleNotifyACK(from, request, status)
 			}
 
 			return len(packet), nil
@@ -301,7 +349,7 @@ func TestDispatchNotifyRequestAfterRestart(t *testing.T) {
 		oldDone := make(chan error, 1)
 
 		go func() {
-			_, err := old.ReplicateTo(&pb.OffsetNotify{Key: []byte("old")}, nil, 1)
+			_, err := old.ReplicateTo(&pb.OffsetNotify{Key: []byte("old")}, 1)
 			oldDone <- err
 		}()
 
@@ -341,7 +389,7 @@ func TestDispatchNotifyRequestAfterRestart(t *testing.T) {
 		newDone := make(chan error, 1)
 
 		go func() {
-			_, err := restarted.ReplicateTo(&pb.OffsetNotify{Key: []byte("new")}, nil, 1)
+			_, err := restarted.ReplicateTo(&pb.OffsetNotify{Key: []byte("new")}, 1)
 			newDone <- err
 		}()
 
@@ -402,11 +450,11 @@ func TestDispatchNotifyShedsActiveRetries(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				handler := &gatedNotifyHandler{gate: make(chan struct{})}
-				want := MarshalNotifyACKPacket(1, 42, 0, 0)
+				want := MarshalNotifyACKPacket(1, 42, 0)
 
 				if nack {
 					handler.nacks = []*pb.NackNotify{{Key: []byte("key"), NotSubscribed: true}}
-					want = MarshalNotifyNACKPacket(1, 42, handler.nacks, 0)
+					want = MarshalNotifyNACKPacket(1, 42, handler.nacks)
 				}
 
 				responseGate := make(chan struct{})
@@ -592,7 +640,11 @@ func TestNotifyHandlerReleasedWithReplyPending(t *testing.T) {
 	})
 }
 
-type timedNotifyHandler struct{ delay time.Duration }
+type timedNotifyHandler struct {
+	*recordingHandler
+
+	delay time.Duration
+}
 
 func (h timedNotifyHandler) HandleOffsetNotify(*pb.OffsetNotify) ([]*pb.NackNotify, error) {
 	time.Sleep(h.delay)
@@ -600,15 +652,13 @@ func (h timedNotifyHandler) HandleOffsetNotify(*pb.OffsetNotify) ([]*pb.NackNoti
 	return nil, nil
 }
 
-func (timedNotifyHandler) HandleNack(*pb.NackNotify) error { return nil }
-
 // Each operation ends when the sending replicator receives its own peer ACK.
 func BenchmarkNotifyHandlerWindow(b *testing.B) {
 	for _, delay := range []time.Duration{0, time.Millisecond} {
 		for _, window := range []int{16, 64, 256} {
 			b.Run(fmt.Sprintf("handler=%s/window=%d", delay, window), func(b *testing.B) {
 				tls := generateTestTLSConfig(b)
-				tls.NextProtos = []string{"swytch-cluster"}
+				tls.NextProtos = []string{clusterALPN}
 
 				listener, err := quic.ListenAddr("127.0.0.1:0", tls, clusterQUICConfig())
 				if err != nil {
@@ -638,7 +688,7 @@ func BenchmarkNotifyHandlerWindow(b *testing.B) {
 				start := func(id NodeId, conn *quic.Conn, handler EffectHandler) *Replicator {
 					r := NewReplicator(id, "local", nil, nil, handler, 10*time.Second)
 					tx := NewQUICNotifyTransport(id, &PeerManager{replicator: r}, func(NodeId) *quic.Conn { return conn }, nil)
-					tx.supportsNotifyStreams = func(NodeId) bool { return true }
+
 					tx.maxNotifyHandlers = window
 					r.transport = tx
 					r.Start()
@@ -649,15 +699,15 @@ func BenchmarkNotifyHandlerWindow(b *testing.B) {
 
 					return r
 				}
-				start(2, server, timedNotifyHandler{delay})
+				start(2, server, timedNotifyHandler{recordingHandler: &recordingHandler{}, delay: delay})
 				sender := start(1, client, nil)
-				body := []byte(nil) // empty OffsetNotify protobuf
+				notify := &pb.OffsetNotify{}
 
 				b.SetParallelism(32)
 				b.ResetTimer()
 				b.RunParallel(func(p *testing.PB) {
 					for p.Next() {
-						if _, err := sender.ReplicateMarshalled(nil, body, 2); err != nil {
+						if _, err := sender.ReplicateTo(notify, 2); err != nil {
 							b.Error(err)
 
 							return

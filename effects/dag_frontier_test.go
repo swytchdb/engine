@@ -141,7 +141,7 @@ func TestDAGSnapshotDependencyFrontier(t *testing.T) {
 							t.Errorf("selected snapshot %v, want %v", d.lcaTip, expectedLCA)
 						}
 
-						got, _, err := e.reconstruct(logicalAddress("k"), tips, "", false)
+						got, _, err := e.reconstruct(logicalAddress("k"), tips, "")
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -161,7 +161,6 @@ func TestReconstructionPreservesIndexedFrontier(t *testing.T) {
 		t.Run(fmt.Sprintf("committed=%t", committed), func(t *testing.T) {
 			log := newSnapshotLog()
 			e := newSnapshotEngine(log)
-			preSubscribe(e, "k")
 
 			root := log.putEffect(&pb.Effect{
 				Key: []byte("k"), Hlc: sTs(1), NodeId: 1,
@@ -181,7 +180,7 @@ func TestReconstructionPreservesIndexedFrontier(t *testing.T) {
 			frontier := keytrie.NewTipSet(indexed...)
 			e.index.Insert("k", nil, frontier)
 
-			state, _, err := e.reconstruct(logicalAddress("k"), []Tip{root, child, root}, "pending", false)
+			state, _, err := e.reconstruct(logicalAddress("k"), []Tip{root, child, root}, "pending")
 			if err != nil {
 				t.Fatal(err)
 			}
