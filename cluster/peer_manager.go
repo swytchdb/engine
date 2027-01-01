@@ -235,6 +235,7 @@ func (pm *PeerManager) Start(ctx context.Context) error {
 				}
 
 				if pm.heartbeat != nil {
+					pm.heartbeat.connected(peerID, peerPaths{inbound: conn.Context().Done()})
 					pm.heartbeat.SendTickTo(peerID)
 				}
 
@@ -962,6 +963,7 @@ func (pm *PeerManager) newPeerConnection(peer NodeConfig) *PeerConn {
 		pm.dispatchConnStreams(conn, peer.ID)
 
 		if pm.heartbeat != nil {
+			pm.heartbeat.connected(peer.ID, peerPaths{dialed: conn.Context().Done()})
 			pm.heartbeat.SendTickTo(peer.ID)
 		}
 

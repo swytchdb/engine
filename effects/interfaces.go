@@ -95,7 +95,7 @@ type PeerRTTProvider interface {
 	// GetRTT returns the estimated round-trip time to the given peer.
 	// Returns 0 if the peer is unknown or RTT has not been measured.
 	GetRTT(nodeID pb.NodeID) time.Duration
-	// RecoveryVersion advances whenever a previously unreachable peer returns.
+	// RecoveryVersion advances on first contact and after a replication gap.
 	RecoveryVersion() uint64
 	// RecoveredSince reports currently available peers that returned since version.
 	RecoveredSince(version uint64) []pb.NodeID

@@ -198,6 +198,37 @@ func (hm *HeartbeatManager) Start(sendFunc func(peerID NodeId, data []byte) erro
 	go hm.livenessLoop()
 }
 
+// Under hm.mu, publish the peer before the version a reader can cover.
+// Concurrent returns must each have a distinct version.
+func (hm *HeartbeatManager) recordReturn(ph *PeerHealth) {
+	next := hm.healthTable.returns.Load() + 1
+	ph.returned.Store(next)
+	hm.healthTable.returns.Store(next)
+}
+
+func (hm *HeartbeatManager) connected(id NodeId, path peerPaths) {
+	if id == hm.nodeID || !path.available() {
+		return
+	}
+
+	hm.mu.Lock()
+	defer hm.mu.Unlock()
+
+	ph := hm.healthTable.GetOrCreate(id)
+	previous := ph.paths.Load()
+	if previous != nil {
+		if path.dialed == nil {
+			path.dialed = previous.dialed
+		} else {
+			path.inbound = previous.inbound
+		}
+	}
+	ph.paths.Store(&path)
+	if previous == nil || !previous.available() || ph.returned.Load() == 0 {
+		hm.recordReturn(ph)
+	}
+}
+
 // SendTickTo sends a single tick to a specific peer immediately, bypassing
 // the ticker. Used to accelerate symmetry establishment on new connections.
 // Carries no observations; the regular tick fan-out handles those.
@@ -306,14 +337,11 @@ func (hm *HeartbeatManager) ProcessInboundTick(peerID NodeId, tick *ClockTick) {
 	// at O(peers) without cap/drop bookkeeping.
 	hm.mu.Lock()
 
-	// Publish the returning peer before its version and before announcing
-	// reachability. Otherwise a reader could cover two simultaneous returns
-	// while only one of the peers is identifiable. First contact has no gap.
 	if !ph.alive.Load() {
-		if ph.symmetric.Load() {
-			next := hm.healthTable.returns.Load() + 1
-			ph.returned.Store(next)
-			hm.healthTable.returns.Store(next)
+		// A heartbeat can resume over the same connection. A replacement
+		// connection may already have reported this interruption.
+		if ph.symmetric.Load() && ph.returned.Load() == 0 {
+			hm.recordReturn(ph)
 		}
 
 		// A tick that found the peer alive must not overwrite an expiry

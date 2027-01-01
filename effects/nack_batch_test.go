@@ -208,6 +208,108 @@ func TestDiscoveryNackCannotCrossKeys(t *testing.T) {
 	}
 }
 
+type discoverySources struct {
+	selectiveBroadcaster
+	unavailable pb.NodeID
+}
+
+func (s *discoverySources) ReplicateTo(n *pb.OffsetNotify, peer pb.NodeID) ([]*pb.NackNotify, error) {
+	if peer == s.unavailable {
+		return nil, errors.New("source disconnected")
+	}
+
+	return []*pb.NackNotify{{
+		Key: []byte(logicalAddress(string(n.GetKey()))), Conflicting: n.GetOrigin(), Tips: s.nackTips,
+	}}, nil
+}
+
+func TestDiscoveryClosesAvailableHistory(t *testing.T) {
+	const key = "leaf-a"
+	tip, data := makeReachableEffect(t, key, 12)
+	missing := Tip{7, 11}
+
+	for _, tt := range []struct {
+		name       string
+		peers      []pb.NodeID
+		candidates []Tip
+		dependency bool
+	}{
+		{"one source disappears", []pb.NodeID{7, 8}, []Tip{tip}, false},
+		{"unavailable candidate", []pb.NodeID{7}, []Tip{tip, missing}, false},
+		{"unavailable dependency", []pb.NodeID{7}, []Tip{tip}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e, peers := newDiscoveryReader(t, nil)
+			peers.peerIDs = tt.peers
+			body := data
+			if tt.dependency {
+				eff, err := parseWireEffect(data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				eff.Deps = toPbRefs([]Tip{missing})
+				body = wireEffect(eff)
+			}
+
+			sources := &discoverySources{unavailable: 8}
+			sources.nackTips = toPbRefs(tt.candidates)
+			sources.fetchable = map[Tip][]byte{tip: body}
+			e.SetBroadcaster(sources)
+
+			value, _, _, err := e.GetSnapshot(key)
+			frontier := e.index.Contains(key)
+			if tt.dependency {
+				if !errors.Is(err, ErrEffectNotFound) || frontier.Contains(tip) {
+					t.Fatalf("missing dependency: frontier=%v err=%v", frontier.Tips(), err)
+				}
+
+				return
+			}
+
+			if err != nil || string(value.GetScalar().GetRaw()) != "v" || !frontier.Contains(tip) || frontier.Contains(missing) {
+				t.Fatalf("value=%v frontier=%v err=%v", value, frontier.Tips(), err)
+			}
+		})
+	}
+}
+
+func TestDiscoveryLostReplyPreservesHistoryAndAllowsRetry(t *testing.T) {
+	const key = "leaf-a"
+	e, peers := newDiscoveryReader(t, nil)
+	tip, data := makeReachableEffect(t, key, 12)
+	sources := &discoverySources{}
+	sources.nackTips = toPbRefs([]Tip{tip})
+	sources.fetchable = map[Tip][]byte{tip: data}
+	e.SetBroadcaster(sources)
+
+	read := func() {
+		t.Helper()
+		value, _, _, err := e.GetSnapshot(key)
+		if err != nil || string(value.GetScalar().GetRaw()) != "v" {
+			t.Fatalf("value=%v err=%v", value, err)
+		}
+	}
+	read()
+
+	peers.version.Add(1)
+	sources.unavailable = 7
+	read()
+
+	if err := e.RefreshSubscription(key, peers.peerIDs); !errors.Is(err, ErrBootstrapIncomplete) {
+		t.Fatalf("explicit refresh without a reply: %v", err)
+	}
+
+	// The failed probe did not cover this interruption. The next access
+	// can learn new history even before another connection event.
+	sources.unavailable = 0
+	next, body := makeReachableEffect(t, key, 13)
+	sources.nackTips = toPbRefs([]Tip{next})
+	sources.fetchable[next] = body
+	if _, _, _, err := e.GetSnapshot(key); err != nil || !e.index.Contains(key).Contains(next) {
+		t.Fatalf("retry: frontier=%v err=%v", e.index.Contains(key).Tips(), err)
+	}
+}
+
 func TestNackBatchKeepsKeysAndRicherDetails(t *testing.T) {
 	ref := toPbRef(Tip{7, 1})
 	first := &pb.NackNotify{Key: []byte(logicalAddress("a")), TipDetails: []*pb.NackTipDetail{{Ref: ref}}}

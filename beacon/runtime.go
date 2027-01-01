@@ -305,14 +305,9 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 
 	engine.SetBroadcaster(pm)
 
-	peerCtx := ctx
-	if member != nil {
-		// A shutdown signal cancels the caller before Stop can checkpoint.
-		// PeerManager.Stop owns transport cancellation for durable participants.
-		peerCtx = context.WithoutCancel(ctx)
-	}
-
-	if err := pm.Start(peerCtx); err != nil {
+	// The caller can cancel startup. Runtime.Stop keeps transport available
+	// for outstanding acquisitions and cancels it after modules drain.
+	if err := pm.Start(context.WithoutCancel(ctx)); err != nil {
 		return nil, fmt.Errorf("failed to start peer manager: %w", err)
 	}
 
@@ -356,8 +351,8 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (_ *Runtime, err error) 
 	return rt, nil
 }
 
-// Stop drains replication before checkpointing. Durable nodes can still
-// acquire and serve history until the final checkpoint attempt completes.
+// Stop drains admitted replication and engine modules before disconnecting
+// transport, then checkpoints the participant if it retains its identity.
 func (r *Runtime) Stop() error { return r.stop(false) }
 
 // Leave permanently relinquishes membership and closes this runtime. A retired
@@ -401,33 +396,23 @@ func (r *Runtime) stop(leave bool) error {
 		return departure
 	}
 
-	durable, id := r.participant != nil, r.Engine.NodeID()
+	if leave && departure == nil && r.participant != nil {
+		departure = r.participant.retire()
+	}
 
-	var err error
-
-	if durable {
-		if leave && departure == nil {
-			departure = r.participant.retire()
-		}
-
-		if r.ingress != nil {
-			r.ingress.Quiesce()
-		}
-
+	id := r.Engine.NodeID()
+	if r.ingress != nil {
+		r.ingress.Quiesce()
 		slog.Info("replication quiesced", "node_id", id, "leave", leave, "elapsed", time.Since(started), "error", departure)
+	}
 
-		err = r.Engine.CloseWithDisconnect(disconnect)
+	err := r.Engine.CloseWithDisconnect(disconnect)
+	if r.participant != nil {
 		err = r.participant.close(r.Engine, errors.Join(err, departure))
 		r.participant = nil
 		departure = nil
-	} else {
-		disconnect()
 
-		err = r.Engine.Close()
-	}
-
-	if durable {
-		slog.Info("durable shutdown finished", "node_id", id, "elapsed", time.Since(started), "ok", err == nil && departure == nil)
+		slog.Info("durable shutdown finished", "node_id", id, "elapsed", time.Since(started), "ok", err == nil)
 	}
 
 	r.Engine = nil

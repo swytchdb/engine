@@ -26,7 +26,13 @@ func (e *Engine) RefreshSubscription(key string, peers []pb.NodeID) error {
 		return ErrBootstrapIncomplete
 	}
 
-	return e.probeAndFetchKey(address, e.nextOffset(), allowed)
+	// An explicit refresh requires a frontier exchange with the selected peers.
+	allReplied, err := e.probeAndFetchKey(address, e.nextOffset(), allowed)
+	if err == nil && !allReplied {
+		return ErrBootstrapIncomplete
+	}
+
+	return err
 }
 
 // Each returning subscriber may have spent the interruption in a different
@@ -91,16 +97,19 @@ func (e *Engine) acquireInterrupted(key string, state *subscriptionState, throug
 		e.pendingBootstraps.Store(origin, b)
 		state.bootstrapMu.Unlock()
 
+		var allReplied bool
 		switch current, ok := e.subscription(key); {
 		case e.closed.Load():
 			b.err = ErrClosed
 		case !ok || current != state:
 			b.err = ErrAuthorityDropped
 		default:
-			b.err = e.probeAndFetchKey(key, origin, peers)
+			allReplied, b.err = e.probeAndFetchKey(key, origin, peers)
 		}
 
-		if b.err == nil {
+		// A lost reply leaves coverage open for a later access. The current
+		// operation can still use the history established by closure.
+		if b.err == nil && allReplied {
 			state.covered.Store(through)
 		}
 
@@ -113,9 +122,9 @@ func (e *Engine) acquireInterrupted(key string, state *subscriptionState, throug
 	}
 }
 
-// Ask only returning holders. Unlike enrollment the probe does not transfer
-// membership. Its direct reply identifies the source of each missing branch.
-func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) error {
+// Discovery supplies frontier candidates. Report peer responses separately
+// from closure errors so an unavailable source cannot invalidate other replies.
+func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) (bool, error) {
 	hlc := timestamppb.Now()
 	eff := &pb.Effect{
 		Key: []byte(wireKey(key)), IKey: []byte(key),
@@ -130,7 +139,7 @@ func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) err
 
 	data, err := MarshalEffect(eff)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	notify := BuildOffsetNotify(e.nodeID, origin, eff, data, nil)
@@ -139,54 +148,59 @@ func (e *Engine) probeAndFetchKey(key string, origin Tip, peers []pb.NodeID) err
 	for _, peer := range peers {
 		go func() {
 			nacks, err := e.broadcaster.ReplicateTo(notify, peer)
-			if err != nil || len(nacks) != 1 || nacks[0] == nil {
-				replies <- subscriptionReply{peer: peer, err: ErrBootstrapIncomplete}
-
-				return
+			reply := subscriptionReply{err: err}
+			if len(nacks) == 1 {
+				reply.nack = nacks[0]
 			}
 
-			replies <- subscriptionReply{peer: peer, nack: nacks[0]}
+			replies <- reply
 		}()
 	}
 
-	round := subscriptionRound{history: subscriptionHistory{key: key}}
+	allReplied := true
+	var candidates []Tip
 
 	for range peers {
 		reply := <-replies
 		if reply.err != nil {
-			err = ErrBootstrapIncomplete
+			allReplied = false
 
 			continue
 		}
 
 		nack := reply.nack
-		if r(nack.GetConflicting()) != origin || string(nack.GetKey()) != key {
+		if nack == nil || r(nack.GetConflicting()) != origin || string(nack.GetKey()) != key {
 			err = ErrBootstrapIncomplete
 
 			continue
 		}
 
-		var missing []Tip
-
-		local, _, lookupErr := e.lookupFrontier(key, false)
-		if lookupErr != nil {
-			return lookupErr
-		}
-
 		for _, ref := range nack.GetTips() {
-			if tip := r(ref); !local.Contains(tip) {
-				missing = append(missing, tip)
-			}
-		}
-
-		if !round.install(e, key, missing) {
-			err = ErrBootstrapIncomplete
+			candidates = append(candidates, r(ref))
 		}
 	}
 
-	if round.installed > 0 {
+	if len(candidates) == 0 {
+		return allReplied, err
+	}
+
+	// Compare identities without materializing a cold frontier.
+	local, _, lookupErr := e.lookupFrontier(key, false)
+	if lookupErr != nil {
+		return allReplied, lookupErr
+	}
+
+	candidates = slices.DeleteFunc(candidates, local.Contains)
+	if len(candidates) > 0 {
+		op := newClosureOperation(e)
+		defer op.release()
+
+		if _, _, closeErr := op.publish(key, candidates, true); closeErr != nil {
+			return allReplied, closeErr
+		}
+
 		e.seedSubscribersFromDag(key)
 	}
 
-	return err
+	return allReplied, err
 }

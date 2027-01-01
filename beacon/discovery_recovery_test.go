@@ -33,51 +33,87 @@ import (
 	"github.com/swytchdb/engine/modules/policy"
 )
 
-// Reproduce the missed-write recovery path seen during the safety late-join
-// test, without depending on a scheduling race: emit while the actual engines
-// are disconnected, then read immediately after their QUIC path returns.
+// A subscription can predate the first usable path or survive a connection
+// loss too short for the heartbeat timeout.
 func TestDiscoveryRecoversMissedPolicyWrite(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+	for _, path := range []string{"first contact", "before expiry", "after expiry"} {
+		t.Run(path, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
 
-	source, sourcePeers := startDiscoveryPeer(t, ctx, effects.NewEngine(effects.EngineConfig{}))
-	reader, readerPeers := startDiscoveryPeer(t, ctx, effects.NewEngine(effects.EngineConfig{}))
+			source, sourcePeers := startDiscoveryPeer(t, ctx, effects.NewEngine(effects.EngineConfig{}))
+			reader, readerPeers := startDiscoveryPeer(t, ctx, effects.NewEngine(effects.EngineConfig{}))
 
-	// Deliver a last heartbeat, then let normal liveness detection expire it.
-	health := readerPeers.HealthTable()
-	readerPeers.HandleClockTick(source.NodeID(), &cluster.ClockTick{NodeID: source.NodeID(), Seq: 1, WallClock: time.Now().UnixNano()})
+			health := readerPeers.HealthTable()
+			if path != "first contact" {
+				// Replace the reader's dial address while retaining the same node ID
+				// and health record. The source has no outbound path yet.
+				dial := func(addr string) {
+					readerPeers.UpdateTopology(&cluster.ClusterConfig{
+						NodeID: reader.NodeID(), TLSPassphrase: t.Name(),
+						Nodes: []cluster.NodeConfig{
+							{ID: reader.NodeID(), Address: readerPeers.ListenAddr()},
+							{ID: source.NodeID(), Address: addr},
+						},
+					})
+				}
+				dial(sourcePeers.ListenAddr())
+				if !readerPeers.WaitForPeer(ctx, source.NodeID()) {
+					t.Fatal("initial dial did not complete")
+				}
+				for health.Get(source.NodeID()) == nil || !health.Get(source.NodeID()).IsReplicationTarget() {
+					if ctx.Err() != nil {
+						t.Fatal("initial path did not receive a heartbeat")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				if value, _, _, err := reader.GetSnapshot(policy.ClusterSafetyKey); value != nil || err != nil {
+					t.Fatalf("read before disconnect: value=%v, err=%v", value, err)
+				}
+				dial("127.0.0.1:0")
+			}
+			if path == "after expiry" {
+				for !health.DeclaredDead(source.NodeID()) {
+					if ctx.Err() != nil {
+						t.Fatal("reader did not observe the interruption")
+					}
+					time.Sleep(time.Millisecond)
+					health.CheckLiveness()
+				}
+			}
 
-	for !health.DeclaredDead(source.NodeID()) {
-		if ctx.Err() != nil {
-			t.Fatal("reader did not observe the interruption")
-		}
+			before := health.RecoveryVersion()
+			emitSafetyTest(t, source, policy.ClusterSafetyKey, "", "unsafe")
 
-		time.Sleep(time.Millisecond)
-		health.CheckLiveness()
-	}
+			value, _, _, err := reader.GetSnapshot(policy.ClusterSafetyKey)
+			if err != nil || value != nil {
+				t.Fatalf("disconnected reader: value=%v, err=%v", value, err)
+			}
 
-	emitSafetyTest(t, source, policy.ClusterSafetyKey, "", "unsafe")
+			connectDiscoveryPeers(t, ctx, source, sourcePeers, reader, readerPeers)
 
-	value, _, _, err := reader.GetSnapshot(policy.ClusterSafetyKey)
-	if err != nil || value != nil {
-		t.Fatalf("disconnected reader: value=%v, err=%v", value, err)
-	}
+			if path == "before expiry" && !health.Get(source.NodeID()).IsReplicationTarget() {
+				t.Fatal("lost heartbeat before reconnection")
+			}
+			for health.DeclaredDead(source.NodeID()) {
+				if ctx.Err() != nil {
+					t.Fatal("source did not return")
+				}
 
-	connectDiscoveryPeers(t, ctx, source, sourcePeers, reader, readerPeers)
+				time.Sleep(time.Millisecond)
+			}
 
-	for health.DeclaredDead(source.NodeID()) {
-		if ctx.Err() != nil {
-			t.Fatal("source did not return")
-		}
+			if after := health.RecoveryVersion(); after != before+1 {
+				t.Errorf("recovery version %d -> %d, want one new recovery", before, after)
+			}
 
-		time.Sleep(time.Millisecond)
-	}
-
-	// No second write or polling reads. The very first acquisition must
-	// obtain the missed evidence despite the existing subscription.
-	value, _, _, err = reader.GetSnapshot(policy.ClusterSafetyKey)
-	if err != nil || string(value.GetScalar().GetRaw()) != "unsafe" {
-		t.Fatalf("first read after return: got %v, err=%v", value, err)
+			// The first read must see the missed write without polling or
+			// another write from the source.
+			value, _, _, err = reader.GetSnapshot(policy.ClusterSafetyKey)
+			if err != nil || string(value.GetScalar().GetRaw()) != "unsafe" {
+				t.Fatalf("first read after return: got %v, err=%v", value, err)
+			}
+		})
 	}
 }
 

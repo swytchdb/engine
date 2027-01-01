@@ -39,9 +39,10 @@ type PeerHealth struct {
 	// symmetric indicates bidirectional path verification.
 	symmetric atomic.Bool
 
-	// Most recent return after an expired heartbeat. Zero while offline
-	// and for peers whose replication path has never been interrupted.
+	// Latest opportunity to acquire missed writes. A connection can close
+	// and be replaced while the participant remains alive.
 	returned atomic.Uint64
+	paths    atomic.Pointer[peerPaths]
 
 	// clock holds the per-peer measurement windows (offsets, inter-arrival)
 	// and derives RTT_min / skew / inter-arrival statistics from them.
@@ -51,6 +52,25 @@ type PeerHealth struct {
 	// owns their lifetime; a new node identity starts without prior evidence.
 	sent, processed         atomic.Uint64
 	peerSent, peerProcessed atomic.Uint64
+}
+
+// QUIC can carry replication in either direction. Keep only the close
+// signals so a new connection can detect a gap before any close handler runs.
+type peerPaths struct {
+	dialed, inbound <-chan struct{}
+}
+
+func pathOpen(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return false
+	default:
+		return done != nil
+	}
+}
+
+func (p *peerPaths) available() bool {
+	return pathOpen(p.dialed) || pathOpen(p.inbound)
 }
 
 func advanceEffectCounter(counter *atomic.Uint64, value uint64) {
@@ -74,7 +94,7 @@ type PeerHealthTable struct {
 	returns atomic.Uint64
 }
 
-// RecoveryVersion lets an acquired key skip peer selection until a path returns.
+// RecoveryVersion advances on first contact and after a gap in replication.
 func (t *PeerHealthTable) RecoveryVersion() uint64 { return t.returns.Load() }
 
 // RecoveredSince lists the independently interrupted paths now available.
@@ -84,7 +104,9 @@ func (t *PeerHealthTable) RecoveredSince(version uint64) []NodeId {
 
 	t.peers.Range(func(id NodeId, ph *PeerHealth) bool {
 		if ph.returned.Load() > version {
-			peers = append(peers, id)
+			if paths := ph.paths.Load(); paths == nil || paths.available() {
+				peers = append(peers, id)
+			}
 		}
 
 		return true

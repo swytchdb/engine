@@ -24,6 +24,7 @@
 package beacon
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -33,7 +34,66 @@ import (
 
 	pb "github.com/swytchdb/engine/cluster/proto"
 	"github.com/swytchdb/engine/effects"
+	"github.com/swytchdb/engine/keytrie"
 )
+
+func TestRuntimeKeepsTransportThroughDrain(t *testing.T) {
+	const key = "drain-probe"
+
+	for _, name := range []string{"ephemeral", "durable"} {
+		t.Run(name, func(t *testing.T) {
+			seedCfg := durableRuntimeConfig(t)
+			seed := startDurableRuntime(t, t.Context(), seedCfg)
+			emitSafetyTest(t, seed.Engine, key, "", "original")
+
+			c := seed.Engine.NewContext()
+			tips, err := c.Observe(key)
+			c.Abort()
+			if err != nil || len(tips) != 1 {
+				t.Fatalf("seed tips=%v err=%v", tips, err)
+			}
+			ref := &pb.EffectRef{NodeId: tips[0][0], Offset: tips[0][1]}
+
+			cfg := durableRuntimeConfig(t)
+			cfg.JoinAddr = seedCfg.AdvertiseAddr
+			if name == "ephemeral" {
+				cfg.DataDir = ""
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			rt := startDurableRuntime(t, ctx, cfg)
+			id := rt.Engine.NodeID()
+			awaitRouting(t, ctx, func() bool { return slices.Contains(seed.PeerManager.PeerIDs(), id) })
+
+			pm := rt.PeerManager
+			fetch := func() ([]byte, error) {
+				return pm.FetchFromAnyForKey(keytrie.LogicalAddress(key), ref)
+			}
+			want, err := fetch()
+			if err != nil || len(want) == 0 {
+				t.Fatalf("fetch before shutdown: %v", err)
+			}
+
+			var got []byte
+			var fetchErr error
+			effects.Hooks.Drain.Add(1, func(e *effects.Engine) {
+				if e.NodeID() == id && fetch != nil {
+					got, fetchErr = fetch()
+				}
+			})
+			defer func() { fetch = nil }()
+
+			cancel()
+			if err := rt.Stop(); err != nil {
+				t.Fatal(err)
+			}
+			if fetchErr != nil || !bytes.Equal(got, want) {
+				t.Fatalf("fetch during drain returned %d bytes, want %d, err=%v", len(got), len(want), fetchErr)
+			}
+		})
+	}
+}
 
 func TestStandaloneStartupDeclaration(t *testing.T) {
 	if rt, err := NewRuntime(t.Context(), RuntimeConfig{Location: []string{}}); err == nil {

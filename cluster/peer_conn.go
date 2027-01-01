@@ -218,13 +218,14 @@ func (pc *PeerConn) connectLoop(ctx context.Context) {
 		RecordPeerConnected(pc.nodeID)
 		RecordPeerReconnect(pc.nodeID)
 
-		pc.streamReady.Store(true)
-
 		conn := pc.GetQuicConn()
 		if pc.onConnected != nil {
 			pc.onConnected(conn)
 		}
 
+		// A waiter may read an existing subscription as soon as we signal
+		// readiness. Publish the recovery version first.
+		pc.streamReady.Store(true)
 		attempted()
 
 		// Wait for connection to close

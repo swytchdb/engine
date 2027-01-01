@@ -11,6 +11,36 @@ import (
 	"github.com/swytchdb/engine/modules/policy"
 )
 
+func TestRecoveryTracksPeerAcrossOverlappingConnections(t *testing.T) {
+	health := NewPeerHealthTable(ClockConfig{})
+	hm := NewHeartbeatManager(1, health, ClockConfig{})
+	dialed, inbound := make(chan struct{}), make(chan struct{})
+	hm.connected(2, peerPaths{inbound: inbound})
+	if health.RecoveryVersion() != 1 || !slices.Equal(health.RecoveredSince(0), []NodeId{2}) {
+		t.Fatal("first inbound connection missed recovery")
+	}
+	if health.Get(2).IsReplicationTarget() {
+		t.Fatal("connection established heartbeat liveness")
+	}
+
+	hm.ProcessInboundTick(2, &ClockTick{NodeID: 2, Seq: 1, WallClock: time.Now().UnixNano()})
+	hm.connected(2, peerPaths{dialed: dialed})
+	close(inbound)
+	if health.RecoveryVersion() != 1 || !slices.Equal(health.RecoveredSince(0), []NodeId{2}) {
+		t.Fatal("a second path interrupted continuous replication")
+	}
+
+	close(dialed)
+	if len(health.RecoveredSince(0)) != 0 || !health.Get(2).IsReplicationTarget() {
+		t.Fatal("losing the final path should affect discovery immediately and leave liveness intact")
+	}
+
+	hm.connected(2, peerPaths{dialed: make(chan struct{})})
+	if health.RecoveryVersion() != 2 || !slices.Equal(health.RecoveredSince(1), []NodeId{2}) {
+		t.Fatal("reconnection before heartbeat expiry missed recovery")
+	}
+}
+
 func TestHeartbeatTracksIndependentInterruptions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		health := NewPeerHealthTable(ClockConfig{})
@@ -25,7 +55,7 @@ func TestHeartbeatTracksIndependentInterruptions(t *testing.T) {
 		health.CheckLiveness()
 
 		if !health.DeclaredDead(2) || !health.DeclaredDead(3) || health.RecoveryVersion() != 0 {
-			t.Fatal("only a return after expiry should require acquisition")
+			t.Fatal("heartbeat expiry alone should not trigger acquisition")
 		}
 
 		var wg sync.WaitGroup
