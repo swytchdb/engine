@@ -278,3 +278,59 @@ func TestHorizonSet_FallbackIgnoresStoppedCallbacks(t *testing.T) {
 		h.Abort("remote")
 	})
 }
+
+func TestHorizonSet_CloseCancelsFallbackNotification(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newHorizonTestEngine()
+		notifications := 0
+		e.OnKeyDataAdded = func(string) { notifications++ }
+		bind := testBind([]*pb.EffectRef{{NodeId: 1, Offset: 10}}, &pb.EffectRef{NodeId: 1, Offset: 20})
+		e.horizon.Add("remote", Tip{1, 30}, bind)
+		e.horizon.ScheduleMakeVisible("remote", time.Second)
+
+		if err := e.Close(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if notifications != 0 {
+			t.Fatalf("fallback notified a key %d times after engine close", notifications)
+		}
+	})
+}
+
+func TestHorizonSet_CloseWaitsForRunningFallbackNotification(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newHorizonTestEngine()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		e.OnKeyDataAdded = func(string) {
+			close(entered)
+			<-release
+		}
+		bind := testBind([]*pb.EffectRef{{NodeId: 1, Offset: 10}}, &pb.EffectRef{NodeId: 1, Offset: 20})
+		e.horizon.Add("remote", Tip{1, 30}, bind)
+		e.horizon.ScheduleMakeVisible("remote", time.Second)
+		time.Sleep(time.Second)
+		<-entered
+
+		closed := make(chan struct{})
+		go func() {
+			_ = e.Close()
+			close(closed)
+		}()
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Fatal("engine close returned while a fallback notification was running")
+		default:
+		}
+		close(release)
+		synctest.Wait()
+		select {
+		case <-closed:
+		default:
+			t.Fatal("engine close did not finish after the notification")
+		}
+	})
+}

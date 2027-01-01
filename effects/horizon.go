@@ -58,7 +58,8 @@ type horizonGroup struct {
 type horizonTimer struct {
 	*time.Timer
 
-	group *horizonGroup
+	group  *horizonGroup
+	finish sync.Once
 }
 
 // HorizonSet tracks Binds in their horizon wait period. Effects from
@@ -69,6 +70,8 @@ type HorizonSet struct {
 	mu      sync.Mutex                        // owns groups, entry.group, and all lifecycle mutations
 	groups  []*horizonGroup                   // all active groups
 	engine  *Engine
+	closed  bool
+	timers  sync.WaitGroup // callbacks that may still use the engine
 }
 
 func newHorizonSet(engine *Engine) *HorizonSet {
@@ -167,6 +170,9 @@ func (h *HorizonSet) Add(txnID string, bindOffset Tip, bind *pb.TransactionalBin
 func (h *HorizonSet) ScheduleMakeVisible(txnID string, wait time.Duration) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
 
 	entry, ok := h.entries.Load(txnID)
 	if !ok {
@@ -175,17 +181,19 @@ func (h *HorizonSet) ScheduleMakeVisible(txnID string, wait time.Duration) {
 
 	group := entry.group
 	if group.timer != nil {
-		group.timer.Stop()
+		h.stopTimer(group.timer)
 	}
 
 	timer := &horizonTimer{group: group}
 	group.timer = timer
+	h.timers.Add(1)
 
 	timer.Timer = time.AfterFunc(wait, func() {
+		defer timer.finish.Do(h.timers.Done)
 		h.mu.Lock()
 
 		// Stop may race with a callback already waiting for the lock.
-		if timer.group.timer != timer {
+		if h.closed || timer.group.timer != timer {
 			h.mu.Unlock()
 
 			return
@@ -294,7 +302,7 @@ func (h *HorizonSet) pruneGroups() {
 		}
 
 		if group.timer != nil {
-			group.timer.Stop()
+			h.stopTimer(group.timer)
 			group.timer = nil
 		}
 
@@ -303,4 +311,27 @@ func (h *HorizonSet) pruneGroups() {
 		return true
 	})
 	h.groups = shrinkSlice(h.groups)
+}
+
+// stopTimer is called with h.mu held. A stopped callback cannot call Done,
+// while one already running will do so after its key notifications complete.
+func (h *HorizonSet) stopTimer(timer *horizonTimer) {
+	if timer.Stop() {
+		timer.finish.Do(h.timers.Done)
+	}
+}
+
+// close stops pending fallbacks and waits for callbacks that already started.
+// The engine calls it before draining modules that receive key notifications.
+func (h *HorizonSet) close() {
+	h.mu.Lock()
+	h.closed = true
+	for _, group := range h.groups {
+		if group.timer != nil {
+			h.stopTimer(group.timer)
+			group.timer = nil
+		}
+	}
+	h.mu.Unlock()
+	h.timers.Wait()
 }

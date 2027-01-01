@@ -1795,6 +1795,9 @@ func (e *Engine) CloseWithDisconnect(disconnect func()) error {
 
 		return true
 	})
+	if e.horizon != nil {
+		e.horizon.close()
+	}
 
 	Hooks.Drain.Run(func(drain func(*Engine)) { drain(e) })
 

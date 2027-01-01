@@ -23,7 +23,51 @@
 
 package effects
 
-import pb "github.com/swytchdb/engine/cluster/proto"
+import (
+	"cmp"
+	"slices"
+
+	pb "github.com/swytchdb/engine/cluster/proto"
+)
+
+// Order independent candidates by the same fork-choice hashes used by DAG
+// traversal. Use the caller's provider so cold effects also participate.
+func ancestryOrder(tips []Tip, load func(Tip) (*pb.Effect, error)) []Tip {
+	if len(tips) < 2 {
+		return tips
+	}
+
+	ordered := make([]dagTip, 0, len(tips))
+	for _, tip := range tips {
+		eff, _ := load(tip)
+		ordered = append(ordered, dagTip{tip: tip, eff: eff})
+	}
+	slices.SortFunc(ordered, func(a, b dagTip) int {
+		if order := compareDagTips(a, b); order != 0 {
+			return order
+		}
+		if order := cmp.Compare(a.tip[0], b.tip[0]); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.tip[1], b.tip[1])
+	})
+
+	result := make([]Tip, len(ordered))
+	for i, candidate := range ordered {
+		result[i] = candidate.tip
+	}
+	return result
+}
+
+// Ancestry walks pop from the end of their stack, so push later fork-choice
+// candidates first. The caller retains ownership of its input slice.
+func appendAncestryStack(stack, candidates []Tip, load func(Tip) (*pb.Effect, error)) []Tip {
+	ordered := ancestryOrder(candidates, load)
+	for i := len(ordered) - 1; i >= 0; i-- {
+		stack = append(stack, ordered[i])
+	}
+	return stack
+}
 
 // ancestrySearch answers multiple reachability questions from the same roots
 // with one lazy, key-scoped traversal. Missing vertices terminate a branch;
@@ -39,8 +83,9 @@ type ancestrySearch struct {
 
 func newAncestrySearch(key string, roots []Tip, load func(Tip) (*pb.Effect, error)) *ancestrySearch {
 	s := &ancestrySearch{key: key, load: load, seen: make(map[Tip]bool)}
-	for _, tip := range roots {
-		s.push(tip)
+	ordered := ancestryOrder(roots, load)
+	for i := len(ordered) - 1; i >= 0; i-- {
+		s.push(ordered[i])
 	}
 
 	return s
@@ -75,8 +120,13 @@ func (s *ancestrySearch) contains(target Tip) bool {
 
 		s.losses.observe(eff)
 
+		var deps []Tip
 		for ref := range s.losses.deps(s.key, eff) {
-			s.push(r(ref))
+			deps = append(deps, r(ref))
+		}
+		ordered := ancestryOrder(deps, s.load)
+		for i := len(ordered) - 1; i >= 0; i-- {
+			s.push(ordered[i])
 		}
 
 		if s.seen[target] {

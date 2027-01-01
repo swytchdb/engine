@@ -179,9 +179,23 @@ func (w *observationCheck) changed() bool {
 	if len(stack) == 0 {
 		return false
 	}
+	// Effects are immutable by tip. Sorting and both walks can share successful
+	// loads within this check, while later checks retry unavailable history.
+	loaded := make(map[Tip]*pb.Effect)
+	load := func(tip Tip) (*pb.Effect, error) {
+		if eff := loaded[tip]; eff != nil {
+			return eff, nil
+		}
+		eff, err := w.load(tip)
+		if err == nil && eff != nil {
+			loaded[tip] = eff
+		}
+		return eff, err
+	}
+	stack = appendAncestryStack(nil, stack, load)
 
 	seen := make(map[Tip]bool)
-	ancestry := newAncestrySearch(key, w.observed, w.load)
+	ancestry := newAncestrySearch(key, w.observed, load)
 
 	var losses recordedLosses
 
@@ -195,7 +209,7 @@ func (w *observationCheck) changed() bool {
 
 		seen[tip] = true
 
-		eff, err := w.load(tip)
+		eff, err := load(tip)
 		if err != nil {
 			if ancestry.contains(tip) {
 				continue
@@ -213,9 +227,11 @@ func (w *observationCheck) changed() bool {
 		losses.observe(eff)
 
 		if losses.rejected(eff) {
+			var deps []Tip
 			for ref := range losses.deps(key, eff) {
-				stack = append(stack, r(ref))
+				deps = append(deps, r(ref))
 			}
+			stack = appendAncestryStack(stack, deps, load)
 
 			continue
 		}
@@ -228,7 +244,7 @@ func (w *observationCheck) changed() bool {
 					continue
 				}
 
-				effects, err := collectBindEffects(eff, key, w.load)
+				effects, err := collectBindEffects(eff, key, load)
 				if err != nil {
 					w.abort = &TxnAbortError{Reason: "bind_effects_unavailable", Evidence: tip, CompetingTxn: eff.GetTxnId()}
 
@@ -266,9 +282,11 @@ func (w *observationCheck) changed() bool {
 			}
 		}
 
+		var deps []Tip
 		for dep := range keyDeps(key, eff) {
-			stack = append(stack, r(dep))
+			deps = append(deps, r(dep))
 		}
+		stack = appendAncestryStack(stack, deps, load)
 	}
 
 	for tip := range seen {
